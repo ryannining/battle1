@@ -5,6 +5,18 @@ import type {
   UnitAnimState,
   UnitTypeId,
 } from '../types/game';
+import { bakeSpritesheetNative, buildAssetById, mapFramesToGameKeys, type BakeManifestFrame, type BakeResult } from './voxel';
+import { VOXEL_ASSET_REGISTRY, VOXEL_REGISTRY_BY_ID } from '../data/voxelAssetRegistry';
+
+// Session cache for runtime-baked theme sheets (shipped atlas file bypasses baking entirely).
+const voxBakeCache = new Map<string, BakeResult>();
+function voxCacheKey(entry: VoxelLibraryEntry): string {
+  const json = JSON.stringify(entry.character ?? {});
+  let h = 5381;
+  for (let i = 0; i < json.length; i++) h = ((h << 5) + h + json.charCodeAt(i)) >>> 0;
+  return `${entry.registryId ?? entry.name}|${json.length}|${h.toString(36)}`;
+}
+import type { VoxelLibraryEntry } from '../types/voxel';
 
 export interface AtlasSpriteRect {
   u0: number;
@@ -1250,6 +1262,20 @@ export function buildPixelSpriteAtlas(): PixelSpriteAtlas {
 
   const rects = new Map<string, AtlasSpriteRect>();
 
+  // Voxel plug-and-play placement zones in the 2048² atlas (unused areas):
+  // structures occupy x<1280/y<1376; trees/digits/banners x>=1320 but y<980.
+  // UNIFORM in-game scale: 1 voxel = VOXEL_ATLAS_PPV px on screen (0.25 → soldier 20vox ≈ 5px,
+  // matching the original micro sprites; ratios between kinds stay physical).
+  const VOXEL_ATLAS_PPV = 0.25;
+  const VOX_ZONES = [
+    { x: 1400, y: 980, w: 640, h: 1068 },
+    { x: 0, y: 1400, w: 1280, h: 640 },
+    { x: 1700, y: 480, w: 348, h: 496 },
+  ];
+  let voxZone = 0, voxX = VOX_ZONES[0].x, voxY = VOX_ZONES[0].y, voxShelfH = 0;
+  // Rect keys already claimed by voxel theme entries: later Nano-sheet loads must not overwrite them.
+  const voxLocked = new Set<string>();
+
   const registerRect = (
     key: string,
     x: number,
@@ -1259,6 +1285,7 @@ export function buildPixelSpriteAtlas(): PixelSpriteAtlas {
     anchorX = 0.5,
     anchorY = 0.85,
   ) => {
+    if (voxLocked.has(key)) return; // voxel plug-and-play wins over later sheet loads
     rects.set(key, {
       u0: x / width,
       v0: y / height,
@@ -1518,6 +1545,149 @@ export function buildPixelSpriteAtlas(): PixelSpriteAtlas {
     loadNanoBananaSheets(onReady: () => void) {
       if (nanoLoadStarted) return;
       nanoLoadStarted = true;
+
+      // 0. Voxel plug-and-play: library specimens (theme registry IDs) → atlas slots.
+      // UNIFORM physical scale: frames rescaled to VOXEL_ATLAS_PPV px/voxel (0.25 = soldier ≈5px),
+      // never fit-stretched to slot boxes. Entries saved with a baked sheet use it;
+      // theme entries without one are baked here from their stored JSON (no sheet stored).
+      const applyVoxelEntry = (entry: VoxelLibraryEntry, source: CanvasImageSource): boolean => {
+        if (!entry.gameSlot || !entry.manifest?.frames?.length) return false;
+        const mapped = mapFramesToGameKeys(entry.manifest.frames as BakeManifestFrame[], entry.gameSlot);
+        if (!mapped.length) return false;
+        let zone = voxZone, cx = voxX, cy = voxY, shelf = voxShelfH;
+        interface Placed { bx: number; by: number; dw: number; dh: number; dx: number; dy: number }
+        const placed = new Map<string, Placed>();
+        const plan: { destKey: string; frame: BakeManifestFrame; p: Placed }[] = [];
+        for (const m of mapped) {
+          const hit = placed.get(m.srcKey);
+          if (hit) { plan.push({ destKey: m.destKey, frame: m.frame, p: hit }); continue; }
+          // UNIFORM physical scale: rescale source sheet to VOXEL_ATLAS_PPV px/voxel
+          // (theme bakes already at that ppv; manual ppv=1 sheets scale down 1/4 →smooth alpha).
+          const srcPpv = entry.manifest.pxPerVoxel ?? 1;
+          const s = VOXEL_ATLAS_PPV / srcPpv;
+          const dw = Math.max(1, Math.round(m.frame.w * s)), dh = Math.max(1, Math.round(m.frame.h * s));
+          let z = VOX_ZONES[zone];
+          if (cx + dw > z.x + z.w - 4) { cx = z.x; cy += shelf + 2; shelf = 0; }
+          if (cy + dh > z.y + z.h - 4) {
+            zone++;
+            if (zone >= VOX_ZONES.length) { console.warn(`[voxel-atlas] "${entry.name}" tidak muat di zona atlas bebas.`); return false; }
+            z = VOX_ZONES[zone];
+            cx = z.x; cy = z.y; shelf = 0;
+            if (dw > z.w || dh > z.h) { console.warn(`[voxel-atlas] "${entry.name}" frame lebih besar dari zona atlas.`); return false; }
+          }
+          const p: Placed = { bx: cx, by: cy, dw, dh, dx: cx, dy: cy };
+          placed.set(m.srcKey, p);
+          plan.push({ destKey: m.destKey, frame: m.frame, p });
+          cx += dw + 2;
+          shelf = Math.max(shelf, dh);
+        }
+        const drawn = new Set<string>();
+        ctx.imageSmoothingEnabled = true;
+        ctx.imageSmoothingQuality = 'high';
+        for (const item of plan) {
+          if (!drawn.has(item.frame.key)) {
+            ctx.drawImage(source, item.frame.x, item.frame.y, item.frame.w, item.frame.h, item.p.dx, item.p.dy, item.p.dw, item.p.dh);
+            drawn.add(item.frame.key);
+          }
+          // Direct set + lock: later voxel entries may still override, Nano loads may not.
+          rects.set(item.destKey, {
+            u0: item.p.dx / width, v0: item.p.dy / height,
+            u1: (item.p.dx + item.p.dw) / width, v1: (item.p.dy + item.p.dh) / height,
+            w: item.p.dw, h: item.p.dh,
+            anchorX: item.frame.anchorX, anchorY: item.frame.anchorY,
+          });
+          voxLocked.add(item.destKey);
+        }
+        ctx.imageSmoothingEnabled = false;
+        voxZone = zone; voxX = cx; voxY = cy; voxShelfH = shelf;
+        return true;
+      };
+      try {
+        const rawLib = localStorage.getItem('tk_voxel_library_v1');
+        const libEntries: VoxelLibraryEntry[] = rawLib ? (JSON.parse(rawLib) as VoxelLibraryEntry[]) : [];
+        void (async () => {
+          const shippedCovered = new Set<string>();
+          // 1) Shipped pre-baked atlas (public/voxel-default-atlas.png + .json): load image only, ZERO baking.
+          try {
+            const res = await fetch('/voxel-default-atlas.json');
+            if (res.ok) {
+              const man = await res.json();
+              if (man?.rects) {
+                const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+                  const im = new Image();
+                  im.onload = () => resolve(im);
+                  im.onerror = reject;
+                  im.src = '/voxel-default-atlas.png';
+                });
+                // Source-over: transparent parts of the shipped atlas keep fallback sprites intact;
+                // placements live in the same free zones the runtime allocator uses.
+                ctx.drawImage(img, 0, 0);
+                for (const [key, r] of Object.entries(man.rects as Record<string, { x: number; y: number; w: number; h: number; anchorX: number; anchorY: number }>)) {
+                  rects.set(key, {
+                    u0: r.x / width, v0: r.y / height,
+                    u1: (r.x + r.w) / width, v1: (r.y + r.h) / height,
+                    w: r.w, h: r.h, anchorX: r.anchorX, anchorY: r.anchorY,
+                  });
+                  voxLocked.add(key);
+                }
+                for (const id of (man.registryIds as string[] | undefined) ?? []) shippedCovered.add(id);
+                atlasObj.version += 1;
+                onReady();
+              }
+            }
+          } catch { /* no shipped atlas file: fall through to runtime bake */ }
+
+          // 2) Library entries (custom sheets baked in the generator) — newest wins.
+          const libVox = [...libEntries].reverse().filter((e) => e?.gameSlot);
+          // 3) Builtin Default theme for registry IDs covered by neither shipped atlas nor library.
+          const covered = new Set<string>([...shippedCovered, ...libVox.map((e) => e.registryId).filter(Boolean) as string[]]);
+          const builtin: VoxelLibraryEntry[] = [];
+          for (const def of VOXEL_ASSET_REGISTRY) {
+            if (covered.has(def.id)) continue;
+            const ch = buildAssetById(def.id);
+            if (ch) builtin.push({
+              id: `builtin_${def.id}`, name: `${def.label.en} (Default)`, at: 0, character: ch,
+              registryId: def.id, gameSlot: def.gameSlot,
+              assetKind: def.kind === 'character' ? 'character' : 'prop',
+            });
+          }
+
+          for (const entry of [...builtin, ...libVox]) {
+            try {
+              if (entry.sheetDataUrl && entry.manifest) {
+                await new Promise<void>((resolve) => {
+                  const voxImg = new Image();
+                  voxImg.onload = () => { if (applyVoxelEntry(entry, voxImg)) { atlasObj.version += 1; onReady(); } resolve(); };
+                  voxImg.onerror = () => resolve();
+                  voxImg.src = entry.sheetDataUrl as string;
+                });
+              } else if (entry.character) {
+                if (entry.id.startsWith('builtin_') && entry.registryId && shippedCovered.has(entry.registryId)) continue;
+                const def = entry.registryId ? VOXEL_REGISTRY_BY_ID[entry.registryId] : undefined;
+                const cacheKey = voxCacheKey(entry);
+                let baked = voxBakeCache.get(cacheKey);
+                if (!baked) {
+                  baked = bakeSpritesheetNative(entry.character, {
+                    angles: def?.defaultDir8 ?? [0, 2, 4, 6],
+                    anims: Object.keys(entry.character.animations ?? {}),
+                    framesPerClip: def?.kind === 'character' ? 2 : 1,
+                    pxPerVoxel: VOXEL_ATLAS_PPV,
+                  });
+                  voxBakeCache.set(cacheKey, baked);
+                }
+                if (applyVoxelEntry({ ...entry, manifest: baked.manifest }, baked.canvas)) {
+                  atlasObj.version += 1;
+                  onReady();
+                }
+              }
+            } catch (err) {
+              console.warn(`[voxel-atlas] entry "${entry.name}" gagal:`, err);
+            }
+            await new Promise<void>((r) => setTimeout(r, 16));
+          }
+        })();
+      } catch { /* corrupted/unavailable library: fallback sprites stay in place */ }
+      void voxShelfH;
 
       // 1. Load Nano Banana Chinese Fortress Buildings Sheet (exact non-overlapping crop regions!)
       const fortImg = new Image();

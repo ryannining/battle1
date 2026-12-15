@@ -13,9 +13,11 @@ import {
   Sunrise,
   Sunset,
   Swords,
+  Box,
   Wind,
 } from 'lucide-react';
 import { FortressEditorView } from './components/FortressEditorView';
+import { VoxelGeneratorView } from './components/VoxelGeneratorView';
 import { OfficerPortrait } from './components/HistoricalArt';
 import { SiegeBattleView } from './components/SiegeBattleView';
 import { CAMPAIGN_PACKS } from './data/campaigns';
@@ -302,6 +304,16 @@ export default function App() {
                 >
                   <Castle className="w-3.5 h-3.5 text-[#D4A13E]" />
                   <span>{lang === 'id' ? 'Editor Peta (Offline)' : 'Offline Map Editor'}</span>
+                </button>
+                <button
+                  onClick={() => {
+                    soundFX.playClick();
+                    setScreen('VOXEL_GENERATOR');
+                  }}
+                  className="imperial-btn px-3 py-1.5 text-xs rounded-sm flex items-center gap-1.5"
+                >
+                  <Box className="w-3.5 h-3.5 text-[#D4A13E]" />
+                  <span>{lang === 'id' ? 'Voxel Generator' : 'Voxel Generator'}</span>
                 </button>
               </div>
             </header>
@@ -610,6 +622,14 @@ export default function App() {
               setCustomBattleMap(editedMap);
               setScreen('SIEGE_BATTLE');
             }}
+            onBack={() => setScreen('TITLE_MENU')}
+          />
+        )}
+
+        {/* 4. VOXEL ASSET GENERATOR (AI CHAT -> SPECIMEN -> BAKE SPRITE) */}
+        {screen === 'VOXEL_GENERATOR' && (
+          <VoxelGeneratorView
+            lang={lang}
             onBack={() => setScreen('TITLE_MENU')}
           />
         )}

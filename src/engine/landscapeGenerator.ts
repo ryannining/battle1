@@ -258,6 +258,10 @@ export function buildContinuousLandscape(map: FortressMapData): ContinuousLandsc
     const candidates: { x: number; y: number; variant: number; flip: boolean; sizeTier: 0 | 1; tint: number }[] = [
       { x: tb.minX + 34, y: tb.minY + 34, variant: (idx + 0) % 4, flip: idx % 2 === 1, sizeTier: 0, tint: 1.0 },
       { x: tb.maxX - 34, y: tb.maxY - 34, variant: (idx + 3) % 4, flip: idx % 2 === 0, sizeTier: 0, tint: 0.96 },
+      { x: (tb.minX + tb.maxX) / 2, y: tb.minY + 34, variant: (idx + 1) % 4, flip: true, sizeTier: 0, tint: 0.98 },
+      { x: tb.minX + 34, y: (tb.minY + tb.maxY) / 2, variant: (idx + 2) % 4, flip: false, sizeTier: 0, tint: 1.02 },
+      { x: tb.maxX - 34, y: (tb.minY + tb.maxY) / 2, variant: (idx + 1) % 4, flip: idx % 2 === 0, sizeTier: 0, tint: 0.94 },
+      { x: (tb.minX + tb.maxX) / 2, y: tb.maxY - 34, variant: (idx + 2) % 4, flip: true, sizeTier: 0, tint: 1.0 },
     ];
     for (const c of candidates) {
       const collides = structures.some((st) => Math.hypot(st.x - c.x, st.y - c.y) < 26);

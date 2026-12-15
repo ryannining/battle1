@@ -1,7 +1,8 @@
 export type GameScreen =
   | 'TITLE_MENU'
   | 'SIEGE_BATTLE'
-  | 'FORTRESS_EDITOR';
+  | 'FORTRESS_EDITOR'
+  | 'VOXEL_GENERATOR';
 
 export type SkirmishBiome = 'river_valley' | 'highland_pass' | 'twin_plains';
 export type SkirmishDifficulty = 'normal' | 'hard' | 'legendary';

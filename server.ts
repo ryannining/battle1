@@ -82,6 +82,57 @@ async function startServer() {
     );
   });
 
+  // ponytail: dev proxy for LLM providers that block browser CORS.
+  // Client supplies its own baseUrl/key per-request; upgrade path: require allowlist if this server ever goes public.
+  const llmBase = (raw: unknown): string | null => {
+    if (typeof raw !== 'string') return null;
+    try {
+      const u = new URL(raw.replace(/\/+$/, ''));
+      return u.protocol === 'http:' || u.protocol === 'https:' ? u.toString().replace(/\/+$/, '') : null;
+    } catch {
+      return null;
+    }
+  };
+  app.post('/api/voxel-llm', async (req, res) => {
+    const { baseUrl, apiKey, model, temperature, messages } = (req.body ?? {}) as Record<string, unknown>;
+    const base = llmBase(baseUrl);
+    if (!base || typeof model !== 'string' || !model || !Array.isArray(messages)) {
+      return res.status(400).json({ error: 'baseUrl (http/https), model, messages required' });
+    }
+    try {
+      const upstream = await fetch(`${base}/chat/completions`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(typeof apiKey === 'string' && apiKey ? { Authorization: `Bearer ${apiKey}` } : {}),
+        },
+        body: JSON.stringify({ model, messages, temperature: typeof temperature === 'number' ? temperature : 0.5, stream: false }),
+      });
+      const text = await upstream.text();
+      if (!upstream.ok) return res.status(upstream.status).json({ error: text.slice(0, 1000) });
+      const json = JSON.parse(text) as { choices?: { message?: { content?: unknown } }[] };
+      return res.json({ content: String(json?.choices?.[0]?.message?.content ?? '') });
+    } catch (err) {
+      return res.status(502).json({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  app.post('/api/voxel-llm/models', async (req, res) => {
+    const { baseUrl, apiKey } = (req.body ?? {}) as Record<string, unknown>;
+    const base = llmBase(baseUrl);
+    if (!base) return res.status(400).json({ error: 'baseUrl (http/https) required' });
+    try {
+      const upstream = await fetch(`${base}/models`, {
+        headers: typeof apiKey === 'string' && apiKey ? { Authorization: `Bearer ${apiKey}` } : {},
+      });
+      const text = await upstream.text();
+      if (!upstream.ok) return res.status(upstream.status).json({ error: text.slice(0, 1000) });
+      return res.json(JSON.parse(text));
+    } catch (err) {
+      return res.status(502).json({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
   const server = http.createServer(app);
   const wss = new WebSocketServer({ server, path: '/ws' });
 

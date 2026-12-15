@@ -459,6 +459,16 @@ export function generateSkirmishMap(
       addStruct(districts[idx], plot.x, plot.y, plot.ang, side);
     });
 
+    // Infill plots: physical-scale sprites (ppv 0.25) are far smaller than the old
+    // assumptions, so densify the interior instead of leaving empty plots.
+    const infillRel: [number, number][] = isPlayer
+      ? [[110, 64], [190, 110], [110, 162], [48, 180]]
+      : [[114, 64], [34, 110], [114, 162], [176, 180]];
+    const infillTypes: StructureType[] = ['house', 'market', 'house', 'granary'];
+    infillRel.forEach(([rx, ry], idx) => {
+      addStruct(infillTypes[idx % infillTypes.length], minX + rx, minY + ry, (idx % 2) as FacingAngle, side);
+    });
+
     // Military Production on Side/Forward Flanks + Agricultural & Village Districts Sheltered Behind the Fortress!
     if (isPlayer) {
       // Outdoor Barracks (Infantry/Archers/Cavalry) & Siege Forge (Rams/Towers/Trebuchets)
