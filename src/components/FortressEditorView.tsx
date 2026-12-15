@@ -152,6 +152,7 @@ export const FortressEditorView: React.FC<FortressEditorViewProps> = ({
   const [zoomPct, setZoomPct] = useState<number>(100);
   const atlasReadyRef = useRef<boolean>(false);
   const [atlasReady, setAtlasReady] = useState<boolean>(false);
+  const [atlasProgress, setAtlasProgress] = useState<number>(0);
   const panningRef = useRef<{ active: boolean; sx: number; sy: number; cx: number; cy: number }>({
     active: false,
     sx: 0,
@@ -237,11 +238,12 @@ export const FortressEditorView: React.FC<FortressEditorViewProps> = ({
     const curAtlas = atlasRef.current;
     atlasReadyRef.current = false;
     setAtlasReady(false);
+    setAtlasProgress(0);
     curAtlas.loadNanoBananaSheets(() => {
       renderer.refreshAtlas(curAtlas);
       atlasReadyRef.current = true;
       setAtlasReady(true);
-    }, voxelThemeId);
+    }, voxelThemeId, (p) => setAtlasProgress(p));
 
     let animId = 0;
     const render = (now: number) => {
@@ -707,6 +709,18 @@ export const FortressEditorView: React.FC<FortressEditorViewProps> = ({
                 </div>
                 <div className="text-[11px] text-[#B6A489]">
                   {lang === 'en' ? '1:1 Voxel Atlas (400% Zoom Ready)' : 'Atlas Voxel Tunggal (Siap Zoom 400%)'}
+                </div>
+                <div className="space-y-1">
+                  <div className="h-1.5 w-40 mx-auto rounded-full bg-[#3c2f1e] overflow-hidden">
+                    <div
+                      className="h-full bg-[#E6BA64] transition-[width] duration-150 ease-out"
+                      style={{ width: `${Math.round(atlasProgress * 100)}%` }}
+                    />
+                  </div>
+                  <div className="text-[10px] font-mono-num tabular-nums text-[#D8C08A]">
+                    {Math.round(atlasProgress * 100)}% ·{' '}
+                    {lang === 'en' ? 'baking assets' : 'membakar aset'}
+                  </div>
                 </div>
               </div>
             </div>

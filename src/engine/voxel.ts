@@ -2465,12 +2465,12 @@ const FACE_DEFS: { n: V3; d: [number, number, number]; u: V3; v: V3; c: V3[]; sh
 ];
 // Camera direction (2:1 iso elevation atan(0.5)): closeness = dot(p, V), draw far first.
 const VIEW: V3 = [0.6325, 0.4472, 0.6325];
-// Crisp high-afternoon upper-left-front sun + 6 Fibonacci sky-dome hemisphere lights
+// Crisp high-afternoon upper-left-front sun + 5 Fibonacci sky-dome hemisphere lights
 const SUN: V3 = [-0.46, 0.851, 0.25];
 const SUN_STEP_X = -(SUN[0] / SUN[1]);
 const SUN_STEP_Z = -(SUN[2] / SUN[1]);
-const DOME_LIGHTS: V3[] = Array.from({ length: 4 }, (_, i) => {
-  const y = 0.64 + ((i + 0.5) / 4) * 0.30;
+const DOME_LIGHTS: V3[] = Array.from({ length: 5 }, (_, i) => {
+  const y = 0.64 + ((i + 0.5) / 5) * 0.30;
   const r = Math.sqrt(Math.max(0, 1 - y * y));
   const phi = i * 2.399963229728653;
   return [r * Math.cos(phi), y, r * Math.sin(phi)] as V3;
@@ -2579,6 +2579,14 @@ export interface VoxelRenderOpts {
   fixedOrigin?: [number, number];
 }
 
+/**
+ * Soft ground-shadow darkness (peak alpha ÷ 255). The blurred shadow pool is
+ * scaled by this after the 2-pass Gaussian-ish blur. Raise value darkens the
+ * contact shadow. Note: this scales the sun-projection + contact shadow only —
+ * the sky-dome lights (5 hemisphere lamps) affect *surface* shading, not this.
+ */
+const GROUND_SHADOW_MAX_ALPHA = 0.8;
+
 export interface GroundShadowMap {
   baseX: number;
   baseZ: number;
@@ -2594,7 +2602,7 @@ export interface VoxelBounds {
   minY: number;
   maxY: number;
   faces: VoxelFace[];
-  /** Single 2-pass blurred soft ground shadow grid (0..~97/255 alpha, subtle & smooth). */
+  /** Single 2-pass blurred soft ground shadow grid (0..~204/255 alpha, subtle & smooth). */
   groundShadow?: GroundShadowMap;
 }
 
@@ -2812,7 +2820,7 @@ export function collectVoxelFaces(
               if (adjCh && adjCh !== '0' && validHex[adjCh]) continue;
             }
 
-            // 11-Light Raytracing on surface: 10 Sky Dome visibility rays + 1 Key Sun visibility ray
+            // 6-light ray tracing on surface: 5 sky-dome rays (0.15 each = 0.75) + 1 key sun (0.25/0.50); floor 0.25
             let skyVis = 1.0;
             let sunVis = vf.nDotSun > 0.06 ? 1.0 : 0.0;
             if (occBits) {
@@ -2860,10 +2868,12 @@ export function collectVoxelFaces(
             }
 
             const baseGroundBounce = vf.wn[1] <= 0.45 && cy <= 2.5 ? ((2.5 - Math.max(0, cy)) / 2.5) * 0.11 : 0;
+            // Light model: 5 sky-dome rays (0.15 each → 0.75 when all clear) + 1 key sun
+            // (0.25 top / 0.50 side, weighted by facing & visibility). Total ≤ 1.0, floor 0.25.
             const rawShade = vf.wn[1] > 0.45
-              ? 0.58 + 0.23 * skyVis + 0.22 * vf.nDotSun * sunVis
-              : (0.45 + 0.23 * skyVis) * (1 - baseGroundBounce) + (vf.nDotSun > 0 ? 0.44 * vf.nDotSun * sunVis : 0);
-            const finalShade = Math.max(0.46, Math.min(1.06, rawShade));
+              ? 0.75 * skyVis + 0.25 * vf.nDotSun * sunVis
+              : (0.75 * skyVis) * (1 - baseGroundBounce) + (vf.nDotSun > 0 ? 0.5 * vf.nDotSun * sunVis : 0);
+            const finalShade = Math.max(0.25, Math.min(1.06, rawShade));
             const tone: 'w' | 'n' | 'c' = sunVis < 0.5 || skyVis < 0.72 || vf.nDotSun < -0.1 ? 'c' : vf.nDotSun > 0.28 ? 'w' : 'n';
 
             const co = vf.cOff;
@@ -2932,7 +2942,7 @@ export function collectVoxelFaces(
     boxBlur1DPass(groundBuf, shadowBufs.tmp, gmW, gmD, blurR);
 
     let sMinX = gmW, sMaxX = -1, sMinZ = gmD, sMaxZ = -1;
-    const MAX_ALPHA = 0.36;
+    const MAX_ALPHA = GROUND_SHADOW_MAX_ALPHA;
     for (let gz = 0; gz < gmD; gz++) {
       const row = gz * gmW;
       for (let gx = 0; gx < gmW; gx++) {
@@ -3454,10 +3464,12 @@ function rasterizeVoxelBakeToCanvas(
             }
 
             const baseGroundBounce = vf.wn[1] <= 0.45 && cy <= 2.5 ? ((2.5 - Math.max(0, cy)) / 2.5) * 0.11 : 0;
+            // Light model: 5 sky-dome rays (0.15 each → 0.75 when all clear) + 1 key sun
+            // (0.25 top / 0.50 side, weighted by facing & visibility). Total ≤ 1.0, floor 0.25.
             const rawShade = vf.wn[1] > 0.45
-              ? 0.58 + 0.23 * skyVis + 0.22 * vf.nDotSun * sunVis
-              : (0.45 + 0.23 * skyVis) * (1 - baseGroundBounce) + (vf.nDotSun > 0 ? 0.44 * vf.nDotSun * sunVis : 0);
-            const q = Math.round(Math.max(0.46, Math.min(1.06, rawShade)) * 36) / 36;
+              ? 0.75 * skyVis + 0.25 * vf.nDotSun * sunVis
+              : (0.75 * skyVis) * (1 - baseGroundBounce) + (vf.nDotSun > 0 ? 0.5 * vf.nDotSun * sunVis : 0);
+            const q = Math.round(Math.max(0.25, Math.min(1.06, rawShade)) * 36) / 36;
             const warm = !(sunVis < 0.5 || skyVis < 0.72 || vf.nDotSun < -0.1);
             const tr = !warm ? 0.94 : vf.nDotSun > 0.28 ? 1.03 : 1.0;
             const tg = !warm ? 0.97 : vf.nDotSun > 0.28 ? 1.01 : 1.0;
@@ -3538,7 +3550,7 @@ function rasterizeVoxelBakeToCanvas(
     boxBlur1DPass(groundBuf, shadowBufs.tmp, gmW, gmD, blurR);
 
     let sMinX = gmW, sMaxX = -1, sMinZ = gmD, sMaxZ = -1;
-    const MAX_ALPHA = 0.36;
+    const MAX_ALPHA = GROUND_SHADOW_MAX_ALPHA;
     for (let gz = 0; gz < gmD; gz++) {
       const row = gz * gmW;
       for (let gx = 0; gx < gmW; gx++) {
@@ -3733,6 +3745,173 @@ export function bakeSpritesheetNative(
 }
 function fKey(f: number): number { return f; }
 
+/**
+ * Build a low mound of ruins from a building's OWN voxels: every filled voxel is
+ * kept (total count identical) but scattered outward & dropped under gravity onto
+ * a column grid — a cheap "sand" collapse. Deterministic (seeded by voxel
+ * position), so the result is stable across bakes. Returns a single-part
+ * character with the same palette that renders as scattered rubble around the
+ * original footprint.
+ */
+export function collapseVoxelCharacter(char: VoxelCharacter): VoxelCharacter {
+  interface Vox { x: number; y: number; z: number; ch: string }
+  const voxels: Vox[] = [];
+  let minY = Infinity;
+  let maxY = -Infinity;
+  let minX = Infinity, maxX = -Infinity, minZ = Infinity, maxZ = -Infinity;
+  for (const part of Object.values(char.parts ?? {})) {
+    const [sx, sy, sz] = part.size;
+    if (sx <= 0 || sy <= 0 || sz <= 0) continue;
+    const layers = part.layers ?? [];
+    const ox = part.offset[0], oy = part.offset[1], oz = part.offset[2];
+    for (let y = 0; y < sy; y++) {
+      const layer = layers[y] ?? '';
+      if (!layer) continue;
+      for (let z = 0; z < sz; z++) {
+        const rowOff = z * sx;
+        for (let x = 0; x < sx; x++) {
+          const ch = layer[rowOff + x];
+          if (!ch || ch === '0') continue;
+          const wx = ox + x, wy = oy + y, wz = oz + z;
+          voxels.push({ x: wx, y: wy, z: wz, ch });
+          if (wy < minY) minY = wy;
+          if (wy > maxY) maxY = wy;
+          if (wx < minX) minX = wx; if (wx > maxX) maxX = wx;
+          if (wz < minZ) minZ = wz; if (wz > maxZ) maxZ = wz;
+        }
+      }
+    }
+  }
+  if (!voxels.length) return char;
+
+  const h = (n: number): number => {
+    let s = (n ^ 61) ^ (n >>> 16);
+    s = (s + (s << 3)) | 0;
+    s = s ^ (s >>> 4);
+    s = (s + (s << 15)) | 0;
+    s = s ^ (s >>> 10);
+    return ((s >>> 0) % 10000) / 10000;
+  };
+
+  const baseY = Number.isFinite(minY) ? minY : 0;
+  const maxH = Math.max(1, maxY - baseY);
+  // Keep the lower ~30% of the building standing as broken stub walls so ruins
+  // still read as a building — only the upper mass collapses and spreads.
+  const keepHeight = Math.max(4, Math.round(maxH * 0.3));
+  const spanX = Math.max(6, maxX - minX);
+  const spanZ = Math.max(6, maxZ - minZ);
+  const radius = Math.max(5, Math.round(Math.hypot(spanX, spanZ) * 0.2));
+
+  const gMinX = Math.floor(minX) - radius - 2;
+  const gMinZ = Math.floor(minZ) - radius - 2;
+  const gW = Math.max(4, Math.ceil(maxX) - gMinX + radius + 4);
+  const gD = Math.max(4, Math.ceil(maxZ) - gMinZ + radius + 4);
+  const top = new Int32Array(gW * gD);
+
+  // Standing fragment: voxels at/under keepHeight stay exactly where they were.
+  const standing: Vox[] = [];
+  const falling: Vox[] = [];
+  for (let i = 0; i < voxels.length; i++) {
+    const v = voxels[i];
+    if (v.y - baseY <= keepHeight) standing.push(v);
+    else falling.push(v);
+  }
+
+  // Pile output = standing fragments + collapsed upper mass.
+  const out: Vox[] = [];
+  for (let i = 0; i < standing.length; i++) {
+    const v = standing[i];
+    out.push({ x: v.x, y: v.y, z: v.z, ch: v.ch });
+    let cx = Math.floor(v.x) - gMinX;
+    let cz = Math.floor(v.z) - gMinZ;
+    if (cx < 0) cx = 0; else if (cx >= gW) cx = gW - 1;
+    if (cz < 0) cz = 0; else if (cz >= gD) cz = gD - 1;
+    const ci = cz * gW + cx;
+    const ly = Math.round(v.y - baseY) + 1;
+    if (ly > top[ci]) top[ci] = ly;
+  }
+
+  // Debris: only ~1/4 of the collapsed upper mass becomes visible rubble, grouped
+  // into coarse "clumps" (shared scatter direction per coarse cell) so ruins look
+  // blocky and chunky instead of a smooth sand pile.
+  const CLUMP = 2;
+  const order = falling.map((_, i) => i);
+  for (let i = order.length - 1; i > 0; i--) {
+    const v = falling[i];
+    const j = Math.floor(h(v.x * 131 + v.y * 17 + v.z * 7 + i) * (i + 1));
+    const t = order[i]; order[i] = order[j]; order[j] = t;
+  }
+  for (let k = 0; k < order.length; k++) {
+    if (k % 4 !== 0) continue; // keep 1/4 of the rubble voxels
+    const v = falling[order[k]];
+    // Coarse cell drives a shared scatter direction -> neighboring voxels clump
+    const qx = Math.floor(v.x / CLUMP);
+    const qy = Math.floor((v.y - baseY) / CLUMP);
+    const qz = Math.floor(v.z / CLUMP);
+    const ang = h(qx * 131 + qy * 17 + qz * 5 + 7) * Math.PI * 2;
+    const rr = Math.sqrt(h(qx * 29 + qy * 11 + qz * 3 + 61)) * radius;
+    let cx = Math.floor((v.x + Math.cos(ang) * rr) / CLUMP) * CLUMP - gMinX;
+    let cz = Math.floor((v.z + Math.sin(ang) * rr) / CLUMP) * CLUMP - gMinZ;
+    if (cx < 0) cx = 0; else if (cx >= gW) cx = gW - 1;
+    if (cz < 0) cz = 0; else if (cz >= gD) cz = gD - 1;
+    const ci = cz * gW + cx;
+    const yh = top[ci];
+    out.push({ x: cx + gMinX, y: baseY + yh, z: cz + gMinZ, ch: v.ch });
+    top[ci] = yh + 1;
+  }
+
+  let oMinX = Infinity, oMaxX = -Infinity;
+  let oMinY = Infinity, oMaxY = -Infinity;
+  let oMinZ = Infinity, oMaxZ = -Infinity;
+  for (let i = 0; i < out.length; i++) {
+    const v = out[i];
+    if (v.x < oMinX) oMinX = v.x; if (v.x > oMaxX) oMaxX = v.x;
+    if (v.y < oMinY) oMinY = v.y; if (v.y > oMaxY) oMaxY = v.y;
+    if (v.z < oMinZ) oMinZ = v.z; if (v.z > oMaxZ) oMaxZ = v.z;
+  }
+  const sx2 = Math.max(1, Math.round(oMaxX - oMinX) + 1);
+  const sy2 = Math.max(1, Math.round(oMaxY - oMinY) + 1);
+  const sz2 = Math.max(1, Math.round(oMaxZ - oMinZ) + 1);
+
+  const cellCh = new Map<number, string>();
+  for (let i = 0; i < out.length; i++) {
+    const v = out[i];
+    const ix = Math.round(v.x - oMinX);
+    const iy = Math.round(v.y - oMinY);
+    const iz = Math.round(v.z - oMinZ);
+    if (ix < 0 || ix >= sx2 || iy < 0 || iy >= sy2 || iz < 0 || iz >= sz2) continue;
+    const cell = (iy * sz2 + iz) * sx2 + ix;
+    if (!cellCh.has(cell)) cellCh.set(cell, v.ch);
+  }
+
+  const layers: string[] = [];
+  for (let y = 0; y < sy2; y++) {
+    let s = '';
+    for (let z = 0; z < sz2; z++) {
+      for (let x = 0; x < sx2; x++) {
+        s += cellCh.get((y * sz2 + z) * sx2 + x) ?? '0';
+      }
+    }
+    layers.push(s);
+  }
+
+  return {
+    name: `${char.name ?? 'Bangunan'} (reruntuhan)`,
+    palette: { ...char.palette },
+    parts: {
+      ruin: {
+        size: [sx2, sy2, sz2],
+        pivot: [0, 0, 0],
+        offset: [oMinX, oMinY, oMinZ],
+        layers,
+      },
+    },
+    animations: {
+      idle: { duration: 1, loop: true, tracks: {} },
+    },
+  };
+}
+
 export interface ThemeAtlasManifest {
   schemaVersion?: number;
   size: number;
@@ -3827,6 +4006,8 @@ export interface MappedGameFrame {
   frame: BakeManifestFrame;
   flipX?: boolean;
   scale?: number;
+  /** Alternate canvas this frame lives on (e.g. rubble bake); defaults to the main sheet. */
+  src?: CanvasImageSource;
 }
 
 /** Pure mapping baked frames -> main-game atlas rect keys for a library slot.

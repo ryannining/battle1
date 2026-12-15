@@ -77,6 +77,7 @@ export const UNIT_DEFINITIONS: Record<UnitTypeId, UnitDefinition> = {
       siegeDamage: 2,
       soldiersPerSquad: 160,
       spriteSize: 4,
+      ammo: 30,
     },
   },
   crossbowman: {
@@ -94,6 +95,7 @@ export const UNIT_DEFINITIONS: Record<UnitTypeId, UnitDefinition> = {
       siegeDamage: 3,
       soldiersPerSquad: 140,
       spriteSize: 4,
+      ammo: 30,
     },
     requiredTech: 'mil_3',
   },
@@ -112,6 +114,7 @@ export const UNIT_DEFINITIONS: Record<UnitTypeId, UnitDefinition> = {
       siegeDamage: 12,
       soldiersPerSquad: 130,
       spriteSize: 4,
+      ammo: 30,
     },
     requiredTech: 'siege_2',
   },

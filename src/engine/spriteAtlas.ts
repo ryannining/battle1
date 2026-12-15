@@ -9,9 +9,11 @@ import type { VoxelLibraryEntry } from '../types/voxel';
 import {
   bakeSpritesheetNative,
   buildAssetById,
+  collapseVoxelCharacter,
   mapFramesToGameKeys,
   type BakeManifestFrame,
   type BakeResult,
+  type MappedGameFrame,
 } from './voxel';
 import { VOXEL_ASSET_REGISTRY, VOXEL_REGISTRY_BY_ID } from '../data/voxelAssetRegistry';
 
@@ -20,6 +22,12 @@ import { VOXEL_ASSET_REGISTRY, VOXEL_REGISTRY_BY_ID } from '../data/voxelAssetRe
 const VOXEL_ATLAS_PPV = 1.0;
 const WORLD_RENDER_PPV = 0.25;
 const ATLAS_SIZE = 4096;
+
+// Bake resolution in atlas texels per voxel. ALL assets bake at half resolution
+// (0.5) for performance: the atlas pastes them back at the same world size
+// (texScale in applyVoxelEntry compensates via manifest.pxPerVoxel), so the only
+// cost is slightly softer texels at 400% zoom — much faster bake + less memory.
+const BAKE_PPV_DEFAULT = 0.5;
 
 // Session caches avoid redundant re-baking when starting another battle with the same theme.
 const voxBakeCache = new Map<string, BakeResult>();
@@ -63,7 +71,11 @@ export interface PixelSpriteAtlas {
   getBannerSprite: (side: FactionSide, frame: number) => AtlasSpriteRect;
   getShadowSprite: (size: 'sm' | 'md' | 'lg') => AtlasSpriteRect;
   getDigitSprite: (digit: number) => AtlasSpriteRect;
-  loadNanoBananaSheets: (onReady: () => void, themeId?: string) => void;
+  loadNanoBananaSheets: (
+    onReady: () => void,
+    themeId?: string,
+    onProgress?: (progress: number, label?: string) => void,
+  ) => void;
 }
 
 function px(
@@ -262,7 +274,11 @@ export function buildPixelSpriteAtlas(): PixelSpriteAtlas {
      * Load ONE unified Voxel Theme off-screen in a single pass and invoke onReady()
      * EXACTLY ONCE when 100% finished — zero AI image sheets and zero mid-game swapping.
      */
-    loadNanoBananaSheets(onReady: () => void, themeId?: string) {
+    loadNanoBananaSheets(
+      onReady: () => void,
+      themeId?: string,
+      onProgress?: (progress: number, label?: string) => void,
+    ) {
       if (loadStarted) return;
       loadStarted = true;
 
@@ -312,10 +328,15 @@ export function buildPixelSpriteAtlas(): PixelSpriteAtlas {
         }
       };
 
-      const applyVoxelEntry = (entry: VoxelLibraryEntry, source: CanvasImageSource): void => {
+      const applyVoxelEntry = (
+        entry: VoxelLibraryEntry,
+        source: CanvasImageSource,
+        extraFrames?: MappedGameFrame[],
+      ): void => {
         if (!entry.gameSlot || !entry.manifest?.frames?.length) return;
         const mapped = mapFramesToGameKeys(entry.manifest.frames as BakeManifestFrame[], entry.gameSlot);
-        if (!mapped.length) return;
+        const allMapped = extraFrames && extraFrames.length ? [...mapped, ...extraFrames] : mapped;
+        if (!allMapped.length) return;
         const srcPpv = entry.manifest.pxPerVoxel ?? 1;
         const texScale = VOXEL_ATLAS_PPV / srcPpv;
         const worldScale = WORLD_RENDER_PPV / VOXEL_ATLAS_PPV;
@@ -329,13 +350,13 @@ export function buildPixelSpriteAtlas(): PixelSpriteAtlas {
           ay: number;
         }
         const placed = new Map<string, Placed>();
-        const plan: { destKey: string; frame: BakeManifestFrame; flipX?: boolean; p: Placed }[] = [];
+        const plan: { destKey: string; frame: BakeManifestFrame; flipX?: boolean; p: Placed; src?: CanvasImageSource }[] = [];
 
-        for (const m of mapped) {
+        for (const m of allMapped) {
           const variantKey = `${m.srcKey}|${m.flipX ? 'f' : 'n'}|${m.scale ?? 1}`;
           const hit = placed.get(variantKey);
           if (hit) {
-            plan.push({ destKey: m.destKey, frame: m.frame, flipX: m.flipX, p: hit });
+            plan.push({ destKey: m.destKey, frame: m.frame, flipX: m.flipX, p: hit, src: m.src });
             continue;
           }
           const s = texScale * (m.scale ?? 1);
@@ -353,7 +374,7 @@ export function buildPixelSpriteAtlas(): PixelSpriteAtlas {
           const ax = m.flipX ? 1 - m.frame.anchorX : m.frame.anchorX;
           const p: Placed = { dx: cx, dy: cy, dw, dh, ax, ay: m.frame.anchorY };
           placed.set(variantKey, p);
-          plan.push({ destKey: m.destKey, frame: m.frame, flipX: m.flipX, p });
+          plan.push({ destKey: m.destKey, frame: m.frame, flipX: m.flipX, p, src: m.src });
           cx += dw + PAD;
           shelfH = Math.max(shelfH, dh);
         }
@@ -362,14 +383,15 @@ export function buildPixelSpriteAtlas(): PixelSpriteAtlas {
         ctx.imageSmoothingEnabled = true;
         ctx.imageSmoothingQuality = 'high';
         for (const item of plan) {
-          const drawKey = `${item.frame.key}|${item.flipX ? 'f' : 'n'}|${item.p.dw}x${item.p.dh}`;
+          const drawKey = `${item.frame.key}|${item.flipX ? 'f' : 'n'}|${item.p.dw}x${item.p.dh}|${item.src ? 'x' : ''}`;
           if (!drawn.has(drawKey)) {
+            const img = item.src ?? source;
             if (item.flipX) {
               ctx.save();
               ctx.translate(item.p.dx + item.p.dw, item.p.dy);
               ctx.scale(-1, 1);
               ctx.drawImage(
-                source,
+                img,
                 item.frame.x,
                 item.frame.y,
                 item.frame.w,
@@ -382,7 +404,7 @@ export function buildPixelSpriteAtlas(): PixelSpriteAtlas {
               ctx.restore();
             } else {
               ctx.drawImage(
-                source,
+                img,
                 item.frame.x,
                 item.frame.y,
                 item.frame.w,
@@ -411,6 +433,10 @@ export function buildPixelSpriteAtlas(): PixelSpriteAtlas {
 
       void (async () => {
         try {
+          const report = (p: number, label?: string) => {
+            try { onProgress?.(Math.max(0, Math.min(1, p)), label); } catch { /* user callback must never break the bake */ }
+          };
+          report(0.01, 'check');
           let activeThemeId = themeId ?? 'default';
           let serverEntries: VoxelLibraryEntry[] = [];
           try {
@@ -440,6 +466,7 @@ export function buildPixelSpriteAtlas(): PixelSpriteAtlas {
           );
           if (serverPrebaked) {
             atlasObj.version += 1;
+            report(1, 'prebaked');
             onReady();
             return;
           }
@@ -452,6 +479,7 @@ export function buildPixelSpriteAtlas(): PixelSpriteAtlas {
             );
             if (staticPrebaked) {
               atlasObj.version += 1;
+              report(1, 'prebaked');
               onReady();
               return;
             }
@@ -476,6 +504,9 @@ export function buildPixelSpriteAtlas(): PixelSpriteAtlas {
               });
             }
           }
+
+          const total = Math.max(1, allEntries.length);
+          report(0.05, 'bake');
 
           for (let i = 0; i < allEntries.length; i++) {
             const entry = allEntries[i];
@@ -507,16 +538,48 @@ export function buildPixelSpriteAtlas(): PixelSpriteAtlas {
                         : def?.kind === 'tree'
                           ? 4
                           : 1,
-                    pxPerVoxel: VOXEL_ATLAS_PPV,
+                    pxPerVoxel: BAKE_PPV_DEFAULT,
                     groundShadow: wantGroundShadow,
                   });
                   voxBakeCache.set(cacheKey, baked);
                 }
-                applyVoxelEntry({ ...entry, manifest: baked.manifest }, baked.canvas);
+                // Ruins: bake a collapsed rubble variant for structures/walls so a
+                // breached building renders as scattered debris instead of intact art.
+                const extra: MappedGameFrame[] = [];
+                if (entry.gameSlot?.kind === 'structure') {
+                  const rubbleKey = `${cacheKey}|rubble`;
+                  let rubble = voxBakeCache.get(rubbleKey);
+                  if (!rubble) {
+                    const rubbleChar = collapseVoxelCharacter(entry.character);
+                    rubble = bakeSpritesheetNative(rubbleChar, {
+                      angles: [0],
+                      anims: ['idle'],
+                      framesPerClip: 1,
+                      pxPerVoxel: BAKE_PPV_DEFAULT,
+                      groundShadow: false,
+                    });
+                    voxBakeCache.set(rubbleKey, rubble);
+                  }
+                  const rf = rubble.manifest.frames[0];
+                  if (rf) {
+                    // Unique key: bakeSpritesheetNative emits "0_idle_0" which collides
+                    // with the intact sheet's own key and would dedupe onto it,
+                    // overwriting the intact sprite with rubble.
+                    const ruinKey = `ruin_${entry.gameSlot.id}`;
+                    extra.push({
+                      srcKey: ruinKey,
+                      destKey: `struct_${entry.gameSlot.id}_breached`,
+                      frame: { ...rf, key: ruinKey },
+                      src: rubble.canvas,
+                    });
+                  }
+                }
+                applyVoxelEntry({ ...entry, manifest: baked.manifest }, baked.canvas, extra);
               }
             } catch (err) {
               console.warn(`[voxel-atlas] entry "${entry.name}" gagal:`, err);
             }
+            report((i + 1) / total, entry.name);
             if (i % 6 === 5) await new Promise<void>((r) => setTimeout(r, 0));
           }
         } finally {

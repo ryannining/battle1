@@ -254,19 +254,22 @@ export function buildContinuousLandscape(map: FortressMapData): ContinuousLandsc
     return false;
   };
 
-  // 1) Dense interconnected woodland forests (12 forest nuclei, up to 24 tightly packed clusters per forest!)
+  // 1) Real dense woodland forests — several nuclei, each a thick patch of trees
+  //    (tighter spacing + more trees per nucleus so hutan reads as a solid green mass)
   const forestCount = worldSize >= 1400 ? 14 : 6;
   for (let g = 0; g < forestCount; g++) {
     const gx = hash2d(g * 13 + 5, 71) * span + margin;
     const gy = hash2d(g * 13 + 5, 97) * span + margin;
     const groveVariant = g % 5 === 0 ? 1 : g % 4 === 3 ? 3 : g % 2 === 0 ? 0 : 2;
-    const treesInForest = worldSize >= 1400 ? 22 : 14;
+    const treesInForest = worldSize >= 1400 ? 90 : 55;
+    const forestRadius = worldSize >= 1400 ? 150 : 125;
+    const treeSpacing = 14;
     for (let k = 0; k < treesInForest; k++) {
       const ang = hash2d(g * 97 + k, 19) * Math.PI * 2;
-      const rad = Math.sqrt(hash2d(g * 97 + k, 53)) * 96;
+      const rad = Math.sqrt(hash2d(g * 97 + k, 53)) * forestRadius;
       const tx = gx + Math.cos(ang) * rad;
       const ty = gy + Math.sin(ang) * rad;
-      if (!canPlaceTree(tx, ty, 20)) continue;
+      if (!canPlaceTree(tx, ty, treeSpacing)) continue;
       const nearW = isNearWater(tx, ty);
       const variant = nearW ? 1 : hash2d(g * 97 + k, 223) < 0.78 ? groveVariant : (groveVariant + 2) % 4;
       trees.push({

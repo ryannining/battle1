@@ -42,7 +42,7 @@ import {
   createInitialSiegeSimulation,
   getSquadConditionSnapshot,
   getWeatherModifiers,
-  MAX_PLAYER_SQUADS,
+  MAX_SOLDIERS_PER_SIDE,
   promoteSquadToAttack,
   recruitSkirmishSquad,
   selectSquadAtWorld,
@@ -194,6 +194,7 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
   const loadedThemeRef = useRef<string | null>(null);
   const atlasReadyRef = useRef<boolean>(false);
   const [atlasReady, setAtlasReady] = useState<boolean>(false);
+  const [atlasProgress, setAtlasProgress] = useState<number>(0);
   const rendererRef = useRef<WebGL25DRenderer | null>(null);
   const camRef = useRef<{ x: number; y: number }>({ x: 0, y: 0 });
   const zoomRef = useRef<number>(1);
@@ -329,6 +330,7 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
     if (needAtlasLoad) {
       atlasReadyRef.current = false;
       setAtlasReady(false);
+      setAtlasProgress(0);
       atlasRef.current = buildPixelSpriteAtlas();
     }
 
@@ -350,7 +352,7 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
           atlasReadyRef.current = true;
           setAtlasReady(true);
           soundFX.playHorn();
-        }, voxelThemeId);
+        }, voxelThemeId, (p) => setAtlasProgress(p));
       } else {
         rendererRef.current.refreshAtlas(atlasRef.current);
         soundFX.playHorn();
@@ -689,6 +691,13 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
           : `Bangunan baru hancur — tunggu jeda ${repairRes.cooldownSec ?? 10} dtk sebelum perbaikan.`,
       );
       return;
+    } else if (repairRes.status === 'ruined') {
+      showNotice(
+        lang === 'en'
+          ? 'This structure is permanently ruined and can no longer be repaired.'
+          : 'Bangunan ini hancur permanen — tidak bisa diperbaiki lagi.',
+      );
+      return;
     }
 
     // 3. Clicked empty ground -> deselect squad
@@ -792,6 +801,18 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
                 ? 'Loading the complete 4096×4096 voxel atlas (100%–400% native zoom ready).'
                 : 'Memuat 1 atlas voxel utuh 4096×4096 sebelum pertempuran dimulai.'}
             </p>
+            <div className="space-y-1">
+              <div className="h-1.5 w-48 mx-auto rounded-full bg-[#3c2f1e] overflow-hidden">
+                <div
+                  className="h-full bg-[#E6BA64] transition-[width] duration-150 ease-out"
+                  style={{ width: `${Math.round(atlasProgress * 100)}%` }}
+                />
+              </div>
+              <div className="text-[10px] font-mono-num tabular-nums text-[#D8C08A]">
+                {Math.round(atlasProgress * 100)}% ·{' '}
+                {lang === 'en' ? 'baking assets' : 'membakar aset'}
+              </div>
+            </div>
           </div>
         </div>
       )}
@@ -1292,12 +1313,18 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
                     hudState.gold >= opt.goldCost &&
                     hudState.grain >= opt.grainCost &&
                     hudState.civilianPop >= opt.popCost;
-                  const atSquadCap =
-                    hudState.activePlayerSquads + hudState.productionQueue.length >= MAX_PLAYER_SQUADS;
+                  const queuedSideCount = hudState.productionQueue.reduce(
+                    (acc, q) =>
+                      acc +
+                      (SKIRMISH_RECRUIT_CATALOG.find((o) => o.unitType === q.unitType)?.count ?? 0),
+                    0,
+                  );
+                  const atTotalCap =
+                    hudState.attackerAlive + queuedSideCount + opt.count > MAX_SOLDIERS_PER_SIDE;
                   const queuedCount = hudState.productionQueue.filter(
                     (q) => q.unitType === opt.unitType,
                   ).length;
-                  const disabled = !hasBld || !enoughRes || atSquadCap;
+                  const disabled = !hasBld || !enoughRes || atTotalCap;
                   const lackPop = hudState.civilianPop < opt.popCost;
                   return (
                     <button

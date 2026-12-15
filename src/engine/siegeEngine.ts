@@ -191,6 +191,8 @@ export interface Soldier {
   hp: number;
   maxHp: number;
   cooldown: number;
+  /** Ranged ammo left (arrows/bolts); 0 or undefined = no ammo (melee fallback). */
+  arrowsLeft?: number;
   offsetX: number;
   offsetY: number;
   scatterJitterX: number;
@@ -231,6 +233,10 @@ export interface Squad {
   cohesionRadius: number;
   stance: TacticalStance;
   morale: number;
+  /** Other living friendly squads fighting within ~210u (comradery source). Updated in psy tick. */
+  nearbyFriendlySquads?: number;
+  /** Speed multiplier from fighting alongside allies (1..~1.18). Updated in psy tick. */
+  allyComradeBonus?: number;
   selected: boolean;
   manualHold?: boolean;
   orderMoveTimer?: number;
@@ -1623,6 +1629,8 @@ function spawnSquadInternal(
     cohesionRadius: def.category === 'siege' ? 32 : 44,
     stance,
     morale: Math.max(55, Math.min(95, 76 + Math.round(trait.courage * 0.5))),
+    nearbyFriendlySquads: 0,
+    allyComradeBonus: 1,
     selected: false,
   };
   sim.squads.push(squad);
@@ -1657,6 +1665,7 @@ function spawnSquadInternal(
       hp: def.stats.hp,
       maxHp: def.stats.hp,
       cooldown: Math.random() * 1.0,
+      arrowsLeft: def.stats.ammo ?? 0,
       offsetX: ox,
       offsetY: oy,
       scatterJitterX: (((i * 29) % 21) - 10) * 1.3,
@@ -2130,9 +2139,23 @@ function refreshEconomyRates(sim: SiegeSimulation) {
     let paddyCount = 0;
     let hasBarracks = false;
     let hasForge = false;
+    let ecoTotal = 0;
+    let ecoFunctional = 0;
 
     for (const st of sim.structures) {
-      if (st.ownerSide !== side || st.breached || st.hp <= 0) continue;
+      if (st.ownerSide !== side) continue;
+      const isEco =
+        st.type === 'palace' ||
+        st.type === 'house' ||
+        st.type === 'market' ||
+        st.type === 'granary' ||
+        st.type === 'rice_paddy' ||
+        st.type === 'barracks' ||
+        st.type === 'forge';
+      if (!isEco) continue;
+      ecoTotal++;
+      if (st.breached || st.hp <= 0) continue;
+      ecoFunctional++;
       if (st.type === 'palace') palaceCount++;
       else if (st.type === 'house') houseCount++;
       else if (st.type === 'market') marketCount++;
@@ -2153,11 +2176,37 @@ function refreshEconomyRates(sim: SiegeSimulation) {
     const civ = Math.max(0, Math.floor(econ.civilianPop));
     const totalPop = civ + militaryPop;
 
+    // Is the town currently under direct siege (enemy soldiers near its center)?
+    const town = side === 'attacker' ? sim.playerTown : sim.enemyTown;
+    let underSiege = false;
+    for (let i = 0; i < sim.soldiers.length; i++) {
+      const s = sim.soldiers[i];
+      if (!s.alive || s.side === side) continue;
+      const dx = s.wx - town.centerX;
+      const dy = s.wy - town.centerY;
+      if (dx * dx + dy * dy < 340 * 340) {
+        underSiege = true;
+        break;
+      }
+    }
+
     // Gradual population growth comes from intact Rice Paddies & Granaries (pauses if out of grain or at cap)
-    const rawGrowth =
+    const positiveGrowth =
       econ.grain > 1 && totalPop < popCap
         ? (palaceCount * 0.22 + paddyCount * 0.34 + granaryCount * 0.45) * mult
         : 0;
+
+    // War attrition: a besieged / economically gutted city loses civilians (killed
+    // or fled) instead of just stalling. The more of the economy is destroyed and
+    // the closer the enemy, the faster the bleed — so prolonged sieges truly sap
+    // the defender's manpower.
+    const economyLost = ecoTotal > 0 ? 1 - ecoFunctional / ecoTotal : 0;
+    const pressure = Math.min(1, economyLost * 1.1 + (underSiege ? 0.3 : 0));
+    const bleed =
+      economyLost > 0.02 || underSiege
+        ? (0.06 + economyLost * 0.5 + (underSiege ? 0.22 : 0)) * mult
+        : 0;
+    const rawGrowth = positiveGrowth * Math.max(0, 1 - pressure) - bleed;
 
     // Gold & Grain generation depends DIRECTLY on non-soldier civilians!
     const goldPerCiv = 0.075 + marketCount * 0.048 + palaceCount * 0.022;
@@ -2268,16 +2317,9 @@ export function recruitSkirmishSquad(
     .reduce((acc, q) => acc + (SKIRMISH_RECRUIT_CATALOG.find((o) => o.unitType === q.unitType)?.count ?? 0), 0);
 
   if (side === 'attacker') {
-    const activeSquadCount = sim.squads.filter(
-      (sq) => sq.side === 'attacker' && sim.soldiers.some((s) => s.squadId === sq.id && s.alive),
-    ).length;
-    const queuedSquadCount = sim.productionQueue.filter((q) => q.side === 'attacker').length;
-    if (activeSquadCount + queuedSquadCount >= MAX_PLAYER_SQUADS) {
-      return {
-        ok: false,
-        reason: `Batas maksimal ${MAX_PLAYER_SQUADS} regu aktif sudah tercapai.`,
-      };
-    }
+    // No hard cap on how many squads/groups the player can field — recruitment is
+    // limited by TOTAL soldiers per side (MAX_SOLDIERS_PER_SIDE) and by the
+    // civilian population quota (civilianPop) below.
   }
   if (aliveSide + queuedSoldiers + opt.count > MAX_SOLDIERS_PER_SIDE) {
     return { ok: false, reason: 'Kapasitas pasukan maksimum tercapai.' };
@@ -2990,6 +3032,7 @@ export function triggerRepairAllSafe(
     if (st.ownerSide !== side) continue;
     if (st.type === 'none' || st.type === 'moat' || st.type === 'bridge') continue;
     if (st.hp >= st.maxHp && !st.breached) continue;
+    if (st.permanentlyRuined) continue;
     if (st.repairBlockedByEnemy) {
       blocked++;
     } else if (st.breached && (st.rebuildCooldown ?? 0) > 0) {
@@ -3028,7 +3071,7 @@ export function clickRepairStructure(
   side: FactionSide,
   wx: number,
   wy: number,
-): { status: 'none' | 'started' | 'blocked' | 'cooldown'; structure?: PlacedStructure; cooldownSec?: number } {
+): { status: 'none' | 'started' | 'blocked' | 'cooldown' | 'ruined'; structure?: PlacedStructure; cooldownSec?: number } {
   let best: PlacedStructure | null = null;
   let bestD2 = 30 * 30;
   for (const st of sim.structures) {
@@ -3042,6 +3085,14 @@ export function clickRepairStructure(
     }
   }
   if (!best) return { status: 'none' };
+  if (best.permanentlyRuined) {
+    pushBattleLog(
+      sim,
+      `${structureDisplayName(best.type)} sudah hancur permanen — tidak bisa diperbaiki lagi.`,
+      'alert',
+    );
+    return { status: 'ruined', structure: best };
+  }
   if (best.repairBlockedByEnemy) {
     pushBattleLog(
       sim,
@@ -3163,6 +3214,8 @@ function applyStructureDamage(sim: SiegeSimulation, st: PlacedStructure, amount:
   if (st.hp <= 0) {
     st.hp = 0;
     st.breached = true;
+    st.destroyCount = (st.destroyCount ?? 0) + 1;
+    if (st.destroyCount >= 2) st.permanentlyRuined = true;
     const delay = getDestroyedRebuildDelay(st.type);
     st.rebuildCooldown = delay;
     st.rebuildCooldownMax = delay;
@@ -3170,7 +3223,9 @@ function applyStructureDamage(sim: SiegeSimulation, st: PlacedStructure, amount:
     const ownerTag = st.ownerSide === 'attacker' ? 'Benteng Anda' : 'Benteng Musuh';
     pushBattleLog(
       sim,
-      `${structureDisplayName(st.type)} (${ownerTag}) hancur oleh ${sourceLabel}!`,
+      `${structureDisplayName(st.type)} (${ownerTag}) hancur oleh ${sourceLabel}!${
+        st.permanentlyRuined ? ' Hancur permanen — tidak bisa diperbaiki lagi!' : ''
+      }`,
       st.type === 'palace' ? 'victory' : 'alert',
     );
     soundFX.playSiegeImpact();
@@ -3231,6 +3286,9 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
       if (econ.civilianPop < maxCiv) {
         econ.civilianPop = Math.min(maxCiv, econ.civilianPop + econ.popGrowthRate * dt);
       }
+    } else if (econ.popGrowthRate < 0) {
+      // War attrition bleed: population falls even without grain (siege casualties/fleeing)
+      econ.civilianPop = Math.max(0, econ.civilianPop + econ.popGrowthRate * dt);
     }
   };
   growSide(sim.playerEconomy);
@@ -3338,6 +3396,13 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
       st.repairBlockedByEnemy = false;
       st.rebuildCooldown = 0;
       st.rebuildCooldownMax = 0;
+      continue;
+    }
+
+    // Permanently ruined structures (destroyed twice) can never be repaired again
+    if (st.permanentlyRuined) {
+      st.isRepairing = false;
+      st.repairBlockedByEnemy = false;
       continue;
     }
 
@@ -3550,6 +3615,16 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
         }
       }
 
+      // Count other LIVING friendly squads fighting nearby (comradery source)
+      let nearbyFriendlySquads = 0;
+      for (const other of sim.squads) {
+        if (other.id === sq.id || other.side !== sq.side) continue;
+        if ((livingBySquad.get(other.id) ?? 0) <= 0) continue;
+        const d2 = (other.centerX - sq.centerX) ** 2 + (other.centerY - sq.centerY) ** 2;
+        if (d2 < 210 * 210) nearbyFriendlySquads++;
+      }
+      sq.nearbyFriendlySquads = nearbyFriendlySquads;
+
       // Check if own fortress / rear farms are currently threatened
       let baseThreat: Soldier | null = null;
       let bestThreatD2 = 275 * 275;
@@ -3583,6 +3658,40 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
         if (localEnemies > localAllies * 1.9) delta -= 12;
         if (survivingRatio < 0.65) delta -= (0.65 - survivingRatio) * 28;
         sq.morale = Math.max(5, Math.min(100, sq.morale + delta * psyDt));
+      }
+
+      // Comradery: standing shoulder-to-shoulder with other friendly squads steadies
+      // nerves (morale slowly recovers) and quickens the advance (speed), scaling with
+      // how many friendly groups are nearby. Multiplier capped at ~1.18.
+      const comradeMult = 1 + Math.min(0.18, nearbyFriendlySquads * 0.045);
+      sq.allyComradeBonus = comradeMult;
+      if (nearbyFriendlySquads >= 1) {
+        sq.morale = Math.min(100, sq.morale + Math.min(6, nearbyFriendlySquads * 1.5) * psyDt);
+      }
+
+      // Rally: a broken / scared squad that runs into a solid friendly force snaps back —
+      // morale jumps, it regroups and returns to the attack instead of fleeing all the way home.
+      {
+        const rallyBreak = Math.max(18, Math.min(62, 36 + moraleMods.retreatBias - sq.courage * 0.7));
+        const scared = sq.morale < rallyBreak || sq.aiMode === 'retreat_recover';
+        if (nearbyFriendlySquads >= 2 && localEnemies <= localAllies * 1.4 && scared) {
+          sq.morale = Math.min(100, sq.morale + 28);
+          if (sq.aiMode === 'retreat_recover') {
+            sq.aiMode = sq.role === 'attack' ? 'advance' : 'defend_base';
+            sq.stance = 'attack';
+            sq.attackTargetSquadId = undefined;
+            sq.attackTargetStructId = undefined;
+            if (baseThreat) {
+              sq.targetX = baseThreat.wx;
+              sq.targetY = baseThreat.wy;
+            } else {
+              pickAutonomousAttackTarget(sim, sq, livingBySquad);
+            }
+            if (sq.side === 'attacker') {
+              pushBattleLog(sim, `${sq.name} bersatu dengan kawan dan kembali menyerang!`, 'info');
+            }
+          }
+        }
       }
 
       if (sq.manualHold) {
@@ -3896,7 +4005,7 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
         const retreatBoost = sq.stance === 'retreat' ? 1.2 : 1.0;
         // If lagging soldiers fall behind maxLeash while marching, slow down gently instead of pulling backward!
         const leashThrottle = leashDist > maxLeash ? 0.22 : leashDist > maxLeash * 0.78 ? 0.65 : 1.0;
-        const cmdSpd = def.stats.speed * 0.72 * 0.25 * mods.speedMult * retreatBoost * leashThrottle;
+        const cmdSpd = def.stats.speed * 0.72 * 0.25 * mods.speedMult * retreatBoost * leashThrottle * (sq.allyComradeBonus ?? 1);
         const step = Math.min(cDist, cmdSpd * dt);
         const next = resolveObstacleCollision(
           sim.obstacleGrid,
@@ -4140,10 +4249,13 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
       }
 
       if (s.cooldown <= 0) {
-        if (def.category === 'ranged' || s.unitType === 'trebuchet') {
+        const canVolley =
+          s.unitType === 'trebuchet' || (def.category === 'ranged' && (s.arrowsLeft ?? 0) > 0);
+        if (canVolley) {
           if (s.unitType === 'trebuchet') {
             s.cooldown = 7.2 * (0.9 + Math.random() * 0.2);
           } else {
+            s.arrowsLeft = (s.arrowsLeft ?? 0) - 1;
             const baseReload = s.unitType === 'crossbowman' ? 1.05 : 1.55;
             // Randomize per-shot cadence around base reload so volleys ripple continuously instead of syncing up
             s.cooldown = baseReload * (0.74 + Math.random() * 0.54);
@@ -4186,6 +4298,61 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
               siegeDamage: def.stats.siegeDamage * sq.atkMult,
             });
             if (Math.random() < 0.03) soundFX.playVolley();
+          }
+        } else if (
+          def.category === 'ranged' &&
+          nearestD2 <= (26 * mods.rangeMult) ** 2
+        ) {
+          // Out of arrows → fights hand-to-hand. Damage is clearly below dedicated
+          // melee units (archers are skirmishers, not swordsmen).
+          s.cooldown = 0.95;
+          const attackerMoraleMods = s.side === 'attacker' ? playerMoraleMods : enemyMoraleMods;
+          const defenderMoraleMods =
+            nearestEnemy.side === 'attacker' ? playerMoraleMods : enemyMoraleMods;
+          const victimSq = squadMap.get(nearestEnemy.squadId);
+          const atkBonus =
+            (s.side === 'attacker' && sim.timeAccumulator < sim.activeBuffs.attackerSpeedBoostUntil
+              ? 1.35
+              : 1) *
+            sq.atkMult *
+            attackerMoraleMods.atkMult;
+          const defBuffMult =
+            nearestEnemy.side === 'attacker' &&
+            sim.timeAccumulator < sim.activeBuffs.attackerDefenseBoostUntil
+              ? 0.70
+              : 1;
+          const effectiveDef =
+            UNIT_DEFINITIONS[nearestEnemy.unitType].stats.defense *
+            (victimSq?.defMult ?? 1) *
+            defenderMoraleMods.defMult;
+          const dmg = Math.max(3, (def.stats.attack * 0.42 * atkBonus - effectiveDef * 0.35) * defBuffMult);
+          nearestEnemy.hp -= dmg;
+          if (Math.random() < 0.24) {
+            soundFX.playSwordClash(0.75 + Math.random() * 0.4);
+          }
+          if (nearestEnemy.hp <= 0) {
+            nearestEnemy.alive = false;
+            nearestEnemy.animState = 'death';
+            nearestEnemy.deathTime = sim.timeAccumulator;
+            recordSoldierKill(sim, nearestEnemy.side);
+            if (Math.random() < 0.14) {
+              soundFX.playBattleShout('clash', 0.85);
+            }
+            sim.particles.push({
+              wx: nearestEnemy.wx,
+              wy: nearestEnemy.wy,
+              wz: 3,
+              vx: (Math.random() - 0.5) * 12,
+              vy: (Math.random() - 0.5) * 12,
+              vz: 10,
+              life: 0.35,
+              maxLife: 0.35,
+              r: 0.72,
+              g: 0.16,
+              b: 0.14,
+              a: 0.9,
+              size: 2,
+            });
           }
         } else {
           s.cooldown = 0.85;
@@ -4250,7 +4417,7 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
       if (
         !isFollowingFreshOrder &&
         nearestEnemy &&
-        def.category !== 'ranged' &&
+        (def.category !== 'ranged' || (s.arrowsLeft ?? 0) <= 0) &&
         def.category !== 'siege' &&
         sq.stance !== 'hold' &&
         sq.stance !== 'retreat'
@@ -4323,7 +4490,8 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
             ? 1.35
             : 1) *
           sq.spdMult *
-          (sq.stance === 'retreat' ? 1.24 : 1.0);
+          (sq.stance === 'retreat' ? 1.24 : 1.0) *
+          (sq.allyComradeBonus ?? 1);
         const spd = def.stats.speed * 0.78 * 0.25 * mods.speedMult * spdBoost;
         const step = Math.min(dist, spd * dt);
         const rad = def.category === 'siege' ? 4.2 : 1.8;
@@ -4781,12 +4949,10 @@ export function buildWebGLFrameData(
     ) {
       torchesWorld.push({ x: st.x, y: st.y });
     }
-    const intactR = atlas.getStructureSprite(st.type, st.angle, false);
-    const useVoxelRuins = Boolean(st.breached) && st.type !== 'rice_paddy' && intactR.w < 96;
-    const r = useVoxelRuins ? intactR : atlas.getStructureSprite(st.type, st.angle, Boolean(st.breached));
+    const r = atlas.getStructureSprite(st.type, st.angle, Boolean(st.breached));
     const ext = getStructureHalfExtents(st);
     const repairPulse = st.isRepairing ? 0.08 + 0.08 * Math.sin(sim.timeAccumulator * 15) : 0;
-    const drawH = useVoxelRuins ? Math.max(4, Math.round(r.h * 0.45)) : r.h;
+    const drawH = r.h;
     sprites.push({
       sortY:
         st.type === 'bridge'
@@ -4802,10 +4968,10 @@ export function buildWebGLFrameData(
       v0: r.v0,
       u1: r.u1,
       v1: r.v1,
-      tintR: useVoxelRuins ? 0.42 : 1 + repairPulse * 0.8,
-      tintG: useVoxelRuins ? 0.36 : 1 + repairPulse * 0.65,
-      tintB: useVoxelRuins ? 0.34 : 1 - repairPulse * 0.2,
-      tintA: useVoxelRuins ? 0.88 : 1,
+      tintR: 1 + repairPulse * 0.8,
+      tintG: 1 + repairPulse * 0.65,
+      tintB: 1 - repairPulse * 0.2,
+      tintA: 1,
       emissive: st.type === 'forge' && !st.breached ? 0.25 : repairPulse,
     });
 

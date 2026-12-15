@@ -121,6 +121,10 @@ export interface PlacedStructure {
   rebuildCooldown?: number;
   rebuildCooldownMax?: number;
   towerCooldown?: number;
+  /** How many times this structure has been destroyed (breached). */
+  destroyCount?: number;
+  /** Destroyed twice → permanently ruined: can never be repaired again. */
+  permanentlyRuined?: boolean;
 }
 
 export interface UnitDefinition {
@@ -144,6 +148,8 @@ export interface UnitDefinition {
     siegeDamage: number;
     soldiersPerSquad: number;
     spriteSize: number;
+    /** Ranged ammo count (arrows/bolts). When depleted, the unit fights hand-to-hand. */
+    ammo?: number;
   };
   requiredTech?: string;
 }
