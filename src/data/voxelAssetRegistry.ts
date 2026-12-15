@@ -12,11 +12,11 @@ import type { BilingualText } from '../types/game';
  *
  * Kinds & animation contract (1 voxel = 10cm for ALL kinds — heights are physical):
  * - character: idle/walk/attack/death required, maxHeight 20 (cavalry 24), 8-dir bake (game uses even dirs)
- * - tree:      idle (sway) required, maxHeight 56 (~4-5m), game slot = static tree variant frame
- * - grass:     idle (sway) required, maxHeight 8, scatter slot (renderer scatter pass pending)
+ * - tree:      idle (4-frame wind sway) required, maxHeight 96 (~5-9.6m multi-tree groves), game slot = animated tree grove variant
+ * - grass:     idle (sway) required, maxHeight 8, scatter slot
  * - rock:      idle optional/static, maxHeight 16, scatter slot
- * - structure: idle optional (smoke/banner details), maxHeight 90, game slot = structure sprite (4 game angles from even dir8)
- * - wall:      idle optional/static, maxHeight 56, game slot = structure wall_h/wall_v/wall_corner/palisade
+ * - structure: idle optional (smoke/banner details), maxHeight 160, game slot = structure sprite (4 game angles from even dir8)
+ * - wall:      idle optional/static, maxHeight 72, game slot = structure wall_h/wall_v/wall_corner/palisade
  */
 export interface VoxelAssetDef {
   id: string;
@@ -45,36 +45,43 @@ export const VOXEL_ASSET_REGISTRY: VoxelAssetDef[] = [
   { id: 'char.heavy_cavalry', kind: 'character', label: { en: 'Heavy Cavalry', id: 'Kavaleri Berat' }, gameSlot: { kind: 'unit', id: 'heavy_cavalry' }, requiredAnims: CHAR_ANIMS, maxHeight: 24, defaultDir8: ALL8, note: 'Horse rig sample built-in: body/neck/head/4 legs/tail + rider, lance + shield.' },
   { id: 'char.horse_archer', kind: 'character', label: { en: 'Horse Archer', id: 'Pemanah Berkuda' }, gameSlot: { kind: 'unit', id: 'horse_archer' }, requiredAnims: CHAR_ANIMS, maxHeight: 24, defaultDir8: ALL8, note: 'Horse rig sample built-in: body/neck/head/4 legs/tail + rider with bow.' },
 
-  // ---- Trees -> static tree variants (idle sway exists in bake/preview; in-world frame is static for now) ----
-  { id: 'prop.tree.pine', kind: 'tree', label: { en: 'Pine Tree', id: 'Pohon Pinus' }, gameSlot: { kind: 'tree', variant: 0 }, requiredAnims: ['idle'], maxHeight: 48, defaultDir8: [0], note: 'Cluster of 4 pines per asset (lush grove).' },
-  { id: 'prop.tree.sakura', kind: 'tree', label: { en: 'Sakura Tree', id: 'Pohon Sakura' }, gameSlot: { kind: 'tree', variant: 1 }, requiredAnims: ['idle'], maxHeight: 48, defaultDir8: [0], note: 'Cluster of 3 sakura per asset (lush grove).' },
-  { id: 'prop.tree.broadleaf', kind: 'tree', label: { en: 'Broadleaf Tree', id: 'Pohon Lebar' }, gameSlot: { kind: 'tree', variant: 2 }, requiredAnims: ['idle'], maxHeight: 48, defaultDir8: [0], note: 'Cluster of 4 broadleaf trees per asset (lush grove).' },
-  { id: 'prop.tree.dead', kind: 'tree', label: { en: 'Dead Tree', id: 'Pohon Kering' }, gameSlot: { kind: 'tree', variant: 3 }, requiredAnims: ['idle'], maxHeight: 56, defaultDir8: [0], note: 'Cluster of 3 dead trees per asset.' },
+  // ---- Siege Engines -> siege sprites (4 angles x idle/attack) ----
+  { id: 'siege.trebuchet', kind: 'siege', label: { en: 'Trebuchet', id: 'Katapel Trebuchet' }, gameSlot: { kind: 'siege', id: 'trebuchet' }, requiredAnims: ['idle', 'attack'], maxHeight: 96, defaultDir8: EVEN4 },
+  { id: 'siege.siege_tower', kind: 'siege', label: { en: 'Siege Tower', id: 'Menara Pengepung' }, gameSlot: { kind: 'siege', id: 'siege_tower' }, requiredAnims: ['idle', 'attack'], maxHeight: 112, defaultDir8: EVEN4 },
+  { id: 'siege.battering_ram', kind: 'siege', label: { en: 'Battering Ram', id: 'Pendobrak Gerbang' }, gameSlot: { kind: 'siege', id: 'battering_ram' }, requiredAnims: ['idle', 'attack'], maxHeight: 60, defaultDir8: EVEN4 },
+  { id: 'siege.ladder_crew', kind: 'siege', label: { en: 'Ladder Crew', id: 'Regu Tangga' }, gameSlot: { kind: 'siege', id: 'ladder_crew' }, requiredAnims: ['idle', 'attack'], maxHeight: 48, defaultDir8: EVEN4 },
 
-  // ---- Grass & rocks -> scatter slots (atlas keys scatter_<id>; landscape scatter pass pending) ----
-  { id: 'prop.grass.tuft', kind: 'grass', label: { en: 'Grass Tuft', id: 'Rumpun Rumput' }, gameSlot: { kind: 'scatter', id: 'grass_tuft' }, requiredAnims: ['idle'], maxHeight: 6, defaultDir8: [0] },
-  { id: 'prop.grass.tall', kind: 'grass', label: { en: 'Tall Grass', id: 'Rumput Tinggi' }, gameSlot: { kind: 'scatter', id: 'grass_tall' }, requiredAnims: ['idle'], maxHeight: 8, defaultDir8: [0] },
-  { id: 'prop.rock.small', kind: 'rock', label: { en: 'Small Rock', id: 'Batu Kecil' }, gameSlot: { kind: 'scatter', id: 'rock_small' }, requiredAnims: [], maxHeight: 6, defaultDir8: [0] },
-  { id: 'prop.rock.cluster', kind: 'rock', label: { en: 'Rock Cluster', id: 'Gugusan Batu' }, gameSlot: { kind: 'scatter', id: 'rock_cluster' }, requiredAnims: [], maxHeight: 8, defaultDir8: [0] },
-  { id: 'prop.rock.boulder', kind: 'rock', label: { en: 'Boulder', id: 'Batu Besar' }, gameSlot: { kind: 'scatter', id: 'rock_boulder' }, requiredAnims: [], maxHeight: 16, defaultDir8: [0] },
+  // ---- Trees -> multi-tree forest grove sprites (4-frame wind sway + flip & sizeTier) ----
+  { id: 'prop.tree.pine', kind: 'tree', label: { en: 'Pine Grove', id: 'Rumpun Pinus' }, gameSlot: { kind: 'tree', variant: 0 }, requiredAnims: ['idle'], maxHeight: 96, defaultDir8: [0] },
+  { id: 'prop.tree.sakura', kind: 'tree', label: { en: 'Sakura Grove', id: 'Rumpun Sakura' }, gameSlot: { kind: 'tree', variant: 1 }, requiredAnims: ['idle'], maxHeight: 96, defaultDir8: [0] },
+  { id: 'prop.tree.broadleaf', kind: 'tree', label: { en: 'Broadleaf Forest', id: 'Rumpun Rimba' }, gameSlot: { kind: 'tree', variant: 2 }, requiredAnims: ['idle'], maxHeight: 96, defaultDir8: [0] },
+  { id: 'prop.tree.dead', kind: 'tree', label: { en: 'Deadwood Grove', id: 'Rumpun Pohon Tua' }, gameSlot: { kind: 'tree', variant: 3 }, requiredAnims: ['idle'], maxHeight: 96, defaultDir8: [0] },
 
-  // ---- Structures -> structure sprites (4 game angles from dir8 even frames; breached state keeps game fallback) ----
-  { id: 'structure.house.wood', kind: 'structure', label: { en: 'Wooden House', id: 'Rumah Kayu' }, gameSlot: { kind: 'structure', id: 'house' }, requiredAnims: ['idle'], maxHeight: 48, defaultDir8: EVEN4 },
-  { id: 'structure.tower.watch', kind: 'structure', label: { en: 'Watchtower', id: 'Menara Pengawas' }, gameSlot: { kind: 'structure', id: 'watchtower' }, requiredAnims: ['idle'], maxHeight: 90, defaultDir8: EVEN4 },
-  { id: 'structure.gate.stone', kind: 'structure', label: { en: 'Stone Gatehouse', id: 'Gerbang Batu' }, gameSlot: { kind: 'structure', id: 'gatehouse' }, requiredAnims: ['idle'], maxHeight: 80, defaultDir8: EVEN4 },
-  { id: 'structure.barracks', kind: 'structure', label: { en: 'Barracks', id: 'Barak' }, gameSlot: { kind: 'structure', id: 'barracks' }, requiredAnims: ['idle'], maxHeight: 44, defaultDir8: EVEN4 },
-  { id: 'structure.granary', kind: 'structure', label: { en: 'Granary', id: 'Lumbung' }, gameSlot: { kind: 'structure', id: 'granary' }, requiredAnims: ['idle'], maxHeight: 56, defaultDir8: EVEN4 },
-  { id: 'structure.forge', kind: 'structure', label: { en: 'Forge', id: 'Bengkel Tempa' }, gameSlot: { kind: 'structure', id: 'forge' }, requiredAnims: ['idle'], maxHeight: 56, defaultDir8: EVEN4 },
-  { id: 'structure.market', kind: 'structure', label: { en: 'Market', id: 'Pasar' }, gameSlot: { kind: 'structure', id: 'market' }, requiredAnims: ['idle'], maxHeight: 36, defaultDir8: EVEN4 },
-  { id: 'structure.palace', kind: 'structure', label: { en: 'Palace', id: 'Istana' }, gameSlot: { kind: 'structure', id: 'palace' }, requiredAnims: ['idle'], maxHeight: 80, defaultDir8: EVEN4 },
-  { id: 'structure.camp.tent', kind: 'structure', label: { en: 'War Camp', id: 'Kemah Perang' }, gameSlot: { kind: 'structure', id: 'camp' }, requiredAnims: ['idle'], maxHeight: 36, defaultDir8: EVEN4 },
-  { id: 'structure.bridge.stone', kind: 'structure', label: { en: 'Stone Bridge', id: 'Jembatan Batu' }, gameSlot: { kind: 'structure', id: 'bridge' }, requiredAnims: ['idle'], maxHeight: 32, defaultDir8: EVEN4, note: 'Game bridge angles encode span direction (SE-NW/SW-NE/horizontal/vertical) — bake/test against those before shipping.' },
+  // ---- Grass & rocks -> scatter slots (atlas keys scatter_<id>) ----
+  { id: 'prop.grass.tuft', kind: 'grass', label: { en: 'Grass Tuft', id: 'Rumpun Rumput' }, gameSlot: { kind: 'scatter', id: 'grass_tuft' }, requiredAnims: ['idle'], maxHeight: 8, defaultDir8: [0] },
+  { id: 'prop.grass.tall', kind: 'grass', label: { en: 'Tall Grass', id: 'Rumput Tinggi' }, gameSlot: { kind: 'scatter', id: 'grass_tall' }, requiredAnims: ['idle'], maxHeight: 10, defaultDir8: [0] },
+  { id: 'prop.rock.small', kind: 'rock', label: { en: 'Small Rock', id: 'Batu Kecil' }, gameSlot: { kind: 'scatter', id: 'rock_small' }, requiredAnims: [], maxHeight: 8, defaultDir8: [0] },
+  { id: 'prop.rock.cluster', kind: 'rock', label: { en: 'Rock Cluster', id: 'Gugusan Batu' }, gameSlot: { kind: 'scatter', id: 'rock_cluster' }, requiredAnims: [], maxHeight: 12, defaultDir8: [0] },
+  { id: 'prop.rock.boulder', kind: 'rock', label: { en: 'Boulder', id: 'Batu Besar' }, gameSlot: { kind: 'scatter', id: 'rock_boulder' }, requiredAnims: [], maxHeight: 18, defaultDir8: [0] },
+
+  // ---- Structures -> structure sprites ----
+  { id: 'structure.house.wood', kind: 'structure', label: { en: 'Wooden House', id: 'Rumah Kayu' }, gameSlot: { kind: 'structure', id: 'house' }, requiredAnims: ['idle'], maxHeight: 100, defaultDir8: EVEN4 },
+  { id: 'structure.tower.watch', kind: 'structure', label: { en: 'Watchtower', id: 'Menara Pengawas' }, gameSlot: { kind: 'structure', id: 'watchtower' }, requiredAnims: ['idle'], maxHeight: 175, defaultDir8: EVEN4 },
+  { id: 'structure.gate.stone', kind: 'structure', label: { en: 'Stone Gatehouse', id: 'Gerbang Batu' }, gameSlot: { kind: 'structure', id: 'gatehouse' }, requiredAnims: ['idle'], maxHeight: 185, defaultDir8: EVEN4 },
+  { id: 'structure.barracks', kind: 'structure', label: { en: 'Barracks', id: 'Barak' }, gameSlot: { kind: 'structure', id: 'barracks' }, requiredAnims: ['idle'], maxHeight: 120, defaultDir8: EVEN4 },
+  { id: 'structure.granary', kind: 'structure', label: { en: 'Granary', id: 'Lumbung' }, gameSlot: { kind: 'structure', id: 'granary' }, requiredAnims: ['idle'], maxHeight: 118, defaultDir8: EVEN4 },
+  { id: 'structure.forge', kind: 'structure', label: { en: 'Forge', id: 'Bengkel Tempa' }, gameSlot: { kind: 'structure', id: 'forge' }, requiredAnims: ['idle'], maxHeight: 125, defaultDir8: EVEN4 },
+  { id: 'structure.market', kind: 'structure', label: { en: 'Market', id: 'Pasar' }, gameSlot: { kind: 'structure', id: 'market' }, requiredAnims: ['idle'], maxHeight: 88, defaultDir8: EVEN4 },
+  { id: 'structure.palace', kind: 'structure', label: { en: 'Palace', id: 'Istana' }, gameSlot: { kind: 'structure', id: 'palace' }, requiredAnims: ['idle'], maxHeight: 195, defaultDir8: EVEN4 },
+  { id: 'structure.camp.tent', kind: 'structure', label: { en: 'War Camp', id: 'Kemah Perang' }, gameSlot: { kind: 'structure', id: 'camp' }, requiredAnims: ['idle'], maxHeight: 110, defaultDir8: EVEN4 },
+  { id: 'structure.bridge.stone', kind: 'structure', label: { en: 'Stone Bridge', id: 'Jembatan Batu' }, gameSlot: { kind: 'structure', id: 'bridge' }, requiredAnims: ['idle'], maxHeight: 72, defaultDir8: [0, 1, 2, 3] },
+  { id: 'structure.rice_paddy', kind: 'structure', label: { en: 'Rice Paddy', id: 'Persawahan Padi' }, gameSlot: { kind: 'structure', id: 'rice_paddy' }, requiredAnims: ['idle'], maxHeight: 24, defaultDir8: EVEN4 },
 
   // ---- Walls -> structure wall slots ----
-  { id: 'wall.stone', kind: 'wall', label: { en: 'Stone Wall (SE-NW)', id: 'Tembok Batu (SE-BL)' }, gameSlot: { kind: 'structure', id: 'wall_h' }, requiredAnims: [], maxHeight: 140, defaultDir8: EVEN4 },
-  { id: 'wall.stone.v', kind: 'wall', label: { en: 'Stone Wall (SW-NE)', id: 'Tembok Batu (BD-TL)' }, gameSlot: { kind: 'structure', id: 'wall_v' }, requiredAnims: [], maxHeight: 140, defaultDir8: EVEN4 },
-  { id: 'wall.stone.corner', kind: 'wall', label: { en: 'Stone Wall Corner', id: 'Sudut Tembok Batu' }, gameSlot: { kind: 'structure', id: 'wall_corner' }, requiredAnims: [], maxHeight: 140, defaultDir8: EVEN4 },
-  { id: 'wall.palisade', kind: 'wall', label: { en: 'Timber Palisade', id: 'Pagar Kayu' }, gameSlot: { kind: 'structure', id: 'palisade' }, requiredAnims: [], maxHeight: 28, defaultDir8: EVEN4 },
+  { id: 'wall.stone', kind: 'wall', label: { en: 'Stone Wall (SE-NW)', id: 'Tembok Batu (SE-BL)' }, gameSlot: { kind: 'structure', id: 'wall_h' }, requiredAnims: [], maxHeight: 88, defaultDir8: EVEN4 },
+  { id: 'wall.stone.v', kind: 'wall', label: { en: 'Stone Wall (SW-NE)', id: 'Tembok Batu (BD-TL)' }, gameSlot: { kind: 'structure', id: 'wall_v' }, requiredAnims: [], maxHeight: 88, defaultDir8: EVEN4 },
+  { id: 'wall.stone.corner', kind: 'wall', label: { en: 'Stone Wall Corner', id: 'Sudut Tembok Batu' }, gameSlot: { kind: 'structure', id: 'wall_corner' }, requiredAnims: [], maxHeight: 88, defaultDir8: EVEN4 },
+  { id: 'wall.palisade', kind: 'wall', label: { en: 'Timber Palisade', id: 'Pagar Kayu' }, gameSlot: { kind: 'structure', id: 'palisade' }, requiredAnims: [], maxHeight: 64, defaultDir8: EVEN4 },
 ];
 
 export const VOXEL_REGISTRY_BY_ID: Record<string, VoxelAssetDef> = Object.fromEntries(
@@ -90,6 +97,7 @@ export function slotToValue(slot: VoxelGameSlot): string {
     case 'tree': return `tree:${slot.variant}`;
     case 'structure': return `structure:${slot.id}`;
     case 'unit': return `unit:${slot.id}`;
+    case 'siege': return `siege:${slot.id}`;
     case 'scatter': return `scatter:${slot.id}`;
   }
 }
@@ -100,6 +108,7 @@ export function slotLabel(slot?: VoxelGameSlot): string {
     case 'tree': return `pohon v${slot.variant}`;
     case 'structure': return slot.id;
     case 'unit': return `unit ${slot.id}`;
+    case 'siege': return `siege ${slot.id}`;
     case 'scatter': return `scatter ${slot.id}`;
   }
 }

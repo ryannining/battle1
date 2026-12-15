@@ -6,6 +6,7 @@ import type {
   FormationType,
   FortressBounds,
   FortressMapData,
+  LanguageMode,
   PlacedStructure,
   SkirmishDifficulty,
   StructureType,
@@ -242,6 +243,27 @@ export interface Squad {
   pathRecomputeAt?: number;
 }
 
+export interface AmbientCitizen {
+  id: number;
+  side: FactionSide;
+  role: 'townsfolk' | 'merchant' | 'laborer' | 'farmer';
+  wx: number;
+  wy: number;
+  safeX: number;
+  safeY: number;
+  waypoints: { x: number; y: number }[];
+  wpIdx: number;
+  waitTimer: number;
+  speed: number;
+  angle: FacingAngle;
+  animSeed: number;
+  tintR: number;
+  tintG: number;
+  tintB: number;
+  visualType: UnitTypeId;
+  isMoving: boolean;
+}
+
 export interface Projectile {
   wx: number;
   wy: number;
@@ -256,6 +278,26 @@ export interface Projectile {
   side: FactionSide;
   damage: number;
   siegeDamage: number;
+}
+
+function calcProjectileMotion(
+  startX: number,
+  startY: number,
+  targetX: number,
+  targetY: number,
+  kind: 'arrow' | 'fire_arrow' | 'boulder',
+  jitter = 1,
+): { speed: number; arcHeight: number } {
+  const dist = Math.hypot(targetX - startX, targetY - startY);
+  if (kind === 'boulder') {
+    const flightSec = Math.max(2.3, Math.min(5.6, dist / 44));
+    const arcHeight = Math.max(52, Math.min(92, 42 + dist * 0.16));
+    return { speed: 1 / flightSec, arcHeight };
+  }
+  const arrowVel = 66 * jitter;
+  const flightSec = Math.max(0.58, Math.min(2.45, dist / arrowVel));
+  const arcHeight = Math.max(11, Math.min(34, 8 + dist * 0.135));
+  return { speed: 1 / flightSec, arcHeight };
 }
 
 export interface Particle {
@@ -338,6 +380,7 @@ export interface SiegeSimulation {
   navVersion: number;
   squads: Squad[];
   soldiers: Soldier[];
+  ambientCitizens: AmbientCitizen[];
   projectiles: Projectile[];
   particles: Particle[];
   orderPings: { wx: number; wy: number; life: number; maxLife: number; isAttack: boolean }[];
@@ -396,10 +439,8 @@ export interface SiegeSimulation {
 function getStructureHalfExtents(
   st: PlacedStructure,
 ): { hx: number; hy: number; ox: number; oy: number; sortOffset: number } | null {
-  // Visual isometric sprites use anchorY ~0.80..0.88 (anchored near the bottom-front vertex),
-  // so the true floor diamond center sits shifted UP-BACK in world space (-ox, -oy).
-  // Aligning collider center & sortY with the true floor diamond prevents troops from clipping
-  // through the upper/back side of buildings!
+  // Voxel structures anchor their ground origin (0,0,0) directly at (st.x, st.y),
+  // sized strictly at 1 voxel = 10cm (4 voxels = 1 world unit).
   switch (st.type) {
     case 'none':
     case 'moat':
@@ -407,35 +448,39 @@ function getStructureHalfExtents(
     case 'rice_paddy':
       return null;
     case 'wall_h':
-      return { hx: 17, hy: 8, ox: 0, oy: 0, sortOffset: 0 };
+      return { hx: 20, hy: 5, ox: 0, oy: 0, sortOffset: 0 };
     case 'wall_v':
-      return { hx: 8, hy: 17, ox: 0, oy: 0, sortOffset: 0 };
+      return { hx: 5, hy: 20, ox: 0, oy: 0, sortOffset: 0 };
     case 'wall_corner':
-      return { hx: 12, hy: 12, ox: 0, oy: 0, sortOffset: 0 };
+      return { hx: 13, hy: 13, ox: 0, oy: 0, sortOffset: 0 };
     case 'gatehouse': {
       const horiz = st.angle === 0 || st.angle === 2;
       return horiz
-        ? { hx: 31, hy: 11, ox: 0, oy: 0, sortOffset: 0 }
-        : { hx: 11, hy: 31, ox: 0, oy: 0, sortOffset: 0 };
+        ? { hx: 34, hy: 9, ox: 0, oy: 0, sortOffset: 0 }
+        : { hx: 9, hy: 34, ox: 0, oy: 0, sortOffset: 0 };
     }
     case 'watchtower':
-      return { hx: 14, hy: 14, ox: -5, oy: -5, sortOffset: -5 };
+      return { hx: 12, hy: 12, ox: 0, oy: 0, sortOffset: 2 };
     case 'palace':
-      return { hx: 26, hy: 26, ox: -16, oy: -16, sortOffset: -15 };
+      return { hx: 22, hy: 17, ox: 0, oy: 0, sortOffset: 2 };
     case 'barracks':
-      return { hx: 14, hy: 14, ox: -8, oy: -8, sortOffset: -8 };
+      return { hx: 16, hy: 11, ox: 0, oy: 0, sortOffset: 0 };
     case 'granary':
-      return { hx: 18, hy: 18, ox: -10, oy: -10, sortOffset: -10 };
+      return { hx: 12, hy: 12, ox: 0, oy: 0, sortOffset: 0 };
     case 'forge':
-      return { hx: 21, hy: 21, ox: -12, oy: -12, sortOffset: -12 };
+      return { hx: 13, hy: 11, ox: 0, oy: 0, sortOffset: 0 };
     case 'market':
-      return { hx: 22, hy: 22, ox: -13, oy: -13, sortOffset: -13 };
+      return { hx: 13, hy: 11, ox: 0, oy: 0, sortOffset: 0 };
     case 'house':
-      return { hx: 19, hy: 19, ox: -11, oy: -11, sortOffset: -11 };
+      return { hx: 12, hy: 10, ox: 0, oy: 0, sortOffset: 0 };
     case 'camp':
-      return { hx: 14, hy: 14, ox: -5, oy: -5, sortOffset: -5 };
-    case 'palisade':
-      return { hx: 14, hy: 14, ox: -2, oy: -2, sortOffset: -2 };
+      return { hx: 15, hy: 9, ox: 0, oy: 0, sortOffset: 0 };
+    case 'palisade': {
+      const horiz = st.angle === 0 || st.angle === 2;
+      return horiz
+        ? { hx: 16, hy: 4, ox: 0, oy: 0, sortOffset: 0 }
+        : { hx: 4, hy: 16, ox: 0, oy: 0, sortOffset: 0 };
+    }
     default:
       return null;
   }
@@ -1481,25 +1526,33 @@ function recordSoldierKill(sim: SiegeSimulation, victimSide: FactionSide) {
 function getFortressGuardPost(sim: SiegeSimulation, side: FactionSide, salt = 0): { x: number; y: number } {
   const town = side === 'attacker' ? sim.playerTown : sim.enemyTown;
   const maxPos = sim.landscape.worldSize - 70;
+  // Position guard & recovery posts cleanly beside gates and inside courtyard plazas (NEVER blocking narrow bridges!)
   const posts =
     side === 'attacker'
       ? [
-          { x: town.maxX + 68, y: town.centerY },
-          { x: town.centerX, y: town.minY - 64 },
-          { x: town.maxX + 54, y: town.minY - 46 },
-          { x: town.minX - 54, y: town.centerY + 30 },
+          { x: town.maxX + 78, y: town.centerY + 46 },
+          { x: town.centerX + 46, y: town.minY - 72 },
+          { x: town.maxX + 78, y: town.centerY - 46 },
+          { x: town.centerX - 46, y: town.minY - 72 },
+          { x: town.centerX + 34, y: town.centerY - 32 },
+          { x: town.centerX - 32, y: town.centerY + 34 },
         ]
       : [
-          { x: town.minX - 68, y: town.centerY },
-          { x: town.centerX, y: town.maxY + 64 },
-          { x: town.minX - 54, y: town.maxY + 46 },
-          { x: town.maxX + 54, y: town.centerY - 30 },
+          { x: town.minX - 78, y: town.centerY - 46 },
+          { x: town.centerX - 46, y: town.maxY + 72 },
+          { x: town.minX - 78, y: town.centerY + 46 },
+          { x: town.centerX + 46, y: town.maxY + 72 },
+          { x: town.centerX - 34, y: town.centerY + 32 },
+          { x: town.centerX + 32, y: town.centerY - 34 },
         ];
-  const pick = posts[Math.abs(salt) % posts.length];
+  const sIdx = Math.abs(salt);
+  const pick = posts[sIdx % posts.length];
+  const jitterX = ((sIdx % 3) - 1) * 10;
+  const jitterY = (((sIdx * 7) % 3) - 1) * 10;
   const safe = resolveObstacleCollision(
     sim.obstacleGrid,
-    Math.max(70, Math.min(maxPos, pick.x)),
-    Math.max(70, Math.min(maxPos, pick.y)),
+    Math.max(70, Math.min(maxPos, pick.x + jitterX)),
+    Math.max(70, Math.min(maxPos, pick.y + jitterY)),
     12,
     side,
   );
@@ -1668,10 +1721,16 @@ export function createInitialSiegeSimulation(
 
   const diffScale = difficulty === 'legendary' ? 1.25 : difficulty === 'hard' ? 1.12 : 1.0;
 
-  const pBarracks = structures.find((st) => st.ownerSide === 'attacker' && st.type === 'barracks');
-  const pForge = structures.find((st) => st.ownerSide === 'attacker' && st.type === 'forge');
-  const eBarracks = structures.find((st) => st.ownerSide === 'defender' && st.type === 'barracks');
-  const eForge = structures.find((st) => st.ownerSide === 'defender' && st.type === 'forge');
+  const pickFrontProducer = (side: FactionSide, type: 'barracks' | 'forge'): PlacedStructure | undefined => {
+    const candidates = structures.filter((st) => st.ownerSide === side && st.type === type);
+    if (!candidates.length) return undefined;
+    candidates.sort((a, b) => (side === 'attacker' ? b.x - a.x : a.x - b.x));
+    return candidates[0];
+  };
+  const pBarracks = pickFrontProducer('attacker', 'barracks');
+  const pForge = pickFrontProducer('attacker', 'forge');
+  const eBarracks = pickFrontProducer('defender', 'barracks');
+  const eForge = pickFrontProducer('defender', 'forge');
 
   // Player Starting Army (4 Attackers + 2 Fortress Defenders, ~160 soldiers so ~130 civilians start working!)
   const playerConfigs: {
@@ -1685,8 +1744,8 @@ export function createInitialSiegeSimulation(
   }[] = [
     {
       type: 'shieldman',
-      wx: playerTown.maxX + 72,
-      wy: playerTown.centerY,
+      wx: playerTown.maxX + 78,
+      wy: playerTown.centerY + 44,
       form: 'shield_wall',
       label: 'Garda Gerbang Timur',
       role: 'defend',
@@ -1694,8 +1753,8 @@ export function createInitialSiegeSimulation(
     },
     {
       type: 'archer',
-      wx: playerTown.centerX,
-      wy: playerTown.minY - 68,
+      wx: playerTown.centerX + 44,
+      wy: playerTown.minY - 70,
       form: 'line',
       label: 'Pemanah Benteng Utara',
       role: 'defend',
@@ -1770,8 +1829,8 @@ export function createInitialSiegeSimulation(
   }[] = [
     {
       type: 'shieldman',
-      wx: enemyTown.minX - 72,
-      wy: enemyTown.centerY,
+      wx: enemyTown.minX - 78,
+      wy: enemyTown.centerY - 44,
       form: 'shield_wall',
       label: 'Garda Gerbang Barat',
       role: 'defend',
@@ -1779,8 +1838,8 @@ export function createInitialSiegeSimulation(
     },
     {
       type: 'archer',
-      wx: enemyTown.centerX,
-      wy: enemyTown.maxY + 68,
+      wx: enemyTown.centerX - 44,
+      wy: enemyTown.maxY + 70,
       form: 'line',
       label: 'Pemanah Benteng Musuh',
       role: 'defend',
@@ -1851,6 +1910,103 @@ export function createInitialSiegeSimulation(
 
   const navGrid = createNavGrid(obstacleGrid);
 
+  // Seed lively townsfolk, bazaar merchants, laborers, and rice farmers for both cities!
+  const ambientCitizens: AmbientCitizen[] = [];
+  let cid = 1;
+  const citizenPalettes: [number, number, number][] = [
+    [1.12, 0.96, 0.72], // warm linen / ochre
+    [0.86, 1.04, 0.78], // sage peasant tunic
+    [1.10, 0.80, 0.68], // terracotta artisan
+    [0.82, 0.92, 1.08], // slate merchant robe
+    [1.06, 1.00, 0.84], // natural straw & hemp
+  ];
+  const seedCityCitizens = (side: FactionSide, town: FortressBounds) => {
+    const own = structures.filter((st) => st.ownerSide === side);
+    const markets = own.filter((st) => st.type === 'market');
+    const houses = own.filter((st) => st.type === 'house');
+    const granaries = own.filter((st) => st.type === 'granary');
+    const paddies = own.filter((st) => st.type === 'rice_paddy');
+    const palace = own.find((st) => st.type === 'palace');
+    const plaza = { x: town.centerX, y: town.centerY };
+    const safePt = palace ? { x: palace.x, y: palace.y + 18 } : plaza;
+
+    const ptNear = (st: PlacedStructure, seed: number) => {
+      const ang = (seed * 2.399) % (Math.PI * 2);
+      const rad = st.type === 'rice_paddy' ? 16 : 13;
+      return { x: st.x + Math.cos(ang) * rad, y: st.y + Math.sin(ang) * rad };
+    };
+
+    const addCitizen = (role: AmbientCitizen['role'], wps: { x: number; y: number }[], speed: number, idx: number) => {
+      if (wps.length < 2) return;
+      const start = wps[0];
+      const pal = citizenPalettes[(cid + idx) % citizenPalettes.length];
+      ambientCitizens.push({
+        id: cid++,
+        side,
+        role,
+        wx: start.x,
+        wy: start.y,
+        safeX: safePt.x,
+        safeY: safePt.y,
+        waypoints: wps,
+        wpIdx: 1 % wps.length,
+        waitTimer: ((idx * 37) % 18) * 0.1,
+        speed,
+        angle: 0,
+        animSeed: idx % 2,
+        tintR: pal[0],
+        tintG: pal[1],
+        tintB: pal[2],
+        visualType: role === 'laborer' ? 'spearman' : 'archer',
+        isMoving: true,
+      });
+    };
+
+    // 14 Townsfolk & bazaar shoppers strolling along paved avenues & market stalls
+    for (let i = 0; i < 14; i++) {
+      const h = houses[i % Math.max(1, houses.length)];
+      const m = markets[(i * 3) % Math.max(1, markets.length)];
+      const wps: { x: number; y: number }[] = [];
+      if (h) wps.push(ptNear(h, i + 1));
+      wps.push({ x: town.centerX + ((i % 3) - 1) * 5, y: town.centerY + (((i + 1) % 3) - 1) * 5 });
+      if (m) wps.push(ptNear(m, i + 4));
+      if (palace && i % 3 === 0) wps.push({ x: palace.x + ((i % 2) * 2 - 1) * 14, y: palace.y + 18 });
+      addCitizen(i % 2 === 0 ? 'merchant' : 'townsfolk', wps, 9.5 + (i % 4) * 1.1, i);
+    }
+
+    // 8 Supply laborers shuttling between granaries, plaza, and markets
+    for (let i = 0; i < 8; i++) {
+      const g = granaries[i % Math.max(1, granaries.length)];
+      const m = markets[i % Math.max(1, markets.length)];
+      const wps: { x: number; y: number }[] = [];
+      if (g) wps.push(ptNear(g, i + 7));
+      wps.push({ x: town.centerX + ((i % 2) * 2 - 1) * 4, y: town.centerY });
+      if (m) wps.push(ptNear(m, i + 2));
+      addCitizen('laborer', wps, 10.5 + (i % 3) * 1.2, i + 20);
+    }
+
+    // 10 Rice farmers tending paddies & rear village cottages
+    for (let i = 0; i < 10; i++) {
+      const p = paddies[i % Math.max(1, paddies.length)];
+      if (!p) continue;
+      const cornerOff = [
+        { x: -16, y: -16 },
+        { x: 16, y: -16 },
+        { x: 16, y: 16 },
+        { x: -16, y: 16 },
+      ];
+      const base = i % 4;
+      const wps = [
+        { x: p.x + cornerOff[base].x, y: p.y + cornerOff[base].y },
+        { x: p.x + cornerOff[(base + 1) % 4].x, y: p.y + cornerOff[(base + 1) % 4].y },
+        { x: p.x + cornerOff[(base + 2) % 4].x, y: p.y + cornerOff[(base + 2) % 4].y },
+      ];
+      addCitizen('farmer', wps, 8.2 + (i % 3) * 0.9, i + 40);
+    }
+  };
+  seedCityCitizens('attacker', playerTown);
+  seedCityCitizens('defender', enemyTown);
+
   const sim: SiegeSimulation = {
     map: sourceMap,
     landscape,
@@ -1860,6 +2016,7 @@ export function createInitialSiegeSimulation(
     navVersion: 1,
     squads: simStub.squads,
     soldiers: simStub.soldiers,
+    ambientCitizens,
     projectiles: [],
     particles: [],
     orderPings: [],
@@ -2222,13 +2379,15 @@ function finalizeProducedSquad(sim: SiegeSimulation, item: ProductionQueueItem) 
   if (!opt) return;
   const side = item.side;
 
-  const producer = sim.structures.find(
+  const producerCandidates = sim.structures.filter(
     (st) =>
       st.ownerSide === side &&
       st.type === opt.requires &&
       !st.breached &&
       st.hp >= st.maxHp * 0.55,
   );
+  producerCandidates.sort((a, b) => (side === 'attacker' ? b.x - a.x : a.x - b.x));
+  const producer = producerCandidates[0];
   const town = side === 'attacker' ? sim.playerTown : sim.enemyTown;
   const maxPos = sim.landscape.worldSize - 70;
   const rawSpawnX = producer
@@ -2459,6 +2618,319 @@ function pickAutonomousAttackTarget(
   sq.attackTargetStructId = undefined;
   sq.targetX = Math.max(65, Math.min(maxCoord, enemyTown.centerX));
   sq.targetY = Math.max(65, Math.min(maxCoord, enemyTown.centerY));
+}
+
+export interface SquadConditionSnapshot {
+  id: string;
+  name: string;
+  side: FactionSide;
+  unitType: UnitTypeId;
+  unitLabel: string;
+  alive: number;
+  initialCount: number;
+  hpPct: number;
+  morale: number;
+  traitLabel: string;
+  role: SquadRole;
+  aiMode: SquadAiMode;
+  stance: TacticalStance;
+  manualHold: boolean;
+  statusCode:
+    | 'retreat_low_morale'
+    | 'recovering_morale'
+    | 'defend_guarding'
+    | 'defend_intercept'
+    | 'manual_hold'
+    | 'fighting'
+    | 'advancing';
+  headline: string;
+  explanation: string;
+  targetSummary: string;
+  canPromoteToAttack: boolean;
+}
+
+export function clearSquadSelection(sim: SiegeSimulation): void {
+  for (const sq of sim.squads) {
+    sq.selected = false;
+  }
+}
+
+export function selectSquadAtWorld(
+  sim: SiegeSimulation,
+  wx: number,
+  wy: number,
+  maxDist = 20,
+): Squad | null {
+  const aliveBySq = new Map<string, number>();
+  let bestPlayerSq: Squad | null = null;
+  let bestPlayerD2 = maxDist * maxDist;
+  let bestAnySq: Squad | null = null;
+  let bestAnyD2 = maxDist * maxDist;
+
+  for (let i = 0; i < sim.soldiers.length; i++) {
+    const s = sim.soldiers[i];
+    if (!s.alive) continue;
+    aliveBySq.set(s.squadId, (aliveBySq.get(s.squadId) ?? 0) + 1);
+  }
+
+  const sqById = new Map(sim.squads.map((q) => [q.id, q]));
+
+  // Match individual soldiers first, plus squad banner/center anchor
+  for (let i = 0; i < sim.soldiers.length; i++) {
+    const s = sim.soldiers[i];
+    if (!s.alive) continue;
+    const sq = sqById.get(s.squadId);
+    if (!sq) continue;
+    const d2 = (s.wx - wx) ** 2 + (s.wy - wy) ** 2;
+    if (sq.side === 'attacker' && d2 < bestPlayerD2) {
+      bestPlayerD2 = d2;
+      bestPlayerSq = sq;
+    }
+    if (d2 < bestAnyD2) {
+      bestAnyD2 = d2;
+      bestAnySq = sq;
+    }
+  }
+
+  for (const sq of sim.squads) {
+    if ((aliveBySq.get(sq.id) ?? 0) <= 0) continue;
+    const d2 = (sq.centerX - wx) ** 2 + (sq.centerY - wy) ** 2;
+    if (sq.side === 'attacker' && d2 < bestPlayerD2) {
+      bestPlayerD2 = d2;
+      bestPlayerSq = sq;
+    }
+    if (d2 < bestAnyD2) {
+      bestAnyD2 = d2;
+      bestAnySq = sq;
+    }
+  }
+
+  const hit = bestPlayerSq ?? bestAnySq;
+  for (const sq of sim.squads) {
+    sq.selected = Boolean(hit && sq.id === hit.id);
+  }
+  return hit;
+}
+
+export function promoteSquadToAttack(
+  sim: SiegeSimulation,
+  squadId: string,
+): { ok: boolean; changed: boolean; squadName: string } {
+  const sq = sim.squads.find((s) => s.id === squadId);
+  if (!sq || sq.side !== 'attacker') {
+    return { ok: false, changed: false, squadName: '' };
+  }
+  const alreadyAttacking =
+    sq.role === 'attack' && sq.aiMode === 'advance' && sq.stance === 'attack' && !sq.manualHold;
+  sq.role = 'attack';
+  sq.aiMode = 'advance';
+  sq.stance = 'attack';
+  sq.manualHold = false;
+  sq.orderMoveTimer = 0;
+  // Rally morale slightly when ordered directly by commander so troops commit instead of breaking right back
+  if (sq.morale < 58) sq.morale = 58;
+  sq.attackTargetSquadId = undefined;
+  sq.attackTargetStructId = undefined;
+  pickAutonomousAttackTarget(sim, sq);
+
+  if (!alreadyAttacking) {
+    pushBattleLog(sim, `${sq.name} diperintahkan beralih ke mode MENYERANG!`, 'info');
+    soundFX.playDrum();
+    soundFX.playBattleShout('charge', 0.9);
+  }
+  return { ok: true, changed: !alreadyAttacking, squadName: sq.name };
+}
+
+export function setSquadCommandMode(
+  sim: SiegeSimulation,
+  squadId: string,
+  mode: 'attack' | 'defend' | 'hold' | 'retreat',
+): boolean {
+  const sq = sim.squads.find((s) => s.id === squadId && s.side === 'attacker');
+  if (!sq) return false;
+  sq.orderMoveTimer = 0;
+  if (mode === 'attack') {
+    promoteSquadToAttack(sim, squadId);
+    return true;
+  }
+  if (mode === 'defend') {
+    sq.role = 'defend';
+    sq.aiMode = 'defend_base';
+    sq.stance = 'hold';
+    sq.manualHold = false;
+    sq.attackTargetSquadId = undefined;
+    sq.attackTargetStructId = undefined;
+    const guard = getFortressGuardPost(sim, sq.side, sq.id.charCodeAt(sq.id.length - 1));
+    sq.guardX = guard.x;
+    sq.guardY = guard.y;
+    sq.targetX = guard.x;
+    sq.targetY = guard.y;
+    pushBattleLog(sim, `${sq.name} bertugas menjaga benteng.`, 'info');
+    soundFX.playDrum();
+    return true;
+  }
+  if (mode === 'hold') {
+    sq.manualHold = true;
+    sq.stance = 'hold';
+    sq.attackTargetSquadId = undefined;
+    sq.attackTargetStructId = undefined;
+    sq.targetX = sq.centerX;
+    sq.targetY = sq.centerY;
+    pushBattleLog(sim, `${sq.name} menahan posisi di tempat.`, 'info');
+    soundFX.playClick();
+    return true;
+  }
+  // retreat
+  sq.manualHold = false;
+  sq.aiMode = 'retreat_recover';
+  sq.stance = 'retreat';
+  sq.attackTargetSquadId = undefined;
+  sq.attackTargetStructId = undefined;
+  const rally = getFortressGuardPost(sim, sq.side, sq.id.charCodeAt(sq.id.length - 1));
+  sq.guardX = rally.x;
+  sq.guardY = rally.y;
+  sq.targetX = rally.x;
+  sq.targetY = rally.y;
+  pushBattleLog(sim, `${sq.name} diperintahkan mundur memulihkan diri di benteng.`, 'info');
+  soundFX.playClick();
+  return true;
+}
+
+export function getSquadConditionSnapshot(
+  sim: SiegeSimulation,
+  squadId: string,
+  lang: LanguageMode,
+): SquadConditionSnapshot | null {
+  const sq = sim.squads.find((s) => s.id === squadId);
+  if (!sq) return null;
+
+  let alive = 0;
+  let totalHp = 0;
+  let totalMaxHp = 0;
+  let fightingCount = 0;
+  for (let i = 0; i < sim.soldiers.length; i++) {
+    const s = sim.soldiers[i];
+    if (!s.alive || s.squadId !== sq.id) continue;
+    alive++;
+    totalHp += s.hp;
+    totalMaxHp += s.maxHp;
+    if (s.animState === 'attack') fightingCount++;
+  }
+  if (alive <= 0) return null;
+
+  const hpPct = Math.round((totalHp / Math.max(1, totalMaxHp)) * 100);
+  const morale = Math.round(sq.morale);
+  const def = UNIT_DEFINITIONS[sq.unitType];
+  const unitLabel = lang === 'en' ? def.name.en : def.name.id;
+  const ownTown = sq.side === 'attacker' ? sim.playerTown : sim.enemyTown;
+  const distToBase = Math.hypot(sq.centerX - ownTown.centerX, sq.centerY - ownTown.centerY);
+
+  let targetSummary = lang === 'en' ? 'None' : 'Tidak ada';
+  if (sq.attackTargetSquadId) {
+    const tSq = sim.squads.find((q) => q.id === sq.attackTargetSquadId);
+    targetSummary = tSq ? tSq.name : lang === 'en' ? 'Enemy Squad' : 'Regu Musuh';
+  } else if (sq.attackTargetStructId) {
+    const tSt = sim.structures.find((st) => st.id === sq.attackTargetStructId);
+    targetSummary = tSt ? tSt.type.replace('_', ' ') : lang === 'en' ? 'Enemy Structure' : 'Struktur Musuh';
+  } else if (sq.aiMode === 'defend_base') {
+    targetSummary = lang === 'en' ? 'Fortress Guard Post' : 'Pos Jaga Benteng';
+  } else if (sq.aiMode === 'retreat_recover') {
+    targetSummary = lang === 'en' ? 'Fortress Rally Zone' : 'Area Pemulihan Benteng';
+  }
+
+  let statusCode: SquadConditionSnapshot['statusCode'] = 'advancing';
+  let headline = '';
+  let explanation = '';
+
+  if (sq.manualHold) {
+    statusCode = 'manual_hold';
+    headline = lang === 'en' ? 'Holding Position (Manual)' : 'Menahan Posisi (Manual)';
+    explanation =
+      lang === 'en'
+        ? 'Ordered to stand fast here. Double-click or press Attack to resume advancing.'
+        : 'Diperintahkan diam menahan posisi di sini. Klik 2× atau tekan Serang agar maju.';
+  } else if (sq.aiMode === 'retreat_recover') {
+    if (distToBase > 245) {
+      statusCode = 'retreat_low_morale';
+      headline =
+        morale < 42
+          ? lang === 'en'
+            ? 'Afraid / Low Morale — Retreating'
+            : 'Takut / Moral Rendah — Mundur'
+          : lang === 'en'
+            ? 'Outnumbered — Falling Back'
+            : 'Terdesak — Mundur ke Benteng';
+      explanation =
+        lang === 'en'
+          ? `Retreating toward fortress safety due to low morale (${morale}%) or heavy casualties (${alive}/${sq.initialCount} left).`
+          : `Mundur ke benteng karena moral turun (${morale}%) atau kalah jumlah (${alive}/${sq.initialCount} tersisa).`;
+    } else {
+      statusCode = 'recovering_morale';
+      headline = lang === 'en' ? 'Recovering Morale at Base' : 'Memulihkan Moral di Benteng';
+      explanation =
+        lang === 'en'
+          ? `Resting & bandaging near fortress (morale ${morale}/76 needed before counter-attack). Double-click to force Attack now.`
+          : `Beristirahat memulihkan moral (${morale}% → butuh ≥76% untuk serang balik otomatis). Klik 2× jika ingin langsung Serang.`;
+    }
+  } else if (sq.aiMode === 'defend_base') {
+    if (sq.stance === 'attack' || fightingCount > 0) {
+      statusCode = 'defend_intercept';
+      headline = lang === 'en' ? 'Intercepting Threat!' : 'Menghadang Musuh!';
+      explanation =
+        lang === 'en'
+          ? 'Enemies approached your fortress — this garrison is intercepting them.'
+          : 'Musuh mendekati area benteng — regu penjaga ini sedang menyergapnya.';
+    } else {
+      statusCode = 'defend_guarding';
+      headline = lang === 'en' ? 'Defending Fortress (Standby)' : 'Siaga Bertahan (Diam Menjaga)';
+      explanation =
+        lang === 'en'
+          ? 'Assigned to guard the fortress perimeter; waiting until enemies come within 275m. Double-click squad to switch to Attack!'
+          : 'Bertugas menjaga benteng dan diam karena belum ada musuh mendekat (< 275m). Klik 2× pasukan untuk mengubahnya ke Menyerang!';
+    }
+  } else if (fightingCount > 0) {
+    statusCode = 'fighting';
+    headline = lang === 'en' ? 'Engaged in Combat' : 'Sedang Bertempur';
+    explanation =
+      morale < 48
+        ? lang === 'en'
+          ? `Fighting under pressure (morale ${morale}% — may retreat if further overwhelmed).`
+          : `Bertempur dalam tekanan (moral ${morale}% — berisiko mundur jika makin terdesak).`
+        : lang === 'en'
+          ? `Actively fighting target (${targetSummary}).`
+          : `Aktif menggempur target (${targetSummary}).`;
+  } else {
+    statusCode = 'advancing';
+    headline = lang === 'en' ? 'Advancing to Target' : 'Maju Menyerang Target';
+    explanation =
+      lang === 'en'
+        ? `Marching autonomously toward ${targetSummary}.`
+        : `Sedang bergerak menuju ${targetSummary}.`;
+  }
+
+  return {
+    id: sq.id,
+    name: sq.name,
+    side: sq.side,
+    unitType: sq.unitType,
+    unitLabel,
+    alive,
+    initialCount: sq.initialCount,
+    hpPct,
+    morale,
+    traitLabel: sq.traitLabel,
+    role: sq.role,
+    aiMode: sq.aiMode,
+    stance: sq.stance,
+    manualHold: Boolean(sq.manualHold),
+    statusCode,
+    headline,
+    explanation,
+    targetSummary,
+    canPromoteToAttack:
+      sq.side === 'attacker' &&
+      (sq.role === 'defend' || sq.aiMode !== 'advance' || sq.stance !== 'attack' || Boolean(sq.manualHold)),
+  };
 }
 
 export function setSelectedSquadsStance(sim: SiegeSimulation, stance: TacticalStance) {
@@ -2835,16 +3307,19 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
         }
         if (nearest) {
           st.towerCooldown = st.type === 'watchtower' ? 1.45 : 1.85;
+          const tx = nearest.wx + (Math.random() - 0.5) * 8;
+          const ty = nearest.wy + (Math.random() - 0.5) * 8;
+          const motion = calcProjectileMotion(st.x, st.y, tx, ty, 'arrow');
           sim.projectiles.push({
             wx: st.x,
             wy: st.y,
             startX: st.x,
             startY: st.y,
-            targetX: nearest.wx + (Math.random() - 0.5) * 8,
-            targetY: nearest.wy + (Math.random() - 0.5) * 8,
+            targetX: tx,
+            targetY: ty,
             progress: 0,
-            speed: 1.45,
-            arcHeight: 30,
+            speed: motion.speed,
+            arcHeight: motion.arcHeight,
             kind: 'arrow',
             side: owner,
             damage: 24,
@@ -3088,16 +3563,16 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
         }
       }
 
-      // Update squad morale
-      if (distToOwnTown < 165 && localEnemies < localAllies * 0.9) {
+      // Update squad morale (own fortress recovery radius = 250u so outer-wall rally posts recover properly!)
+      if (distToOwnTown < 250 && localEnemies <= Math.max(2, localAllies * 0.85)) {
         // Recovering in safety near home fortress
-        sq.morale = Math.min(100, sq.morale + 14 * psyDt);
+        sq.morale = Math.min(100, sq.morale + 15 * psyDt);
         if (sq.aiMode === 'retreat_recover') {
           // Light field bandaging while resting at home fortress
           for (let i = 0; i < sim.soldiers.length; i++) {
             const s = sim.soldiers[i];
             if (s.alive && s.squadId === sq.id && s.hp < s.maxHp) {
-              s.hp = Math.min(s.maxHp, s.hp + 3.5 * psyDt);
+              s.hp = Math.min(s.maxHp, s.hp + 3.8 * psyDt);
             }
           }
         }
@@ -3110,13 +3585,20 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
         sq.morale = Math.max(5, Math.min(100, sq.morale + delta * psyDt));
       }
 
-      // 1. Trigger autonomous retreat if losing or broken while away from home fortress
+      if (sq.manualHold) {
+        sq.stance = 'hold';
+        sq.targetX = sq.centerX;
+        sq.targetY = sq.centerY;
+        continue;
+      }
+
+      // 1. Trigger autonomous retreat if losing or broken while away from home fortress (> 245u)
       const breakThreshold = Math.max(18, Math.min(62, 36 + moraleMods.retreatBias - sq.courage * 0.7));
       const outnumberedBadly = localEnemies >= 10 && localEnemies > localAllies * 1.72 && survivingRatio < 0.74;
       const shattered = survivingRatio < 0.36 && localEnemies > 4;
       if (
         sq.aiMode !== 'retreat_recover' &&
-        distToOwnTown > 175 &&
+        distToOwnTown > 245 &&
         (sq.morale < breakThreshold || outnumberedBadly || shattered)
       ) {
         sq.aiMode = 'retreat_recover';
@@ -3124,6 +3606,10 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
         sq.attackTargetSquadId = undefined;
         sq.attackTargetStructId = undefined;
         const rally = getFortressGuardPost(sim, sq.side, sq.id.charCodeAt(sq.id.length - 1));
+        if (sq.role === 'attack') {
+          sq.guardX = rally.x;
+          sq.guardY = rally.y;
+        }
         sq.targetX = rally.x;
         sq.targetY = rally.y;
         if (sq.side === 'attacker' && sim.timeAccumulator - sim.lastRetreatLogAt > 7) {
@@ -3139,7 +3625,7 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
 
       // 2. While retreating / recovering at home fortress
       if (sq.aiMode === 'retreat_recover') {
-        if (distToOwnTown > 155) {
+        if (distToOwnTown > 245) {
           sq.stance = 'retreat';
         } else if (sq.morale >= 76) {
           // Recovered! Guard threatened fortress or rejoin counter-attack wave
@@ -3581,16 +4067,19 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
             // Trebuchets require a minimum firing range (95u) so flanking melee/cavalry can counter them
             if (structTarget.distSq >= 95 * 95) {
               s.cooldown = 7.2;
+              const tx = st.x + (Math.random() - 0.5) * 14;
+              const ty = st.y + (Math.random() - 0.5) * 14;
+              const motion = calcProjectileMotion(s.wx, s.wy, tx, ty, 'boulder');
               sim.projectiles.push({
                 wx: s.wx,
                 wy: s.wy,
                 startX: s.wx,
                 startY: s.wy,
-                targetX: st.x + (Math.random() - 0.5) * 14,
-                targetY: st.y + (Math.random() - 0.5) * 14,
+                targetX: tx,
+                targetY: ty,
                 progress: 0,
-                speed: 0.48,
-                arcHeight: 74,
+                speed: motion.speed,
+                arcHeight: motion.arcHeight,
                 kind: 'boulder',
                 side: s.side,
                 damage: def.stats.attack,
@@ -3665,17 +4154,29 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
               (s.side === 'attacker' && sim.timeAccumulator < sim.activeBuffs.attackerFireBoostUntil);
             const attackerMoraleMods = s.side === 'attacker' ? playerMoraleMods : enemyMoraleMods;
             const scatter = s.unitType === 'trebuchet' ? 52 : 16;
+            const tx = nearestEnemy.wx + (Math.random() - 0.5) * scatter;
+            const ty = nearestEnemy.wy + (Math.random() - 0.5) * scatter;
+            const kind: 'arrow' | 'fire_arrow' | 'boulder' =
+              s.unitType === 'trebuchet' ? 'boulder' : isFire ? 'fire_arrow' : 'arrow';
+            const motion = calcProjectileMotion(
+              s.wx,
+              s.wy,
+              tx,
+              ty,
+              kind,
+              kind === 'boulder' ? 1 : 0.9 + Math.random() * 0.2,
+            );
             sim.projectiles.push({
               wx: s.wx,
               wy: s.wy,
               startX: s.wx,
               startY: s.wy,
-              targetX: nearestEnemy.wx + (Math.random() - 0.5) * scatter,
-              targetY: nearestEnemy.wy + (Math.random() - 0.5) * scatter,
+              targetX: tx,
+              targetY: ty,
               progress: 0,
-              speed: s.unitType === 'trebuchet' ? 0.48 : 1.18 + Math.random() * 0.36,
-              arcHeight: s.unitType === 'trebuchet' ? 74 : 21 + Math.random() * 11,
-              kind: s.unitType === 'trebuchet' ? 'boulder' : isFire ? 'fire_arrow' : 'arrow',
+              speed: motion.speed,
+              arcHeight: motion.arcHeight,
+              kind,
               side: s.side,
               damage:
                 def.stats.attack *
@@ -4011,6 +4512,67 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
     }
   }
 
+  // Update living ambient city citizens, merchants, laborers, and rice farmers
+  for (let i = 0; i < sim.ambientCitizens.length; i++) {
+    const c = sim.ambientCitizens[i];
+    // Briefly check nearby enemy danger every few ticks to flee toward town center/palace
+    let danger = false;
+    if ((sim.tick + i) % 8 === 0) {
+      const cx = Math.floor(c.wx / CELL);
+      const cy = Math.floor(c.wy / CELL);
+      for (let dy = -2; dy <= 2 && !danger; dy++) {
+        for (let dx = -2; dx <= 2 && !danger; dx++) {
+          const b = buckets.get(((cx + dx + 512) << 12) | (cy + dy + 512));
+          if (!b) continue;
+          for (let k = 0; k < b.length; k++) {
+            const s = b[k];
+            if (s.alive && s.side !== c.side && (s.wx - c.wx) ** 2 + (s.wy - c.wy) ** 2 < 68 * 68) {
+              danger = true;
+              break;
+            }
+          }
+        }
+      }
+    }
+    if (danger) {
+      const dx = c.safeX - c.wx;
+      const dy = c.safeY - c.wy;
+      const dist = Math.hypot(dx, dy);
+      if (dist > 6) {
+        const step = Math.min(dist, c.speed * 1.65 * dt);
+        c.wx += (dx / dist) * step;
+        c.wy += (dy / dist) * step;
+        c.angle = vectorToIsoAngle(dx, dy);
+        c.isMoving = true;
+      } else {
+        c.isMoving = false;
+      }
+      continue;
+    }
+
+    if (c.waitTimer > 0) {
+      c.waitTimer -= dt;
+      c.isMoving = false;
+      continue;
+    }
+    const wp = c.waypoints[c.wpIdx];
+    if (!wp) continue;
+    const dx = wp.x - c.wx;
+    const dy = wp.y - c.wy;
+    const dist = Math.hypot(dx, dy);
+    if (dist <= 2.2) {
+      c.wpIdx = (c.wpIdx + 1) % c.waypoints.length;
+      c.waitTimer = c.role === 'farmer' ? 1.8 : 0.9 + ((c.id * 13) % 7) * 0.25;
+      c.isMoving = false;
+    } else {
+      const step = Math.min(dist, c.speed * dt);
+      c.wx += (dx / dist) * step;
+      c.wy += (dy / dist) * step;
+      c.angle = vectorToIsoAngle(dx, dy);
+      c.isMoving = true;
+    }
+  }
+
   // Stamp moving soldier trails onto the 256x256 terrain trail map & gradually recover according to weather
   if (sim.tick % 2 === 0) {
     const tSize = sim.trailSize;
@@ -4121,26 +4683,33 @@ export function buildWebGLFrameData(
   viewportW: number,
   viewportH: number,
   showTrajectories = true,
+  zoom = 1,
 ) {
   const sprites: SpriteDrawItem[] = [];
   const rects: { x: number; y: number; w: number; h: number; r: number; g: number; b: number; a: number }[] = [];
   const lines: LineDrawItem[] = [];
   const torchesWorld: { x: number; y: number }[] = [];
-  const animFrame = Math.floor(sim.tick / 16) % 2;
+  const animFrame = Math.floor(sim.timeAccumulator * 4) % 2;
+  const viewWorldW = viewportW / Math.max(0.25, zoom);
+  const viewWorldH = viewportH / Math.max(0.25, zoom);
+  const uiScale = 1 + (zoom - 1) * 0.45;
 
-  // 1. Trees from continuous landscape (strict 1:1 pixel-perfect pre-downscaled variants + flips + tint)
+  // 1. Animated multi-tree forest groves from continuous landscape (4-frame wind sway + spatial phase wave)
+  const treeBaseTick = Math.floor(sim.timeAccumulator * 2.8);
   for (const t of sim.landscape.trees) {
     const h = sampleHeightAt(sim.landscape, t.x, t.y);
     const iso = worldToIso25D(t.x, t.y, h);
     if (
-      iso.x < camX - 48 ||
-      iso.x > camX + viewportW + 48 ||
-      iso.y < camY - 48 ||
-      iso.y > camY + viewportH + 48
+      iso.x < camX - 80 ||
+      iso.x > camX + viewWorldW + 80 ||
+      iso.y < camY - 80 ||
+      iso.y > camY + viewWorldH + 80
     ) {
       continue;
     }
-    const r = atlas.getTreeSprite(t.variant, t.flip, t.sizeTier);
+    const treePhase = Math.abs(Math.floor(t.x * 0.09 + t.y * 0.05)) % 4;
+    const treeFrame = (treeBaseTick + treePhase) % 4;
+    const r = atlas.getTreeSprite(t.variant, t.flip, t.sizeTier, treeFrame);
     sprites.push({
       sortY: iso.y,
       x: iso.x - r.w * r.anchorX,
@@ -4159,17 +4728,49 @@ export function buildWebGLFrameData(
     });
   }
 
+  // 1b. Ground scatter (grass tufts, tall grass, small rocks, rock clusters, boulders)
+  for (const sc of sim.landscape.scatters) {
+    const r = atlas.getScatterSprite(sc.kind);
+    if (!r) continue;
+    const h = sampleHeightAt(sim.landscape, sc.x, sc.y);
+    const iso = worldToIso25D(sc.x, sc.y, h);
+    if (
+      iso.x < camX - 24 ||
+      iso.x > camX + viewWorldW + 24 ||
+      iso.y < camY - 24 ||
+      iso.y > camY + viewWorldH + 24
+    ) {
+      continue;
+    }
+    sprites.push({
+      sortY: iso.y - (sc.kind === 'rock_boulder' ? 0 : 12),
+      x: iso.x - r.w * r.anchorX,
+      y: iso.y - r.h * r.anchorY,
+      w: r.w,
+      h: r.h,
+      u0: r.u0,
+      v0: r.v0,
+      u1: r.u1,
+      v1: r.v1,
+      tintR: sc.tint,
+      tintG: sc.tint,
+      tintB: sc.tint,
+      tintA: 1,
+      emissive: 0,
+    });
+  }
+
   // 2. 4-Angle Fortress & Town Structures + Ownership Flags + Repair/Damage Bars
   for (const st of sim.structures) {
     if (st.type === 'none' || st.type === 'moat') continue;
     const rawH = sampleHeightAt(sim.landscape, st.x, st.y);
-    const h = st.type === 'bridge' ? rawH + 7.5 : rawH;
+    const h = st.type === 'bridge' ? rawH + 2.2 : rawH;
     const iso = worldToIso25D(st.x, st.y, h);
     if (
-      iso.x < camX - 90 ||
-      iso.x > camX + viewportW + 90 ||
-      iso.y < camY - 90 ||
-      iso.y > camY + viewportH + 90
+      iso.x < camX - 110 ||
+      iso.x > camX + viewWorldW + 110 ||
+      iso.y < camY - 110 ||
+      iso.y > camY + viewWorldH + 110
     ) {
       continue;
     }
@@ -4180,9 +4781,12 @@ export function buildWebGLFrameData(
     ) {
       torchesWorld.push({ x: st.x, y: st.y });
     }
-    const r = atlas.getStructureSprite(st.type, st.angle, Boolean(st.breached));
+    const intactR = atlas.getStructureSprite(st.type, st.angle, false);
+    const useVoxelRuins = Boolean(st.breached) && st.type !== 'rice_paddy' && intactR.w < 96;
+    const r = useVoxelRuins ? intactR : atlas.getStructureSprite(st.type, st.angle, Boolean(st.breached));
     const ext = getStructureHalfExtents(st);
-    const repairPulse = st.isRepairing ? 0.08 + 0.08 * Math.sin(sim.tick * 0.25) : 0;
+    const repairPulse = st.isRepairing ? 0.08 + 0.08 * Math.sin(sim.timeAccumulator * 15) : 0;
+    const drawH = useVoxelRuins ? Math.max(4, Math.round(r.h * 0.45)) : r.h;
     sprites.push({
       sortY:
         st.type === 'bridge'
@@ -4191,18 +4795,18 @@ export function buildWebGLFrameData(
             ? iso.y - 75
             : iso.y + (ext?.sortOffset ?? 0),
       x: iso.x - r.w * r.anchorX,
-      y: iso.y - r.h * r.anchorY,
+      y: iso.y - drawH * r.anchorY,
       w: r.w,
-      h: r.h,
+      h: drawH,
       u0: r.u0,
       v0: r.v0,
       u1: r.u1,
       v1: r.v1,
-      tintR: 1 + repairPulse * 0.8,
-      tintG: 1 + repairPulse * 0.65,
-      tintB: 1 - repairPulse * 0.2,
-      tintA: 1,
-      emissive: st.type === 'forge' ? 0.25 : repairPulse,
+      tintR: useVoxelRuins ? 0.42 : 1 + repairPulse * 0.8,
+      tintG: useVoxelRuins ? 0.36 : 1 + repairPulse * 0.65,
+      tintB: useVoxelRuins ? 0.34 : 1 - repairPulse * 0.2,
+      tintA: useVoxelRuins ? 0.88 : 1,
+      emissive: st.type === 'forge' && !st.breached ? 0.25 : repairPulse,
     });
 
     // Faction ownership pennants atop Palaces & Gatehouses so Player vs Enemy fortress is unmistakable
@@ -4211,7 +4815,7 @@ export function buildWebGLFrameData(
       sprites.push({
         sortY: iso.y + 4,
         x: iso.x - b.w * b.anchorX,
-        y: iso.y - r.h * r.anchorY - 2,
+        y: iso.y - drawH * r.anchorY - 1,
         w: b.w,
         h: b.h,
         u0: b.u0,
@@ -4228,19 +4832,20 @@ export function buildWebGLFrameData(
 
     // Crisp mini HP, Rebuild Cooldown & Repair Status Bar above any damaged or destroyed structure
     if (st.type !== 'bridge' && (st.hp < st.maxHp || st.breached)) {
-      const sx = iso.x - camX;
-      const sy = iso.y - r.h * r.anchorY - 7 - camY;
-      const barW = st.type === 'palace' ? 38 : st.type === 'gatehouse' ? 30 : 22;
+      const sx = (iso.x - camX) * zoom;
+      const sy = (iso.y - drawH * r.anchorY - camY) * zoom - 5 * uiScale;
+      const barW = Math.round((st.type === 'palace' ? 28 : st.type === 'gatehouse' ? 24 : 16) * uiScale);
+      const barH = Math.max(2, Math.round(3 * uiScale));
       const cooling = Boolean(st.breached && (st.rebuildCooldown ?? 0) > 0);
       // Dark plate backing
-      rects.push({ x: sx - barW * 0.5 - 1, y: sy - 1, w: barW + 2, h: 5, r: 0.08, g: 0.06, b: 0.05, a: 0.88 });
+      rects.push({ x: sx - barW * 0.5 - 1, y: sy - 1, w: barW + 2, h: barH + 2, r: 0.08, g: 0.06, b: 0.05, a: 0.88 });
       if (cooling) {
         const maxCd = Math.max(1, st.rebuildCooldownMax ?? 10);
         const cdRatio = Math.max(0, Math.min(1, (st.rebuildCooldown ?? 0) / maxCd));
         const cdCol = st.repairBlockedByEnemy
           ? { r: 0.88, g: 0.25, b: 0.22 }
           : { r: 0.68, g: 0.62, b: 0.54 };
-        rects.push({ x: sx - barW * 0.5, y: sy, w: Math.max(1, barW * cdRatio), h: 3, ...cdCol, a: 0.92 });
+        rects.push({ x: sx - barW * 0.5, y: sy, w: Math.max(1, barW * cdRatio), h: barH, ...cdCol, a: 0.92 });
       } else {
         const ratio = Math.max(0, Math.min(1, st.hp / st.maxHp));
         // Fill color: Emerald if actively repairing, Crimson if blocked by enemy, Amber if safe damaged
@@ -4250,7 +4855,7 @@ export function buildWebGLFrameData(
             ? { r: 0.92, g: 0.24, b: 0.2 }
             : { r: 0.95, g: 0.72, b: 0.24 };
         if (ratio > 0) {
-          rects.push({ x: sx - barW * 0.5, y: sy, w: Math.max(1, barW * ratio), h: 3, ...col, a: 0.96 });
+          rects.push({ x: sx - barW * 0.5, y: sy, w: Math.max(1, barW * ratio), h: barH, ...col, a: 0.96 });
         }
       }
     }
@@ -4267,45 +4872,26 @@ export function buildWebGLFrameData(
     const h = sampleHeightAt(sim.landscape, s.wx, s.wy);
     const iso = worldToIso25D(s.wx, s.wy, h);
     if (
-      iso.x < camX - 30 ||
-      iso.x > camX + viewportW + 30 ||
-      iso.y < camY - 30 ||
-      iso.y > camY + viewportH + 30
+      iso.x < camX - 36 ||
+      iso.x > camX + viewWorldW + 36 ||
+      iso.y < camY - 36 ||
+      iso.y > camY + viewWorldH + 36
     ) {
       continue;
     }
 
+    const unitFrame = s.alive
+      ? (animFrame + s.animSeed) % 2
+      : sim.timeAccumulator - s.deathTime < 0.25
+        ? 0
+        : 1;
     const r = atlas.getUnitSprite(
       s.unitType,
       s.side,
       s.angle,
       s.alive ? s.animState : 'death',
-      (animFrame + s.animSeed) % 2,
+      unitFrame,
     );
-
-    if (s.alive) {
-      const shSize =
-        s.unitType === 'trebuchet' || s.unitType === 'siege_tower' || s.unitType === 'battering_ram'
-          ? 'md'
-          : 'sm';
-      const sh = atlas.getShadowSprite(shSize);
-      sprites.push({
-        sortY: iso.y - 1200,
-        x: iso.x - sh.w * 0.5,
-        y: iso.y - sh.h * 0.4,
-        w: sh.w,
-        h: sh.h,
-        u0: sh.u0,
-        v0: sh.v0,
-        u1: sh.u1,
-        v1: sh.v1,
-        tintR: 1,
-        tintG: 1,
-        tintB: 1,
-        tintA: 0.72,
-        emissive: 0,
-      });
-    }
 
     sprites.push({
       sortY: s.alive ? iso.y : iso.y - 1000,
@@ -4320,6 +4906,41 @@ export function buildWebGLFrameData(
       tintR: s.alive ? 1 : 0.78,
       tintG: s.alive ? 1 : 0.75,
       tintB: s.alive ? 1 : 0.75,
+      tintA: 1,
+      emissive: 0,
+    });
+  }
+
+  // 3b. Living Ambient City Citizens, Bazaar Shoppers & Rice Farmers
+  for (let i = 0; i < sim.ambientCitizens.length; i++) {
+    const c = sim.ambientCitizens[i];
+    const h = sampleHeightAt(sim.landscape, c.wx, c.wy);
+    const iso = worldToIso25D(c.wx, c.wy, h);
+    if (
+      iso.x < camX - 30 ||
+      iso.x > camX + viewWorldW + 30 ||
+      iso.y < camY - 30 ||
+      iso.y > camY + viewWorldH + 30
+    ) {
+      continue;
+    }
+    const frame = c.isMoving ? (animFrame + c.animSeed) % 2 : 0;
+    const r = atlas.getUnitSprite(c.visualType, c.side, c.angle, c.isMoving ? 'idle' : 'rest', frame);
+    const cw = r.w * 0.88;
+    const ch = r.h * 0.88;
+    sprites.push({
+      sortY: iso.y,
+      x: iso.x - cw * r.anchorX,
+      y: iso.y - ch * r.anchorY,
+      w: cw,
+      h: ch,
+      u0: r.u0,
+      v0: r.v0,
+      u1: r.u1,
+      v1: r.v1,
+      tintR: c.tintR,
+      tintG: c.tintG,
+      tintB: c.tintB,
       tintA: 1,
       emissive: 0,
     });
@@ -4376,7 +4997,7 @@ export function buildWebGLFrameData(
       const screenPts = waypoints.map((pt) => {
         const ph = sampleHeightAt(sim.landscape, pt.wx, pt.wy);
         const pIso = worldToIso25D(pt.wx, pt.wy, ph);
-        return { x: pIso.x - camX, y: pIso.y - camY };
+        return { x: (pIso.x - camX) * zoom, y: (pIso.y - camY) * zoom };
       });
 
       let r = 0.98;
@@ -4497,49 +5118,63 @@ export function buildWebGLFrameData(
       emissive: 0.15,
     });
 
-    // Subtle 2px tactical psychology strip above player banners (Sky-Blue = Retreating, Emerald = Defending)
-    if (sq.side === 'attacker' && (sq.aiMode === 'retreat_recover' || sq.aiMode === 'defend_base')) {
-      const sx = iso.x - camX;
-      const sy = iso.y - b.h * b.anchorY - 6 - camY;
+    // Selected squad gold bracket highlight + tactical psychology strip above banners
+    if (sq.selected) {
+      const sx = (iso.x - camX) * zoom;
+      const sy = (iso.y - b.h * b.anchorY - camY) * zoom - 11 * uiScale;
+      const bw = Math.round(16 * uiScale);
+      const bh = Math.max(3, Math.round(3 * uiScale));
+      rects.push({ x: sx - bw * 0.5 - 1, y: sy - 1, w: bw + 2, h: bh + 2, r: 0.08, g: 0.06, b: 0.04, a: 0.92 });
+      rects.push({ x: sx - bw * 0.5, y: sy, w: bw, h: bh, r: 1.0, g: 0.84, b: 0.25, a: 1.0 });
+    }
+    if (sq.side === 'attacker' && (sq.aiMode === 'retreat_recover' || sq.aiMode === 'defend_base' || sq.manualHold)) {
+      const sx = (iso.x - camX) * zoom;
+      const sy = (iso.y - b.h * b.anchorY - camY) * zoom - 6 * uiScale;
       const isRetreat = sq.aiMode === 'retreat_recover';
-      rects.push({ x: sx - 6, y: sy - 1, w: 12, h: 4, r: 0.08, g: 0.06, b: 0.05, a: 0.8 });
+      const isManual = Boolean(sq.manualHold);
+      const sw = Math.round(10 * uiScale);
+      const sh = Math.max(2, Math.round(2 * uiScale));
+      rects.push({ x: sx - sw * 0.5 - 1, y: sy - 1, w: sw + 2, h: sh + 2, r: 0.08, g: 0.06, b: 0.05, a: 0.8 });
       rects.push({
-        x: sx - 5,
+        x: sx - sw * 0.5,
         y: sy,
-        w: 10,
-        h: 2,
-        r: isRetreat ? 0.38 : 0.32,
-        g: isRetreat ? 0.80 : 0.86,
-        b: isRetreat ? 0.98 : 0.52,
+        w: sw,
+        h: sh,
+        r: isManual ? 0.96 : isRetreat ? 0.38 : 0.32,
+        g: isManual ? 0.74 : isRetreat ? 0.80 : 0.86,
+        b: isManual ? 0.24 : isRetreat ? 0.98 : 0.52,
         a: 0.95,
       });
     }
   }
 
   // 5. Projectiles & Particles
+  const projScale = Math.max(1, Math.sqrt(zoom));
   for (const p of sim.projectiles) {
     const h = sampleHeightAt(sim.landscape, p.wx, p.wy);
     const arcZ = Math.sin(p.progress * Math.PI) * p.arcHeight;
     const iso = worldToIso25D(p.wx, p.wy, h + arcZ);
-    const sx = iso.x - camX;
-    const sy = iso.y - camY;
+    const sx = (iso.x - camX) * zoom;
+    const sy = (iso.y - camY) * zoom;
     if (p.kind === 'boulder') {
-      rects.push({ x: sx - 2, y: sy - 2, w: 5, h: 5, r: 1.0, g: 0.55, b: 0.16, a: 1 });
+      const sz = Math.round(5 * projScale);
+      rects.push({ x: sx - sz * 0.5, y: sy - sz * 0.5, w: sz, h: sz, r: 1.0, g: 0.55, b: 0.16, a: 1 });
     } else if (p.kind === 'fire_arrow') {
-      rects.push({ x: sx - 1, y: sy - 1, w: 3, h: 2, r: 1.0, g: 0.65, b: 0.22, a: 1 });
+      rects.push({ x: sx - 1, y: sy - 1, w: Math.round(3 * projScale), h: Math.round(2 * projScale), r: 1.0, g: 0.65, b: 0.22, a: 1 });
     } else {
-      rects.push({ x: sx, y: sy, w: 2, h: 1, r: 0.94, g: 0.89, b: 0.78, a: 0.95 });
+      rects.push({ x: sx, y: sy, w: Math.round(2 * projScale), h: Math.max(1, Math.round(1 * projScale)), r: 0.94, g: 0.89, b: 0.78, a: 0.95 });
     }
   }
 
   for (const pt of sim.particles) {
     const h = sampleHeightAt(sim.landscape, pt.wx, pt.wy);
     const iso = worldToIso25D(pt.wx, pt.wy, h + pt.wz);
+    const sz = Math.max(1, Math.round(pt.size * zoom));
     rects.push({
-      x: iso.x - camX,
-      y: iso.y - camY,
-      w: pt.size,
-      h: pt.size,
+      x: (iso.x - camX) * zoom,
+      y: (iso.y - camY) * zoom,
+      w: sz,
+      h: sz,
       r: pt.r,
       g: pt.g,
       b: pt.b,
@@ -4547,23 +5182,24 @@ export function buildWebGLFrameData(
     });
   }
 
-  // 6. Screen-Space Weather Streaks
+  // 6. Screen-Space Weather Streaks (scaled by sim.timeAccumulator so 2x/3x speeds up weather too)
+  const wTick = Math.floor(sim.timeAccumulator * 60);
   if (sim.weather === 'rain') {
     for (let i = 0; i < 160; i++) {
-      const rx = ((i * 97 + sim.tick * 11) % (viewportW + 80)) - 40;
-      const ry = ((i * 53 + sim.tick * 24) % (viewportH + 40)) - 20;
+      const rx = ((i * 97 + wTick * 11) % (viewportW + 80)) - 40;
+      const ry = ((i * 53 + wTick * 24) % (viewportH + 40)) - 20;
       rects.push({ x: rx, y: ry, w: 1, h: 10, r: 0.7, g: 0.85, b: 0.95, a: 0.35 });
     }
   } else if (sim.weather === 'snow') {
     for (let i = 0; i < 140; i++) {
-      const rx = ((i * 89 + Math.floor(Math.sin(sim.tick * 0.04 + i) * 18) + sim.tick * 2) % viewportW);
-      const ry = ((i * 71 + sim.tick * 4) % viewportH);
+      const rx = ((i * 89 + Math.floor(Math.sin(wTick * 0.04 + i) * 18) + wTick * 2) % viewportW);
+      const ry = ((i * 71 + wTick * 4) % viewportH);
       rects.push({ x: rx, y: ry, w: 2, h: 2, r: 0.95, g: 0.97, b: 1.0, a: 0.7 });
     }
   } else if (sim.weather === 'gale') {
     for (let i = 0; i < 65; i++) {
-      const rx = ((i * 113 + sim.tick * 19) % viewportW);
-      const ry = ((i * 67 + Math.floor(Math.sin(sim.tick * 0.06 + i) * 12)) % viewportH);
+      const rx = ((i * 113 + wTick * 19) % viewportW);
+      const ry = ((i * 67 + Math.floor(Math.sin(wTick * 0.06 + i) * 12)) % viewportH);
       rects.push({ x: rx, y: ry, w: 7, h: 1, r: 0.85, g: 0.78, b: 0.62, a: 0.25 });
     }
   }

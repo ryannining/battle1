@@ -24,6 +24,11 @@ import { CAMPAIGN_PACKS } from './data/campaigns';
 import { buildContinuousLandscape } from './engine/landscapeGenerator';
 import { generateSkirmishMap, randomSeedCode } from './engine/skirmishGenerator';
 import { soundFX } from './lib/audio';
+import {
+  activateServerVoxelTheme,
+  listServerVoxelThemes,
+  type VoxelThemeSummary,
+} from './lib/voxelThemes';
 import type {
   FortressMapData,
   GameScreen,
@@ -111,6 +116,10 @@ export default function App() {
   const [weather, setWeather] = useState<WeatherType>('clear');
   const [timeOfDay, setTimeOfDay] = useState<TimeOfDay>('noon');
   const [customBattleMap, setCustomBattleMap] = useState<FortressMapData | null>(null);
+  const [voxelThemes, setVoxelThemes] = useState<VoxelThemeSummary[]>([
+    { id: 'default', name: 'Default', updatedAt: 0, entryCount: 36, builtin: true },
+  ]);
+  const [activeVoxelThemeId, setActiveVoxelThemeId] = useState<string>('default');
 
   const previewCanvasRef = useRef<HTMLCanvasElement | null>(null);
 
@@ -126,6 +135,21 @@ export default function App() {
     const own = basePack.officers.filter((o) => o.factionId === playerFaction.id);
     return own.length > 0 ? own : basePack.officers.slice(0, 3);
   }, [basePack.officers, playerFaction.id]);
+
+  useEffect(() => {
+    if (screen !== 'TITLE_MENU') return;
+    let cancelled = false;
+    void listServerVoxelThemes()
+      .then((res) => {
+        if (cancelled) return;
+        setVoxelThemes(res.themes);
+        setActiveVoxelThemeId(res.activeThemeId);
+      })
+      .catch(() => { /* fallback to default */ });
+    return () => {
+      cancelled = true;
+    };
+  }, [screen]);
 
   // Live 2D Tactical Preview Canvas for the Auto-Generated Twin-Fortress Map & Towns
   useEffect(() => {
@@ -261,13 +285,13 @@ export default function App() {
         {/* 1. OFFLINE TWIN-FORTRESS SKIRMISH SETUP */}
         {screen === 'TITLE_MENU' && (
           <div className="relative w-full h-full flex flex-col justify-between p-5 bg-[#1A130D] overflow-y-auto">
-            <img
-              src="/src/assets/images/siege_scene_backdrop_1797257023334.jpg"
-              alt="Twin fortress battlefield backdrop"
-              referrerPolicy="no-referrer"
-              className="absolute inset-0 w-full h-full object-cover opacity-30 pointer-events-none select-none"
+            <div
+              className="absolute inset-0 pointer-events-none"
+              style={{
+                background:
+                  'radial-gradient(circle at 22% 24%, rgba(162, 58, 36, 0.22), transparent 48%), radial-gradient(circle at 78% 72%, rgba(52, 92, 146, 0.22), transparent 50%), linear-gradient(180deg, rgba(22,16,11,0.92) 0%, rgba(28,20,14,0.86) 50%, rgba(18,13,9,0.96) 100%)',
+              }}
             />
-            <div className="absolute inset-0 bg-gradient-to-b from-[#16100B]/88 via-[#1A130D]/68 to-[#140E09]/92 pointer-events-none" />
 
             {/* Header */}
             <header className="relative z-10 flex items-center justify-between gap-4 border-b border-[#594126] pb-3">
@@ -504,6 +528,31 @@ export default function App() {
                   </div>
                 </div>
 
+                {/* Server Voxel Theme Selector & Primary Launch Action */}
+                <div className="flex items-center justify-between gap-3 pt-2 border-t border-[#47331F] flex-wrap">
+                  <div className="flex items-center gap-2">
+                    <Box className="w-3.5 h-3.5 text-[#D4A13E]" />
+                    <span className="text-[11px] font-bold text-[#D6C5AA]">
+                      {lang === 'id' ? 'Tema Voxel:' : 'Voxel Theme:'}
+                    </span>
+                    <select
+                      value={activeVoxelThemeId}
+                      onChange={(e) => {
+                        const nextId = e.target.value;
+                        setActiveVoxelThemeId(nextId);
+                        void activateServerVoxelTheme(nextId).catch(() => { /* ignore */ });
+                      }}
+                      className="imperial-inset px-2.5 py-1 text-xs rounded-sm text-[#F5DFAD]"
+                    >
+                      {voxelThemes.map((t) => (
+                        <option key={t.id} value={t.id}>
+                          {t.name} ({t.id === 'default' && t.entryCount === 0 ? 'builtin' : `${t.entryCount} aset`})
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                </div>
+
                 {/* Primary Launch Action */}
                 <div className="flex items-center gap-3 pt-2 border-t border-[#47331F]">
                   <button
@@ -608,6 +657,7 @@ export default function App() {
             difficulty={difficulty}
             initialWeather={weather}
             initialTime={timeOfDay}
+            voxelThemeId={activeVoxelThemeId}
             lang={lang}
             onExitBattle={() => setScreen('TITLE_MENU')}
           />
@@ -618,6 +668,7 @@ export default function App() {
           <FortressEditorView
             initialMap={activeMap}
             lang={lang}
+            voxelThemeId={activeVoxelThemeId}
             onTestBattle={(editedMap) => {
               setCustomBattleMap(editedMap);
               setScreen('SIEGE_BATTLE');
@@ -630,6 +681,8 @@ export default function App() {
         {screen === 'VOXEL_GENERATOR' && (
           <VoxelGeneratorView
             lang={lang}
+            initialThemeId={activeVoxelThemeId}
+            onThemeChanged={setActiveVoxelThemeId}
             onBack={() => setScreen('TITLE_MENU')}
           />
         )}

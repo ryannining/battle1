@@ -1,4 +1,5 @@
 import express from 'express';
+import fs from 'fs/promises';
 import http from 'http';
 import path from 'path';
 import { fileURLToPath } from 'url';
@@ -63,12 +64,268 @@ function broadcastRoom(wss: WebSocketServer, roomCode: string, payload: unknown)
   });
 }
 
+const THEMES_DIR = path.resolve(__dirname, 'data', 'voxel-themes');
+const META_FILE = path.resolve(THEMES_DIR, '_meta.json');
+
+function sanitizeThemeId(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  const normalized = raw.trim().toLowerCase().replace(/[^a-z0-9_-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 48);
+  if (!normalized || normalized === '_meta' || normalized === '.' || normalized === '..') return null;
+  if (!/^[a-z0-9][a-z0-9_-]{0,47}$/.test(normalized)) return null;
+  return normalized;
+}
+
+function resolveThemePath(id: string): string | null {
+  const safeId = sanitizeThemeId(id);
+  if (!safeId) return null;
+  const resolved = path.resolve(THEMES_DIR, `${safeId}.json`);
+  if (!resolved.startsWith(THEMES_DIR + path.sep)) return null;
+  return resolved;
+}
+
+function resolveThemeAtlasPaths(id: string): { jsonPath: string; pngPath: string } | null {
+  const safeId = sanitizeThemeId(id);
+  if (!safeId) return null;
+  const jsonPath = path.resolve(THEMES_DIR, `${safeId}.atlas.json`);
+  const pngPath = path.resolve(THEMES_DIR, `${safeId}.atlas.png`);
+  if (!jsonPath.startsWith(THEMES_DIR + path.sep) || !pngPath.startsWith(THEMES_DIR + path.sep)) return null;
+  return { jsonPath, pngPath };
+}
+
+interface StoredThemeMeta {
+  activeThemeId: string;
+}
+
+interface StoredThemePayload {
+  id: string;
+  name: string;
+  updatedAt: number;
+  entries: unknown[];
+}
+
+async function ensureThemesDir() {
+  await fs.mkdir(THEMES_DIR, { recursive: true });
+}
+
+async function readThemeMeta(): Promise<StoredThemeMeta> {
+  try {
+    const raw = await fs.readFile(META_FILE, 'utf8');
+    const parsed = JSON.parse(raw) as Partial<StoredThemeMeta>;
+    const active = sanitizeThemeId(parsed.activeThemeId) ?? 'default';
+    return { activeThemeId: active };
+  } catch {
+    return { activeThemeId: 'default' };
+  }
+}
+
+async function writeThemeMeta(meta: StoredThemeMeta): Promise<void> {
+  await ensureThemesDir();
+  await fs.writeFile(META_FILE, JSON.stringify({ activeThemeId: meta.activeThemeId }, null, 2), 'utf8');
+}
+
+async function readThemeFile(id: string): Promise<StoredThemePayload | null> {
+  const filePath = resolveThemePath(id);
+  if (!filePath) return null;
+  try {
+    const raw = await fs.readFile(filePath, 'utf8');
+    const parsed = JSON.parse(raw) as Partial<StoredThemePayload>;
+    return {
+      id,
+      name: typeof parsed.name === 'string' && parsed.name.trim() ? parsed.name.slice(0, 64) : id,
+      updatedAt: typeof parsed.updatedAt === 'number' ? parsed.updatedAt : Date.now(),
+      entries: Array.isArray(parsed.entries) ? parsed.entries : [],
+    };
+  } catch {
+    return null;
+  }
+}
+
 async function startServer() {
   const app = express();
-  app.use(express.json());
+  app.use(express.json({ limit: '40mb' }));
 
   app.get('/api/health', (_req, res) => {
     res.json({ ok: true, activeRooms: rooms.size });
+  });
+
+  app.get('/api/voxel-themes', async (_req, res) => {
+    try {
+      await ensureThemesDir();
+      const meta = await readThemeMeta();
+      const files = await fs.readdir(THEMES_DIR);
+      const fileSet = new Set(files);
+      const map = new Map<string, { id: string; name: string; updatedAt: number; entryCount: number; builtin?: boolean; hasBakedAtlas?: boolean }>();
+      map.set('default', {
+        id: 'default',
+        name: 'Default',
+        updatedAt: 0,
+        entryCount: 36,
+        builtin: true,
+        hasBakedAtlas: fileSet.has('default.atlas.json') && fileSet.has('default.atlas.png'),
+      });
+      for (const f of files) {
+        if (!f.endsWith('.json') || f === '_meta.json' || f.endsWith('.atlas.json')) continue;
+        const id = sanitizeThemeId(f.slice(0, -5));
+        if (!id) continue;
+        const payload = await readThemeFile(id);
+        if (!payload) continue;
+        map.set(id, {
+          id: payload.id,
+          name: payload.name,
+          updatedAt: payload.updatedAt,
+          entryCount: payload.entries.length,
+          hasBakedAtlas: fileSet.has(`${id}.atlas.json`) && fileSet.has(`${id}.atlas.png`),
+        });
+      }
+      const activeThemeId = map.has(meta.activeThemeId) ? meta.activeThemeId : 'default';
+      return res.json({
+        activeThemeId,
+        themes: Array.from(map.values()).sort((a, b) => (a.id === 'default' ? -1 : b.id === 'default' ? 1 : b.updatedAt - a.updatedAt)),
+      });
+    } catch (err) {
+      return res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  app.get('/api/voxel-themes/active', async (_req, res) => {
+    try {
+      const meta = await readThemeMeta();
+      const theme = await readThemeFile(meta.activeThemeId);
+      if (theme) return res.json({ activeThemeId: theme.id, theme });
+      if (meta.activeThemeId === 'default') {
+        return res.json({ activeThemeId: 'default', theme: { id: 'default', name: 'Default', updatedAt: 0, entries: [], builtinOnly: true } });
+      }
+      await writeThemeMeta({ activeThemeId: 'default' });
+      return res.json({ activeThemeId: 'default', theme: { id: 'default', name: 'Default', updatedAt: 0, entries: [], builtinOnly: true } });
+    } catch (err) {
+      return res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  app.get('/api/voxel-themes/:id', async (req, res) => {
+    const id = sanitizeThemeId(req.params.id);
+    if (!id) return res.status(400).json({ error: 'Invalid theme id' });
+    const theme = await readThemeFile(id);
+    if (theme) return res.json(theme);
+    if (id === 'default') return res.json({ id: 'default', name: 'Default', updatedAt: 0, entries: [], builtinOnly: true });
+    return res.status(404).json({ error: 'Theme not found' });
+  });
+
+  app.put('/api/voxel-themes/:id', async (req, res) => {
+    const id = sanitizeThemeId(req.params.id);
+    const filePath = id ? resolveThemePath(id) : null;
+    if (!id || !filePath) return res.status(400).json({ error: 'Invalid theme id (use letters, numbers, - or _)' });
+    const body = (req.body ?? {}) as { name?: unknown; entries?: unknown; activate?: unknown };
+    if (!Array.isArray(body.entries) || body.entries.length > 300) {
+      return res.status(400).json({ error: 'entries must be an array (max 300)' });
+    }
+    const sanitizedEntries = body.entries.filter((e) => e && typeof e === 'object' && typeof (e as Record<string, unknown>).character === 'object');
+    const payload: StoredThemePayload = {
+      id,
+      name: typeof body.name === 'string' && body.name.trim() ? body.name.trim().slice(0, 64) : id,
+      updatedAt: Date.now(),
+      entries: sanitizedEntries,
+    };
+    try {
+      await ensureThemesDir();
+      await fs.writeFile(filePath, JSON.stringify(payload, null, 2), 'utf8');
+      if (body.activate === true) {
+        await writeThemeMeta({ activeThemeId: id });
+      }
+      return res.json({ ok: true, id: payload.id, name: payload.name, updatedAt: payload.updatedAt, entryCount: payload.entries.length });
+    } catch (err) {
+      return res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  app.post('/api/voxel-themes/:id/activate', async (req, res) => {
+    const id = sanitizeThemeId(req.params.id);
+    if (!id) return res.status(400).json({ error: 'Invalid theme id' });
+    if (id !== 'default') {
+      const existing = await readThemeFile(id);
+      if (!existing) return res.status(404).json({ error: 'Theme not found' });
+    }
+    await writeThemeMeta({ activeThemeId: id });
+    return res.json({ ok: true, activeThemeId: id });
+  });
+
+  app.get('/api/voxel-themes/:id/atlas.json', async (req, res) => {
+    const id = sanitizeThemeId(req.params.id);
+    const atlasPaths = id ? resolveThemeAtlasPaths(id) : null;
+    if (!id || !atlasPaths) return res.status(400).json({ error: 'Invalid theme id' });
+    try {
+      const raw = await fs.readFile(atlasPaths.jsonPath, 'utf8');
+      return res.type('application/json').send(raw);
+    } catch {
+      return res.status(404).json({ error: 'Baked atlas not found' });
+    }
+  });
+
+  app.get('/api/voxel-themes/:id/atlas.png', async (req, res) => {
+    const id = sanitizeThemeId(req.params.id);
+    const atlasPaths = id ? resolveThemeAtlasPaths(id) : null;
+    if (!id || !atlasPaths) return res.status(400).json({ error: 'Invalid theme id' });
+    try {
+      const buf = await fs.readFile(atlasPaths.pngPath);
+      return res.type('image/png').send(buf);
+    } catch {
+      return res.status(404).json({ error: 'Baked atlas PNG not found' });
+    }
+  });
+
+  app.put('/api/voxel-themes/:id/atlas', async (req, res) => {
+    const id = sanitizeThemeId(req.params.id);
+    const atlasPaths = id ? resolveThemeAtlasPaths(id) : null;
+    if (!id || !atlasPaths) return res.status(400).json({ error: 'Invalid theme id' });
+    const body = (req.body ?? {}) as { manifest?: unknown; pngDataUrl?: unknown; activate?: unknown };
+    if (!body.manifest || typeof body.manifest !== 'object' || typeof body.pngDataUrl !== 'string') {
+      return res.status(400).json({ error: 'manifest and pngDataUrl required' });
+    }
+    const m = body.manifest as Record<string, unknown>;
+    if (!m.rects || typeof m.rects !== 'object' || typeof m.size !== 'number') {
+      return res.status(400).json({ error: 'Invalid atlas manifest' });
+    }
+    const prefix = 'data:image/png;base64,';
+    if (!body.pngDataUrl.startsWith(prefix)) {
+      return res.status(400).json({ error: 'pngDataUrl must be a base64 PNG data URL' });
+    }
+    const pngBuf = Buffer.from(body.pngDataUrl.slice(prefix.length), 'base64');
+    if (pngBuf.length === 0 || pngBuf.length > 30 * 1024 * 1024) {
+      return res.status(400).json({ error: 'PNG atlas size out of allowed bounds' });
+    }
+    try {
+      await ensureThemesDir();
+      await fs.writeFile(atlasPaths.pngPath, pngBuf);
+      await fs.writeFile(atlasPaths.jsonPath, JSON.stringify(body.manifest), 'utf8');
+      if (body.activate === true) {
+        await writeThemeMeta({ activeThemeId: id });
+      }
+      return res.json({ ok: true, id, bytes: pngBuf.length });
+    } catch (err) {
+      return res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  app.delete('/api/voxel-themes/:id', async (req, res) => {
+    const id = sanitizeThemeId(req.params.id);
+    const filePath = id ? resolveThemePath(id) : null;
+    if (!id || !filePath) return res.status(400).json({ error: 'Invalid theme id' });
+    if (id === 'default') return res.status(400).json({ error: 'Cannot delete builtin default theme' });
+    try {
+      await fs.unlink(filePath);
+    } catch {
+      return res.status(404).json({ error: 'Theme not found' });
+    }
+    const atlasPaths = resolveThemeAtlasPaths(id);
+    if (atlasPaths) {
+      await fs.unlink(atlasPaths.jsonPath).catch(() => {});
+      await fs.unlink(atlasPaths.pngPath).catch(() => {});
+    }
+    const meta = await readThemeMeta();
+    if (meta.activeThemeId === id) {
+      await writeThemeMeta({ activeThemeId: 'default' });
+    }
+    return res.json({ ok: true });
   });
 
   app.get('/api/rooms', (_req, res) => {

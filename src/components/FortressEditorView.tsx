@@ -11,6 +11,8 @@ import {
   Save,
   Spline,
   Trash2,
+  ZoomIn,
+  ZoomOut,
 } from 'lucide-react';
 import {
   buildContinuousLandscape,
@@ -44,6 +46,7 @@ const LOCAL_MAPS_KEY = 'tk_offline_skirmish_maps_v1';
 interface FortressEditorViewProps {
   initialMap: FortressMapData;
   lang: LanguageMode;
+  voxelThemeId?: string;
   onTestBattle: (map: FortressMapData) => void;
   onBack: () => void;
 }
@@ -113,6 +116,7 @@ function writeLocalMaps(list: FortressMapData[]) {
 export const FortressEditorView: React.FC<FortressEditorViewProps> = ({
   initialMap,
   lang,
+  voxelThemeId,
   onTestBattle,
   onBack,
 }) => {
@@ -144,6 +148,10 @@ export const FortressEditorView: React.FC<FortressEditorViewProps> = ({
   const rendererRef = useRef<WebGL25DRenderer | null>(null);
   const landscapeRef = useRef(buildContinuousLandscape(initialMap));
   const camRef = useRef<{ x: number; y: number }>({ x: 0, y: 0 });
+  const zoomRef = useRef<number>(1);
+  const [zoomPct, setZoomPct] = useState<number>(100);
+  const atlasReadyRef = useRef<boolean>(false);
+  const [atlasReady, setAtlasReady] = useState<boolean>(false);
   const panningRef = useRef<{ active: boolean; sx: number; sy: number; cx: number; cy: number }>({
     active: false,
     sx: 0,
@@ -163,6 +171,22 @@ export const FortressEditorView: React.FC<FortressEditorViewProps> = ({
   toolRef.current = tool;
   const placeAngleRef = useRef(placeAngle);
   placeAngleRef.current = placeAngle;
+
+  const applyZoom = (nextZoom: number, anchorClientX?: number, anchorClientY?: number) => {
+    const oldZoom = zoomRef.current;
+    const clamped = Math.max(1.0, Math.min(4.0, Math.round(nextZoom * 100) / 100));
+    if (clamped === oldZoom) return;
+    const rect = canvasRef.current?.getBoundingClientRect();
+    const mx =
+      anchorClientX != null && rect ? anchorClientX - rect.left : (rect?.width ?? window.innerWidth) * 0.5;
+    const my =
+      anchorClientY != null && rect ? anchorClientY - rect.top : (rect?.height ?? window.innerHeight) * 0.5;
+    const anchorIx = camRef.current.x + mx / oldZoom;
+    const anchorIy = camRef.current.y + my / oldZoom;
+    zoomRef.current = clamped;
+    camRef.current = { x: anchorIx - mx / clamped, y: anchorIy - my / clamped };
+    setZoomPct(Math.round(clamped * 100));
+  };
 
   useEffect(() => {
     const ws = initialMap.worldSize ?? 1600;
@@ -211,10 +235,20 @@ export const FortressEditorView: React.FC<FortressEditorViewProps> = ({
     );
     rendererRef.current = renderer;
     const curAtlas = atlasRef.current;
-    curAtlas.loadNanoBananaSheets(() => renderer.refreshAtlas(curAtlas));
+    atlasReadyRef.current = false;
+    setAtlasReady(false);
+    curAtlas.loadNanoBananaSheets(() => {
+      renderer.refreshAtlas(curAtlas);
+      atlasReadyRef.current = true;
+      setAtlasReady(true);
+    }, voxelThemeId);
 
     let animId = 0;
     const render = (now: number) => {
+      if (!atlasReadyRef.current) {
+        animId = requestAnimationFrame(render);
+        return;
+      }
       const w = canvas.clientWidth;
       const h = canvas.clientHeight;
       if (w === 0 || h === 0) {
@@ -225,15 +259,19 @@ export const FortressEditorView: React.FC<FortressEditorViewProps> = ({
         canvas.width = w;
         canvas.height = h;
       }
+      const zoom = zoomRef.current;
       const atlas = atlasRef.current!;
       const landscape = landscapeRef.current;
       const sprites: SpriteDrawItem[] = [];
       const rects: { x: number; y: number; w: number; h: number; r: number; g: number; b: number; a: number }[] = [];
 
+      const nowSec = now * 0.001;
       for (const tr of landscape.trees) {
         const elev = sampleHeightAt(landscape, tr.x, tr.y);
         const iso = worldToIso25D(tr.x, tr.y, elev);
-        const r = atlas.getTreeSprite(tr.variant);
+        const treePhase = Math.abs(Math.floor(tr.x * 0.09 + tr.y * 0.05)) % 4;
+        const treeFrame = (Math.floor(nowSec * 2.6) + treePhase) % 4;
+        const r = atlas.getTreeSprite(tr.variant, tr.flip, tr.sizeTier, treeFrame);
         sprites.push({
           sortY: iso.y,
           x: iso.x - r.w * r.anchorX,
@@ -254,7 +292,7 @@ export const FortressEditorView: React.FC<FortressEditorViewProps> = ({
 
       for (const st of placedRef.current) {
         const rawElev = sampleHeightAt(landscape, st.x, st.y);
-        const elev = st.type === 'bridge' ? rawElev + 7.5 : rawElev;
+        const elev = st.type === 'bridge' ? rawElev + 2.2 : rawElev;
         const iso = worldToIso25D(st.x, st.y, elev);
         const r = atlas.getStructureSprite(st.type, st.angle, false);
         sprites.push({
@@ -279,8 +317,8 @@ export const FortressEditorView: React.FC<FortressEditorViewProps> = ({
         const elev = sampleHeightAt(landscape, pt.x, pt.y);
         const iso = worldToIso25D(pt.x, pt.y, elev);
         rects.push({
-          x: iso.x - camRef.current.x - 3,
-          y: iso.y - camRef.current.y - 3,
+          x: (iso.x - camRef.current.x) * zoom - 3,
+          y: (iso.y - camRef.current.y) * zoom - 3,
           w: 6,
           h: 6,
           r: 0.96,
@@ -315,10 +353,10 @@ export const FortressEditorView: React.FC<FortressEditorViewProps> = ({
           });
         } else {
           rects.push({
-            x: iso.x - camRef.current.x - 12,
-            y: iso.y - camRef.current.y - 6,
-            w: 24,
-            h: 12,
+            x: (iso.x - camRef.current.x) * zoom - 12 * zoom,
+            y: (iso.y - camRef.current.y) * zoom - 6 * zoom,
+            w: 24 * zoom,
+            h: 12 * zoom,
             r: 0.95,
             g: 0.8,
             b: 0.35,
@@ -332,6 +370,7 @@ export const FortressEditorView: React.FC<FortressEditorViewProps> = ({
         viewportH: h,
         camX: camRef.current.x,
         camY: camRef.current.y,
+        zoom,
         timeSec: now * 0.001,
         weather: 'clear',
         timeOfDay: 'noon',
@@ -458,6 +497,31 @@ export const FortressEditorView: React.FC<FortressEditorViewProps> = ({
         </div>
 
         <div className="flex items-center gap-2">
+          <div className="flex items-center gap-0.5 imperial-inset rounded-sm px-1 py-0.5">
+            <button
+              onClick={() => applyZoom(zoomRef.current - 0.5)}
+              disabled={zoomPct <= 100}
+              className="p-1 text-[#D4A13E] hover:text-[#F5DFAD] disabled:opacity-35"
+              title="Zoom Out (100%-400%)"
+            >
+              <ZoomOut className="w-3.5 h-3.5" />
+            </button>
+            <button
+              onClick={() => applyZoom(zoomPct >= 395 ? 1.0 : 4.0)}
+              className="px-1.5 text-[11px] font-mono-num tabular-nums text-[#F5DFAD] font-semibold"
+              title="Toggle 100% / 400% (1:1 voxel)"
+            >
+              {zoomPct}%
+            </button>
+            <button
+              onClick={() => applyZoom(zoomRef.current + 0.5)}
+              disabled={zoomPct >= 400}
+              className="p-1 text-[#D4A13E] hover:text-[#F5DFAD] disabled:opacity-35"
+              title="Zoom In (max 400% = 1:1 voxel)"
+            >
+              <ZoomIn className="w-3.5 h-3.5" />
+            </button>
+          </div>
           <button
             onClick={() => setPlaceAngle((a) => ((a + 1) % 4) as FacingAngle)}
             className="imperial-btn px-2.5 py-1 text-xs rounded-sm flex items-center gap-1"
@@ -634,24 +698,42 @@ export const FortressEditorView: React.FC<FortressEditorViewProps> = ({
         </aside>
 
         {/* WebGL 2.5D Isometric Editor Viewport */}
-        <canvas
-          ref={canvasRef}
-          onMouseDown={(e) => {
-            if (e.button === 2 || e.button === 1) {
-              panningRef.current = {
-                active: true,
-                sx: e.clientX,
-                sy: e.clientY,
-                cx: camRef.current.x,
-                cy: camRef.current.y,
-              };
-              return;
-            }
-            if (e.button === 0) {
-              const rect = e.currentTarget.getBoundingClientRect();
-              const ix = e.clientX - rect.left + camRef.current.x;
-              const iy = e.clientY - rect.top + camRef.current.y;
-              const { wx, wy } = screenIsoToWorld(landscapeRef.current, ix, iy);
+        <div className="relative flex-1 h-full overflow-hidden">
+          {!atlasReady && (
+            <div className="absolute inset-0 z-20 flex items-center justify-center bg-[#18130E]/92">
+              <div className="imperial-panel px-5 py-3 rounded-sm text-center space-y-1">
+                <div className="font-display text-sm font-bold text-[#F5DFAD]">
+                  {lang === 'en' ? 'Loading Unified Voxel Assets…' : 'Menyiapkan 1 Paket Aset Voxel…'}
+                </div>
+                <div className="text-[11px] text-[#B6A489]">
+                  {lang === 'en' ? '1:1 Voxel Atlas (400% Zoom Ready)' : 'Atlas Voxel Tunggal (Siap Zoom 400%)'}
+                </div>
+              </div>
+            </div>
+          )}
+          <canvas
+            ref={canvasRef}
+            onWheel={(e) => {
+              e.preventDefault();
+              const factor = e.deltaY < 0 ? 1.2 : 1 / 1.2;
+              applyZoom(zoomRef.current * factor, e.clientX, e.clientY);
+            }}
+            onMouseDown={(e) => {
+              if (e.button === 2 || e.button === 1) {
+                panningRef.current = {
+                  active: true,
+                  sx: e.clientX,
+                  sy: e.clientY,
+                  cx: camRef.current.x,
+                  cy: camRef.current.y,
+                };
+                return;
+              }
+              if (e.button === 0) {
+                const rect = e.currentTarget.getBoundingClientRect();
+                const ix = (e.clientX - rect.left) / zoomRef.current + camRef.current.x;
+                const iy = (e.clientY - rect.top) / zoomRef.current + camRef.current.y;
+                const { wx, wy } = screenIsoToWorld(landscapeRef.current, ix, iy);
               if (wx < 0 || wy < 0 || wx > worldSize || wy > worldSize) return;
 
               if (tool.kind === 'sculpt') {
@@ -707,13 +789,13 @@ export const FortressEditorView: React.FC<FortressEditorViewProps> = ({
           }}
           onMouseMove={(e) => {
             if (panningRef.current.active) {
-              camRef.current.x = panningRef.current.cx - (e.clientX - panningRef.current.sx);
-              camRef.current.y = panningRef.current.cy - (e.clientY - panningRef.current.sy);
+              camRef.current.x = panningRef.current.cx - (e.clientX - panningRef.current.sx) / zoomRef.current;
+              camRef.current.y = panningRef.current.cy - (e.clientY - panningRef.current.sy) / zoomRef.current;
               return;
             }
             const rect = e.currentTarget.getBoundingClientRect();
-            const ix = e.clientX - rect.left + camRef.current.x;
-            const iy = e.clientY - rect.top + camRef.current.y;
+            const ix = (e.clientX - rect.left) / zoomRef.current + camRef.current.x;
+            const iy = (e.clientY - rect.top) / zoomRef.current + camRef.current.y;
             const { wx, wy } = screenIsoToWorld(landscapeRef.current, ix, iy);
             hoverWorldRef.current = { wx, wy };
             if (sculptingRef.current && tool.kind === 'sculpt') {
@@ -725,8 +807,9 @@ export const FortressEditorView: React.FC<FortressEditorViewProps> = ({
             panningRef.current.active = false;
           }}
           onContextMenu={(e) => e.preventDefault()}
-          className="flex-1 h-full block pixel-canvas cursor-crosshair"
+          className="w-full h-full block pixel-canvas cursor-crosshair"
         />
+        </div>
       </div>
 
       {/* Offline Saved Maps Loader Modal */}

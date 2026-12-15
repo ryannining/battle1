@@ -3,20 +3,25 @@ import {
   AlertTriangle,
   ArrowLeft,
   Box,
+  Check,
   Download,
   Eye,
   EyeOff,
   FolderOpen,
   ImagePlus,
+  Layers,
   Pause,
   Play,
+  Plus,
   RefreshCw,
   Save,
   Send,
   Settings2,
   ShieldCheck,
   Sparkles,
+  Square,
   Trash2,
+  Upload,
   X,
 } from 'lucide-react';
 import {
@@ -52,9 +57,19 @@ import type { LanguageMode } from '../types/game';
 import { VOXEL_8_ANGLES } from '../types/voxel';
 import { VOXEL_ASSET_REGISTRY, VOXEL_REGISTRY_BY_ID, slotLabel, themeKindToGeneratorKind } from '../data/voxelAssetRegistry';
 import { soundFX } from '../lib/audio';
+import {
+  activateServerVoxelTheme,
+  deleteServerVoxelTheme,
+  fetchServerVoxelTheme,
+  listServerVoxelThemes,
+  saveServerVoxelTheme,
+  saveServerVoxelThemeAtlas,
+  slugifyThemeId,
+  type VoxelThemeSummary,
+} from '../lib/voxelThemes';
 
 const SETTINGS_KEY = 'tk_voxel_llm_v1';
-const LIBRARY_KEY = 'tk_voxel_library_v1';
+const LEGACY_LIBRARY_KEY = 'tk_voxel_library_v1';
 const MAX_IMAGES = 6;
 
 const LLM_PRESETS: { id: string; label: string; baseUrl: string; model: string }[] = [
@@ -74,10 +89,13 @@ function loadSettings(): LlmSettings {
   return { baseUrl: 'https://api.openai.com/v1', apiKey: '', model: 'gpt-4o-mini', temperature: 0.5 };
 }
 
-function loadLibrary(): VoxelLibraryEntry[] {
+function readLegacyLocalLibrary(): VoxelLibraryEntry[] {
   try {
-    const raw = localStorage.getItem(LIBRARY_KEY);
-    if (raw) return JSON.parse(raw) as VoxelLibraryEntry[];
+    const raw = localStorage.getItem(LEGACY_LIBRARY_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      return Array.isArray(parsed) ? (parsed as VoxelLibraryEntry[]) : [];
+    }
   } catch { /* ignore */ }
   return [];
 }
@@ -120,9 +138,11 @@ const uid = () => `${Date.now().toString(36)}_${Math.random().toString(36).slice
 interface Props {
   lang: LanguageMode;
   onBack: () => void;
+  initialThemeId?: string;
+  onThemeChanged?: (activeThemeId: string) => void;
 }
 
-export function VoxelGeneratorView({ lang, onBack }: Props) {
+export function VoxelGeneratorView({ lang, onBack, initialThemeId, onThemeChanged }: Props) {
   const L = (id: string, en: string) => (lang === 'en' ? en : id);
 
   const [settings, setSettings] = useState<LlmSettings>(loadSettings);
@@ -163,10 +183,33 @@ export function VoxelGeneratorView({ lang, onBack }: Props) {
 
   const [jsonDraft, setJsonDraft] = useState('');
   const [jsonError, setJsonError] = useState('');
-  const [library, setLibrary] = useState<VoxelLibraryEntry[]>(loadLibrary);
+  const [themes, setThemes] = useState<VoxelThemeSummary[]>([{ id: 'default', name: 'Default', updatedAt: 0, entryCount: VOXEL_ASSET_REGISTRY.length, builtin: true }]);
+  const [activeThemeId, setActiveThemeId] = useState<string>(initialThemeId ?? 'default');
+  const [selectedThemeId, setSelectedThemeId] = useState<string>(initialThemeId ?? 'default');
+  const [newThemeName, setNewThemeName] = useState('');
+  const [themeBusy, setThemeBusy] = useState(false);
+  const [serverError, setServerError] = useState('');
+  const [legacyLocalCount, setLegacyLocalCount] = useState<number>(() => readLegacyLocalLibrary().length);
+  const [library, setLibrary] = useState<VoxelLibraryEntry[]>([]);
   const [libName, setLibName] = useState('');
   const [assetKind, setAssetKind] = useState<VoxelAssetKind>('character');
   const [slotChoice, setSlotChoice] = useState('none');
+
+  // Batch All-Assets Generation & Server Atlas Bake Workflow
+  const [batchStylePrompt, setBatchStylePrompt] = useState(
+    'Gaya Tiga Kerajaan Dinasti Han klasik: siluet tajam, kontras warna baju zirah & atap tegas, siap zoom 400%',
+  );
+  const [batchScope, setBatchScope] = useState<'all' | 'missing' | 'military' | 'buildings' | 'nature' | 'custom'>('all');
+  const [customBatchIds, setCustomBatchIds] = useState<string[]>(() => VOXEL_ASSET_REGISTRY.map((d) => d.id));
+  const [batchRunning, setBatchRunning] = useState(false);
+  const [batchProgress, setBatchProgress] = useState<{ done: number; total: number; currentId: string }>({
+    done: 0,
+    total: 0,
+    currentId: '',
+  });
+  const [batchStatuses, setBatchStatuses] = useState<Record<string, 'pending' | 'running' | 'done' | 'error'>>({});
+  const batchAbortRef = useRef<AbortController | null>(null);
+  const [atlasBakeStatus, setAtlasBakeStatus] = useState('');
 
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const timeRef = useRef(0);
@@ -286,6 +329,18 @@ export function VoxelGeneratorView({ lang, onBack }: Props) {
     setAssetKind('prop');
     const char = buildPropSample(variant);
     applyCharacter(char, [], `${L('Contoh properti dimuat', 'Prop sample loaded')}: ${char.name}`);
+    setPreviewAnim('idle');
+  };
+
+  const loadRegistryPreset = (registryId: string) => {
+    const def = VOXEL_REGISTRY_BY_ID[registryId];
+    const char = buildAssetById(registryId);
+    if (!def || !char) return;
+    soundFX.playClick();
+    setAssetKind(themeKindToGeneratorKind(def.kind));
+    setSlotChoice(def.id);
+    setLibName(def.label.en);
+    applyCharacter(char, [], `${L('Preset game dimuat', 'Game preset loaded')}: ${def.id}`);
     setPreviewAnim('idle');
   };
 
@@ -467,12 +522,137 @@ export function VoxelGeneratorView({ lang, onBack }: Props) {
     }
   };
 
-  const saveToLibrary = () => {
+  const loadThemeEntries = useCallback(async (themeId: string) => {
+    setThemeBusy(true);
+    setServerError('');
+    try {
+      const data = await fetchServerVoxelTheme(themeId);
+      setLibrary(data.entries ?? []);
+      setSelectedThemeId(themeId);
+    } catch (err) {
+      setServerError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setThemeBusy(false);
+    }
+  }, []);
+
+  const refreshServerThemes = useCallback(async (preferThemeId?: string) => {
+    setThemeBusy(true);
+    setServerError('');
+    try {
+      const res = await listServerVoxelThemes();
+      setThemes(res.themes);
+      setActiveThemeId(res.activeThemeId);
+      onThemeChanged?.(res.activeThemeId);
+      const target = preferThemeId && res.themes.some((t) => t.id === preferThemeId)
+        ? preferThemeId
+        : res.activeThemeId;
+      setSelectedThemeId(target);
+      const data = await fetchServerVoxelTheme(target);
+      setLibrary(data.entries ?? []);
+    } catch (err) {
+      setServerError(err instanceof Error ? err.message : String(err));
+      setLibrary(readLegacyLocalLibrary());
+    } finally {
+      setThemeBusy(false);
+    }
+  }, [onThemeChanged]);
+
+  useEffect(() => {
+    void refreshServerThemes(initialThemeId);
+  }, [initialThemeId, refreshServerThemes]);
+
+  const persistThemeEntries = async (
+    nextEntries: VoxelLibraryEntry[],
+    targetThemeId = selectedThemeId,
+    activate = false,
+  ): Promise<boolean> => {
+    setThemeBusy(true);
+    setServerError('');
+    const displayName = themes.find((t) => t.id === targetThemeId)?.name ?? targetThemeId;
+    try {
+      await saveServerVoxelTheme(targetThemeId, {
+        name: displayName,
+        entries: nextEntries.slice(0, 300),
+        activate,
+      });
+      setLibrary(nextEntries);
+      const list = await listServerVoxelThemes();
+      setThemes(list.themes);
+      setActiveThemeId(list.activeThemeId);
+      onThemeChanged?.(list.activeThemeId);
+      return true;
+    } catch (err) {
+      setServerError(err instanceof Error ? err.message : String(err));
+      return false;
+    } finally {
+      setThemeBusy(false);
+    }
+  };
+
+  const createServerTheme = async () => {
+    const rawName = newThemeName.trim();
+    const id = slugifyThemeId(rawName);
+    if (!id) {
+      pushSystem(L('Nama tema harus mengandung huruf/angka (mis. "xxx").', 'Theme name must contain letters/numbers (e.g. "xxx").'));
+      return;
+    }
+    setThemeBusy(true);
+    setServerError('');
+    try {
+      await saveServerVoxelTheme(id, { name: rawName, entries: [], activate: true });
+      setNewThemeName('');
+      await refreshServerThemes(id);
+      pushSystem(`${L('Tema server dibuat & diaktifkan', 'Server theme created & activated')}: "${rawName}" (${id})`);
+      soundFX.playHorn();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setServerError(msg);
+      pushSystem(`${L('Gagal membuat tema', 'Failed to create theme')}: ${msg}`);
+    } finally {
+      setThemeBusy(false);
+    }
+  };
+
+  const activateSelectedTheme = async () => {
+    setThemeBusy(true);
+    setServerError('');
+    try {
+      await activateServerVoxelTheme(selectedThemeId);
+      setActiveThemeId(selectedThemeId);
+      onThemeChanged?.(selectedThemeId);
+      pushSystem(`${L('Tema aktif game diubah ke', 'Active game theme set to')}: ${themes.find((t) => t.id === selectedThemeId)?.name ?? selectedThemeId}`);
+      soundFX.playHorn();
+    } catch (err) {
+      setServerError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setThemeBusy(false);
+    }
+  };
+
+  const deleteSelectedTheme = async () => {
+    if (selectedThemeId === 'default') return;
+    setThemeBusy(true);
+    setServerError('');
+    try {
+      const removedName = themes.find((t) => t.id === selectedThemeId)?.name ?? selectedThemeId;
+      await deleteServerVoxelTheme(selectedThemeId);
+      await refreshServerThemes('default');
+      pushSystem(`${L('Tema dihapus dari server', 'Theme deleted from server')}: ${removedName}`);
+    } catch (err) {
+      setServerError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setThemeBusy(false);
+    }
+  };
+
+  const saveToLibrary = async () => {
     const name = libName.trim() || current.name || 'Voxel';
     const def = VOXEL_REGISTRY_BY_ID[slotChoice];
     const entry: VoxelLibraryEntry = {
       id: uid(), name, at: Date.now(), character: current,
       assetKind: inferKind(current),
+      themeId: selectedThemeId,
       registryId: def?.id,
       gameSlot: def?.gameSlot,
       manifest: baked?.manifest,
@@ -480,65 +660,223 @@ export function VoxelGeneratorView({ lang, onBack }: Props) {
     if (baked) {
       try { entry.sheetDataUrl = baked.canvas.toDataURL('image/png'); } catch { /* skip sheet */ }
     }
-    setLibrary((prev) => {
-      const rest = def ? prev.filter((e) => e.registryId !== def.id) : prev;
-      const next = [entry, ...rest].slice(0, 200);
-      try { localStorage.setItem(LIBRARY_KEY, JSON.stringify(next)); }
-      catch { try { localStorage.setItem(LIBRARY_KEY, JSON.stringify(next.map(({ sheetDataUrl: _s, ...rest2 }) => rest2))); } catch { /* quota */ } }
-      return next;
-    });
-    pushSystem(def
-      ? `${L('Tersimpan ke Library', 'Saved to Library')}: ${name} → ${def.id}${baked ? '' : ` (${L('bake dulu agar sprite ikut terpasang ke game', 'bake first so the sprite plugs into the game')})`}`
-      : `${L('Tersimpan ke Library', 'Saved to Library')}: ${name}`);
+    const rest = def ? library.filter((e) => e.registryId !== def.id) : library;
+    const next = [entry, ...rest].slice(0, 200);
+    const ok = await persistThemeEntries(next, selectedThemeId);
+    if (ok) {
+      pushSystem(def
+        ? `${L('Tersimpan ke tema server', 'Saved to server theme')} [${selectedThemeId}]: ${name} → ${def.id}`
+        : `${L('Tersimpan ke tema server', 'Saved to server theme')} [${selectedThemeId}]: ${name}`);
+    }
+  };
+
+  const deleteLibraryEntry = async (entryId: string) => {
+    const next = library.filter((x) => x.id !== entryId);
+    await persistThemeEntries(next, selectedThemeId);
+  };
+
+  const importLegacyLocalLibrary = async () => {
+    const legacy = readLegacyLocalLibrary();
+    if (!legacy.length) return;
+    const seenReg = new Set(library.map((e) => e.registryId).filter(Boolean));
+    const seenId = new Set(library.map((e) => e.id));
+    const additions = legacy
+      .filter((e) => !seenId.has(e.id) && !(e.registryId && seenReg.has(e.registryId)))
+      .map((e) => ({ ...e, themeId: selectedThemeId }));
+    const next = [...additions, ...library].slice(0, 200);
+    const ok = await persistThemeEntries(next, selectedThemeId);
+    if (ok) {
+      pushSystem(`${L('Diimpor dari localStorage ke tema server', 'Imported from localStorage to server theme')} [${selectedThemeId}]: ${additions.length} aset.`);
+      setLegacyLocalCount(legacy.length);
+      soundFX.playHorn();
+    }
   };
 
   const loadLibraryEntry = (e: VoxelLibraryEntry) => {
     if (e.assetKind) setAssetKind(e.assetKind);
     if (e.registryId) setSlotChoice(e.registryId);
-    applyCharacter(e.character, [], `${L('Library dimuat', 'Loaded from Library')}: ${e.name}`);
+    applyCharacter(e.character, [], `${L('Tema dimuat', 'Loaded from theme')}: ${e.name}`);
   };
 
-  /** Build the whole built-in "Default" theme: one library entry per static registry ID (JSON only;
-   *  the game atlas bakes them on load — no sheet pixels stored, so it fits localStorage). */
-  const buildDefaultTheme = () => {
+  /** Populate all 36 built-in registry presets into the currently selected server theme so users can customize & save them. */
+  const buildDefaultTheme = async () => {
     const now = Date.now();
     const entries: VoxelLibraryEntry[] = [];
     for (const def of VOXEL_ASSET_REGISTRY) {
       const character = buildAssetById(def.id);
       if (!character) continue;
       entries.push({
-        id: uid(), name: `${def.label.en} (Default)`, at: now, character,
+        id: uid(), name: `${def.label.en} (${selectedThemeId})`, at: now, character,
         assetKind: themeKindToGeneratorKind(def.kind),
-        themeId: 'default', registryId: def.id, gameSlot: def.gameSlot,
+        themeId: selectedThemeId, registryId: def.id, gameSlot: def.gameSlot,
       });
     }
-    setLibrary((prev) => {
-      const newIds = new Set(entries.map((e) => e.registryId));
-      const rest = prev.filter((e) => e.themeId !== 'default' && !(e.registryId && newIds.has(e.registryId)));
-      const next = [...entries, ...rest].slice(0, 200);
-      try { localStorage.setItem(LIBRARY_KEY, JSON.stringify(next)); }
-      catch { pushSystem(L('Tema dibangun tapi gagal disimpan (kuota localStorage).', 'Theme built but could not be saved (localStorage quota).')); return prev; }
-      return next;
-    });
-    pushSystem(`${L('Tema "Default" dibangun', 'Built "Default" theme')}: ${entries.length} aset (karakter, pohon, rumput, batu, bangunan, tembok) — ${L('atlas game akan me-bake otomatis saat battle dimuat.', 'the game atlas will bake them automatically on battle load.')}`);
-    soundFX.playHorn();
+    const newIds = new Set(entries.map((e) => e.registryId));
+    const rest = library.filter((e) => !(e.registryId && newIds.has(e.registryId)));
+    const next = [...entries, ...rest].slice(0, 200);
+    const ok = await persistThemeEntries(next, selectedThemeId);
+    if (ok) {
+      pushSystem(`${L(`Seluruh ${entries.length} preset dibangun & disimpan ke tema server`, `Built & saved ${entries.length} presets into server theme`)} "${selectedThemeId}".`);
+      soundFX.playHorn();
+    }
   };
 
-  /** Bake the whole Default theme into one shipped atlas PNG+JSON (game loads the image, no runtime bake). */
+  const savedRegistryIds = useMemo(
+    () => new Set(library.map((e) => e.registryId).filter(Boolean) as string[]),
+    [library],
+  );
+
+  const batchTargetIds = useMemo(() => {
+    if (batchScope === 'all') return VOXEL_ASSET_REGISTRY.map((d) => d.id);
+    if (batchScope === 'missing') return VOXEL_ASSET_REGISTRY.filter((d) => !savedRegistryIds.has(d.id)).map((d) => d.id);
+    if (batchScope === 'military') return VOXEL_ASSET_REGISTRY.filter((d) => d.kind === 'character' || d.kind === 'siege').map((d) => d.id);
+    if (batchScope === 'buildings') return VOXEL_ASSET_REGISTRY.filter((d) => d.kind === 'structure' || d.kind === 'wall').map((d) => d.id);
+    if (batchScope === 'nature') return VOXEL_ASSET_REGISTRY.filter((d) => d.kind === 'tree' || d.kind === 'grass' || d.kind === 'rock').map((d) => d.id);
+    return customBatchIds;
+  }, [batchScope, savedRegistryIds, customBatchIds]);
+
+  const toggleCustomBatchId = (id: string) => {
+    setBatchScope('custom');
+    setCustomBatchIds((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]));
+  };
+
+  /** Sequential batch generation for all target game slots with incremental server saving. */
+  const runBatchGenerateAI = async () => {
+    if (batchRunning || busy) return;
+    if (!settings.baseUrl.trim() || !settings.model.trim()) {
+      pushSystem(L('Base URL / Model LLM belum diisi. Buka Pengaturan LLM.', 'LLM Base URL / Model not set. Open LLM Settings.'));
+      setShowSettings(true);
+      return;
+    }
+    const targets = VOXEL_ASSET_REGISTRY.filter((d) => batchTargetIds.includes(d.id));
+    if (targets.length === 0) {
+      pushSystem(L('Tidak ada slot aset terpilih untuk batch.', 'No asset slots selected for batch.'));
+      return;
+    }
+
+    setBatchRunning(true);
+    const ctrl = new AbortController();
+    batchAbortRef.current = ctrl;
+    const initStatuses: Record<string, 'pending' | 'running' | 'done' | 'error'> = {};
+    for (const t of targets) initStatuses[t.id] = 'pending';
+    setBatchStatuses(initStatuses);
+    setBatchProgress({ done: 0, total: targets.length, currentId: targets[0].id });
+
+    let workingEntries = [...library];
+    const displayName = themes.find((t) => t.id === selectedThemeId)?.name ?? selectedThemeId;
+    let okCount = 0;
+
+    try {
+      for (let i = 0; i < targets.length; i++) {
+        if (ctrl.signal.aborted) break;
+        const def = targets[i];
+        setBatchProgress({ done: i, total: targets.length, currentId: def.id });
+        setBatchStatuses((prev) => ({ ...prev, [def.id]: 'running' }));
+
+        const genKind = themeKindToGeneratorKind(def.kind);
+        const sysPrompt = genKind === 'character' ? VOXEL_SYSTEM_PROMPT : VOXEL_PROP_SYSTEM_PROMPT;
+        const animHint = def.requiredAnims.length ? def.requiredAnims.join(', ') : 'idle';
+        const orientHint =
+          def.kind === 'wall' || def.gameSlot.kind === 'structure' && (def.gameSlot.id === 'bridge' || def.gameSlot.id === 'gatehouse')
+            ? 'Span/width runs along +X/-X axis, front faces +Z.'
+            : 'Front faces +Z.';
+        const userPrompt = [
+          `Create a complete 3D voxel ${def.kind} asset for game slot "${def.id}" (${def.label.en} / ${def.label.id}).`,
+          `Theme / Visual Direction: ${batchStylePrompt.trim() || 'Classic Three Kingdoms Han Dynasty style'}.`,
+          `Constraints: maxHeight=${def.maxHeight} voxels, required animations=[${animHint}]. ${orientHint}`,
+          def.note ? `Rig/Design note: ${def.note}` : '',
+          `Return ONLY valid raw JSON matching the exact schema.`,
+        ].filter(Boolean).join('\n');
+
+        try {
+          const raw = await chatVoxelLLM(
+            settings,
+            [
+              { role: 'system', content: sysPrompt },
+              { role: 'user', content: userPrompt },
+            ],
+            ctrl.signal,
+          );
+          const parsed = extractCharacterJSON(raw);
+          const { character } = repairCharacter(parsed, genKind);
+          if (!character) throw new Error('JSON tidak valid');
+
+          setAssetKind(genKind);
+          setSlotChoice(def.id);
+          setLibName(`${def.label.en} (${selectedThemeId})`);
+          setCurrent(character);
+          setPreviewAnim('idle');
+
+          const entry: VoxelLibraryEntry = {
+            id: uid(),
+            name: `${def.label.en} (${selectedThemeId})`,
+            at: Date.now(),
+            character,
+            assetKind: genKind,
+            themeId: selectedThemeId,
+            registryId: def.id,
+            gameSlot: def.gameSlot,
+          };
+          workingEntries = [entry, ...workingEntries.filter((e) => e.registryId !== def.id)].slice(0, 200);
+          setLibrary(workingEntries);
+          await saveServerVoxelTheme(selectedThemeId, {
+            name: displayName,
+            entries: workingEntries,
+            activate: false,
+          });
+          okCount += 1;
+          setBatchStatuses((prev) => ({ ...prev, [def.id]: 'done' }));
+        } catch (err) {
+          if (ctrl.signal.aborted) break;
+          setBatchStatuses((prev) => ({ ...prev, [def.id]: 'error' }));
+          pushSystem(`Batch [${def.id}] ${L('gagal', 'failed')}: ${err instanceof Error ? err.message : String(err)}`);
+        }
+      }
+      setBatchProgress({ done: targets.length, total: targets.length, currentId: '' });
+      await refreshServerThemes(selectedThemeId);
+      pushSystem(
+        `${L('Batch AI selesai', 'AI Batch finished')}: ${okCount}/${targets.length} ${L('aset tersimpan ke tema', 'assets saved to theme')} "${selectedThemeId}".`,
+      );
+      if (okCount > 0) soundFX.playHorn();
+    } finally {
+      setBatchRunning(false);
+      batchAbortRef.current = null;
+    }
+  };
+
+  /** Bake ALL 36 game assets (selected theme overrides + defaults) into ONE 4096x4096 1:1 voxel atlas & publish to server! */
   const [exportingAtlas, setExportingAtlas] = useState(false);
-  const exportThemeAtlas = async () => {
+  const bakeAndPublishServerAtlas = async (alsoDownloadLocal: boolean) => {
     if (exportingAtlas) return;
     setExportingAtlas(true);
+    setAtlasBakeStatus(`0/${VOXEL_ASSET_REGISTRY.length}`);
     try {
-      const { canvas, manifest } = await bakeDefaultThemeAtlas(0.25);
-      download(canvas.toDataURL('image/png'), 'voxel-default-atlas.png');
-      downloadText(JSON.stringify(manifest, null, 2), 'voxel-default-atlas.json');
-      pushSystem(L('Atlas tema diexport (PNG+JSON). Taruh di folder public/ project — game akan load gambar ini langsung tanpa baking.', 'Theme atlas exported (PNG+JSON). Put them in the project public/ folder — the game loads this image directly with no baking.'));
+      const { canvas, manifest } = await bakeDefaultThemeAtlas(1.0, library, (done, total, id) => {
+        setAtlasBakeStatus(`${done}/${total} · ${id}`);
+      });
+      const pngDataUrl = canvas.toDataURL('image/png');
+      if (alsoDownloadLocal) {
+        download(pngDataUrl, 'voxel-default-atlas.png');
+        downloadText(JSON.stringify(manifest, null, 2), 'voxel-default-atlas.json');
+      } else {
+        await saveServerVoxelThemeAtlas(selectedThemeId, {
+          manifest,
+          pngDataUrl,
+          activate: true,
+        });
+        await refreshServerThemes(selectedThemeId);
+      }
+      pushSystem(
+        alsoDownloadLocal
+          ? L('Atlas 4096×4096 (1:1 voxel, siap zoom 400%) diunduh (PNG+JSON).', '4096×4096 atlas (1:1 voxel, 400% zoom ready) downloaded (PNG+JSON).')
+          : `${L('Atlas 4096×4096 dibake ke server & diaktifkan untuk tema', '4096×4096 atlas baked to server & activated for theme')} "${selectedThemeId}" (${manifest.registryIds.length}/${VOXEL_ASSET_REGISTRY.length} aset).`,
+      );
       soundFX.playHorn();
     } catch (err) {
-      pushSystem(`${L('Export atlas gagal', 'Atlas export failed')}: ${err instanceof Error ? err.message : String(err)}`);
+      pushSystem(`${L('Bake atlas gagal', 'Atlas bake failed')}: ${err instanceof Error ? err.message : String(err)}`);
     } finally {
       setExportingAtlas(false);
+      setAtlasBakeStatus('');
     }
   };
 
@@ -806,35 +1144,249 @@ export function VoxelGeneratorView({ lang, onBack }: Props) {
             <p className="text-[10px] text-[#8F7C62]">{L('Repair otomatis: layer dipad/trim ke ukuran persis, part wajib hilang dibuat minimal/mirror, animasi wajib ditambah kosong.', 'Auto-repair: layers padded/trimmed to exact size, missing required parts synthesized/mirrored, missing animations added empty.')}</p>
           </section>
 
-          {/* Library */}
-          <section className="imperial-panel p-4 rounded-sm space-y-2">
-            <h3 className="font-display text-xs font-bold text-[#F5DFAD] flex items-center gap-1.5">
-              <FolderOpen className="w-3.5 h-3.5 text-[#D4A13E]" /> {L('Library Specimen (lokal)', 'Specimen Library (local)')}
-            </h3>
-            <div className="flex gap-2 flex-wrap">
-              <button onClick={buildDefaultTheme} className="imperial-btn-primary px-3 py-1.5 text-xs rounded-sm flex items-center gap-1.5">
-                <Sparkles className="w-3.5 h-3.5" /> {L('Bangun Tema "Default" (semua aset)', 'Build "Default" Theme (all assets)')}
-              </button>
-              <button onClick={() => void exportThemeAtlas()} disabled={exportingAtlas} className="imperial-btn px-3 py-1.5 text-xs rounded-sm flex items-center gap-1.5 disabled:opacity-50">
-                <Download className="w-3.5 h-3.5" /> {exportingAtlas ? L('Membake atlas…', 'Baking atlas…') : L('Export Atlas Tema (.png)', 'Export Theme Atlas (.png)')}
-              </button>
-              <span className="text-[10px] text-[#8F7C62] py-1.5">{L('31 ID registry → library. Bake per aset bila ingin unduh sheet; atlas game me-bake sisanya otomatis.', '31 registry IDs → library. Bake per asset to download its sheet; the game atlas bakes the rest automatically.')}</span>
+          {/* Server Voxel Themes & Specimen Library */}
+          <section className="imperial-panel p-4 rounded-sm space-y-3">
+            <div className="flex items-center justify-between gap-2 flex-wrap">
+              <h3 className="font-display text-xs font-bold text-[#F5DFAD] flex items-center gap-1.5">
+                <FolderOpen className="w-3.5 h-3.5 text-[#D4A13E]" /> {L('Tema Voxel Server (Tersinkron lintas PC)', 'Server Voxel Themes (Synced across PCs)')}
+              </h3>
+              <span className="text-[10px] px-2 py-0.5 rounded-sm bg-[#27381F] border border-[#7EE092]/50 text-[#CFFFD8]">
+                {L('Aktif di Game', 'Active in Game')}: {themes.find((t) => t.id === activeThemeId)?.name ?? activeThemeId}
+              </span>
             </div>
+
+            {serverError && (
+              <p className="text-[11px] text-[#F08A7A] bg-[#361A16] border border-[#B84A38] px-2.5 py-1.5 rounded-sm">
+                {serverError}
+              </p>
+            )}
+
+            {/* Switch, Activate, Delete Theme */}
+            <div className="flex gap-2 flex-wrap items-center">
+              <select
+                value={selectedThemeId}
+                disabled={themeBusy}
+                onChange={(e) => void loadThemeEntries(e.target.value)}
+                className="imperial-inset px-2.5 py-1.5 text-xs rounded-sm text-[#F5DFAD] min-w-[180px]"
+              >
+                {themes.map((t) => (
+                  <option key={t.id} value={t.id}>
+                    {t.name} ({t.id === 'default' && t.entryCount === 0 ? 'builtin' : `${t.entryCount} aset`})
+                    {t.id === activeThemeId ? ' ★' : ''}
+                  </option>
+                ))}
+              </select>
+
+              <button
+                onClick={() => void activateSelectedTheme()}
+                disabled={themeBusy || selectedThemeId === activeThemeId}
+                className="imperial-btn-primary px-2.5 py-1.5 text-xs rounded-sm flex items-center gap-1 disabled:opacity-40"
+              >
+                <Check className="w-3.5 h-3.5" />
+                <span>{selectedThemeId === activeThemeId ? L('Sedang Aktif', 'Currently Active') : L('Aktifkan ke Game', 'Set Active for Game')}</span>
+              </button>
+
+              {selectedThemeId !== 'default' && (
+                <button
+                  onClick={() => void deleteSelectedTheme()}
+                  disabled={themeBusy}
+                  className="imperial-btn px-2.5 py-1.5 text-xs rounded-sm flex items-center gap-1 text-[#F0A698] disabled:opacity-40"
+                  title={L('Hapus tema ini dari server', 'Delete this theme from server')}
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                  <span>{L('Hapus Tema', 'Delete Theme')}</span>
+                </button>
+              )}
+
+              <button
+                onClick={() => void refreshServerThemes(selectedThemeId)}
+                disabled={themeBusy}
+                className="imperial-btn px-2 py-1.5 text-xs rounded-sm flex items-center gap-1"
+                title={L('Muat ulang dari server', 'Reload from server')}
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${themeBusy ? 'animate-spin' : ''}`} />
+              </button>
+            </div>
+
+            {/* Create New Server Theme (e.g. "xxx") */}
+            <div className="flex gap-2 flex-wrap items-center">
+              <input
+                value={newThemeName}
+                onChange={(e) => setNewThemeName(e.target.value)}
+                onKeyDown={(e) => { if (e.key === 'Enter') void createServerTheme(); }}
+                placeholder={L('Nama tema baru… mis. "xxx" atau "musim-salju"', 'New theme name… e.g. "xxx" or "winter-siege"')}
+                className="flex-1 imperial-inset px-2.5 py-1.5 text-xs rounded-sm min-w-[200px]"
+              />
+              <button
+                onClick={() => void createServerTheme()}
+                disabled={themeBusy || !slugifyThemeId(newThemeName)}
+                className="imperial-btn px-3 py-1.5 text-xs rounded-sm flex items-center gap-1.5 disabled:opacity-40"
+              >
+                <Plus className="w-3.5 h-3.5 text-[#D4A13E]" />
+                <span>{L('Buat Tema di Server', 'Create Server Theme')}</span>
+              </button>
+            </div>
+
+            <div className="flex gap-2 flex-wrap border-t border-[#47331F] pt-2.5">
+              <button onClick={() => void buildDefaultTheme()} disabled={themeBusy || batchRunning} className="imperial-btn px-3 py-1.5 text-xs rounded-sm flex items-center gap-1.5 disabled:opacity-40">
+                <Sparkles className="w-3.5 h-3.5" /> {L(`Isi ${VOXEL_ASSET_REGISTRY.length} Aset Bawaan ke "${selectedThemeId}"`, `Populate ${VOXEL_ASSET_REGISTRY.length} Default Assets into "${selectedThemeId}"`)}
+              </button>
+              <button onClick={() => void bakeAndPublishServerAtlas(false)} disabled={exportingAtlas || batchRunning} className="imperial-btn-primary px-3 py-1.5 text-xs rounded-sm flex items-center gap-1.5 disabled:opacity-50 font-bold">
+                <Layers className="w-3.5 h-3.5" /> {exportingAtlas ? `${L('Baking Atlas 4096²', 'Baking 4096² Atlas')} ${atlasBakeStatus}` : L('Bake Semua ke Server (1 Atlas 4096²)', 'Bake All to Server (1 4096² Atlas)')}
+              </button>
+              <button onClick={() => void bakeAndPublishServerAtlas(true)} disabled={exportingAtlas || batchRunning} className="imperial-btn px-3 py-1.5 text-xs rounded-sm flex items-center gap-1.5 disabled:opacity-50">
+                <Download className="w-3.5 h-3.5" /> {L('Unduh Atlas (.png/.json)', 'Download Atlas (.png/.json)')}
+              </button>
+              {legacyLocalCount > 0 && (
+                <button onClick={() => void importLegacyLocalLibrary()} disabled={themeBusy} className="imperial-btn px-3 py-1.5 text-xs rounded-sm flex items-center gap-1.5 disabled:opacity-40">
+                  <Upload className="w-3.5 h-3.5 text-[#D4A13E]" /> {L(`Impor ${legacyLocalCount} Aset dari Browser`, `Import ${legacyLocalCount} Browser Assets`)}
+                </button>
+              )}
+            </div>
+
+            {/* Batch All-Assets Generator Workflow */}
+            <div className="border border-[#594126] bg-[#160F09] rounded-sm p-3 space-y-2.5">
+              <div className="flex items-center justify-between gap-2 flex-wrap">
+                <h4 className="font-display text-xs font-bold text-[#E6BA64] flex items-center gap-1.5">
+                  <Sparkles className="w-3.5 h-3.5" />
+                  {L(`Alur Kerja Batch: Buat Semua ${VOXEL_ASSET_REGISTRY.length} Aset Game Sekaligus`, `Batch Workflow: Generate All ${VOXEL_ASSET_REGISTRY.length} Game Assets at Once`)}
+                </h4>
+                <span className="text-[10px] font-mono-num text-[#B6A489]">
+                  {savedRegistryIds.size}/{VOXEL_ASSET_REGISTRY.length} {L('tersimpan di tema', 'saved in theme')}
+                </span>
+              </div>
+
+              <div className="space-y-1">
+                <label className="text-[10px] font-bold text-[#D6C5AA] block">
+                  {L('Prompt Gaya Global Tema (dipakai AI untuk seluruh aset):', 'Global Theme Style Prompt (applied by AI to every slot):')}
+                </label>
+                <textarea
+                  rows={2}
+                  value={batchStylePrompt}
+                  onChange={(e) => setBatchStylePrompt(e.target.value)}
+                  disabled={batchRunning}
+                  className="w-full imperial-inset px-2.5 py-1.5 text-xs rounded-sm resize-none"
+                  placeholder={L('Misal: gaya dinasti Han baju zirah hitam-emas, genteng giok hijau, pohon pinus rimbun…', 'e.g. Han dynasty black-gold armor, green jade roof tiles, lush pine trees…')}
+                />
+              </div>
+
+              <div className="flex items-center gap-1.5 flex-wrap text-[10px]">
+                <span className="text-[#B6A489] font-bold">{L('Target:', 'Scope:')}</span>
+                {(
+                  [
+                    ['all', L(`Semua (${VOXEL_ASSET_REGISTRY.length})`, `All (${VOXEL_ASSET_REGISTRY.length})`)],
+                    ['missing', L('Slot Kosong Saja', 'Missing Only')],
+                    ['military', L('Pasukan & Mesin (12)', 'Troops & Siege (12)')],
+                    ['buildings', L('Bangunan & Tembok (15)', 'Buildings & Walls (15)')],
+                    ['nature', L('Pohon & Alam (9)', 'Trees & Nature (9)')],
+                  ] as const
+                ).map(([sId, sLabel]) => (
+                  <button
+                    key={sId}
+                    onClick={() => setBatchScope(sId)}
+                    disabled={batchRunning}
+                    className={`px-2 py-1 rounded-sm ${batchScope === sId ? 'imperial-btn-primary' : 'imperial-btn'}`}
+                  >
+                    {sLabel}
+                  </button>
+                ))}
+              </div>
+
+              <div className="grid grid-cols-2 sm:grid-cols-3 gap-1 max-h-40 overflow-y-auto imperial-inset p-1.5 rounded-sm">
+                {VOXEL_ASSET_REGISTRY.map((d) => {
+                  const isSelected = batchTargetIds.includes(d.id);
+                  const isSaved = savedRegistryIds.has(d.id);
+                  const st = batchStatuses[d.id];
+                  return (
+                    <div
+                      key={d.id}
+                      className={`flex items-center gap-1 px-1.5 py-1 rounded-sm text-[10px] border ${
+                        st === 'running'
+                          ? 'bg-[#3D2B14] border-[#FFE484] text-[#FFE484]'
+                          : st === 'done'
+                            ? 'bg-[#1D3520] border-[#54C77B] text-[#CFFFD8]'
+                            : st === 'error'
+                              ? 'bg-[#3B1815] border-[#E05242] text-[#FFB8B0]'
+                              : isSelected
+                                ? 'bg-[#261B12] border-[#6E5634] text-[#F3E2C1]'
+                                : 'bg-[#18110B] border-transparent text-[#8F7C62]'
+                      }`}
+                    >
+                      <input
+                        type="checkbox"
+                        checked={isSelected}
+                        disabled={batchRunning}
+                        onChange={() => toggleCustomBatchId(d.id)}
+                        className="accent-[#D4A13E] shrink-0"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => loadRegistryPreset(d.id)}
+                        className="flex-1 text-left truncate hover:underline"
+                        title={`${d.id} — klik untuk preview bawaan`}
+                      >
+                        {lang === 'en' ? d.label.en : d.label.id}
+                      </button>
+                      {isSaved && (
+                        <span className="text-[8px] px-1 rounded-sm bg-[#2D4B26] text-[#9EE896] shrink-0">
+                          ✓
+                        </span>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+
+              <div className="flex items-center gap-2 flex-wrap">
+                {!batchRunning ? (
+                  <button
+                    onClick={() => void runBatchGenerateAI()}
+                    disabled={batchTargetIds.length === 0 || busy}
+                    className="imperial-btn-primary px-3.5 py-1.5 text-xs rounded-sm flex items-center gap-1.5 font-display font-bold disabled:opacity-40"
+                  >
+                    <Sparkles className="w-3.5 h-3.5" />
+                    <span>
+                      {L(`Generate ${batchTargetIds.length} Aset via AI`, `Generate ${batchTargetIds.length} Assets via AI`)}
+                    </span>
+                  </button>
+                ) : (
+                  <button
+                    onClick={() => batchAbortRef.current?.abort()}
+                    className="imperial-btn px-3.5 py-1.5 text-xs rounded-sm flex items-center gap-1.5 text-[#FF998A] border-[#E05242]"
+                  >
+                    <Square className="w-3.5 h-3.5" />
+                    <span>{L('Hentikan Batch', 'Stop Batch')}</span>
+                  </button>
+                )}
+                <span className="text-[10px] text-[#B6A489] flex-1">
+                  {batchRunning
+                    ? `${L('Membuat', 'Generating')} ${batchProgress.done + 1}/${batchProgress.total}: ${batchProgress.currentId}…`
+                    : L('1. Isi / Generate aset ke tema → 2. Klik "Bake Semua ke Server" → Game langsung pakai 1 atlas utuh.', '1. Populate / AI-generate slots → 2. Click "Bake All to Server" → Game loads 1 complete atlas.')}
+                </span>
+              </div>
+            </div>
+
             <div className="flex gap-2 flex-wrap">
               <input value={libName} onChange={(e) => setLibName(e.target.value)} placeholder={current.name ?? 'Voxel'} className="flex-1 imperial-inset px-2.5 py-1.5 text-xs rounded-sm min-w-[140px]" />
-              <select value={slotChoice} onChange={(e) => setSlotChoice(e.target.value)} title={L('ID tema statis: bake lalu simpan = plug-and-play ke atlas game', 'Static theme ID: bake then save = plug-and-play into the game atlas')} className="imperial-inset px-2 py-1.5 text-xs rounded-sm text-[#F5DFAD] max-w-[240px]">
+              <select value={slotChoice} onChange={(e) => setSlotChoice(e.target.value)} title={L('ID slot game: simpan ke tema server untuk mengganti aset game', 'Game slot ID: save to server theme to replace in-game asset')} className="imperial-inset px-2 py-1.5 text-xs rounded-sm text-[#F5DFAD] max-w-[240px]">
                 <option value="none">— {L('Tidak dipasang ke game', 'Not plugged into game')} —</option>
                 {VOXEL_ASSET_REGISTRY.map((d) => (
                   <option key={d.id} value={d.id}>{d.id} · {lang === 'en' ? d.label.en : d.label.id}</option>
                 ))}
               </select>
-              <button onClick={saveToLibrary} className="imperial-btn-primary px-3 py-1.5 text-xs rounded-sm flex items-center gap-1.5">
-                <Save className="w-3.5 h-3.5" /> {L('Simpan', 'Save')}
+              <button onClick={() => void saveToLibrary()} disabled={themeBusy || batchRunning} className="imperial-btn-primary px-3 py-1.5 text-xs rounded-sm flex items-center gap-1.5 disabled:opacity-40">
+                <Save className="w-3.5 h-3.5" /> {L('Simpan ke Tema', 'Save to Theme')}
               </button>
             </div>
-            <p className="text-[10px] text-[#8F7C62]">{L('Pilih ID tema (registry statis) + Bake dulu → specimen plug-and-play ke game: unit/pohon/bangunan/tembok langsung di atlas; rumput/batu sebagai scatter_<id> (tampil di map setelah scatter-pass renderer).', 'Pick a theme ID (static registry) + Bake first → specimen plugs into the game: units/trees/structures/walls go straight into the atlas; grass/rocks as scatter_<id> (appear on the map after the renderer scatter pass).')}</p>
-            {library.length === 0 && <p className="text-[11px] text-[#8F7C62]">{L('Belum ada specimen tersimpan.', 'No saved specimens yet.')}</p>}
-            <div className="space-y-1.5">
+            <p className="text-[10px] text-[#8F7C62]">{L('Semua specimen, override, & atlas 4096×4096 tersimpan di server (data/voxel-themes/) sehingga otomatis terbawa antar PC & sesi tanpa baking ulang saat main.', 'All theme specimens, overrides, and 4096×4096 baked atlases are saved on the server (data/voxel-themes/) so they persist across PCs & load instantaneously in-game.')}</p>
+            {library.length === 0 && (
+              <p className="text-[11px] text-[#8F7C62]">
+                {selectedThemeId === 'default'
+                  ? L(`Menggunakan ${VOXEL_ASSET_REGISTRY.length} aset Default bawaan (belum ada override tersimpan di tema "default"). Klik "Isi ${VOXEL_ASSET_REGISTRY.length} Aset Bawaan" bila ingin mengeditnya.`, `Using the ${VOXEL_ASSET_REGISTRY.length} builtin Default assets (no overrides saved yet). Click "Populate ${VOXEL_ASSET_REGISTRY.length} Default Assets" to customize them.`)
+                  : L(`Tema "${selectedThemeId}" belum memiliki override khusus (slot kosong otomatis memakai Default).`, `Theme "${selectedThemeId}" has no custom overrides yet (empty slots fall back to Default).`)}
+              </p>
+            )}
+            <div className="space-y-1.5 max-h-72 overflow-y-auto">
               {library.map((e) => (
                 <div key={e.id} className="flex items-center gap-2 imperial-inset px-2.5 py-1.5 rounded-sm text-[11px]">
                   {e.sheetDataUrl && <img src={e.sheetDataUrl} alt="" className="w-8 h-8 object-contain shrink-0" />}
@@ -843,7 +1395,7 @@ export function VoxelGeneratorView({ lang, onBack }: Props) {
                     <div className="text-[#8F7C62]">{new Date(e.at).toLocaleString()} · {Object.keys(e.character.parts ?? {}).length} parts{e.sheetDataUrl ? ' · ada spritesheet' : ''}{e.registryId ? ` · ${e.registryId}` : e.gameSlot ? ` · ${slotLabel(e.gameSlot)}` : ''}</div>
                   </div>
                   <button onClick={() => loadLibraryEntry(e)} className="imperial-btn px-2 py-1 text-[11px] rounded-sm">{L('Muat', 'Load')}</button>
-                  <button onClick={() => { setLibrary((prev) => { const next = prev.filter((x) => x.id !== e.id); try { localStorage.setItem(LIBRARY_KEY, JSON.stringify(next)); } catch { /* ignore */ } return next; }); }} className="imperial-btn px-2 py-1 text-[11px] rounded-sm" title="Delete">
+                  <button onClick={() => void deleteLibraryEntry(e.id)} disabled={themeBusy} className="imperial-btn px-2 py-1 text-[11px] rounded-sm disabled:opacity-40" title="Delete">
                     <Trash2 className="w-3.5 h-3.5" />
                   </button>
                 </div>
@@ -896,6 +1448,11 @@ export function VoxelGeneratorView({ lang, onBack }: Props) {
                 <button onClick={() => loadPropSample('rockCluster')} className="imperial-btn px-2 py-1 text-[11px] rounded-sm">Gugusan Batu</button>
                 <button onClick={() => loadPropSample('wall')} className="imperial-btn px-2 py-1 text-[11px] rounded-sm">Tembok</button>
                 <button onClick={() => loadPropSample('wallCorner')} className="imperial-btn px-2 py-1 text-[11px] rounded-sm">Sudut Tembok</button>
+                <button onClick={() => loadRegistryPreset('structure.rice_paddy')} className="imperial-btn px-2 py-1 text-[11px] rounded-sm">Sawah</button>
+                <button onClick={() => loadRegistryPreset('siege.trebuchet')} className="imperial-btn px-2 py-1 text-[11px] rounded-sm">Trebuchet</button>
+                <button onClick={() => loadRegistryPreset('siege.siege_tower')} className="imperial-btn px-2 py-1 text-[11px] rounded-sm">Menara Kepung</button>
+                <button onClick={() => loadRegistryPreset('siege.battering_ram')} className="imperial-btn px-2 py-1 text-[11px] rounded-sm">Ram</button>
+                <button onClick={() => loadRegistryPreset('siege.ladder_crew')} className="imperial-btn px-2 py-1 text-[11px] rounded-sm">Tangga</button>
               </>
             )}
           </div>

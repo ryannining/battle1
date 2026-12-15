@@ -168,60 +168,64 @@ export function generateSkirmishMap(
     });
   }
 
-  // Main Central War Road connecting Player East Gate -> shallow moat/river fords -> Enemy West Gate
+  // Main Central War Road spanning cleanly across Player West->East Plaza -> Central Bridge -> Enemy West->East Plaza
   splines.push({
     id: 'road_main',
     kind: 'road',
-    width: 24,
+    width: 20,
     points: [
+      { x: playerTown.minX + 24, y: playerTown.centerY },
       { x: playerTown.centerX, y: playerTown.centerY },
-      { x: playerTown.maxX + 26, y: playerTown.centerY },
-      { x: playerTown.maxX + 58, y: playerTown.centerY },
+      { x: playerTown.maxX + 30, y: playerTown.centerY },
+      { x: playerTown.maxX + 64, y: playerTown.centerY },
       { x: (playerTown.maxX + centerBridge.leftApproach.x) * 0.5, y: (playerTown.centerY + centerBridge.leftApproach.y) * 0.52 },
       centerBridge.leftApproach,
       centerBridge.pt,
       centerBridge.rightApproach,
       { x: (enemyTown.minX + centerBridge.rightApproach.x) * 0.5, y: (enemyTown.centerY + centerBridge.rightApproach.y) * 0.48 },
-      { x: enemyTown.minX - 58, y: enemyTown.centerY },
-      { x: enemyTown.minX - 26, y: enemyTown.centerY },
+      { x: enemyTown.minX - 64, y: enemyTown.centerY },
+      { x: enemyTown.minX - 30, y: enemyTown.centerY },
       { x: enemyTown.centerX, y: enemyTown.centerY },
+      { x: enemyTown.maxX - 24, y: enemyTown.centerY },
     ],
   });
 
-  // Northern Flank Road with clean moat & river shallow fords
+  // Northern Flank Road running continuously through Player North->South Avenue & North Bridge
   splines.push({
     id: 'road_north',
     kind: 'road',
-    width: 20,
+    width: 18,
     points: [
+      { x: playerTown.centerX, y: playerTown.maxY - 24 },
       { x: playerTown.centerX, y: playerTown.centerY },
-      { x: playerTown.centerX, y: playerTown.minY - 26 },
-      { x: playerTown.centerX, y: playerTown.minY - 58 },
+      { x: playerTown.centerX, y: playerTown.minY - 30 },
+      { x: playerTown.centerX, y: playerTown.minY - 64 },
       { x: (playerTown.centerX + northBridge.leftApproach.x) * 0.5, y: (playerTown.minY + northBridge.leftApproach.y) * 0.5 },
       northBridge.leftApproach,
       northBridge.pt,
       northBridge.rightApproach,
-      { x: enemyTown.minX - 58, y: enemyTown.centerY },
-      { x: enemyTown.minX - 26, y: enemyTown.centerY },
+      { x: enemyTown.minX - 64, y: enemyTown.centerY },
+      { x: enemyTown.minX - 30, y: enemyTown.centerY },
     ],
   });
 
-  // Southern Flank Road with clean moat & river shallow fords
+  // Southern Flank Road connecting Player East flank -> South Bridge -> Enemy South->North Avenue
   if (bridgeCount === 3) {
     splines.push({
       id: 'road_south',
       kind: 'road',
-      width: 20,
+      width: 18,
       points: [
-        { x: playerTown.maxX + 26, y: playerTown.centerY },
-        { x: playerTown.maxX + 58, y: playerTown.centerY },
+        { x: playerTown.maxX + 30, y: playerTown.centerY },
+        { x: playerTown.maxX + 64, y: playerTown.centerY },
         { x: (playerTown.maxX + southBridge.leftApproach.x) * 0.5, y: (playerTown.centerY + southBridge.leftApproach.y) * 0.5 },
         southBridge.leftApproach,
         southBridge.pt,
         southBridge.rightApproach,
-        { x: enemyTown.centerX, y: enemyTown.maxY + 58 },
-        { x: enemyTown.centerX, y: enemyTown.maxY + 26 },
+        { x: enemyTown.centerX, y: enemyTown.maxY + 64 },
+        { x: enemyTown.centerX, y: enemyTown.maxY + 30 },
         { x: enemyTown.centerX, y: enemyTown.centerY },
+        { x: enemyTown.centerX, y: enemyTown.minY + 24 },
       ],
     });
   }
@@ -261,13 +265,9 @@ export function generateSkirmishMap(
     const y1 = maxY + pad;
     const pts: SplinePoint[] = [];
     const steps = 4;
-    // Top edge (x0 -> x1 at y0)
     for (let i = 0; i < steps; i++) pts.push({ x: x0 + ((x1 - x0) * i) / steps, y: y0 });
-    // Right edge (y0 -> y1 at x1)
     for (let i = 0; i < steps; i++) pts.push({ x: x1, y: y0 + ((y1 - y0) * i) / steps });
-    // Bottom edge (x1 -> x0 at y1)
     for (let i = 0; i < steps; i++) pts.push({ x: x1 - ((x1 - x0) * i) / steps, y: y1 });
-    // Left edge (y1 -> y0 at x0)
     for (let i = 0; i < steps; i++) pts.push({ x: x0, y: y1 - ((y1 - y0) * i) / steps });
     pts.push({ x: x0, y: y0 });
     pts.push({ x: x0 + (x1 - x0) / steps, y: y0 });
@@ -363,152 +363,154 @@ export function generateSkirmishMap(
     const isPlayer = side === 'attacker';
     const { minX, minY, maxX, maxY } = tb;
 
-    // 4 Corner Watchtowers
+    // 4 Corner Watchtowers (96x96 stone bastions locking flush with walls!)
     addStruct('watchtower', minX, minY, 0, side);
     addStruct('watchtower', maxX, minY, 1, side);
     addStruct('watchtower', minX, maxY, 0, side);
     addStruct('watchtower', maxX, maxY, 1, side);
 
-    // North Wall
-    const northGate = isPlayer || rng() > 0.55;
+    // Gated wall segments (+28, +64, [gatehouse +112], +160, +196) & solid wall (+28, +62, +96, +128, +162, +196)
+    // overlap cleanly by 3-11 voxels with corners & gatehouses so there are ZERO perimeter gaps!
+    const gatedOffsets = [28, 64, 160, 196];
+    const solidOffsets = [28, 62, 96, 128, 162, 196];
+
+    // North Wall (always open on Player side for N flank road; optional on Enemy side)
+    const northGate = isPlayer;
     if (northGate) {
-      addStruct('wall_h', minX + 32, minY, 0, side);
-      addStruct('wall_h', minX + 64, minY, 0, side);
-      addStruct('gatehouse', minX + 112, minY, 0, side);
-      addStruct('wall_h', minX + 160, minY, 0, side);
-      addStruct('wall_h', minX + 192, minY, 0, side);
+      for (const ox of gatedOffsets) addStruct('wall_h', minX + ox, minY, 0, side);
+      addStruct('gatehouse', minX + 112, minY, 2, side);
+      if (biome === 'river_valley') addStruct('bridge', minX + 112, minY - moatPad, 1, side);
     } else {
-      for (let x = minX + 32; x <= maxX - 32; x += 32) {
-        addStruct('wall_h', x, minY, 0, side);
-      }
+      for (const ox of solidOffsets) addStruct('wall_h', minX + ox, minY, 0, side);
     }
 
-    // South Wall
-    const southGate = !isPlayer || rng() > 0.55;
+    // South Wall (always open on Enemy side when 3rd bridge exists; solid on Player side for clean sheltered rear)
+    const southGate = !isPlayer && bridgeCount === 3;
     if (southGate) {
-      addStruct('wall_h', minX + 32, maxY, 0, side);
-      addStruct('wall_h', minX + 64, maxY, 0, side);
+      for (const ox of gatedOffsets) addStruct('wall_h', minX + ox, maxY, 0, side);
       addStruct('gatehouse', minX + 112, maxY, 0, side);
-      addStruct('wall_h', minX + 160, maxY, 0, side);
-      addStruct('wall_h', minX + 192, maxY, 0, side);
+      if (biome === 'river_valley') addStruct('bridge', minX + 112, maxY + moatPad, 1, side);
     } else {
-      for (let x = minX + 32; x <= maxX - 32; x += 32) {
-        addStruct('wall_h', x, maxY, 0, side);
-      }
+      for (const ox of solidOffsets) addStruct('wall_h', minX + ox, maxY, 0, side);
     }
 
-    // West Wall
+    // West Wall (Enemy front gate)
     const westGate = !isPlayer;
     if (westGate) {
-      addStruct('wall_v', minX, minY + 32, 1, side);
-      addStruct('wall_v', minX, minY + 64, 1, side);
-      addStruct('gatehouse', minX, minY + 112, 1, side);
-      addStruct('wall_v', minX, minY + 160, 1, side);
-      addStruct('wall_v', minX, minY + 192, 1, side);
+      for (const oy of gatedOffsets) addStruct('wall_v', minX, minY + oy, 1, side);
+      addStruct('gatehouse', minX, minY + 112, 3, side);
+      if (biome === 'river_valley') addStruct('bridge', minX - moatPad, minY + 112, 0, side);
     } else {
-      for (let y = minY + 32; y <= maxY - 32; y += 32) {
-        addStruct('wall_v', minX, y, 1, side);
-      }
+      for (const oy of solidOffsets) addStruct('wall_v', minX, minY + oy, 1, side);
     }
 
-    // East Wall
+    // East Wall (Player front gate)
     const eastGate = isPlayer;
     if (eastGate) {
-      addStruct('wall_v', maxX, minY + 32, 1, side);
-      addStruct('wall_v', maxX, minY + 64, 1, side);
+      for (const oy of gatedOffsets) addStruct('wall_v', maxX, minY + oy, 1, side);
       addStruct('gatehouse', maxX, minY + 112, 1, side);
-      addStruct('wall_v', maxX, minY + 160, 1, side);
-      addStruct('wall_v', maxX, minY + 192, 1, side);
+      if (biome === 'river_valley') addStruct('bridge', maxX + moatPad, minY + 112, 0, side);
     } else {
-      for (let y = minY + 32; y <= maxY - 32; y += 32) {
-        addStruct('wall_v', maxX, y, 1, side);
-      }
+      for (const oy of solidOffsets) addStruct('wall_v', maxX, minY + oy, 1, side);
     }
 
-    // Gatehouse exits cross the moat via seamless shallow-water fords (road blended with water in shader)
-
-    // Auto-Generated Interior Town Layout (shuffled per seed!)
+    // Bustling Han Walled Capital: 4 densely built quarters + Imperial Palace Ward (15 interior buildings!)
     const palacePos = isPlayer
-      ? { x: minX + 76, y: maxY - 72 }
-      : { x: maxX - 76, y: minY + 72 };
-    addStruct('palace', palacePos.x, palacePos.y, isPlayer ? 0 : 1, side);
+      ? { x: minX + 60, y: minY + 174, ang: 1 as FacingAngle }
+      : { x: minX + 164, y: minY + 50, ang: 0 as FacingAngle };
+    addStruct('palace', palacePos.x, palacePos.y, palacePos.ang, side);
 
-    const candidatePlots: { x: number; y: number; ang: FacingAngle }[] = isPlayer
+    const wardItems: { type: StructureType; x: number; y: number; ang: FacingAngle }[] = isPlayer
       ? [
-          { x: minX + 152, y: minY + 64, ang: 0 },
-          { x: minX + 66, y: minY + 64, ang: 1 },
-          { x: minX + 158, y: maxY - 62, ang: 0 },
-          { x: minX + 126, y: minY + 118, ang: 1 },
-          { x: minX + 62, y: minY + 118, ang: 0 },
+          // Palace Ward companions (SW)
+          { type: 'house', x: minX + 40, y: minY + 138, ang: 1 },
+          { type: 'granary', x: minX + 78, y: minY + 139, ang: 0 },
+          // Grand Bazaar Quarter (NE near front & north gates)
+          { type: 'market', x: minX + 140, y: minY + 40, ang: 0 },
+          { type: 'market', x: minX + 178, y: minY + 40, ang: 1 },
+          { type: 'market', x: minX + 140, y: minY + 76, ang: 1 },
+          { type: 'market', x: minX + 178, y: minY + 76, ang: 0 },
+          // Garrison & Artisan Quarter (NW)
+          { type: 'barracks', x: minX + 44, y: minY + 42, ang: 0 },
+          { type: 'forge', x: minX + 82, y: minY + 42, ang: 0 },
+          { type: 'granary', x: minX + 42, y: minY + 78, ang: 1 },
+          { type: 'house', x: minX + 80, y: minY + 78, ang: 0 },
+          // Residential Courtyard Quarter (SE)
+          { type: 'house', x: minX + 142, y: minY + 144, ang: 1 },
+          { type: 'house', x: minX + 180, y: minY + 144, ang: 0 },
+          { type: 'granary', x: minX + 142, y: minY + 180, ang: 0 },
+          { type: 'house', x: minX + 180, y: minY + 180, ang: 1 },
         ]
       : [
-          { x: minX + 66, y: maxY - 64, ang: 1 },
-          { x: maxX - 66, y: maxY - 64, ang: 0 },
-          { x: minX + 66, y: minY + 64, ang: 1 },
-          { x: minX + 102, y: minY + 116, ang: 0 },
-          { x: maxX - 62, y: minY + 132, ang: 1 },
+          // Palace Ward companions (NE)
+          { type: 'house', x: minX + 184, y: minY + 86, ang: 0 },
+          { type: 'granary', x: minX + 146, y: minY + 85, ang: 1 },
+          // Grand Bazaar Quarter (SW near front & south gates)
+          { type: 'market', x: minX + 46, y: minY + 148, ang: 1 },
+          { type: 'market', x: minX + 84, y: minY + 148, ang: 0 },
+          { type: 'market', x: minX + 46, y: minY + 184, ang: 0 },
+          { type: 'market', x: minX + 84, y: minY + 184, ang: 1 },
+          // Garrison & Artisan Quarter (SE)
+          { type: 'barracks', x: minX + 180, y: minY + 182, ang: 1 },
+          { type: 'forge', x: minX + 142, y: minY + 182, ang: 1 },
+          { type: 'granary', x: minX + 182, y: minY + 146, ang: 0 },
+          { type: 'house', x: minX + 144, y: minY + 146, ang: 1 },
+          // Residential Courtyard Quarter (NW)
+          { type: 'house', x: minX + 82, y: minY + 80, ang: 0 },
+          { type: 'house', x: minX + 44, y: minY + 80, ang: 1 },
+          { type: 'granary', x: minX + 82, y: minY + 44, ang: 1 },
+          { type: 'house', x: minX + 44, y: minY + 44, ang: 0 },
         ];
 
-    // Civilian & Treasury districts protected inside the fortress walls
-    const districts: StructureType[] = ['granary', 'market', 'house', 'house', 'market'];
-    for (let i = districts.length - 1; i > 0; i--) {
-      const j = Math.floor(rng() * (i + 1));
-      [districts[i], districts[j]] = [districts[j], districts[i]];
-    }
-    candidatePlots.forEach((plot, idx) => {
-      addStruct(districts[idx], plot.x, plot.y, plot.ang, side);
+    wardItems.forEach((item) => {
+      addStruct(item.type, item.x, item.y, item.ang, side);
     });
 
-    // Infill plots: physical-scale sprites (ppv 0.25) are far smaller than the old
-    // assumptions, so densify the interior instead of leaving empty plots.
-    const infillRel: [number, number][] = isPlayer
-      ? [[110, 64], [190, 110], [110, 162], [48, 180]]
-      : [[114, 64], [34, 110], [114, 162], [176, 180]];
-    const infillTypes: StructureType[] = ['house', 'market', 'house', 'granary'];
-    infillRel.forEach(([rx, ry], idx) => {
-      addStruct(infillTypes[idx % infillTypes.length], minX + rx, minY + ry, (idx % 2) as FacingAngle, side);
-    });
-
-    // Military Production on Side/Forward Flanks + Agricultural & Village Districts Sheltered Behind the Fortress!
+    // Forward Military Staging Outpost + Sheltered Rear Agricultural Terraced Paddies & Village
     if (isPlayer) {
-      // Outdoor Barracks (Infantry/Archers/Cavalry) & Siege Forge (Rams/Towers/Trebuchets)
-      addStruct('barracks', maxX + 94, minY + 18, 0, side);
-      addStruct('forge', minX + 128, minY - 88, 0, side);
-      addStruct('camp', maxX + 150, minY + 62, 0, side);
+      // Grouped Military Outpost on forward NE flank (clear of moat & roads)
+      addStruct('barracks', maxX + 86, minY + 30, 0, side);
+      addStruct('forge', maxX + 128, minY + 32, 0, side);
+      addStruct('camp', maxX + 106, minY + 74, 0, side);
 
-      // Sheltered Rear-West & Rear-South Agricultural Belt (far behind SW fortress walls, safe from enemy)
-      addStruct('rice_paddy', minX - 66, minY + 68, 0, side);
-      addStruct('rice_paddy', minX - 66, minY + 144, 2, side);
-      addStruct('rice_paddy', minX + 54, maxY + 72, 1, side);
-      addStruct('rice_paddy', minX + 128, maxY + 72, 3, side);
-      addStruct('rice_paddy', minX - 48, maxY + 58, 0, side);
-      // Protected rear granary & village houses boosting civilian growth & population cap
-      addStruct('granary', minX - 60, minY + 6, 0, side);
-      addStruct('house', minX + 206, maxY + 70, 0, side);
-      addStruct('house', minX - 62, maxY - 12, 1, side);
+      // Sheltered Rear-West & Rear-South Terraced Rice Belt + Hamlet (spaced for 43x43 10cm paddies!)
+      addStruct('rice_paddy', minX - 74, minY + 56, 0, side);
+      addStruct('rice_paddy', minX - 74, minY + 114, 0, side);
+      addStruct('rice_paddy', minX - 74, minY + 172, 0, side);
+      addStruct('rice_paddy', minX + 46, maxY + 74, 1, side);
+      addStruct('rice_paddy', minX + 112, maxY + 74, 1, side);
+      addStruct('granary', minX - 74, minY - 4, 0, side);
+      addStruct('house', minX + 178, maxY + 70, 0, side);
+      addStruct('house', minX - 74, maxY + 4, 1, side);
     } else {
-      // Enemy Outdoor Barracks & Siege Forge
-      addStruct('barracks', minX - 94, maxY - 18, 1, side);
-      addStruct('forge', maxX - 128, maxY + 88, 1, side);
-      addStruct('camp', minX - 150, maxY - 62, 1, side);
+      // Grouped Enemy Military Outpost on forward SW flank
+      addStruct('barracks', minX - 86, maxY - 30, 1, side);
+      addStruct('forge', minX - 128, maxY - 32, 1, side);
+      addStruct('camp', minX - 106, maxY - 74, 1, side);
 
-      // Sheltered Rear-East & Rear-North Agricultural Belt (far behind NE fortress walls, safe from player)
-      addStruct('rice_paddy', maxX + 66, maxY - 68, 0, side);
-      addStruct('rice_paddy', maxX + 66, maxY - 144, 2, side);
-      addStruct('rice_paddy', maxX - 54, minY - 72, 1, side);
-      addStruct('rice_paddy', maxX - 128, minY - 72, 3, side);
-      addStruct('rice_paddy', maxX + 48, minY - 58, 0, side);
-      // Protected rear granary & village houses
-      addStruct('granary', maxX + 60, maxY - 6, 1, side);
-      addStruct('house', maxX - 206, minY - 70, 1, side);
-      addStruct('house', maxX + 62, minY + 12, 0, side);
+      // Sheltered Rear-East & Rear-North Terraced Rice Belt + Hamlet
+      addStruct('rice_paddy', maxX + 74, maxY - 56, 0, side);
+      addStruct('rice_paddy', maxX + 74, maxY - 114, 0, side);
+      addStruct('rice_paddy', maxX + 74, maxY - 172, 0, side);
+      addStruct('rice_paddy', maxX - 46, minY - 74, 1, side);
+      addStruct('rice_paddy', maxX - 112, minY - 74, 1, side);
+      addStruct('granary', maxX + 74, maxY + 4, 1, side);
+      addStruct('house', maxX - 178, minY - 70, 1, side);
+      addStruct('house', maxX + 74, minY - 4, 0, side);
     }
   };
 
   buildFortifiedTown(playerTown, 'attacker');
   buildFortifiedTown(enemyTown, 'defender');
 
-  // River crossings use natural shallow-water fords (central valley kept open for battles & flanking palisades)
+  // Arched Stone Bridges across the Grand River + forward flanking palisades
+  if (hasRiver) {
+    addStruct('bridge', centerBridge.pt.x, centerBridge.pt.y, centerBridge.angle, 'defender');
+    addStruct('bridge', northBridge.pt.x, northBridge.pt.y, northBridge.angle, 'defender');
+    if (bridgeCount === 3) {
+      addStruct('bridge', southBridge.pt.x, southBridge.pt.y, southBridge.angle, 'defender');
+    }
+  }
   if (rng() > 0.25) {
     addStruct('palisade', centerBridge.pt.x - 86, centerBridge.pt.y + 42, 0, 'attacker');
     addStruct('palisade', centerBridge.pt.x + 86, centerBridge.pt.y - 42, 1, 'defender');

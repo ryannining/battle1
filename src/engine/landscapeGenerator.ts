@@ -94,6 +94,12 @@ export interface ContinuousLandscape {
   sampledTrenches: { width: number; pts: SplinePoint[] }[];
   sampledMoats: { width: number; pts: SplinePoint[] }[];
   trees: { x: number; y: number; variant: number; flip: boolean; sizeTier: 0 | 1; tint: number }[];
+  scatters: {
+    x: number;
+    y: number;
+    kind: 'grass_tuft' | 'grass_tall' | 'rock_small' | 'rock_cluster' | 'rock_boulder';
+    tint: number;
+  }[];
   townBounds: FortressBounds[];
 }
 
@@ -203,71 +209,145 @@ export function buildContinuousLandscape(map: FortressMapData): ContinuousLandsc
 
   const structures = map.placedStructures ?? [];
 
-  // Organic clustered Chinese forests & riverside weeping willows with flip, sizeTier, and tint variety
+  // Lush dense forests (hutan) + riverbank sakura/willow belts + city courtyard gardens
   const trees: { x: number; y: number; variant: number; flip: boolean; sizeTier: 0 | 1; tint: number }[] = [];
-  const margin = 55;
+  const margin = 48;
   const span = Math.max(200, worldSize - margin * 2);
-  const treeAttempts = worldSize >= 1400 ? 380 : 160;
 
-  for (let i = 0; i < treeAttempts; i++) {
-    // Cluster ~60% of trees into organic groves and ~40% solitary landmarks
-    let tx = hash2d(i, 11) * span + margin;
-    let ty = hash2d(i, 37) * span + margin;
-    if (i % 5 !== 0) {
-      const groveId = Math.floor(i / 4);
-      const gx = hash2d(groveId, 71) * span + margin;
-      const gy = hash2d(groveId, 97) * span + margin;
-      tx = Math.max(margin, Math.min(worldSize - margin, gx + (hash2d(i, 19) - 0.5) * 140));
-      ty = Math.max(margin, Math.min(worldSize - margin, gy + (hash2d(i, 53) - 0.5) * 140));
-    }
-
+  const canPlaceTree = (tx: number, ty: number, minTreeSpacing: number, allowTown = false): boolean => {
+    if (tx < margin || tx > worldSize - margin || ty < margin || ty > worldSize - margin) return false;
     const ix = Math.floor((tx / worldSize) * (heightSize - 1));
     const iy = Math.floor((ty / worldSize) * (heightSize - 1));
     const maskIdx = (iy * heightSize + ix) * 4;
-    const isWater = terrainMasks[maskIdx] > 26;
-    const isRoad = terrainMasks[maskIdx + 1] > 32;
-    const isTrench = terrainMasks[maskIdx + 2] > 32;
-    const inAnyTown = townBounds.some(
-      (tb) => tx > tb.minX - 30 && tx < tb.maxX + 30 && ty > tb.minY - 30 && ty < tb.maxY + 30,
-    );
-    const nearStruct = structures.some(
-      (st) => Math.hypot(st.x - tx, st.y - ty) < (st.type === 'rice_paddy' ? 46 : 30),
-    );
-    const tooCloseToTree = trees.some((tr) => Math.hypot(tr.x - tx, tr.y - ty) < 22);
+    if (terrainMasks[maskIdx] > 24) return false; // water
+    if (terrainMasks[maskIdx + 1] > 28) return false; // road
+    if (terrainMasks[maskIdx + 2] > 28) return false; // trench
+    if (!allowTown) {
+      const inAnyTown = townBounds.some(
+        (tb) => tx > tb.minX - 28 && tx < tb.maxX + 28 && ty > tb.minY - 28 && ty < tb.maxY + 28,
+      );
+      if (inAnyTown) return false;
+    }
+    if (
+      structures.some(
+        (st) =>
+          Math.hypot(st.x - tx, st.y - ty) <
+          (st.type === 'rice_paddy' ? 48 : st.type === 'palace' ? 38 : st.type === 'gatehouse' ? 40 : 28),
+      )
+    ) {
+      return false;
+    }
+    if (trees.some((tr) => Math.hypot(tr.x - tx, tr.y - ty) < minTreeSpacing)) return false;
+    return true;
+  };
 
-    if (!isWater && !isRoad && !isTrench && !inAnyTown && !nearStruct && !tooCloseToTree) {
-      // Check if near riverbank -> prefer Weeping Willow (variant 1)!
-      let nearWater = false;
-      for (let oy = -2; oy <= 2 && !nearWater; oy++) {
-        for (let ox = -2; ox <= 2 && !nearWater; ox++) {
-          const nx = Math.max(0, Math.min(heightSize - 1, ix + ox));
-          const ny = Math.max(0, Math.min(heightSize - 1, iy + oy));
-          if (terrainMasks[(ny * heightSize + nx) * 4] > 60) nearWater = true;
-        }
+  const isNearWater = (tx: number, ty: number): boolean => {
+    const ix = Math.floor((tx / worldSize) * (heightSize - 1));
+    const iy = Math.floor((ty / worldSize) * (heightSize - 1));
+    for (let oy = -3; oy <= 3; oy++) {
+      for (let ox = -3; ox <= 3; ox++) {
+        const nx = Math.max(0, Math.min(heightSize - 1, ix + ox));
+        const ny = Math.max(0, Math.min(heightSize - 1, iy + oy));
+        if (terrainMasks[(ny * heightSize + nx) * 4] > 60) return true;
       }
-      const variant = nearWater ? 1 : [0, 2, 3, 2, 0][i % 5];
-      const flip = hash2d(i, 131) > 0.5;
-      const sizeTier: 0 | 1 = hash2d(i, 157) > 0.5 ? 1 : 0;
-      const tint = 0.92 + hash2d(i, 181) * 0.12;
-      trees.push({ x: tx, y: ty, variant, flip, sizeTier, tint });
+    }
+    return false;
+  };
+
+  // 1) Dense interconnected woodland forests (12 forest nuclei, up to 24 tightly packed clusters per forest!)
+  const forestCount = worldSize >= 1400 ? 14 : 6;
+  for (let g = 0; g < forestCount; g++) {
+    const gx = hash2d(g * 13 + 5, 71) * span + margin;
+    const gy = hash2d(g * 13 + 5, 97) * span + margin;
+    const groveVariant = g % 5 === 0 ? 1 : g % 4 === 3 ? 3 : g % 2 === 0 ? 0 : 2;
+    const treesInForest = worldSize >= 1400 ? 22 : 14;
+    for (let k = 0; k < treesInForest; k++) {
+      const ang = hash2d(g * 97 + k, 19) * Math.PI * 2;
+      const rad = Math.sqrt(hash2d(g * 97 + k, 53)) * 96;
+      const tx = gx + Math.cos(ang) * rad;
+      const ty = gy + Math.sin(ang) * rad;
+      if (!canPlaceTree(tx, ty, 20)) continue;
+      const nearW = isNearWater(tx, ty);
+      const variant = nearW ? 1 : hash2d(g * 97 + k, 223) < 0.78 ? groveVariant : (groveVariant + 2) % 4;
+      trees.push({
+        x: tx,
+        y: ty,
+        variant,
+        flip: hash2d(g * 97 + k, 131) > 0.5,
+        sizeTier: hash2d(g * 97 + k, 157) > 0.38 ? 1 : 0,
+        tint: 0.90 + hash2d(g * 97 + k, 181) * 0.14,
+      });
     }
   }
 
-  // Subtle decorative courtyard trees inside each fortified town (avoiding buildings)
+  // 2) Riverbank willow/sakura ribbons + outer woodland scatter
+  const outerAttempts = worldSize >= 1400 ? 220 : 90;
+  for (let i = 0; i < outerAttempts; i++) {
+    const tx = hash2d(i, 11) * span + margin;
+    const ty = hash2d(i, 37) * span + margin;
+    if (!canPlaceTree(tx, ty, 22)) continue;
+    const nearW = isNearWater(tx, ty);
+    const variant = nearW ? 1 : [0, 2, 0, 2, 3][i % 5];
+    trees.push({
+      x: tx,
+      y: ty,
+      variant,
+      flip: hash2d(i, 131) > 0.5,
+      sizeTier: hash2d(i, 157) > 0.45 ? 1 : 0,
+      tint: 0.91 + hash2d(i, 181) * 0.13,
+    });
+  }
+
+  // 3) Lush courtyard & plaza garden trees inside each fortified city (clear of walls, avenues & buildings)
   townBounds.forEach((tb, idx) => {
     const candidates: { x: number; y: number; variant: number; flip: boolean; sizeTier: 0 | 1; tint: number }[] = [
-      { x: tb.minX + 34, y: tb.minY + 34, variant: (idx + 0) % 4, flip: idx % 2 === 1, sizeTier: 0, tint: 1.0 },
-      { x: tb.maxX - 34, y: tb.maxY - 34, variant: (idx + 3) % 4, flip: idx % 2 === 0, sizeTier: 0, tint: 0.96 },
-      { x: (tb.minX + tb.maxX) / 2, y: tb.minY + 34, variant: (idx + 1) % 4, flip: true, sizeTier: 0, tint: 0.98 },
-      { x: tb.minX + 34, y: (tb.minY + tb.maxY) / 2, variant: (idx + 2) % 4, flip: false, sizeTier: 0, tint: 1.02 },
-      { x: tb.maxX - 34, y: (tb.minY + tb.maxY) / 2, variant: (idx + 1) % 4, flip: idx % 2 === 0, sizeTier: 0, tint: 0.94 },
-      { x: (tb.minX + tb.maxX) / 2, y: tb.maxY - 34, variant: (idx + 2) % 4, flip: true, sizeTier: 0, tint: 1.0 },
+      { x: tb.minX + 24, y: tb.minY + 102, variant: 1, flip: false, sizeTier: 0, tint: 1.0 },
+      { x: tb.maxX - 24, y: tb.minY + 102, variant: 2, flip: true, sizeTier: 0, tint: 0.97 },
+      { x: tb.minX + 102, y: tb.minY + 24, variant: 1, flip: true, sizeTier: 0, tint: 0.99 },
+      { x: tb.minX + 102, y: tb.maxY - 24, variant: 2, flip: false, sizeTier: 0, tint: 0.96 },
+      { x: tb.minX + 58, y: tb.minY + 58, variant: (idx + 2) % 3, flip: idx % 2 === 0, sizeTier: 0, tint: 0.98 },
+      { x: tb.maxX - 58, y: tb.maxY - 58, variant: (idx + 1) % 3, flip: idx % 2 === 1, sizeTier: 0, tint: 0.98 },
     ];
     for (const c of candidates) {
-      const collides = structures.some((st) => Math.hypot(st.x - c.x, st.y - c.y) < 26);
-      if (!collides) trees.push(c);
+      if (canPlaceTree(c.x, c.y, 18, true)) trees.push(c);
     }
   });
+
+  // Natural ground scatter pass: grass tufts, tall grass, small rocks, rock clusters & boulders
+  const scatters: ContinuousLandscape['scatters'] = [];
+  const scatterMargin = 38;
+  const scatterSpan = Math.max(200, worldSize - scatterMargin * 2);
+  const scatterAttempts = worldSize >= 1400 ? 520 : 220;
+  for (let i = 0; i < scatterAttempts; i++) {
+    const sx = hash2d(i + 41, 211) * scatterSpan + scatterMargin;
+    const sy = hash2d(i + 41, 307) * scatterSpan + scatterMargin;
+    const ix = Math.max(0, Math.min(heightSize - 1, Math.floor((sx / worldSize) * (heightSize - 1))));
+    const iy = Math.max(0, Math.min(heightSize - 1, Math.floor((sy / worldSize) * (heightSize - 1))));
+    const mIdx = (iy * heightSize + ix) * 4;
+    if (terrainMasks[mIdx] > 20 || terrainMasks[mIdx + 1] > 28 || terrainMasks[mIdx + 2] > 24) continue;
+    const inTown = townBounds.some((tb) => sx > tb.minX - 18 && sx < tb.maxX + 18 && sy > tb.minY - 18 && sy < tb.maxY + 18);
+    if (inTown) continue;
+    const nearStruct = structures.some((st) => Math.hypot(st.x - sx, st.y - sy) < (st.type === 'rice_paddy' ? 44 : 30));
+    if (nearStruct) continue;
+    const nearTree = trees.some((tr) => Math.hypot(tr.x - sx, tr.y - sy) < 14);
+    if (nearTree) continue;
+
+    const elev = heightmap[iy * heightSize + ix];
+    const roll = hash2d(i, 409);
+    let kind: ContinuousLandscape['scatters'][number]['kind'];
+    if (elev > 14 && roll < 0.55) {
+      kind = roll < 0.22 ? 'rock_boulder' : roll < 0.4 ? 'rock_cluster' : 'rock_small';
+    } else if (roll < 0.14) {
+      kind = 'rock_small';
+    } else if (roll < 0.22) {
+      kind = 'rock_cluster';
+    } else if (roll < 0.58) {
+      kind = 'grass_tuft';
+    } else {
+      kind = 'grass_tall';
+    }
+    scatters.push({ x: sx, y: sy, kind, tint: 0.90 + hash2d(i, 503) * 0.16 });
+  }
 
   return {
     worldSize,
@@ -279,6 +359,7 @@ export function buildContinuousLandscape(map: FortressMapData): ContinuousLandsc
     sampledTrenches,
     sampledMoats,
     trees,
+    scatters,
     townBounds,
   };
 }

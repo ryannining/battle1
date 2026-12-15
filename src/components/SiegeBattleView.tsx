@@ -29,22 +29,30 @@ import {
   Wind,
   Wrench,
   Zap,
+  ZoomIn,
+  ZoomOut,
 } from 'lucide-react';
 import { UNIT_DEFINITIONS } from '../data/campaigns';
 import {
   activateTacticalBuff,
   buildWebGLFrameData,
   cancelProductionQueueItem,
+  clearSquadSelection,
   clickRepairStructure,
   createInitialSiegeSimulation,
+  getSquadConditionSnapshot,
   getWeatherModifiers,
   MAX_PLAYER_SQUADS,
+  promoteSquadToAttack,
   recruitSkirmishSquad,
+  selectSquadAtWorld,
+  setSquadCommandMode,
   SKIRMISH_RECRUIT_CATALOG,
   stepSiegeSimulation,
   triggerRepairAllSafe,
   type ProductionQueueItem,
   type SiegeSimulation,
+  type SquadConditionSnapshot,
   type SquadRole,
 } from '../engine/siegeEngine';
 import { buildPixelSpriteAtlas, type PixelSpriteAtlas } from '../engine/spriteAtlas';
@@ -77,6 +85,7 @@ interface SiegeBattleViewProps {
   difficulty: SkirmishDifficulty;
   initialWeather?: WeatherType;
   initialTime?: TimeOfDay;
+  voxelThemeId?: string;
   lang: LanguageMode;
   onExitBattle: (winner: FactionSide | null) => void;
 }
@@ -171,6 +180,7 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
   difficulty,
   initialWeather = 'clear',
   initialTime = 'noon',
+  voxelThemeId,
   lang,
   onExitBattle,
 }) => {
@@ -181,8 +191,13 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
 
   const simRef = useRef<SiegeSimulation | null>(null);
   const atlasRef = useRef<PixelSpriteAtlas | null>(null);
+  const loadedThemeRef = useRef<string | null>(null);
+  const atlasReadyRef = useRef<boolean>(false);
+  const [atlasReady, setAtlasReady] = useState<boolean>(false);
   const rendererRef = useRef<WebGL25DRenderer | null>(null);
   const camRef = useRef<{ x: number; y: number }>({ x: 0, y: 0 });
+  const zoomRef = useRef<number>(1);
+  const [zoomPct, setZoomPct] = useState<number>(100);
   const dragRef = useRef<{
     active: boolean;
     button: number;
@@ -255,19 +270,41 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
   const [showAtlasModal, setShowAtlasModal] = useState(false);
   const [commandDrawerOpen, setCommandDrawerOpen] = useState(true);
   const [actionNotice, setActionNotice] = useState<string | null>(null);
+  const selectedSquadIdRef = useRef<string | null>(null);
+  const [selectedSquad, setSelectedSquad] = useState<SquadConditionSnapshot | null>(null);
 
   const showNotice = (msg: string) => {
     setActionNotice(msg);
     setTimeout(() => setActionNotice((prev) => (prev === msg ? null : prev)), 2800);
   };
 
+  const applyZoom = (nextZoom: number, anchorClientX?: number, anchorClientY?: number) => {
+    const oldZoom = zoomRef.current;
+    const clamped = Math.max(1.0, Math.min(4.0, Math.round(nextZoom * 100) / 100));
+    if (clamped === oldZoom) return;
+    const rect = mainCanvasRef.current?.getBoundingClientRect();
+    const mx =
+      anchorClientX != null && rect ? anchorClientX - rect.left : (rect?.width ?? window.innerWidth) * 0.5;
+    const my =
+      anchorClientY != null && rect ? anchorClientY - rect.top : (rect?.height ?? window.innerHeight) * 0.5;
+    const anchorIx = camRef.current.x + mx / oldZoom;
+    const anchorIy = camRef.current.y + my / oldZoom;
+    zoomRef.current = clamped;
+    camRef.current = {
+      x: anchorIx - mx / clamped,
+      y: anchorIy - my / clamped,
+    };
+    setZoomPct(Math.round(clamped * 100));
+  };
+
   const focusCameraWorld = (wx: number, wy: number) => {
     const sim = simRef.current;
     const h = sim ? sampleHeightAt(sim.landscape, wx, wy) : 8;
     const iso = worldToIso25D(wx, wy, h);
+    const z = zoomRef.current;
     camRef.current = {
-      x: Math.round(iso.x - window.innerWidth / 2),
-      y: Math.round(iso.y - window.innerHeight / 2),
+      x: iso.x - window.innerWidth / (2 * z),
+      y: iso.y - window.innerHeight / (2 * z),
     };
   };
 
@@ -283,12 +320,19 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
       difficulty,
     );
     simRef.current = sim;
+    selectedSquadIdRef.current = null;
+    setSelectedSquad(null);
     setBuffCooldowns({ fire: 0, speed: 0, defense: 0 });
 
-    if (!atlasRef.current) {
+    const targetTheme = voxelThemeId ?? 'default';
+    const needAtlasLoad = !atlasRef.current || loadedThemeRef.current !== targetTheme || !atlasReadyRef.current;
+    if (needAtlasLoad) {
+      atlasReadyRef.current = false;
+      setAtlasReady(false);
       atlasRef.current = buildPixelSpriteAtlas();
     }
-    if (mainCanvasRef.current) {
+
+    if (mainCanvasRef.current && atlasRef.current) {
       if (!rendererRef.current) {
         rendererRef.current = new WebGL25DRenderer(
           mainCanvasRef.current,
@@ -298,22 +342,30 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
       } else {
         rendererRef.current.uploadLandscape(sim.landscape);
       }
-      const curAtlas = atlasRef.current;
-      curAtlas.loadNanoBananaSheets(() => {
-        rendererRef.current?.refreshAtlas(curAtlas);
-      });
+      if (needAtlasLoad) {
+        const curAtlas = atlasRef.current;
+        curAtlas.loadNanoBananaSheets(() => {
+          rendererRef.current?.refreshAtlas(curAtlas);
+          loadedThemeRef.current = targetTheme;
+          atlasReadyRef.current = true;
+          setAtlasReady(true);
+          soundFX.playHorn();
+        }, voxelThemeId);
+      } else {
+        rendererRef.current.refreshAtlas(atlasRef.current);
+        soundFX.playHorn();
+      }
     }
 
     const startX = sim.playerTown.maxX + 45;
     const startY = sim.playerTown.centerY - 45;
     focusCameraWorld(startX, startY);
-    soundFX.playHorn();
   };
 
   useEffect(() => {
     initBattle();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [map, difficulty]);
+  }, [map, difficulty, voxelThemeId]);
 
   useEffect(() => {
     return () => {
@@ -328,7 +380,7 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
     if (ctx) {
       ctx.imageSmoothingEnabled = false;
       ctx.clearRect(0, 0, 2048, 2048);
-      ctx.drawImage(atlasRef.current.canvas, 0, 0);
+      ctx.drawImage(atlasRef.current.canvas, 0, 0, 2048, 2048);
     }
   }, [showAtlasModal]);
 
@@ -366,7 +418,8 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
       const dt = Math.min(0.05, (now - lastTime) / 1000);
       lastTime = now;
 
-      const panSpeed = 580 * dt;
+      const zoom = zoomRef.current;
+      const panSpeed = (580 / zoom) * dt;
       if (keysRef.current.has('w') || keysRef.current.has('arrowup')) camRef.current.y -= panSpeed;
       if (keysRef.current.has('s') || keysRef.current.has('arrowdown')) camRef.current.y += panSpeed;
       if (keysRef.current.has('a') || keysRef.current.has('arrowleft')) camRef.current.x -= panSpeed;
@@ -377,7 +430,7 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
       const atlas = atlasRef.current;
       const canvas = mainCanvasRef.current;
 
-      if (sim && renderer && atlas && canvas) {
+      if (sim && renderer && atlas && canvas && atlasReadyRef.current) {
         stepSiegeSimulation(sim, dt);
 
         const w = Math.floor(canvas.clientWidth);
@@ -393,25 +446,24 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
             sim.trailDirty = false;
           }
 
-          const snapCamX = Math.round(camRef.current.x);
-          const snapCamY = Math.round(camRef.current.y);
-
           const { sprites, rects, lines, torchesWorld } = buildWebGLFrameData(
             sim,
             atlas,
-            snapCamX,
-            snapCamY,
+            camRef.current.x,
+            camRef.current.y,
             w,
             h,
             showTrajectoriesRef.current,
+            zoom,
           );
 
           renderer.renderFrame({
             viewportW: w,
             viewportH: h,
-            camX: snapCamX,
-            camY: snapCamY,
-            timeSec: now * 0.001,
+            camX: camRef.current.x,
+            camY: camRef.current.y,
+            zoom,
+            timeSec: sim.timeAccumulator,
             weather: sim.weather,
             timeOfDay: sim.timeOfDay,
             torchesWorld,
@@ -545,6 +597,15 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
             speed: Math.max(0, prev.speed - 0.2),
             defense: Math.max(0, prev.defense - 0.2),
           }));
+          if (selectedSquadIdRef.current) {
+            const snap = getSquadConditionSnapshot(sim, selectedSquadIdRef.current, lang);
+            if (!snap) {
+              selectedSquadIdRef.current = null;
+              setSelectedSquad(null);
+            } else {
+              setSelectedSquad(snap);
+            }
+          }
         }
       }
 
@@ -575,9 +636,15 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
     const dy = e.clientY - dragRef.current.startY;
     if (dragRef.current.moved || Math.hypot(dx, dy) > 5) {
       dragRef.current.moved = true;
-      camRef.current.x = dragRef.current.camStartX - dx;
-      camRef.current.y = dragRef.current.camStartY - dy;
+      camRef.current.x = dragRef.current.camStartX - dx / zoomRef.current;
+      camRef.current.y = dragRef.current.camStartY - dy / zoomRef.current;
     }
+  };
+
+  const handleCanvasWheel = (e: React.WheelEvent<HTMLCanvasElement>) => {
+    e.preventDefault();
+    const factor = e.deltaY < 0 ? 1.2 : 1 / 1.2;
+    applyZoom(zoomRef.current * factor, e.clientX, e.clientY);
   };
 
   const handleCanvasMouseUp = (e: React.MouseEvent<HTMLCanvasElement>) => {
@@ -589,28 +656,78 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
     const sim = simRef.current;
     if (!sim) return;
     const rect = e.currentTarget.getBoundingClientRect();
-    const ix = e.clientX - rect.left + Math.round(camRef.current.x);
-    const iy = e.clientY - rect.top + Math.round(camRef.current.y);
+    const ix = camRef.current.x + (e.clientX - rect.left) / zoomRef.current;
+    const iy = camRef.current.y + (e.clientY - rect.top) / zoomRef.current;
     const { wx, wy } = screenIsoToWorld(sim.landscape, ix, iy);
 
-    // Quick left-click on a damaged friendly structure starts manual repair
+    // 1. Check if player clicked on a squad (reveals Squad Condition Inspector)
+    const hitSq = selectSquadAtWorld(sim, wx, wy, 20);
+    if (hitSq) {
+      selectedSquadIdRef.current = hitSq.id;
+      setSelectedSquad(getSquadConditionSnapshot(sim, hitSq.id, lang));
+      soundFX.playClick();
+      return;
+    }
+
+    // 2. Otherwise check quick left-click on a damaged friendly structure to repair
     const repairRes = clickRepairStructure(sim, playerSide, wx, wy);
     if (repairRes.status === 'started') {
       showNotice(lang === 'en' ? 'Repairing structure...' : 'Memperbaiki struktur...');
       soundFX.playClick();
+      return;
     } else if (repairRes.status === 'blocked') {
       showNotice(
         lang === 'en'
           ? 'Cannot repair while enemies are nearby!'
           : 'Tidak bisa diperbaiki: masih ada musuh di sekitar!',
       );
+      return;
     } else if (repairRes.status === 'cooldown') {
       showNotice(
         lang === 'en'
           ? `Destroyed ruins cooling down (${repairRes.cooldownSec ?? 10}s) before rebuild.`
           : `Bangunan baru hancur — tunggu jeda ${repairRes.cooldownSec ?? 10} dtk sebelum perbaikan.`,
       );
+      return;
     }
+
+    // 3. Clicked empty ground -> deselect squad
+    if (selectedSquadIdRef.current) {
+      clearSquadSelection(sim);
+      selectedSquadIdRef.current = null;
+      setSelectedSquad(null);
+    }
+  };
+
+  const handleCanvasDoubleClick = (e: React.MouseEvent<HTMLCanvasElement>) => {
+    const sim = simRef.current;
+    if (!sim) return;
+    const rect = e.currentTarget.getBoundingClientRect();
+    const ix = camRef.current.x + (e.clientX - rect.left) / zoomRef.current;
+    const iy = camRef.current.y + (e.clientY - rect.top) / zoomRef.current;
+    const { wx, wy } = screenIsoToWorld(sim.landscape, ix, iy);
+
+    const hitSq = selectSquadAtWorld(sim, wx, wy, 22);
+    if (!hitSq) return;
+
+    selectedSquadIdRef.current = hitSq.id;
+    if (hitSq.side === 'attacker') {
+      const res = promoteSquadToAttack(sim, hitSq.id);
+      if (res.changed) {
+        showNotice(
+          lang === 'en'
+            ? `${res.squadName} switched from Defend to Attack!`
+            : `${res.squadName} diubah ke mode Menyerang!`,
+        );
+      } else if (res.ok) {
+        showNotice(
+          lang === 'en'
+            ? `${res.squadName} is already attacking!`
+            : `${res.squadName} sudah dalam mode Menyerang!`,
+        );
+      }
+    }
+    setSelectedSquad(getSquadConditionSnapshot(sim, hitSq.id, lang));
   };
 
   const handleCanvasContextMenu = (e: React.MouseEvent<HTMLCanvasElement>) => {
@@ -650,15 +767,34 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
 
   return (
     <div className="relative w-full h-full overflow-hidden select-none bg-[#18130E]">
-      {/* WebGL 2.5D Fixed 1:1 Pixel-Perfect Isometric Battlefield */}
+      {/* WebGL 2.5D Isometric Voxel Battlefield (100%–400% Native Voxel Zoom) */}
       <canvas
         ref={mainCanvasRef}
         onMouseDown={handleCanvasMouseDown}
         onMouseMove={handleCanvasMouseMove}
         onMouseUp={handleCanvasMouseUp}
+        onDoubleClick={handleCanvasDoubleClick}
+        onWheel={handleCanvasWheel}
         onContextMenu={handleCanvasContextMenu}
         className="w-full h-full block pixel-canvas cursor-grab active:cursor-grabbing"
       />
+
+      {/* Unified Voxel Pack Loading Barrier — zero mid-game asset swapping */}
+      {!atlasReady && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-[#18130E]">
+          <div className="imperial-panel px-7 py-5 rounded-sm text-center space-y-2 max-w-sm border border-[#D4A13E]">
+            <div className="w-8 h-8 mx-auto rounded-full border-2 border-[#E6BA64] border-t-transparent animate-spin" />
+            <h2 className="font-display text-base font-bold text-[#F5DFAD]">
+              {lang === 'en' ? 'Preparing Voxel Battlefield…' : 'Menyiapkan 1 Paket Aset Voxel…'}
+            </h2>
+            <p className="text-xs text-[#B6A489]">
+              {lang === 'en'
+                ? 'Loading the complete 4096×4096 voxel atlas (100%–400% native zoom ready).'
+                : 'Memuat 1 atlas voxel utuh 4096×4096 sebelum pertempuran dimulai.'}
+            </p>
+          </div>
+        </div>
+      )}
 
       {/* Action Notice Banner */}
       {actionNotice && (
@@ -902,10 +1038,43 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
             </span>
           </button>
 
+          <div
+            className="flex items-center gap-0.5 imperial-inset rounded-sm px-1 py-0.5"
+            title={
+              lang === 'en'
+                ? 'Camera Zoom 100% (5px) to 400% (20px native 1:1 voxel) · Mouse Wheel'
+                : 'Zoom Kamera 100% (5px) hingga 400% (20px voxel 1:1 utuh) · Scroll Mouse'
+            }
+          >
+            <button
+              onClick={() => applyZoom(zoomRef.current - 0.5)}
+              disabled={zoomPct <= 100}
+              className="p-1 text-[#D4A13E] hover:text-[#F5DFAD] disabled:opacity-35"
+              title="Zoom Out"
+            >
+              <ZoomOut className="w-3.5 h-3.5" />
+            </button>
+            <button
+              onClick={() => applyZoom(zoomPct >= 395 ? 1.0 : 4.0)}
+              className="px-1.5 text-[11px] font-mono-num tabular-nums text-[#F5DFAD] font-semibold"
+              title={lang === 'en' ? 'Toggle 100% / 400%' : 'Pindah cepat 100% / 400%'}
+            >
+              {zoomPct}%
+            </button>
+            <button
+              onClick={() => applyZoom(zoomRef.current + 0.5)}
+              disabled={zoomPct >= 400}
+              className="p-1 text-[#D4A13E] hover:text-[#F5DFAD] disabled:opacity-35"
+              title="Zoom In (400% = 20px voxel)"
+            >
+              <ZoomIn className="w-3.5 h-3.5" />
+            </button>
+          </div>
+
           <button
             onClick={() => setShowAtlasModal(true)}
             className="imperial-btn p-1.5 rounded-sm"
-            title="Inspect Spritesheet Atlas"
+            title="Inspect Voxel Spritesheet Atlas (4096×4096)"
           >
             <Layers className="w-3.5 h-3.5 text-[#D4A13E]" />
           </button>
@@ -1297,7 +1466,7 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
             />
             <div className="text-[10px] text-[#B6A489] mt-1 flex justify-between px-0.5">
               <span>{lang === 'en' ? 'Drag: Pan' : 'Drag: Geser'}</span>
-              <span>{lang === 'en' ? 'Click: Repair · WASD' : 'Klik: Perbaiki · WASD'}</span>
+              <span>{lang === 'en' ? 'Click: Inspect · 2×Click: Attack' : 'Klik: Cek Regu · 2×Klik: Serang'}</span>
             </div>
           </div>
 
@@ -1393,13 +1562,191 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
         </div>
       </footer>
 
+      {/* Clicked Squad Condition & Tactical Override Inspector */}
+      {selectedSquad && (
+        <div className="absolute top-[56px] right-2 z-20 w-72 imperial-panel p-2.5 rounded-sm space-y-2 border border-[#D4A13E]/80 shadow-xl">
+          <div className="flex items-start justify-between gap-2 border-b border-[#47331F] pb-1.5">
+            <div className="min-w-0">
+              <div className="flex items-center gap-1.5">
+                <span
+                  className={`w-2 h-2 rounded-full shrink-0 ${
+                    selectedSquad.side === 'attacker' ? 'bg-[#E05242]' : 'bg-[#5290E6]'
+                  }`}
+                />
+                <h3 className="font-display text-xs font-bold text-[#F5DFAD] truncate">
+                  {selectedSquad.name}
+                </h3>
+              </div>
+              <div className="text-[10px] text-[#B6A489] flex items-center gap-1.5 mt-0.5">
+                <span>{selectedSquad.unitLabel}</span>
+                <span>·</span>
+                <span className="text-[#E6BA64]">{selectedSquad.traitLabel}</span>
+              </div>
+            </div>
+            <button
+              onClick={() => {
+                if (simRef.current) clearSquadSelection(simRef.current);
+                selectedSquadIdRef.current = null;
+                setSelectedSquad(null);
+              }}
+              className="text-xs text-[#9E8B6E] hover:text-[#F5DFAD] px-1 leading-none"
+              title={lang === 'en' ? 'Close' : 'Tutup'}
+            >
+              ×
+            </button>
+          </div>
+
+          {/* Condition Badge & Plain-Language Explanation */}
+          <div
+            className={`px-2 py-1.5 rounded-sm border text-[11px] space-y-0.5 ${
+              selectedSquad.statusCode === 'retreat_low_morale' ||
+              selectedSquad.statusCode === 'recovering_morale'
+                ? 'bg-[#122638]/90 border-[#4EA7E0]/70 text-[#BFE6FF]'
+                : selectedSquad.statusCode === 'defend_guarding' ||
+                    selectedSquad.statusCode === 'defend_intercept'
+                  ? 'bg-[#132E20]/90 border-[#54C77B]/70 text-[#C8F7D6]'
+                  : selectedSquad.statusCode === 'manual_hold'
+                    ? 'bg-[#33230E]/90 border-[#E6BA64]/70 text-[#FFE4A3]'
+                    : 'bg-[#361613]/90 border-[#E06853]/70 text-[#FFD8CF]'
+            }`}
+          >
+            <div className="font-bold flex items-center justify-between gap-1">
+              <span>{selectedSquad.headline}</span>
+              <span className="text-[9px] uppercase tracking-wider opacity-85">
+                {selectedSquad.role === 'defend'
+                  ? lang === 'en'
+                    ? 'DEF'
+                    : 'JAGA'
+                  : lang === 'en'
+                    ? 'ATK'
+                    : 'SERANG'}
+              </span>
+            </div>
+            <p className="text-[10px] leading-snug opacity-90">{selectedSquad.explanation}</p>
+          </div>
+
+          {/* Troop Count, HP & Morale Bars */}
+          <div className="grid grid-cols-2 gap-2 text-[10px] font-mono-num tabular-nums">
+            <div>
+              <div className="flex justify-between text-[#D6C5AA]">
+                <span>{lang === 'en' ? 'Troops' : 'Pasukan'}</span>
+                <span>
+                  {selectedSquad.alive}/{selectedSquad.initialCount} ({selectedSquad.hpPct}%)
+                </span>
+              </div>
+              <div className="w-full h-1.5 bg-[#1B140E] border border-[#4A3620] mt-0.5">
+                <div
+                  className="h-full bg-[#68C777] transition-all"
+                  style={{ width: `${selectedSquad.hpPct}%` }}
+                />
+              </div>
+            </div>
+            <div>
+              <div className="flex justify-between text-[#D6C5AA]">
+                <span>{lang === 'en' ? 'Morale' : 'Moral'}</span>
+                <span className={getMoraleStateLabel(selectedSquad.morale, lang).color}>
+                  {selectedSquad.morale}% ({getMoraleStateLabel(selectedSquad.morale, lang).text})
+                </span>
+              </div>
+              <div className="w-full h-1.5 bg-[#1B140E] border border-[#4A3620] mt-0.5">
+                <div
+                  className={`h-full transition-all ${getMoraleStateLabel(selectedSquad.morale, lang).bar}`}
+                  style={{ width: `${selectedSquad.morale}%` }}
+                />
+              </div>
+            </div>
+          </div>
+
+          <div className="text-[10px] text-[#B6A489] flex items-center justify-between">
+            <span>{lang === 'en' ? 'Target' : 'Sasaran'}:</span>
+            <span className="text-[#F3E2C1] font-medium truncate max-w-[165px]">
+              {selectedSquad.targetSummary}
+            </span>
+          </div>
+
+          {/* Direct Squad Commands for Player Units */}
+          {selectedSquad.side === 'attacker' && (
+            <div className="border-t border-[#47331F] pt-2 space-y-1.5">
+              {selectedSquad.canPromoteToAttack && (
+                <button
+                  onClick={() => {
+                    if (!simRef.current) return;
+                    const res = promoteSquadToAttack(simRef.current, selectedSquad.id);
+                    if (res.changed) {
+                      showNotice(
+                        lang === 'en'
+                          ? `${res.squadName} switched to Attack!`
+                          : `${res.squadName} beralih ke Menyerang!`,
+                      );
+                    }
+                    setSelectedSquad(getSquadConditionSnapshot(simRef.current, selectedSquad.id, lang));
+                  }}
+                  className="w-full py-1.5 px-2 rounded-sm text-[11px] font-bold flex items-center justify-center gap-1.5 bg-[#7B251A] hover:bg-[#922C1F] text-[#FFE8B6] border border-[#E68A5C] transition-colors"
+                >
+                  <Swords className="w-3.5 h-3.5" />
+                  <span>
+                    {lang === 'en' ? 'Switch to Attack (2× Click)' : 'Ubah ke Menyerang (Klik 2×)'}
+                  </span>
+                </button>
+              )}
+
+              <div className="grid grid-cols-3 gap-1">
+                <button
+                  onClick={() => {
+                    if (!simRef.current) return;
+                    setSquadCommandMode(simRef.current, selectedSquad.id, 'defend');
+                    setSelectedSquad(getSquadConditionSnapshot(simRef.current, selectedSquad.id, lang));
+                  }}
+                  className={`px-1.5 py-1 text-[10px] rounded-sm border flex items-center justify-center gap-1 ${
+                    selectedSquad.aiMode === 'defend_base' && !selectedSquad.manualHold
+                      ? 'bg-[#1D4B30] border-[#54C77B] text-[#D7F7E0]'
+                      : 'imperial-btn'
+                  }`}
+                >
+                  <Shield className="w-2.5 h-2.5" />
+                  <span>{lang === 'en' ? 'Guard' : 'Jaga'}</span>
+                </button>
+                <button
+                  onClick={() => {
+                    if (!simRef.current) return;
+                    setSquadCommandMode(simRef.current, selectedSquad.id, 'hold');
+                    setSelectedSquad(getSquadConditionSnapshot(simRef.current, selectedSquad.id, lang));
+                  }}
+                  className={`px-1.5 py-1 text-[10px] rounded-sm border flex items-center justify-center gap-1 ${
+                    selectedSquad.manualHold
+                      ? 'bg-[#5E4218] border-[#E6BA64] text-[#FFE4A3]'
+                      : 'imperial-btn'
+                  }`}
+                >
+                  <span>{lang === 'en' ? 'Hold' : 'Tahan'}</span>
+                </button>
+                <button
+                  onClick={() => {
+                    if (!simRef.current) return;
+                    setSquadCommandMode(simRef.current, selectedSquad.id, 'retreat');
+                    setSelectedSquad(getSquadConditionSnapshot(simRef.current, selectedSquad.id, lang));
+                  }}
+                  className={`px-1.5 py-1 text-[10px] rounded-sm border flex items-center justify-center gap-1 ${
+                    selectedSquad.aiMode === 'retreat_recover'
+                      ? 'bg-[#193A52] border-[#54B6EB] text-[#CBEBFF]'
+                      : 'imperial-btn'
+                  }`}
+                >
+                  <span>{lang === 'en' ? 'Retreat' : 'Mundur'}</span>
+                </button>
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+
       {/* Spritesheet Atlas Inspector Modal */}
       {showAtlasModal && (
         <div className="fixed inset-0 z-40 flex items-center justify-center bg-black/75 p-4">
           <div className="imperial-panel p-4 rounded-sm max-w-4xl w-full space-y-3">
             <div className="flex items-center justify-between border-b border-[#594126] pb-2">
               <h3 className="font-display text-sm font-bold text-[#F5DFAD]">
-                1:1 Pixel-Perfect Antialiased Spritesheet Atlas
+                1:1 Native Voxel Spritesheet Atlas (4096×4096 · {zoomPct}% Zoom Active)
               </h3>
               <button
                 onClick={() => setShowAtlasModal(false)}

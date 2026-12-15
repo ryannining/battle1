@@ -62,14 +62,15 @@ export interface VoxelChatMessage {
 export type VoxelAssetKind = 'character' | 'prop';
 
 /** Theme/registry kind (finer than generator mode): drives validation limits + animation contract. */
-export type VoxelThemeKind = 'character' | 'tree' | 'grass' | 'rock' | 'structure' | 'wall';
+export type VoxelThemeKind = 'character' | 'siege' | 'tree' | 'grass' | 'rock' | 'structure' | 'wall';
 
 /** Where a baked library specimen plugs into the main game sprite atlas. */
 export type VoxelGameSlot =
   | { kind: 'tree'; variant: 0 | 1 | 2 | 3 }
-  | { kind: 'structure'; id: string } // StructureType id (incl. wall_h/wall_v/wall_corner)
-  | { kind: 'unit'; id: string } // UnitTypeId
-  | { kind: 'scatter'; id: string }; // grass/rock scatter keys: scatter_<id> in atlas (renderer pass pending)
+  | { kind: 'structure'; id: string } // StructureType id (incl. wall_h/wall_v/wall_corner/rice_paddy)
+  | { kind: 'unit'; id: string } // UnitTypeId (soldiers/cavalry: has attacker/defender)
+  | { kind: 'siege'; id: string } // Siege engine id (no side split: idle/attack)
+  | { kind: 'scatter'; id: string }; // grass/rock scatter keys: scatter_<id> in atlas
 
 export interface VoxelLibraryEntry {
   id: string;

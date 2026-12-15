@@ -86,6 +86,7 @@ layout(location = 2) in vec3 aNormal;
 uniform vec2 uCam;
 uniform vec2 uViewport;
 uniform float uWorldSize;
+uniform float uZoom;
 
 out vec2 vUv;
 out vec2 vWorldPos;
@@ -98,8 +99,8 @@ void main() {
   vHeight = aHeight;
   vNormal = aNormal;
 
-  float isoX = (aWorldPos.x - aWorldPos.y) * 1.12 - uCam.x;
-  float isoY = (aWorldPos.x + aWorldPos.y) * 0.56 - aHeight * 1.25 - uCam.y;
+  float isoX = ((aWorldPos.x - aWorldPos.y) * 1.12 - uCam.x) * uZoom;
+  float isoY = ((aWorldPos.x + aWorldPos.y) * 0.56 - aHeight * 1.25 - uCam.y) * uZoom;
 
   float ndcX = (isoX / uViewport.x) * 2.0 - 1.0;
   float ndcY = 1.0 - (isoY / uViewport.y) * 2.0;
@@ -116,7 +117,6 @@ in float vHeight;
 in vec3 vNormal;
 
 uniform sampler2D uMaskTex;
-uniform sampler2D uGroundTex;
 uniform sampler2D uTrailTex;
 uniform float uTime;
 uniform vec3 uSunDir;
@@ -156,16 +156,19 @@ void main() {
   float trench = mask.b;
   float grassVar = mask.a;
 
-  // Painterly Nano Banana ground texture sampled seamlessly across world coordinates
-  vec3 paintedGround = texture(uGroundTex, vWorldPos * 0.0085).rgb;
+  // Procedural multi-octave voxel-grain soil & meadow ground (zero external AI textures)
   float n1 = noise(vWorldPos * 0.08);
   float n2 = noise(vWorldPos * 0.28);
+  float microTex = hash(floor(vWorldPos * 1.4)) * 0.07 - 0.035;
   float detail = n1 * 0.65 + n2 * 0.35;
 
-  vec3 dryLoam = vec3(0.67, 0.56, 0.39);
-  vec3 grassOlive = vec3(0.42, 0.48, 0.25);
-  vec3 procGround = mix(dryLoam, grassOlive, smoothstep(0.32, 0.72, grassVar * 0.7 + detail * 0.3));
-  vec3 ground = mix(procGround, paintedGround * 1.04, 0.72);
+  vec3 dryLoam = vec3(0.64, 0.53, 0.36);
+  vec3 richEarth = vec3(0.54, 0.44, 0.29);
+  vec3 grassOlive = vec3(0.39, 0.47, 0.23);
+  vec3 grassLush = vec3(0.46, 0.54, 0.27);
+  vec3 soil = mix(richEarth, dryLoam, n1);
+  vec3 meadow = mix(grassOlive, grassLush, n2);
+  vec3 ground = mix(soil, meadow, smoothstep(0.28, 0.74, grassVar * 0.68 + detail * 0.32)) + microTex;
 
   // Road & Stone Courtyard Paver spline blending across all generated Fortresses
   bool insideFortress = false;
@@ -408,7 +411,6 @@ export class WebGL25DRenderer {
   private terrainVbo: WebGLBuffer;
   private terrainVertexCount = 0;
   private maskTex: WebGLTexture;
-  private groundTex: WebGLTexture;
   private trailTex: WebGLTexture;
   private trailTexSize = 256;
 
@@ -446,26 +448,6 @@ export class WebGL25DRenderer {
 
     this.atlasTex = gl.createTexture()!;
     this.refreshAtlas(atlas);
-
-    // 2x2 warm earth fallback until Nano Banana terrain_ground_tile finishes loading
-    this.groundTex = gl.createTexture()!;
-    gl.bindTexture(gl.TEXTURE_2D, this.groundTex);
-    gl.texImage2D(
-      gl.TEXTURE_2D,
-      0,
-      gl.RGBA,
-      2,
-      2,
-      0,
-      gl.RGBA,
-      gl.UNSIGNED_BYTE,
-      new Uint8Array([165, 140, 100, 255, 130, 134, 82, 255, 142, 130, 88, 255, 170, 145, 104, 255]),
-    );
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.REPEAT);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.REPEAT);
-    this.loadGroundTexture('/src/assets/images/terrain_ground_tile_1797257019875.jpg');
 
     this.maskTex = gl.createTexture()!;
     this.trailTex = gl.createTexture()!;
@@ -564,7 +546,9 @@ export class WebGL25DRenderer {
     const gl = this.gl;
     gl.bindTexture(gl.TEXTURE_2D, this.atlasTex);
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, atlas.canvas);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+    gl.generateMipmap(gl.TEXTURE_2D);
+    // Smooth mipmapped downscale at 100% zoom (5px character) + crisp 1:1 voxel at 400% zoom (20px character)
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
@@ -581,23 +565,6 @@ export class WebGL25DRenderer {
     } else {
       gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, size, size, gl.RED, gl.UNSIGNED_BYTE, bytes);
     }
-  }
-
-  public loadGroundTexture(url: string) {
-    const img = new Image();
-    img.crossOrigin = 'anonymous';
-    img.onload = () => {
-      const gl = this.gl;
-      if (gl.isContextLost()) return;
-      gl.bindTexture(gl.TEXTURE_2D, this.groundTex);
-      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, img);
-      gl.generateMipmap(gl.TEXTURE_2D);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.REPEAT);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.REPEAT);
-    };
-    img.src = url;
   }
 
   public uploadLandscape(landscape: ContinuousLandscape) {
@@ -689,6 +656,7 @@ export class WebGL25DRenderer {
     viewportH: number;
     camX: number;
     camY: number;
+    zoom?: number;
     timeSec: number;
     weather: WeatherType;
     timeOfDay: TimeOfDay;
@@ -703,6 +671,7 @@ export class WebGL25DRenderer {
       viewportH,
       camX,
       camY,
+      zoom = 1,
       timeSec,
       weather,
       timeOfDay,
@@ -750,10 +719,6 @@ export class WebGL25DRenderer {
     const fogFactor = weather === 'fog' ? 1.0 : weather === 'rain' ? 0.22 : 0.0;
     const galeFactor = weather === 'gale' ? 1.0 : 0.0;
 
-    // Snap camera to exact integer screen pixels for true 1:1 pixel-perfect alignment
-    const snapCamX = Math.round(camX);
-    const snapCamY = Math.round(camY);
-
     // 1. Render Continuous Heightmap & Spline Terrain
     gl.useProgram(this.terrainProg);
     gl.bindVertexArray(this.terrainVao);
@@ -761,14 +726,12 @@ export class WebGL25DRenderer {
     gl.bindTexture(gl.TEXTURE_2D, this.maskTex);
     gl.uniform1i(gl.getUniformLocation(this.terrainProg, 'uMaskTex'), 0);
     gl.activeTexture(gl.TEXTURE1);
-    gl.bindTexture(gl.TEXTURE_2D, this.groundTex);
-    gl.uniform1i(gl.getUniformLocation(this.terrainProg, 'uGroundTex'), 1);
-    gl.activeTexture(gl.TEXTURE2);
     gl.bindTexture(gl.TEXTURE_2D, this.trailTex);
-    gl.uniform1i(gl.getUniformLocation(this.terrainProg, 'uTrailTex'), 2);
-    gl.uniform2f(gl.getUniformLocation(this.terrainProg, 'uCam'), snapCamX, snapCamY);
+    gl.uniform1i(gl.getUniformLocation(this.terrainProg, 'uTrailTex'), 1);
+    gl.uniform2f(gl.getUniformLocation(this.terrainProg, 'uCam'), camX, camY);
     gl.uniform2f(gl.getUniformLocation(this.terrainProg, 'uViewport'), viewportW, viewportH);
     gl.uniform1f(gl.getUniformLocation(this.terrainProg, 'uWorldSize'), this.worldSize);
+    gl.uniform1f(gl.getUniformLocation(this.terrainProg, 'uZoom'), zoom);
     gl.uniform1f(gl.getUniformLocation(this.terrainProg, 'uTime'), timeSec);
     gl.uniform3fv(gl.getUniformLocation(this.terrainProg, 'uSunDir'), sunDir);
     gl.uniform3fv(gl.getUniformLocation(this.terrainProg, 'uSunColor'), sunColor);
@@ -791,16 +754,16 @@ export class WebGL25DRenderer {
     gl.uniform1i(gl.getUniformLocation(this.terrainProg, 'uTownCount'), this.townCount);
     gl.drawArrays(gl.TRIANGLES, 0, this.terrainVertexCount);
 
-    // 2. Depth-sort & draw all 2.5D Pixel Sprites at strict 1:1 integer pixel dimensions
+    // 2. Depth-sort & draw all 2.5D Voxel Sprites (at 400% zoom, 1 texel = 1 screen pixel!)
     sprites.sort((a, b) => a.sortY - b.sortY);
     const spriteCount = Math.min(MAX_INSTANCES, sprites.length);
     for (let i = 0; i < spriteCount; i++) {
       const s = sprites[i];
       const base = i * 13;
-      this.spriteData[base + 0] = Math.round(s.x) - snapCamX;
-      this.spriteData[base + 1] = Math.round(s.y) - snapCamY;
-      this.spriteData[base + 2] = Math.round(s.w);
-      this.spriteData[base + 3] = Math.round(s.h);
+      this.spriteData[base + 0] = Math.round((s.x - camX) * zoom);
+      this.spriteData[base + 1] = Math.round((s.y - camY) * zoom);
+      this.spriteData[base + 2] = Math.max(1, Math.round(s.w * zoom));
+      this.spriteData[base + 3] = Math.max(1, Math.round(s.h * zoom));
       this.spriteData[base + 4] = s.u0;
       this.spriteData[base + 5] = s.v0;
       this.spriteData[base + 6] = s.u1;
@@ -891,7 +854,6 @@ export class WebGL25DRenderer {
     gl.deleteVertexArray(this.particleVao);
     gl.deleteVertexArray(this.lineVao);
     gl.deleteTexture(this.maskTex);
-    gl.deleteTexture(this.groundTex);
     gl.deleteTexture(this.trailTex);
     gl.deleteTexture(this.atlasTex);
     gl.deleteProgram(this.terrainProg);
