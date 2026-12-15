@@ -1,0 +1,140 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global safety net: default deny
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // --- Reusable Hardened Primitives ---
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    // --- Validation Blueprints ---
+    function isValidUserProfile(data) {
+      return data.keys().hasAll(['uid', 'displayName', 'preferredLang', 'victories', 'battlesPlayed', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'displayName', 'preferredLang', 'victories', 'battlesPlayed', 'updatedAt'])
+        && isValidId(data.uid)
+        && data.uid == request.auth.uid
+        && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 64
+        && data.preferredLang is string && data.preferredLang in ['bilingual', 'id', 'en']
+        && data.victories is number && data.victories >= 0 && data.victories <= 1000000
+        && data.battlesPlayed is number && data.battlesPlayed >= 0 && data.battlesPlayed <= 1000000
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidCampaignSave(data) {
+      return data.keys().hasAll(['id', 'ownerId', 'title', 'campaignPackId', 'factionId', 'year', 'season', 'statePayload', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'ownerId', 'title', 'campaignPackId', 'factionId', 'year', 'season', 'statePayload', 'createdAt', 'updatedAt'])
+        && isValidId(data.id)
+        && isValidId(data.ownerId)
+        && data.ownerId == request.auth.uid
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 80
+        && isValidId(data.campaignPackId) && data.campaignPackId.size() <= 64
+        && isValidId(data.factionId) && data.factionId.size() <= 32
+        && data.year is number && data.year >= -500 && data.year <= 2500
+        && data.season is string && data.season.size() >= 1 && data.season.size() <= 24
+        && data.statePayload is map && data.statePayload.keys().size() <= 32
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidFortressMap(data) {
+      return data.keys().hasAll(['id', 'ownerId', 'title', 'description', 'isPublic', 'gridSize', 'terrainRows', 'structureRows', 'spawnConfig', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'ownerId', 'title', 'description', 'isPublic', 'gridSize', 'terrainRows', 'structureRows', 'spawnConfig', 'createdAt', 'updatedAt'])
+        && isValidId(data.id)
+        && isValidId(data.ownerId)
+        && data.ownerId == request.auth.uid
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 80
+        && data.description is string && data.description.size() <= 240
+        && data.isPublic is bool
+        && data.gridSize is number && data.gridSize >= 16 && data.gridSize <= 64
+        && data.terrainRows is list && data.terrainRows.size() >= 16 && data.terrainRows.size() <= 64
+        && data.terrainRows[0] is string && data.terrainRows[0].size() <= 128
+        && data.structureRows is list && data.structureRows.size() >= 16 && data.structureRows.size() <= 64
+        && data.structureRows[0] is string && data.structureRows[0].size() <= 256
+        && data.spawnConfig is map && data.spawnConfig.keys().size() <= 16
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // --- Collection Match Blocks ---
+    match /users/{userId} {
+      allow get: if isVerified() && isValidId(userId) && request.auth.uid == userId;
+      allow list: if false;
+      allow create: if isVerified()
+        && isValidId(userId)
+        && request.auth.uid == userId
+        && isValidUserProfile(incoming())
+        && incoming().updatedAt == request.time;
+      allow update: if isVerified()
+        && isValidId(userId)
+        && request.auth.uid == userId
+        && isValidUserProfile(incoming())
+        && incoming().uid == existing().uid
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'preferredLang', 'victories', 'battlesPlayed', 'updatedAt']);
+      allow delete: if false;
+    }
+
+    match /campaigns/{saveId} {
+      allow get: if isVerified() && isValidId(saveId) && existing().ownerId == request.auth.uid;
+      allow list: if isVerified() && existing().ownerId == request.auth.uid;
+      allow create: if isVerified()
+        && isValidId(saveId)
+        && isValidCampaignSave(incoming())
+        && incoming().id == saveId
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerified()
+        && isValidId(saveId)
+        && existing().ownerId == request.auth.uid
+        && isValidCampaignSave(incoming())
+        && incoming().id == existing().id
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['title', 'factionId', 'year', 'season', 'statePayload', 'updatedAt']);
+      allow delete: if isVerified() && isValidId(saveId) && existing().ownerId == request.auth.uid;
+    }
+
+    match /fortresses/{mapId} {
+      allow get: if isVerified() && isValidId(mapId) && (existing().ownerId == request.auth.uid || existing().isPublic == true);
+      allow list: if isVerified() && (existing().ownerId == request.auth.uid || existing().isPublic == true);
+      allow create: if isVerified()
+        && isValidId(mapId)
+        && isValidFortressMap(incoming())
+        && incoming().id == mapId
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerified()
+        && isValidId(mapId)
+        && existing().ownerId == request.auth.uid
+        && isValidFortressMap(incoming())
+        && incoming().id == existing().id
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['title', 'description', 'isPublic', 'gridSize', 'terrainRows', 'structureRows', 'spawnConfig', 'updatedAt']);
+      allow delete: if isVerified() && isValidId(mapId) && existing().ownerId == request.auth.uid;
+    }
+  }
+}

@@ -1,0 +1,619 @@
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  Castle,
+  CloudRain,
+  CloudSnow,
+  Dices,
+  Globe,
+  Moon,
+  Mountain,
+  Play,
+  Shield,
+  Sun,
+  Sunrise,
+  Sunset,
+  Swords,
+  Wind,
+} from 'lucide-react';
+import { FortressEditorView } from './components/FortressEditorView';
+import { OfficerPortrait } from './components/HistoricalArt';
+import { SiegeBattleView } from './components/SiegeBattleView';
+import { CAMPAIGN_PACKS } from './data/campaigns';
+import { buildContinuousLandscape } from './engine/landscapeGenerator';
+import { generateSkirmishMap, randomSeedCode } from './engine/skirmishGenerator';
+import { soundFX } from './lib/audio';
+import type {
+  FortressMapData,
+  GameScreen,
+  LanguageMode,
+  SkirmishBiome,
+  SkirmishDifficulty,
+  TimeOfDay,
+  WeatherType,
+} from './types/game';
+
+class AppErrorBoundary extends React.Component<
+  { children: React.ReactNode },
+  { hasError: boolean; message: string }
+> {
+  constructor(props: { children: React.ReactNode }) {
+    super(props);
+    this.state = { hasError: false, message: '' };
+  }
+
+  static getDerivedStateFromError(error: Error) {
+    return { hasError: true, message: error.message };
+  }
+
+  render() {
+    if (this.state.hasError) {
+      return (
+        <div className="min-h-screen bg-[#1D1712] text-[#EDE0C8] flex items-center justify-center p-6">
+          <div className="imperial-panel p-6 rounded-sm max-w-lg w-full space-y-3">
+            <h2 className="font-display text-lg font-bold text-[#E6BA64]">
+              Chronicle Interrupted
+            </h2>
+            <p className="text-xs text-[#C7B497] break-words">{this.state.message}</p>
+            <button
+              onClick={() => this.setState({ hasError: false, message: '' })}
+              className="imperial-btn-primary px-4 py-2 text-xs rounded-sm"
+            >
+              Restore Command
+            </button>
+          </div>
+        </div>
+      );
+    }
+    return this.props.children;
+  }
+}
+
+const BIOME_OPTIONS: { id: SkirmishBiome; en: string; idLabel: string; desc: string }[] = [
+  {
+    id: 'river_valley',
+    en: 'River Valley',
+    idLabel: 'Lembah Sungai',
+    desc: 'Winding central river, 3 bridges & fortified moats',
+  },
+  {
+    id: 'highland_pass',
+    en: 'Highland Pass',
+    idLabel: 'Ngarai Bukit',
+    desc: 'Flanking ridges & 2 chokepoint bridges',
+  },
+  {
+    id: 'twin_plains',
+    en: 'Twin Plains',
+    idLabel: 'Dataran Kembar',
+    desc: 'Open cavalry plains with sweeping assault lanes',
+  },
+];
+
+const DIFFICULTY_OPTIONS: { id: SkirmishDifficulty; label: string }[] = [
+  { id: 'normal', label: 'Normal' },
+  { id: 'hard', label: 'Hard' },
+  { id: 'legendary', label: 'Legendary' },
+];
+
+export default function App() {
+  const basePack = CAMPAIGN_PACKS[0];
+  const [screen, setScreen] = useState<GameScreen>('TITLE_MENU');
+  const [lang, setLang] = useState<LanguageMode>('id');
+
+  // Offline Twin-Fortress Skirmish Configuration
+  const [playerFactionId, setPlayerFactionId] = useState<string>('shu');
+  const [enemyFactionId, setEnemyFactionId] = useState<string>('wei');
+  const [biome, setBiome] = useState<SkirmishBiome>('river_valley');
+  const [seed, setSeed] = useState<string>('GUAN-208');
+  const [difficulty, setDifficulty] = useState<SkirmishDifficulty>('normal');
+  const [weather, setWeather] = useState<WeatherType>('clear');
+  const [timeOfDay, setTimeOfDay] = useState<TimeOfDay>('noon');
+  const [customBattleMap, setCustomBattleMap] = useState<FortressMapData | null>(null);
+
+  const previewCanvasRef = useRef<HTMLCanvasElement | null>(null);
+
+  const generatedMap = useMemo(() => generateSkirmishMap(seed, biome), [seed, biome]);
+  const activeMap = customBattleMap ?? generatedMap;
+
+  const playerFaction =
+    basePack.factions.find((f) => f.id === playerFactionId) ?? basePack.factions[0];
+  const enemyFaction =
+    basePack.factions.find((f) => f.id === enemyFactionId) ?? basePack.factions[1];
+
+  const playerOfficers = useMemo(() => {
+    const own = basePack.officers.filter((o) => o.factionId === playerFaction.id);
+    return own.length > 0 ? own : basePack.officers.slice(0, 3);
+  }, [basePack.officers, playerFaction.id]);
+
+  // Live 2D Tactical Preview Canvas for the Auto-Generated Twin-Fortress Map & Towns
+  useEffect(() => {
+    if (screen !== 'TITLE_MENU') return;
+    const canvas = previewCanvasRef.current;
+    if (!canvas) return;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+
+    const w = canvas.width;
+    const h = canvas.height;
+    const landscape = buildContinuousLandscape(generatedMap);
+    const hs = landscape.heightSize;
+    const sx = w / hs;
+    const sy = h / hs;
+
+    // Render heightmap shading + rivers + roads + trenches
+    for (let y = 0; y < hs; y++) {
+      for (let x = 0; x < hs; x++) {
+        const idx = y * hs + x;
+        const elev = landscape.heightmap[idx];
+        const mIdx = idx * 4;
+        const water = landscape.terrainMasks[mIdx];
+        const road = landscape.terrainMasks[mIdx + 1];
+        const trench = landscape.terrainMasks[mIdx + 2];
+
+        if (water > 55) {
+          ctx.fillStyle = '#336C80';
+        } else if (trench > 75) {
+          ctx.fillStyle = '#4B3725';
+        } else if (road > 75) {
+          ctx.fillStyle = '#9D8C6D';
+        } else {
+          const shade = Math.max(0, Math.min(1, elev / 26));
+          const r = Math.round(92 + shade * 48);
+          const g = Math.round(88 + shade * 40);
+          const b = Math.round(54 + shade * 26);
+          ctx.fillStyle = `rgb(${r},${g},${b})`;
+        }
+        ctx.fillRect(x * sx, y * sy, Math.ceil(sx), Math.ceil(sy));
+      }
+    }
+
+    // Draw Twin Fortress territories (dynamic worldSize)
+    const ws = landscape.worldSize;
+    const [pTown, eTown] = landscape.townBounds;
+    if (pTown) {
+      ctx.fillStyle = 'rgba(184, 58, 42, 0.25)';
+      ctx.strokeStyle = '#E6BA64';
+      ctx.lineWidth = 2;
+      ctx.fillRect(
+        (pTown.minX / ws) * w,
+        (pTown.minY / ws) * h,
+        ((pTown.maxX - pTown.minX) / ws) * w,
+        ((pTown.maxY - pTown.minY) / ws) * h,
+      );
+      ctx.strokeRect(
+        (pTown.minX / ws) * w,
+        (pTown.minY / ws) * h,
+        ((pTown.maxX - pTown.minX) / ws) * w,
+        ((pTown.maxY - pTown.minY) / ws) * h,
+      );
+    }
+    if (eTown) {
+      ctx.fillStyle = 'rgba(43, 76, 126, 0.28)';
+      ctx.strokeStyle = '#6FA5F2';
+      ctx.lineWidth = 2;
+      ctx.fillRect(
+        (eTown.minX / ws) * w,
+        (eTown.minY / ws) * h,
+        ((eTown.maxX - eTown.minX) / ws) * w,
+        ((eTown.maxY - eTown.minY) / ws) * h,
+      );
+      ctx.strokeRect(
+        (eTown.minX / ws) * w,
+        (eTown.minY / ws) * h,
+        ((eTown.maxX - eTown.minX) / ws) * w,
+        ((eTown.maxY - eTown.minY) / ws) * h,
+      );
+    }
+
+    // Draw Structures (Walls, Gates, Bridges, Rice Paddies, Randomized Town Districts)
+    for (const st of generatedMap.placedStructures ?? []) {
+      const px = (st.x / ws) * w;
+      const py = (st.y / ws) * h;
+      if (st.type === 'bridge') {
+        ctx.fillStyle = '#D9C8A6';
+        ctx.fillRect(px - 4, py - 4, 8, 8);
+      } else if (st.type === 'rice_paddy') {
+        ctx.fillStyle = '#68C25D';
+        ctx.fillRect(px - 3.5, py - 3.5, 7, 7);
+      } else if (st.type === 'palace') {
+        ctx.fillStyle = st.ownerSide === 'attacker' ? '#F2C14E' : '#80B8FF';
+        ctx.fillRect(px - 5, py - 5, 10, 10);
+      } else if (st.type === 'gatehouse' || st.type === 'watchtower') {
+        ctx.fillStyle = st.ownerSide === 'attacker' ? '#E0644B' : '#5E92E0';
+        ctx.fillRect(px - 3, py - 3, 6, 6);
+      } else {
+        ctx.fillStyle = '#C9BDA5';
+        ctx.fillRect(px - 2, py - 2, 4, 4);
+      }
+    }
+
+    // Labels
+    ctx.font = 'bold 11px sans-serif';
+    if (pTown) {
+      ctx.fillStyle = '#F5DFAD';
+      ctx.fillText(
+        `${playerFaction.hanzi} YOUR FORTRESS`,
+        (pTown.minX / ws) * w,
+        (pTown.minY / ws) * h - 6,
+      );
+    }
+    if (eTown) {
+      ctx.fillStyle = '#B8D5FF';
+      ctx.fillText(
+        `${enemyFaction.hanzi} ENEMY FORTRESS`,
+        (eTown.minX / ws) * w,
+        (eTown.minY / ws) * h - 6,
+      );
+    }
+  }, [generatedMap, screen, playerFaction.hanzi, enemyFaction.hanzi]);
+
+  const handleRandomize = () => {
+    setCustomBattleMap(null);
+    setSeed(randomSeedCode());
+    soundFX.playClick();
+  };
+
+  return (
+    <AppErrorBoundary>
+      <div className="w-screen h-screen overflow-hidden bg-[#1D1712] text-[#EDE0C8]">
+        {/* 1. OFFLINE TWIN-FORTRESS SKIRMISH SETUP */}
+        {screen === 'TITLE_MENU' && (
+          <div className="relative w-full h-full flex flex-col justify-between p-5 bg-[#1A130D] overflow-y-auto">
+            <img
+              src="/src/assets/images/siege_scene_backdrop_1797257023334.jpg"
+              alt="Twin fortress battlefield backdrop"
+              referrerPolicy="no-referrer"
+              className="absolute inset-0 w-full h-full object-cover opacity-30 pointer-events-none select-none"
+            />
+            <div className="absolute inset-0 bg-gradient-to-b from-[#16100B]/88 via-[#1A130D]/68 to-[#140E09]/92 pointer-events-none" />
+
+            {/* Header */}
+            <header className="relative z-10 flex items-center justify-between gap-4 border-b border-[#594126] pb-3">
+              <div className="flex items-center gap-3">
+                <span className="w-9 h-9 flex items-center justify-center rounded-sm bg-[#78261E] border border-[#E6BA64] font-display text-lg font-bold text-[#F5DFAD]">
+                  漢
+                </span>
+                <div>
+                  <h1 className="font-display text-xl font-bold text-[#F5DFAD]">
+                    Three Kingdoms: Twin-Fortress Skirmish
+                  </h1>
+                  <p className="text-xs text-[#B6A489]">
+                    {lang === 'en'
+                      ? 'Offline 2.5D Isometric Skirmish RTS · Auto-Generated Maps & Towns · Enemy-Free Repairs'
+                      : 'Skirmish 2 Benteng Offline 2.5D · Peta & Kota Otomatis · Perbaikan Benteng Strategis'}
+                  </p>
+                </div>
+              </div>
+
+              <div className="flex items-center gap-2">
+                <button
+                  onClick={() => setLang((l) => (l === 'id' ? 'en' : 'id'))}
+                  className="imperial-btn px-3 py-1.5 text-xs rounded-sm flex items-center gap-1.5"
+                >
+                  <Globe className="w-3.5 h-3.5" />
+                  <span>{lang === 'id' ? 'Bahasa: ID' : 'Lang: EN'}</span>
+                </button>
+                <button
+                  onClick={() => {
+                    setCustomBattleMap(null);
+                    setScreen('FORTRESS_EDITOR');
+                  }}
+                  className="imperial-btn px-3 py-1.5 text-xs rounded-sm flex items-center gap-1.5"
+                >
+                  <Castle className="w-3.5 h-3.5 text-[#D4A13E]" />
+                  <span>{lang === 'id' ? 'Editor Peta (Offline)' : 'Offline Map Editor'}</span>
+                </button>
+              </div>
+            </header>
+
+            {/* Main Skirmish Setup Grid */}
+            <main className="relative z-10 max-w-6xl w-full mx-auto grid grid-cols-12 gap-5 my-auto py-4">
+              {/* Left 7 Cols: Factions, Biome, Environment, Difficulty */}
+              <section className="col-span-12 lg:col-span-7 imperial-panel p-5 rounded-sm space-y-4">
+                {/* Factions */}
+                <div className="grid grid-cols-2 gap-4">
+                  <div className="space-y-2">
+                    <div className="font-display text-xs font-bold text-[#E6BA64] uppercase tracking-wide flex items-center gap-1.5">
+                      <Shield className="w-3.5 h-3.5" />
+                      <span>{lang === 'id' ? 'Benteng Anda (Kiri)' : 'Your Fortress (Left)'}</span>
+                    </div>
+                    <div className="grid grid-cols-3 gap-1.5">
+                      {basePack.factions.map((fac) => {
+                        const ruler = basePack.officers.find((o) => o.id === fac.rulerOfficerId);
+                        const selected = playerFactionId === fac.id;
+                        return (
+                          <button
+                            key={fac.id}
+                            onClick={() => {
+                              setPlayerFactionId(fac.id);
+                              if (enemyFactionId === fac.id) {
+                                const other = basePack.factions.find((f) => f.id !== fac.id);
+                                if (other) setEnemyFactionId(other.id);
+                              }
+                            }}
+                            className={`p-2 rounded-sm border text-left transition-colors ${
+                              selected
+                                ? 'bg-[#3D2918] border-[#E6BA64]'
+                                : 'bg-[#1D150F] border-[#4A3622] hover:border-[#8C6A3F]'
+                            }`}
+                          >
+                            <div className="flex items-center gap-1.5">
+                              {ruler && <OfficerPortrait officer={ruler} size={32} />}
+                              <div className="min-w-0">
+                                <div className="font-display text-xs font-bold text-[#F5DFAD]">
+                                  {fac.hanzi} {fac.name}
+                                </div>
+                                <div className="text-[10px] text-[#B6A489] truncate">{ruler?.name}</div>
+                              </div>
+                            </div>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+
+                  <div className="space-y-2">
+                    <div className="font-display text-xs font-bold text-[#7FB2F5] uppercase tracking-wide flex items-center gap-1.5">
+                      <Swords className="w-3.5 h-3.5" />
+                      <span>{lang === 'id' ? 'Benteng AI Musuh (Kanan)' : 'Enemy AI Fortress (Right)'}</span>
+                    </div>
+                    <div className="grid grid-cols-3 gap-1.5">
+                      {basePack.factions.map((fac) => {
+                        const ruler = basePack.officers.find((o) => o.id === fac.rulerOfficerId);
+                        const selected = enemyFactionId === fac.id;
+                        return (
+                          <button
+                            key={fac.id}
+                            onClick={() => setEnemyFactionId(fac.id)}
+                            className={`p-2 rounded-sm border text-left transition-colors ${
+                              selected
+                                ? 'bg-[#1D2E47] border-[#6FA5F2]'
+                                : 'bg-[#1D150F] border-[#4A3622] hover:border-[#6C88B2]'
+                            }`}
+                          >
+                            <div className="flex items-center gap-1.5">
+                              {ruler && <OfficerPortrait officer={ruler} size={32} />}
+                              <div className="min-w-0">
+                                <div className="font-display text-xs font-bold text-[#E6F0FF]">
+                                  {fac.hanzi} {fac.name}
+                                </div>
+                                <div className="text-[10px] text-[#9BB4D6] truncate">{ruler?.name}</div>
+                              </div>
+                            </div>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                </div>
+
+                {/* Auto-Generated Map Biome */}
+                <div className="space-y-2 border-t border-[#47331F] pt-3">
+                  <div className="font-display text-xs font-bold text-[#F5DFAD] flex items-center gap-1.5">
+                    <Mountain className="w-3.5 h-3.5 text-[#D4A13E]" />
+                    <span>{lang === 'id' ? 'Tipe Medan Otomatis (Heightmap + Spline)' : 'Procedural Battlefield Biome'}</span>
+                  </div>
+                  <div className="grid grid-cols-3 gap-2">
+                    {BIOME_OPTIONS.map((b) => (
+                      <button
+                        key={b.id}
+                        onClick={() => {
+                          setCustomBattleMap(null);
+                          setBiome(b.id);
+                        }}
+                        className={`p-2.5 rounded-sm border text-left transition-colors ${
+                          biome === b.id
+                            ? 'bg-[#3A291A] border-[#E6BA64]'
+                            : 'bg-[#1D150F] border-[#4A3622] hover:border-[#8C6A3F]'
+                        }`}
+                      >
+                        <div className="font-display text-xs font-bold text-[#F5DFAD]">
+                          {lang === 'id' ? b.idLabel : b.en}
+                        </div>
+                        <div className="text-[11px] text-[#B6A489] mt-0.5 leading-snug">{b.desc}</div>
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                {/* Weather, Time of Day & AI Difficulty */}
+                <div className="grid grid-cols-3 gap-3 border-t border-[#47331F] pt-3">
+                  <div className="space-y-1.5">
+                    <div className="text-[11px] font-bold text-[#D6C5AA]">
+                      {lang === 'id' ? 'Cuaca' : 'Weather'}
+                    </div>
+                    <div className="grid grid-cols-2 gap-1">
+                      {(
+                        [
+                          ['clear', Sun, 'Clear'],
+                          ['rain', CloudRain, 'Rain'],
+                          ['fog', Wind, 'Fog'],
+                          ['snow', CloudSnow, 'Snow'],
+                        ] as const
+                      ).map(([wId, Icon, label]) => (
+                        <button
+                          key={wId}
+                          onClick={() => setWeather(wId)}
+                          className={`px-2 py-1 text-[11px] rounded-sm flex items-center gap-1 ${
+                            weather === wId ? 'imperial-btn-primary' : 'imperial-btn'
+                          }`}
+                        >
+                          <Icon className="w-3 h-3" />
+                          <span>{label}</span>
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  <div className="space-y-1.5">
+                    <div className="text-[11px] font-bold text-[#D6C5AA]">
+                      {lang === 'id' ? 'Waktu' : 'Time of Day'}
+                    </div>
+                    <div className="grid grid-cols-2 gap-1">
+                      {(
+                        [
+                          ['dawn', Sunrise, 'Dawn'],
+                          ['noon', Sun, 'Noon'],
+                          ['dusk', Sunset, 'Dusk'],
+                          ['night', Moon, 'Night'],
+                        ] as const
+                      ).map(([tId, Icon, label]) => (
+                        <button
+                          key={tId}
+                          onClick={() => setTimeOfDay(tId)}
+                          className={`px-2 py-1 text-[11px] rounded-sm flex items-center gap-1 ${
+                            timeOfDay === tId ? 'imperial-btn-primary' : 'imperial-btn'
+                          }`}
+                        >
+                          <Icon className="w-3 h-3" />
+                          <span>{label}</span>
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  <div className="space-y-1.5">
+                    <div className="text-[11px] font-bold text-[#D6C5AA]">
+                      {lang === 'id' ? 'Tingkat AI Musuh' : 'AI Difficulty'}
+                    </div>
+                    <div className="grid grid-cols-1 gap-1">
+                      {DIFFICULTY_OPTIONS.map((d) => (
+                        <button
+                          key={d.id}
+                          onClick={() => setDifficulty(d.id)}
+                          className={`px-2 py-1 text-[11px] rounded-sm text-left ${
+                            difficulty === d.id ? 'imperial-btn-primary' : 'imperial-btn'
+                          }`}
+                        >
+                          {d.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                </div>
+
+                {/* Primary Launch Action */}
+                <div className="flex items-center gap-3 pt-2 border-t border-[#47331F]">
+                  <button
+                    onClick={() => {
+                      setCustomBattleMap(null);
+                      soundFX.playHorn();
+                      setScreen('SIEGE_BATTLE');
+                    }}
+                    className="imperial-btn-primary px-6 py-2.5 text-sm rounded-sm flex items-center gap-2 font-display font-bold"
+                  >
+                    <Play className="w-4 h-4" />
+                    <span>
+                      {lang === 'id' ? 'Mulai Skirmish 2 Benteng' : 'Start Twin-Fortress Skirmish'}
+                    </span>
+                  </button>
+                  <div className="text-[11px] text-[#B6A489] leading-snug">
+                    {lang === 'id'
+                      ? 'Rekrut pasukan dari Barracks/Forge, hancurkan Istana musuh, & perbaiki benteng saat aman.'
+                      : 'Recruit troops from Barracks/Forge, destroy enemy Palace, and repair walls when clear.'}
+                  </div>
+                </div>
+              </section>
+
+              {/* Right 5 Cols: Seed Control + Live Auto-Generated Map & Towns Preview */}
+              <section className="col-span-12 lg:col-span-5 imperial-panel p-4 rounded-sm flex flex-col justify-between gap-3">
+                <div className="space-y-2.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <h2 className="font-display text-sm font-bold text-[#F5DFAD]">
+                      {lang === 'id' ? 'Pratinjau Peta & Kota Otomatis' : 'Auto-Generated Map & Towns'}
+                    </h2>
+                    <button
+                      onClick={handleRandomize}
+                      className="imperial-btn-primary px-2.5 py-1 text-xs rounded-sm flex items-center gap-1.5"
+                    >
+                      <Dices className="w-3.5 h-3.5" />
+                      <span>{lang === 'id' ? 'Acak Peta & Kota' : 'Randomize'}</span>
+                    </button>
+                  </div>
+
+                  <div className="flex items-center gap-2">
+                    <label className="text-xs text-[#B6A489] shrink-0">Seed:</label>
+                    <input
+                      type="text"
+                      value={seed}
+                      maxLength={24}
+                      onChange={(e) => {
+                        setCustomBattleMap(null);
+                        setSeed(e.target.value.toUpperCase());
+                      }}
+                      className="flex-1 imperial-inset px-2.5 py-1 text-xs font-mono-num text-[#F5DFAD] rounded-sm"
+                    />
+                  </div>
+
+                  <div className="imperial-inset p-1.5 rounded-sm">
+                    <canvas
+                      ref={previewCanvasRef}
+                      width={340}
+                      height={260}
+                      className="w-full h-[250px] block pixel-canvas"
+                    />
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-3 gap-2 text-[11px] text-[#C7B497] border-t border-[#47331F] pt-2.5">
+                  <div>
+                    <div className="text-[#E6BA64] font-bold">
+                      {generatedMap.worldSize ?? 1600}×{generatedMap.worldSize ?? 1600}
+                    </div>
+                    <div>{lang === 'id' ? 'Skala Lembah Luas' : 'Grand Valley Map'}</div>
+                  </div>
+                  <div>
+                    <div className="text-[#7EE092] font-bold">
+                      {(generatedMap.placedStructures ?? []).filter((s) => s.type === 'rice_paddy').length}
+                    </div>
+                    <div>{lang === 'id' ? 'Petak Persawahan' : 'Rice Paddies'}</div>
+                  </div>
+                  <div>
+                    <div className="text-[#7FB2F5] font-bold">
+                      {(generatedMap.placedStructures ?? []).filter((s) => s.type === 'bridge').length}
+                    </div>
+                    <div>{lang === 'id' ? 'Jembatan Sungai' : 'Bridges'}</div>
+                  </div>
+                </div>
+              </section>
+            </main>
+
+            <footer className="relative z-10 text-center text-[11px] text-[#8F7C62]">
+              WebGL 2.5D Isometric Heightmap & Spline Engine · 4-Angle Micro-Scale Troops · Offline Skirmish AI
+            </footer>
+          </div>
+        )}
+
+        {/* 2. REAL-TIME TWIN-FORTRESS SKIRMISH RTS */}
+        {screen === 'SIEGE_BATTLE' && (
+          <SiegeBattleView
+            map={activeMap}
+            playerColor={playerFaction.color}
+            enemyColor={enemyFaction.color}
+            playerHanzi={playerFaction.hanzi}
+            enemyHanzi={enemyFaction.hanzi}
+            officers={playerOfficers}
+            difficulty={difficulty}
+            initialWeather={weather}
+            initialTime={timeOfDay}
+            lang={lang}
+            onExitBattle={() => setScreen('TITLE_MENU')}
+          />
+        )}
+
+        {/* 3. OFFLINE FORTRESS & MAP EDITOR */}
+        {screen === 'FORTRESS_EDITOR' && (
+          <FortressEditorView
+            initialMap={activeMap}
+            lang={lang}
+            onTestBattle={(editedMap) => {
+              setCustomBattleMap(editedMap);
+              setScreen('SIEGE_BATTLE');
+            }}
+            onBack={() => setScreen('TITLE_MENU')}
+          />
+        )}
+      </div>
+    </AppErrorBoundary>
+  );
+}

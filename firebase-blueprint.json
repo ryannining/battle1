@@ -1,0 +1,148 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Player profile storing display name, language preference, and historical campaign statistics.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "displayName": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "preferredLang": {
+          "type": "string",
+          "enum": ["bilingual", "id", "en"]
+        },
+        "victories": {
+          "type": "number"
+        },
+        "battlesPlayed": {
+          "type": "number"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["uid", "displayName", "preferredLang", "victories", "battlesPlayed", "updatedAt"]
+    },
+    "CampaignSave": {
+      "title": "CampaignSave",
+      "description": "Cloud-saved dynasty campaign state including resources, cities, officers, and tech progress.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "title": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "campaignPackId": {
+          "type": "string",
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "factionId": {
+          "type": "string",
+          "maxLength": 32,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "year": {
+          "type": "number"
+        },
+        "season": {
+          "type": "string",
+          "maxLength": 24
+        },
+        "statePayload": {
+          "type": "object"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["id", "ownerId", "title", "campaignPackId", "factionId", "year", "season", "statePayload", "createdAt", "updatedAt"]
+    },
+    "FortressMap": {
+      "title": "FortressMap",
+      "description": "Custom isometric fortress and city layout created in the Fortress Editor.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "title": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "description": {
+          "type": "string",
+          "maxLength": 240
+        },
+        "isPublic": {
+          "type": "boolean"
+        },
+        "gridSize": {
+          "type": "number"
+        },
+        "terrainRows": {
+          "type": "array"
+        },
+        "structureRows": {
+          "type": "array"
+        },
+        "spawnConfig": {
+          "type": "object"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["id", "ownerId", "title", "description", "isPublic", "gridSize", "terrainRows", "structureRows", "spawnConfig", "createdAt", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Owner-isolated player profile and stats."
+    },
+    "/campaigns/{saveId}": {
+      "schema": { "$ref": "#/entities/CampaignSave" },
+      "description": "Owner-isolated dynasty campaign cloud saves."
+    },
+    "/fortresses/{mapId}": {
+      "schema": { "$ref": "#/entities/FortressMap" },
+      "description": "Custom isometric fortress maps created in the Fortress Editor."
+    }
+  }
+}

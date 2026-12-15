@@ -1,0 +1,6 @@
+{
+  "name": "Three Kingdoms: Micro-Siege Chronicles",
+  "description": "Bilingual 2D fixed-scale isometric medieval Chinese Three Kingdoms RTS, Dynasty City Management, Fortress Editor, and Real-Time Multiplayer Siege Warfare.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

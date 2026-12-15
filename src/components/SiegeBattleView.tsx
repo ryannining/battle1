@@ -1,0 +1,1468 @@
+import React, { useEffect, useRef, useState } from 'react';
+import {
+  Castle,
+  ChevronLeft,
+  ChevronRight,
+  Clock,
+  CloudRain,
+  CloudSnow,
+  Coins,
+  FastForward,
+  Flag,
+  Flame,
+  Hammer,
+  Layers,
+  Moon,
+  Pause,
+  Play,
+  RotateCcw,
+  Route,
+  Shield,
+  Sun,
+  Sunrise,
+  Sunset,
+  Swords,
+  Users,
+  Volume2,
+  VolumeX,
+  Wheat,
+  Wind,
+  Wrench,
+  Zap,
+} from 'lucide-react';
+import { UNIT_DEFINITIONS } from '../data/campaigns';
+import {
+  activateTacticalBuff,
+  buildWebGLFrameData,
+  cancelProductionQueueItem,
+  clickRepairStructure,
+  createInitialSiegeSimulation,
+  getWeatherModifiers,
+  MAX_PLAYER_SQUADS,
+  recruitSkirmishSquad,
+  SKIRMISH_RECRUIT_CATALOG,
+  stepSiegeSimulation,
+  triggerRepairAllSafe,
+  type ProductionQueueItem,
+  type SiegeSimulation,
+  type SquadRole,
+} from '../engine/siegeEngine';
+import { buildPixelSpriteAtlas, type PixelSpriteAtlas } from '../engine/spriteAtlas';
+import {
+  sampleHeightAt,
+  screenIsoToWorld,
+  WebGL25DRenderer,
+  worldToIso25D,
+} from '../engine/webgl25d';
+import { soundFX } from '../lib/audio';
+import type {
+  FactionSide,
+  FortressMapData,
+  LanguageMode,
+  Officer,
+  SkirmishDifficulty,
+  TimeOfDay,
+  UnitTypeId,
+  WeatherType,
+} from '../types/game';
+import { OfficerPortrait } from './HistoricalArt';
+
+interface SiegeBattleViewProps {
+  map: FortressMapData;
+  playerColor: string;
+  enemyColor: string;
+  playerHanzi: string;
+  enemyHanzi: string;
+  officers: Officer[];
+  difficulty: SkirmishDifficulty;
+  initialWeather?: WeatherType;
+  initialTime?: TimeOfDay;
+  lang: LanguageMode;
+  onExitBattle: (winner: FactionSide | null) => void;
+}
+
+const COMPACT_UNIT_LABEL: Record<UnitTypeId, { en: string; id: string }> = {
+  spearman: { en: 'Spear', id: 'Tombak' },
+  shieldman: { en: 'Shield', id: 'Perisai' },
+  halberdier: { en: 'Halb', id: 'Halberd' },
+  archer: { en: 'Archer', id: 'Pemanah' },
+  crossbowman: { en: 'Xbow', id: 'Busur' },
+  fire_archer: { en: 'Fire', id: 'P.Api' },
+  heavy_cavalry: { en: 'Cav', id: 'Kavaleri' },
+  horse_archer: { en: 'H.Arc', id: 'K.Panah' },
+  trebuchet: { en: 'Treb', id: 'Treb' },
+  siege_tower: { en: 'Tower', id: 'Menara' },
+  battering_ram: { en: 'Ram', id: 'Ram' },
+  ladder_crew: { en: 'Ladder', id: 'Tangga' },
+};
+
+type BuffKind = 'fire' | 'speed' | 'defense';
+
+const TACTICAL_BUFFS: {
+  id: BuffKind;
+  nameId: string;
+  nameEn: string;
+  effectId: string;
+  effectEn: string;
+  cooldownSec: number;
+}[] = [
+  {
+    id: 'fire',
+    nameId: 'Panah Api',
+    nameEn: 'Fire Volley',
+    effectId: '+45% Serbuan Api (12d)',
+    effectEn: '+45% Fire Damage (12s)',
+    cooldownSec: 32,
+  },
+  {
+    id: 'speed',
+    nameId: 'Genderang',
+    nameEn: 'War Drums',
+    effectId: '+35% Serang & Gerak (12d)',
+    effectEn: '+35% Atk & Speed (12s)',
+    cooldownSec: 30,
+  },
+  {
+    id: 'defense',
+    nameId: 'Perisai',
+    nameEn: 'Shield Wall',
+    effectId: '-30% Kerusakan Masuk (12d)',
+    effectEn: '-30% Damage Taken (12s)',
+    cooldownSec: 34,
+  },
+];
+
+function getMoraleStateLabel(morale: number, lang: LanguageMode) {
+  if (morale >= 75) {
+    return {
+      text: lang === 'en' ? 'High' : 'Tinggi',
+      color: 'text-[#7EE092]',
+      bar: 'bg-[#57C974]',
+    };
+  }
+  if (morale >= 50) {
+    return {
+      text: lang === 'en' ? 'Steady' : 'Stabil',
+      color: 'text-[#F0C665]',
+      bar: 'bg-[#E6BA64]',
+    };
+  }
+  if (morale >= 32) {
+    return {
+      text: lang === 'en' ? 'Shaken' : 'Goyah',
+      color: 'text-[#F59B56]',
+      bar: 'bg-[#E88542]',
+    };
+  }
+  return {
+    text: lang === 'en' ? 'Critical' : 'Kritis',
+    color: 'text-[#FF786B]',
+    bar: 'bg-[#E04B3D]',
+  };
+}
+
+export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
+  map,
+  playerColor,
+  enemyColor,
+  playerHanzi,
+  enemyHanzi,
+  officers,
+  difficulty,
+  initialWeather = 'clear',
+  initialTime = 'noon',
+  lang,
+  onExitBattle,
+}) => {
+  const playerSide: FactionSide = 'attacker';
+  const mainCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const minimapRef = useRef<HTMLCanvasElement | null>(null);
+  const atlasCanvasPreviewRef = useRef<HTMLCanvasElement | null>(null);
+
+  const simRef = useRef<SiegeSimulation | null>(null);
+  const atlasRef = useRef<PixelSpriteAtlas | null>(null);
+  const rendererRef = useRef<WebGL25DRenderer | null>(null);
+  const camRef = useRef<{ x: number; y: number }>({ x: 0, y: 0 });
+  const dragRef = useRef<{
+    active: boolean;
+    button: number;
+    startX: number;
+    startY: number;
+    camStartX: number;
+    camStartY: number;
+    moved: boolean;
+  }>({
+    active: false,
+    button: 0,
+    startX: 0,
+    startY: 0,
+    camStartX: 0,
+    camStartY: 0,
+    moved: false,
+  });
+  const keysRef = useRef<Set<string>>(new Set());
+
+  const [recruitRole, setRecruitRole] = useState<SquadRole>('attack');
+  const [buffCooldowns, setBuffCooldowns] = useState<Record<BuffKind, number>>({
+    fire: 0,
+    speed: 0,
+    defense: 0,
+  });
+
+  const [hudState, setHudState] = useState({
+    attackerAlive: 0,
+    defenderAlive: 0,
+    activePlayerSquads: 0,
+    retreatingSquads: 0,
+    defendingSquads: 0,
+    playerPalaceHp: 2600,
+    playerPalaceMaxHp: 2600,
+    enemyPalaceHp: 2600,
+    enemyPalaceMaxHp: 2600,
+    gold: 380,
+    grain: 260,
+    incomeGold: 12,
+    incomeGrain: 10,
+    civilianPop: 115,
+    militaryPop: 153,
+    totalPop: 268,
+    popCap: 302,
+    popGrowthRate: 2.2,
+    playerMorale: 60,
+    playerKills: 0,
+    playerLosses: 0,
+    fireBuffRem: 0,
+    speedBuffRem: 0,
+    defenseBuffRem: 0,
+    hasBarracks: true,
+    hasForge: true,
+    autoRepair: true,
+    damagedSafe: 0,
+    damagedBlocked: 0,
+    paused: false,
+    speed: 1 as 1 | 2 | 3,
+    weather: initialWeather as WeatherType,
+    timeOfDay: initialTime as TimeOfDay,
+    winner: null as FactionSide | null,
+    logs: [] as SiegeSimulation['logs'],
+    productionQueue: [] as ProductionQueueItem[],
+  });
+
+  const [muted, setMuted] = useState(soundFX.muted);
+  const [showTrajectories, setShowTrajectories] = useState(true);
+  const showTrajectoriesRef = useRef(true);
+  showTrajectoriesRef.current = showTrajectories;
+  const [showAtlasModal, setShowAtlasModal] = useState(false);
+  const [commandDrawerOpen, setCommandDrawerOpen] = useState(true);
+  const [actionNotice, setActionNotice] = useState<string | null>(null);
+
+  const showNotice = (msg: string) => {
+    setActionNotice(msg);
+    setTimeout(() => setActionNotice((prev) => (prev === msg ? null : prev)), 2800);
+  };
+
+  const focusCameraWorld = (wx: number, wy: number) => {
+    const sim = simRef.current;
+    const h = sim ? sampleHeightAt(sim.landscape, wx, wy) : 8;
+    const iso = worldToIso25D(wx, wy, h);
+    camRef.current = {
+      x: Math.round(iso.x - window.innerWidth / 2),
+      y: Math.round(iso.y - window.innerHeight / 2),
+    };
+  };
+
+  const initBattle = () => {
+    const sim = createInitialSiegeSimulation(
+      map,
+      playerSide,
+      playerColor,
+      enemyColor,
+      undefined,
+      initialWeather,
+      initialTime,
+      difficulty,
+    );
+    simRef.current = sim;
+    setBuffCooldowns({ fire: 0, speed: 0, defense: 0 });
+
+    if (!atlasRef.current) {
+      atlasRef.current = buildPixelSpriteAtlas();
+    }
+    if (mainCanvasRef.current) {
+      if (!rendererRef.current) {
+        rendererRef.current = new WebGL25DRenderer(
+          mainCanvasRef.current,
+          atlasRef.current,
+          sim.landscape,
+        );
+      } else {
+        rendererRef.current.uploadLandscape(sim.landscape);
+      }
+      const curAtlas = atlasRef.current;
+      curAtlas.loadNanoBananaSheets(() => {
+        rendererRef.current?.refreshAtlas(curAtlas);
+      });
+    }
+
+    const startX = sim.playerTown.maxX + 45;
+    const startY = sim.playerTown.centerY - 45;
+    focusCameraWorld(startX, startY);
+    soundFX.playHorn();
+  };
+
+  useEffect(() => {
+    initBattle();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [map, difficulty]);
+
+  useEffect(() => {
+    return () => {
+      rendererRef.current?.dispose();
+      rendererRef.current = null;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!showAtlasModal || !atlasCanvasPreviewRef.current || !atlasRef.current) return;
+    const ctx = atlasCanvasPreviewRef.current.getContext('2d');
+    if (ctx) {
+      ctx.imageSmoothingEnabled = false;
+      ctx.clearRect(0, 0, 2048, 2048);
+      ctx.drawImage(atlasRef.current.canvas, 0, 0);
+    }
+  }, [showAtlasModal]);
+
+  useEffect(() => {
+    const onDown = (e: KeyboardEvent) => {
+      if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return;
+      const lower = e.key.toLowerCase();
+      keysRef.current.add(lower);
+
+      const sim = simRef.current;
+      if (!sim) return;
+
+      if (e.code === 'Space') {
+        e.preventDefault();
+        focusCameraWorld(sim.playerTown.centerX, sim.playerTown.centerY);
+      }
+    };
+    const onUp = (e: KeyboardEvent) => keysRef.current.delete(e.key.toLowerCase());
+    window.addEventListener('keydown', onDown);
+    window.addEventListener('keyup', onUp);
+    return () => {
+      window.removeEventListener('keydown', onDown);
+      window.removeEventListener('keyup', onUp);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // Main 60fps WebGL 2.5D Simulation & Strict 1:1 Pixel-Perfect Render Loop
+  useEffect(() => {
+    let animId = 0;
+    let lastTime = performance.now();
+    let hudSyncAcc = 0;
+
+    const frame = (now: number) => {
+      const dt = Math.min(0.05, (now - lastTime) / 1000);
+      lastTime = now;
+
+      const panSpeed = 580 * dt;
+      if (keysRef.current.has('w') || keysRef.current.has('arrowup')) camRef.current.y -= panSpeed;
+      if (keysRef.current.has('s') || keysRef.current.has('arrowdown')) camRef.current.y += panSpeed;
+      if (keysRef.current.has('a') || keysRef.current.has('arrowleft')) camRef.current.x -= panSpeed;
+      if (keysRef.current.has('d') || keysRef.current.has('arrowright')) camRef.current.x += panSpeed;
+
+      const sim = simRef.current;
+      const renderer = rendererRef.current;
+      const atlas = atlasRef.current;
+      const canvas = mainCanvasRef.current;
+
+      if (sim && renderer && atlas && canvas) {
+        stepSiegeSimulation(sim, dt);
+
+        const w = Math.floor(canvas.clientWidth);
+        const h = Math.floor(canvas.clientHeight);
+        if (w > 0 && h > 0) {
+          if (canvas.width !== w || canvas.height !== h) {
+            canvas.width = w;
+            canvas.height = h;
+          }
+
+          if (sim.trailDirty) {
+            renderer.uploadTrails(sim.trailBytes, sim.trailSize);
+            sim.trailDirty = false;
+          }
+
+          const snapCamX = Math.round(camRef.current.x);
+          const snapCamY = Math.round(camRef.current.y);
+
+          const { sprites, rects, lines, torchesWorld } = buildWebGLFrameData(
+            sim,
+            atlas,
+            snapCamX,
+            snapCamY,
+            w,
+            h,
+            showTrajectoriesRef.current,
+          );
+
+          renderer.renderFrame({
+            viewportW: w,
+            viewportH: h,
+            camX: snapCamX,
+            camY: snapCamY,
+            timeSec: now * 0.001,
+            weather: sim.weather,
+            timeOfDay: sim.timeOfDay,
+            torchesWorld,
+            sprites,
+            rects,
+            lines,
+          });
+        }
+
+        // Minimap rendering
+        const mini = minimapRef.current;
+        if (mini && sim.tick % 4 === 0) {
+          const mctx = mini.getContext('2d');
+          if (mctx) {
+            const mw = mini.width;
+            const mh = mini.height;
+            mctx.fillStyle = '#2E271C';
+            mctx.fillRect(0, 0, mw, mh);
+
+            const hs = sim.landscape.heightSize;
+            const sx = mw / hs;
+            const sy = mh / hs;
+            for (let y = 0; y < hs; y += 2) {
+              for (let x = 0; x < hs; x += 2) {
+                const mIdx = (y * hs + x) * 4;
+                if (sim.landscape.terrainMasks[mIdx] > 55) {
+                  mctx.fillStyle = '#3A748A';
+                  mctx.fillRect(x * sx, y * sy, Math.ceil(sx * 2), Math.ceil(sy * 2));
+                } else if (sim.landscape.terrainMasks[mIdx + 1] > 75) {
+                  mctx.fillStyle = '#8F8064';
+                  mctx.fillRect(x * sx, y * sy, Math.ceil(sx * 2), Math.ceil(sy * 2));
+                }
+              }
+            }
+
+            const ws = sim.landscape.worldSize;
+            mctx.strokeStyle = '#E6BA64';
+            mctx.lineWidth = 1.5;
+            mctx.strokeRect(
+              (sim.playerTown.minX / ws) * mw,
+              (sim.playerTown.minY / ws) * mh,
+              ((sim.playerTown.maxX - sim.playerTown.minX) / ws) * mw,
+              ((sim.playerTown.maxY - sim.playerTown.minY) / ws) * mh,
+            );
+            mctx.strokeStyle = '#5894E3';
+            mctx.strokeRect(
+              (sim.enemyTown.minX / ws) * mw,
+              (sim.enemyTown.minY / ws) * mh,
+              ((sim.enemyTown.maxX - sim.enemyTown.minX) / ws) * mw,
+              ((sim.enemyTown.maxY - sim.enemyTown.minY) / ws) * mh,
+            );
+
+            for (const st of sim.structures) {
+              if (st.type === 'none' || st.type === 'moat') continue;
+              if (st.breached) {
+                mctx.fillStyle = '#524338';
+              } else if (st.isRepairing) {
+                mctx.fillStyle = '#5EE082';
+              } else if (st.type === 'rice_paddy') {
+                mctx.fillStyle = '#6BD472';
+              } else {
+                mctx.fillStyle = st.ownerSide === 'attacker' ? '#D69F4E' : '#85A6CE';
+              }
+              mctx.fillRect((st.x / ws) * mw - 1, (st.y / ws) * mh - 1, 2.4, 2.4);
+            }
+
+            for (let i = 0; i < sim.soldiers.length; i += 2) {
+              const s = sim.soldiers[i];
+              if (!s.alive) continue;
+              mctx.fillStyle = s.side === 'attacker' ? '#E84A3A' : '#4E94F0';
+              mctx.fillRect((s.wx / ws) * mw, (s.wy / ws) * mh, 1.8, 1.8);
+            }
+          }
+        }
+
+        hudSyncAcc += dt;
+        if (hudSyncAcc >= 0.2) {
+          hudSyncAcc = 0;
+          const countsBySq = new Map<string, number>();
+          for (const s of sim.soldiers) {
+            if (s.alive) countsBySq.set(s.squadId, (countsBySq.get(s.squadId) ?? 0) + 1);
+          }
+          const activePlayerSq = sim.squads.filter(
+            (sq) => sq.side === playerSide && (countsBySq.get(sq.id) ?? 0) > 0,
+          );
+          const retreatingSquads = activePlayerSq.filter((sq) => sq.aiMode === 'retreat_recover').length;
+          const defendingSquads = activePlayerSq.filter((sq) => sq.aiMode === 'defend_base').length;
+
+          setHudState({
+            attackerAlive: sim.attackerAlive,
+            defenderAlive: sim.defenderAlive,
+            activePlayerSquads: activePlayerSq.length,
+            retreatingSquads,
+            defendingSquads,
+            playerPalaceHp: sim.playerPalaceHp,
+            playerPalaceMaxHp: sim.playerPalaceMaxHp,
+            enemyPalaceHp: sim.enemyPalaceHp,
+            enemyPalaceMaxHp: sim.enemyPalaceMaxHp,
+            gold: Math.floor(sim.playerEconomy.gold),
+            grain: Math.floor(sim.playerEconomy.grain),
+            incomeGold: sim.playerEconomy.incomeGold,
+            incomeGrain: sim.playerEconomy.incomeGrain,
+            civilianPop: Math.floor(sim.playerEconomy.civilianPop),
+            militaryPop: sim.playerEconomy.militaryPop,
+            totalPop: sim.playerEconomy.totalPop,
+            popCap: sim.playerEconomy.popCap,
+            popGrowthRate: sim.playerEconomy.popGrowthRate,
+            playerMorale: Math.round(sim.playerMorale),
+            playerKills: sim.playerKills,
+            playerLosses: sim.playerLosses,
+            fireBuffRem: Math.max(0, sim.activeBuffs.attackerFireBoostUntil - sim.timeAccumulator),
+            speedBuffRem: Math.max(0, sim.activeBuffs.attackerSpeedBoostUntil - sim.timeAccumulator),
+            defenseBuffRem: Math.max(0, sim.activeBuffs.attackerDefenseBoostUntil - sim.timeAccumulator),
+            hasBarracks: sim.playerEconomy.hasBarracks,
+            hasForge: sim.playerEconomy.hasForge,
+            autoRepair: sim.autoRepairPlayer,
+            damagedSafe: sim.damagedFriendlySafe,
+            damagedBlocked: sim.damagedFriendlyBlocked,
+            paused: sim.paused,
+            speed: sim.speedMultiplier,
+            weather: sim.weather,
+            timeOfDay: sim.timeOfDay,
+            winner: sim.winner,
+            logs: [...sim.logs],
+            productionQueue: sim.productionQueue
+              .filter((q) => q.side === playerSide)
+              .map((q) => ({ ...q })),
+          });
+          setBuffCooldowns((prev) => ({
+            fire: Math.max(0, prev.fire - 0.2),
+            speed: Math.max(0, prev.speed - 0.2),
+            defense: Math.max(0, prev.defense - 0.2),
+          }));
+        }
+      }
+
+      animId = requestAnimationFrame(frame);
+    };
+
+    animId = requestAnimationFrame(frame);
+    return () => cancelAnimationFrame(animId);
+  }, []);
+
+  const handleCanvasMouseDown = (e: React.MouseEvent<HTMLCanvasElement>) => {
+    if (e.button === 0 || e.button === 1 || e.button === 2) {
+      dragRef.current = {
+        active: true,
+        button: e.button,
+        startX: e.clientX,
+        startY: e.clientY,
+        camStartX: camRef.current.x,
+        camStartY: camRef.current.y,
+        moved: false,
+      };
+    }
+  };
+
+  const handleCanvasMouseMove = (e: React.MouseEvent<HTMLCanvasElement>) => {
+    if (!dragRef.current.active) return;
+    const dx = e.clientX - dragRef.current.startX;
+    const dy = e.clientY - dragRef.current.startY;
+    if (dragRef.current.moved || Math.hypot(dx, dy) > 5) {
+      dragRef.current.moved = true;
+      camRef.current.x = dragRef.current.camStartX - dx;
+      camRef.current.y = dragRef.current.camStartY - dy;
+    }
+  };
+
+  const handleCanvasMouseUp = (e: React.MouseEvent<HTMLCanvasElement>) => {
+    const wasActive = dragRef.current.active;
+    const wasMoved = dragRef.current.moved;
+    dragRef.current.active = false;
+    if (!wasActive || wasMoved || e.button !== 0) return;
+
+    const sim = simRef.current;
+    if (!sim) return;
+    const rect = e.currentTarget.getBoundingClientRect();
+    const ix = e.clientX - rect.left + Math.round(camRef.current.x);
+    const iy = e.clientY - rect.top + Math.round(camRef.current.y);
+    const { wx, wy } = screenIsoToWorld(sim.landscape, ix, iy);
+
+    // Quick left-click on a damaged friendly structure starts manual repair
+    const repairRes = clickRepairStructure(sim, playerSide, wx, wy);
+    if (repairRes.status === 'started') {
+      showNotice(lang === 'en' ? 'Repairing structure...' : 'Memperbaiki struktur...');
+      soundFX.playClick();
+    } else if (repairRes.status === 'blocked') {
+      showNotice(
+        lang === 'en'
+          ? 'Cannot repair while enemies are nearby!'
+          : 'Tidak bisa diperbaiki: masih ada musuh di sekitar!',
+      );
+    } else if (repairRes.status === 'cooldown') {
+      showNotice(
+        lang === 'en'
+          ? `Destroyed ruins cooling down (${repairRes.cooldownSec ?? 10}s) before rebuild.`
+          : `Bangunan baru hancur — tunggu jeda ${repairRes.cooldownSec ?? 10} dtk sebelum perbaikan.`,
+      );
+    }
+  };
+
+  const handleCanvasContextMenu = (e: React.MouseEvent<HTMLCanvasElement>) => {
+    e.preventDefault();
+  };
+
+  const handleRecruit = (unitType: UnitTypeId) => {
+    const sim = simRef.current;
+    if (!sim) return;
+    const res = recruitSkirmishSquad(sim, playerSide, unitType, recruitRole);
+    if (!res.ok && res.reason) {
+      showNotice(res.reason);
+    }
+  };
+
+  const handleTriggerBuff = (kind: BuffKind) => {
+    const sim = simRef.current;
+    if (!sim || buffCooldowns[kind] > 0) return;
+    const spec = TACTICAL_BUFFS.find((b) => b.id === kind);
+    if (!spec) return;
+    activateTacticalBuff(sim, kind);
+    setBuffCooldowns((prev) => ({
+      ...prev,
+      [kind]: spec.cooldownSec,
+    }));
+  };
+
+  const envMods = getWeatherModifiers(hudState.weather, hudState.timeOfDay);
+  const leadOfficer = officers[0];
+  const playerPalacePct = Math.round(
+    (hudState.playerPalaceHp / Math.max(1, hudState.playerPalaceMaxHp)) * 100,
+  );
+  const enemyPalacePct = Math.round(
+    (hudState.enemyPalaceHp / Math.max(1, hudState.enemyPalaceMaxHp)) * 100,
+  );
+  const moraleInfo = getMoraleStateLabel(hudState.playerMorale, lang);
+
+  return (
+    <div className="relative w-full h-full overflow-hidden select-none bg-[#18130E]">
+      {/* WebGL 2.5D Fixed 1:1 Pixel-Perfect Isometric Battlefield */}
+      <canvas
+        ref={mainCanvasRef}
+        onMouseDown={handleCanvasMouseDown}
+        onMouseMove={handleCanvasMouseMove}
+        onMouseUp={handleCanvasMouseUp}
+        onContextMenu={handleCanvasContextMenu}
+        className="w-full h-full block pixel-canvas cursor-grab active:cursor-grabbing"
+      />
+
+      {/* Action Notice Banner */}
+      {actionNotice && (
+        <div className="fixed top-[56px] left-1/2 -translate-x-1/2 z-30 imperial-panel px-3.5 py-1.5 rounded-sm text-xs text-[#F5DFAD] border-[#D4A13E]">
+          {actionNotice}
+        </div>
+      )}
+
+      {/* Top Strategic Macro Bar */}
+      <header className="absolute top-0 left-0 right-0 z-20 flex items-center justify-between gap-2 px-3 py-1.5 imperial-panel border-x-0 border-t-0">
+        {/* Left: Exit + Dual Fortress HP + Population + Civilian Economy + Army Morale */}
+        <div className="flex items-center gap-2.5 min-w-0">
+          <button
+            onClick={() => onExitBattle(hudState.winner)}
+            className="imperial-btn px-2.5 py-1 text-xs rounded-sm whitespace-nowrap shrink-0"
+          >
+            {lang === 'en' ? 'Setup' : 'Menu'}
+          </button>
+
+          {/* Fortress Palace HP & Troops */}
+          <div className="flex items-center gap-1.5 shrink-0">
+            <div className="flex items-center gap-1.5 px-2 py-0.5 bg-[#4F1A15] border border-[#C94B3E] rounded-sm">
+              <span className="font-display text-xs font-bold text-[#F5DFAD]">{playerHanzi}</span>
+              <div className="w-14">
+                <div className="flex justify-between text-[10px] font-mono-num tabular-nums text-[#F3E2C1] leading-none">
+                  <span>{hudState.attackerAlive}</span>
+                  <span>{playerPalacePct}%</span>
+                </div>
+                <div className="w-full h-1.5 bg-[#230E0B] mt-0.5">
+                  <div
+                    className="h-full bg-[#E05242] transition-all"
+                    style={{ width: `${playerPalacePct}%` }}
+                  />
+                </div>
+              </div>
+            </div>
+
+            <span className="text-[10px] text-[#9E8B6E] font-display">VS</span>
+
+            <div className="flex items-center gap-1.5 px-2 py-0.5 bg-[#1B3152] border border-[#4E7EC2] rounded-sm">
+              <span className="font-display text-xs font-bold text-[#DCEBFF]">{enemyHanzi}</span>
+              <div className="w-14">
+                <div className="flex justify-between text-[10px] font-mono-num tabular-nums text-[#DCEBFF] leading-none">
+                  <span>{hudState.defenderAlive}</span>
+                  <span>{enemyPalacePct}%</span>
+                </div>
+                <div className="w-full h-1.5 bg-[#0D1A2E] mt-0.5">
+                  <div
+                    className="h-full bg-[#5290E6] transition-all"
+                    style={{ width: `${enemyPalacePct}%` }}
+                  />
+                </div>
+              </div>
+            </div>
+          </div>
+
+          {/* Population Readout (Civilians · Military / Cap + Growth) */}
+          <div
+            className="hidden md:flex items-center gap-1.5 pl-2.5 border-l border-[#4F3B24] text-xs font-mono-num tabular-nums shrink-0"
+            title={
+              lang === 'en'
+                ? 'Civilians (generate Gold & Grain) · Soldiers / Population Cap (from Palace & Houses, grows from Rice Paddies & Granaries)'
+                : 'Warga Sipil (penghasil Emas & Pangan) · Tentara / Kapasitas Penduduk (dari Istana & Rumah, tumbuh dari Sawah & Lumbung)'
+            }
+          >
+            <Users className="w-3.5 h-3.5 text-[#E8C57B]" />
+            <span className="text-[#F5DFAD] font-bold">{hudState.civilianPop}</span>
+            <span className="text-[10px] text-[#B6A489]">
+              {lang === 'en' ? 'civ' : 'sipil'}
+            </span>
+            <span className="text-[#6E5634]">·</span>
+            <span className="text-[#D6C5AA]">
+              {hudState.totalPop}/{hudState.popCap}
+            </span>
+            {hudState.popGrowthRate > 0 && (
+              <span className="text-[10px] text-[#7EE092]">+{hudState.popGrowthRate}/s</span>
+            )}
+          </div>
+
+          {/* Civilian-Driven Gold & Grain Economy */}
+          <div className="hidden lg:flex items-center gap-2.5 pl-2.5 border-l border-[#4F3B24] text-xs font-mono-num tabular-nums shrink-0">
+            <div
+              className="flex items-center gap-1 text-[#F0C665]"
+              title={
+                lang === 'en'
+                  ? 'Gold (scales with non-soldier civilians & intact Markets)'
+                  : 'Emas (bergantung pada jumlah warga sipil & Pasar)'
+              }
+            >
+              <Coins className="w-3.5 h-3.5" />
+              <span className="font-bold">{hudState.gold}</span>
+              <span className="text-[10px] text-[#B6A489]">+{hudState.incomeGold}/s</span>
+            </div>
+            <div
+              className="flex items-center gap-1 text-[#99D17B]"
+              title={
+                lang === 'en'
+                  ? 'Grain (scales with non-soldier civilians, Rice Paddies & Granaries)'
+                  : 'Pangan (bergantung pada warga sipil, Sawah & Lumbung)'
+              }
+            >
+              <Wheat className="w-3.5 h-3.5" />
+              <span className="font-bold">{hudState.grain}</span>
+              <span className="text-[10px] text-[#B6A489]">+{hudState.incomeGrain}/s</span>
+            </div>
+          </div>
+
+          {/* Army Morale Meter (Kills vs Losses + Explicit Text State) */}
+          <div
+            className="hidden xl:flex items-center gap-2 pl-2.5 border-l border-[#4F3B24] shrink-0"
+            title={
+              lang === 'en'
+                ? `Army Morale (${hudState.playerMorale}/100) from enemy kills (${hudState.playerKills}) vs own losses (${hudState.playerLosses}) — modifies attack, defense & retreat threshold`
+                : `Moral Pasukan (${hudState.playerMorale}/100) dari musuh gugur (${hudState.playerKills}) vs pasukan gugur (${hudState.playerLosses}) — memengaruhi serangan, pertahanan & kecenderungan mundur`
+            }
+          >
+            <div className="w-24">
+              <div className="flex items-center justify-between text-[10px] leading-none font-mono-num tabular-nums">
+                <span className={`font-semibold ${moraleInfo.color}`}>
+                  {lang === 'en' ? 'Morale' : 'Moral'} {moraleInfo.text}
+                </span>
+                <span className="text-[#F3E2C1]">{hudState.playerMorale}</span>
+              </div>
+              <div className="w-full h-1.5 bg-[#1E1610] border border-[#4A3620] mt-0.5">
+                <div
+                  className={`h-full transition-all duration-300 ${moraleInfo.bar}`}
+                  style={{ width: `${hudState.playerMorale}%` }}
+                />
+              </div>
+            </div>
+            <div className="text-[10px] font-mono-num tabular-nums text-[#B6A489] leading-tight">
+              <span className="text-[#7EE092]">{hudState.playerKills}</span>
+              <span className="mx-0.5 text-[#6E5634]">/</span>
+              <span className="text-[#F28268]">{hudState.playerLosses}</span>
+            </div>
+          </div>
+        </div>
+
+        {/* Right: Camera Jumps, Weather/Time, Paths, Atlas, Speed, Audio */}
+        <div className="flex items-center gap-1 shrink-0 text-[11px]">
+          <button
+            onClick={() =>
+              simRef.current &&
+              focusCameraWorld(simRef.current.playerTown.centerX, simRef.current.playerTown.centerY)
+            }
+            className="imperial-btn px-2 py-1 rounded-sm whitespace-nowrap hidden 2xl:inline-flex items-center gap-1"
+            title="Jump to Your Fortress (Space)"
+          >
+            <Castle className="w-3 h-3 text-[#E6BA64]" />
+            <span>{lang === 'en' ? 'Base' : 'Benteng'}</span>
+          </button>
+          <button
+            onClick={() => {
+              const ws = simRef.current?.landscape.worldSize ?? 1600;
+              focusCameraWorld(ws * 0.5, ws * 0.5);
+            }}
+            className="imperial-btn px-2 py-1 rounded-sm whitespace-nowrap hidden 2xl:inline-flex"
+            title="Jump to Central Valley"
+          >
+            {lang === 'en' ? 'Valley' : 'Lembah'}
+          </button>
+          <button
+            onClick={() =>
+              simRef.current &&
+              focusCameraWorld(simRef.current.enemyTown.centerX, simRef.current.enemyTown.centerY)
+            }
+            className="imperial-btn px-2 py-1 rounded-sm whitespace-nowrap hidden 2xl:inline-flex items-center gap-1"
+            title="Jump to Enemy Fortress"
+          >
+            <Swords className="w-3 h-3 text-[#6FA5F2]" />
+            <span>{lang === 'en' ? 'Enemy' : 'Musuh'}</span>
+          </button>
+
+          <span className="mx-0.5 text-[#594126] hidden 2xl:inline">|</span>
+
+          {(
+            [
+              ['clear', Sun, 'Clear'],
+              ['rain', CloudRain, 'Rain'],
+              ['fog', Wind, 'Fog'],
+              ['snow', CloudSnow, 'Snow'],
+            ] as const
+          ).map(([wId, Icon, label]) => (
+            <button
+              key={wId}
+              onClick={() => {
+                if (simRef.current) simRef.current.weather = wId;
+              }}
+              className={`p-1.5 rounded-sm ${
+                hudState.weather === wId ? 'imperial-btn-primary' : 'imperial-btn'
+              }`}
+              title={`Weather: ${label} (Rng ${Math.round(envMods.rangeMult * 100)}%)`}
+            >
+              <Icon className="w-3.5 h-3.5" />
+            </button>
+          ))}
+
+          <span className="mx-0.5 text-[#594126]">|</span>
+
+          {(
+            [
+              ['dawn', Sunrise, 'Dawn'],
+              ['noon', Sun, 'Noon'],
+              ['dusk', Sunset, 'Dusk'],
+              ['night', Moon, 'Night'],
+            ] as const
+          ).map(([tId, Icon, label]) => (
+            <button
+              key={tId}
+              onClick={() => {
+                if (simRef.current) simRef.current.timeOfDay = tId;
+              }}
+              className={`p-1.5 rounded-sm ${
+                hudState.timeOfDay === tId ? 'imperial-btn-primary' : 'imperial-btn'
+              }`}
+              title={`Time: ${label}`}
+            >
+              <Icon className="w-3.5 h-3.5" />
+            </button>
+          ))}
+
+          <span className="mx-0.5 text-[#594126]">|</span>
+
+          <button
+            onClick={() => {
+              setShowTrajectories((prev) => !prev);
+              soundFX.playClick();
+            }}
+            className={`px-2 py-1 text-[11px] font-medium rounded-sm flex items-center gap-1 ${
+              showTrajectories ? 'imperial-btn-primary' : 'imperial-btn opacity-75'
+            }`}
+            title={
+              lang === 'en'
+                ? 'Toggle Squad Path Lines'
+                : 'Tampilkan / Sembunyikan Garis Jalur Pasukan'
+            }
+          >
+            <Route className="w-3.5 h-3.5" />
+            <span className="hidden xl:inline">
+              {lang === 'en' ? 'Paths' : 'Jalur'} {showTrajectories ? 'ON' : 'OFF'}
+            </span>
+          </button>
+
+          <button
+            onClick={() => setShowAtlasModal(true)}
+            className="imperial-btn p-1.5 rounded-sm"
+            title="Inspect Spritesheet Atlas"
+          >
+            <Layers className="w-3.5 h-3.5 text-[#D4A13E]" />
+          </button>
+          <button
+            onClick={() => {
+              if (simRef.current) simRef.current.paused = !simRef.current.paused;
+            }}
+            className="imperial-btn p-1.5 rounded-sm"
+            title="Pause / Resume"
+          >
+            {hudState.paused ? <Play className="w-3.5 h-3.5" /> : <Pause className="w-3.5 h-3.5" />}
+          </button>
+          {([1, 2, 3] as const).map((spd) => (
+            <button
+              key={spd}
+              onClick={() => {
+                if (simRef.current) simRef.current.speedMultiplier = spd;
+              }}
+              className={`px-2 py-1 text-xs font-mono-num rounded-sm ${
+                hudState.speed === spd ? 'imperial-btn-primary' : 'imperial-btn'
+              }`}
+            >
+              {spd}×
+            </button>
+          ))}
+          <button
+            onClick={() => {
+              soundFX.muted = !soundFX.muted;
+              setMuted(soundFX.muted);
+            }}
+            className="imperial-btn p-1.5 rounded-sm"
+            title="Mute / Unmute"
+          >
+            {muted ? <VolumeX className="w-3.5 h-3.5" /> : <Volume2 className="w-3.5 h-3.5" />}
+          </button>
+          <button onClick={initBattle} className="imperial-btn p-1.5 rounded-sm" title="Restart Skirmish">
+            <RotateCcw className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      </header>
+
+      {/* Left Collapsible Fortress & Recruitment Management Drawer */}
+      <aside className="absolute top-[52px] left-2 z-20 flex items-start gap-1 pointer-events-none">
+        {commandDrawerOpen && (
+          <div className="w-60 imperial-panel p-2.5 rounded-sm pointer-events-auto space-y-2.5 max-h-[calc(100vh-195px)] overflow-y-auto">
+            {/* Compact Economy & Morale fallback on narrower viewports */}
+            <div className="flex xl:hidden flex-col gap-1 text-[11px] font-mono-num tabular-nums border-b border-[#47331F] pb-1.5">
+              <div className="flex items-center justify-between text-[#F5DFAD]">
+                <span>
+                  {lang === 'en' ? 'Civ' : 'Sipil'}: {hudState.civilianPop} ({hudState.totalPop}/{hudState.popCap})
+                </span>
+                <span className={moraleInfo.color}>
+                  {lang === 'en' ? 'Morale' : 'Moral'} {hudState.playerMorale} ({moraleInfo.text})
+                </span>
+              </div>
+              <div className="flex items-center justify-between">
+                <span className="text-[#F0C665]">
+                  {hudState.gold}G (+{hudState.incomeGold}/s)
+                </span>
+                <span className="text-[#99D17B]">
+                  {hudState.grain}F (+{hudState.incomeGrain}/s)
+                </span>
+              </div>
+            </div>
+
+            {/* Enemy-Free Fortress Repair */}
+            <div className="space-y-1.5">
+              <div className="flex items-center justify-between">
+                <span className="font-display text-[11px] font-bold text-[#F5DFAD] flex items-center gap-1">
+                  <Hammer className="w-3.5 h-3.5 text-[#E6BA64]" />
+                  <span>{lang === 'en' ? 'Fortress Repair' : 'Perbaikan Benteng'}</span>
+                </span>
+                <button
+                  onClick={() => {
+                    if (!simRef.current) return;
+                    simRef.current.autoRepairPlayer = !simRef.current.autoRepairPlayer;
+                    setHudState((h) => ({ ...h, autoRepair: !h.autoRepair }));
+                  }}
+                  className={`px-1.5 py-0.5 text-[10px] rounded-sm font-semibold ${
+                    hudState.autoRepair ? 'imperial-btn-primary' : 'imperial-btn'
+                  }`}
+                >
+                  Auto: {hudState.autoRepair ? 'ON' : 'OFF'}
+                </button>
+              </div>
+
+              <button
+                onClick={() => {
+                  if (!simRef.current) return;
+                  const res = triggerRepairAllSafe(simRef.current, playerSide);
+                  if (res.started > 0) {
+                    showNotice(
+                      lang === 'en'
+                        ? `Repairing ${res.started} safe structures.`
+                        : `Memperbaiki ${res.started} struktur aman.`,
+                    );
+                  } else if (res.cooling > 0) {
+                    showNotice(
+                      lang === 'en'
+                        ? `${res.cooling} destroyed structures waiting for rebuild cooldown.`
+                        : `${res.cooling} bangunan hancur masih menunggu jeda perbaikan.`,
+                    );
+                  } else if (res.blocked > 0) {
+                    showNotice(
+                      lang === 'en'
+                        ? `Blocked: clear enemies near ${res.blocked} structures first!`
+                        : `Terblokir: singkirkan musuh di sekitar ${res.blocked} struktur dulu!`,
+                    );
+                  } else {
+                    showNotice(
+                      lang === 'en'
+                        ? 'All fortress structures are intact.'
+                        : 'Semua struktur benteng masih utuh.',
+                    );
+                  }
+                }}
+                className="w-full imperial-btn px-2 py-1 text-[11px] rounded-sm flex items-center justify-between"
+              >
+                <span className="flex items-center gap-1">
+                  <Wrench className="w-3 h-3 text-[#7EE092]" />
+                  <span>{lang === 'en' ? 'Repair Safe' : 'Perbaiki Aman'}</span>
+                </span>
+                <span className="font-mono-num tabular-nums text-[#E6BA64]">
+                  {hudState.damagedSafe}
+                </span>
+              </button>
+
+              {hudState.damagedBlocked > 0 && (
+                <div className="text-[10px] text-[#F28268] leading-tight px-0.5">
+                  {hudState.damagedBlocked}{' '}
+                  {lang === 'en'
+                    ? 'damaged blocked by nearby enemies.'
+                    : 'struktur rusak terblokir (ada musuh).'}
+                </div>
+              )}
+            </div>
+
+            {/* In-Battle Recruitment + Attack / Defend Selector */}
+            <div className="space-y-2 border-t border-[#47331F] pt-2">
+              <div className="flex items-center justify-between text-[11px]">
+                <span className="font-display font-bold text-[#F5DFAD]">
+                  {lang === 'en' ? 'Recruit Troops' : 'Rekrut Pasukan'}
+                </span>
+                <span
+                  className={`text-[10px] font-semibold ${
+                    !hudState.hasBarracks || !hudState.hasForge ? 'text-[#FF8A7A]' : 'text-[#99D17B]'
+                  }`}
+                >
+                  {!hudState.hasBarracks && !hudState.hasForge
+                    ? lang === 'en'
+                      ? 'All Stalled'
+                      : 'Barak & Forge Mogok'
+                    : !hudState.hasBarracks
+                      ? lang === 'en'
+                        ? 'Barracks Down'
+                        : 'Barak Rusak'
+                      : !hudState.hasForge
+                        ? lang === 'en'
+                          ? 'Forge Down'
+                          : 'Forge Rusak'
+                        : lang === 'en'
+                          ? 'Ready'
+                          : 'Siap'}
+                </span>
+              </div>
+
+              {/* Recruitment Role Segmented Selector ABOVE Unit Buttons */}
+              <div className="space-y-1">
+                <div className="text-[10px] text-[#B6A489] flex items-center justify-between">
+                  <span>{lang === 'en' ? 'Recruit Role' : 'Tugas Pasukan Baru'}</span>
+                  <span className="font-mono-num tabular-nums text-[#D6C5AA]">
+                    {hudState.defendingSquads} {lang === 'en' ? 'def' : 'jaga'}
+                    {hudState.retreatingSquads > 0
+                      ? ` · ${hudState.retreatingSquads} ${lang === 'en' ? 'retreat' : 'mundur'}`
+                      : ''}
+                  </span>
+                </div>
+                <div className="grid grid-cols-2 gap-1 p-0.5 bg-[#150F0A] border border-[#594126] rounded-sm">
+                  <button
+                    onClick={() => {
+                      setRecruitRole('attack');
+                      soundFX.playClick();
+                    }}
+                    className={`px-2 py-1 text-[11px] font-semibold rounded-sm flex items-center justify-center gap-1 transition-colors ${
+                      recruitRole === 'attack'
+                        ? 'bg-[#6B2118] text-[#FFE8B6] border border-[#E06853]'
+                        : 'text-[#B6A489] hover:text-[#F3E2C1]'
+                    }`}
+                  >
+                    <Swords className="w-3 h-3" />
+                    <span>{lang === 'en' ? 'Attack' : 'Serang'}</span>
+                  </button>
+                  <button
+                    onClick={() => {
+                      setRecruitRole('defend');
+                      soundFX.playClick();
+                    }}
+                    className={`px-2 py-1 text-[11px] font-semibold rounded-sm flex items-center justify-center gap-1 transition-colors ${
+                      recruitRole === 'defend'
+                        ? 'bg-[#1D4B30] text-[#D7F7E0] border border-[#54C77B]'
+                        : 'text-[#B6A489] hover:text-[#F3E2C1]'
+                    }`}
+                  >
+                    <Shield className="w-3 h-3" />
+                    <span>{lang === 'en' ? 'Defend' : 'Bertahan'}</span>
+                  </button>
+                </div>
+              </div>
+
+              {/* Unit Recruit Buttons (with Gold, Grain & Civilian Pop cost) */}
+              <div className="grid grid-cols-2 gap-1">
+                {SKIRMISH_RECRUIT_CATALOG.map((opt) => {
+                  const hasBld = opt.requires === 'barracks' ? hudState.hasBarracks : hudState.hasForge;
+                  const enoughRes =
+                    hudState.gold >= opt.goldCost &&
+                    hudState.grain >= opt.grainCost &&
+                    hudState.civilianPop >= opt.popCost;
+                  const atSquadCap =
+                    hudState.activePlayerSquads + hudState.productionQueue.length >= MAX_PLAYER_SQUADS;
+                  const queuedCount = hudState.productionQueue.filter(
+                    (q) => q.unitType === opt.unitType,
+                  ).length;
+                  const disabled = !hasBld || !enoughRes || atSquadCap;
+                  const lackPop = hudState.civilianPop < opt.popCost;
+                  return (
+                    <button
+                      key={opt.unitType}
+                      disabled={disabled}
+                      onClick={() => handleRecruit(opt.unitType)}
+                      className={`imperial-btn px-1.5 py-1.5 rounded-sm text-left disabled:opacity-45 ${
+                        !hasBld ? 'border-[#8C2B22] bg-[#2D1412]/80' : ''
+                      }`}
+                      title={
+                        !hasBld
+                          ? opt.requires === 'barracks'
+                            ? 'Barak rusak! Perbaiki Barak agar produksi aktif lagi.'
+                            : 'Siege Forge rusak! Perbaiki Forge agar produksi aktif lagi.'
+                          : lackPop
+                            ? `Warga sipil kurang (butuh ${opt.popCost} warga).`
+                            : `${opt.label} (${opt.count} unit · ${opt.trainTime}d) · ${opt.goldCost}G / ${opt.grainCost}F / ${opt.popCost} Sipil`
+                      }
+                    >
+                      <div className="flex items-center justify-between text-[11px] font-semibold text-[#F3E2C1]">
+                        <span className="truncate">{opt.shortLabel}</span>
+                        {!hasBld ? (
+                          <span className="text-[9px] font-bold text-[#FF8A7A]">MOGOK</span>
+                        ) : queuedCount > 0 ? (
+                          <span className="text-[10px] font-mono-num tabular-nums text-[#FFE484] font-bold">
+                            ×{queuedCount}
+                          </span>
+                        ) : (
+                          <span className="text-[10px] font-mono-num tabular-nums text-[#B6A489]">
+                            {opt.trainTime}s
+                          </span>
+                        )}
+                      </div>
+                      <div className="flex items-center justify-between text-[9px] font-mono-num tabular-nums mt-0.5 gap-0.5">
+                        <span className="text-[#F0C665]">{opt.goldCost}G</span>
+                        <span className="text-[#99D17B]">{opt.grainCost}F</span>
+                        <span className={lackPop ? 'text-[#FF8A7A] font-bold' : 'text-[#D6C5AA]'}>
+                          {opt.popCost}P
+                        </span>
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+
+              {/* Production Queue Strip (Numberless, with Timers & Click-to-Cancel Refund) */}
+              {hudState.productionQueue.length > 0 && (
+                <div className="border-t border-[#47331F] pt-2 space-y-1">
+                  <div className="flex items-center justify-between text-[10px] text-[#B6A489]">
+                    <span className="font-display font-bold text-[#F5DFAD]">
+                      {lang === 'en' ? 'Training Queue' : 'Antrian Produksi'} ({hudState.productionQueue.length})
+                    </span>
+                    <span>{lang === 'en' ? 'Click: Cancel' : 'Klik: Batal'}</span>
+                  </div>
+                  <div className="space-y-1 max-h-28 overflow-y-auto pr-0.5">
+                    {hudState.productionQueue.map((item) => {
+                      const def = UNIT_DEFINITIONS[item.unitType];
+                      const shortUnit = COMPACT_UNIT_LABEL[item.unitType] ?? {
+                        en: def.name.en.slice(0, 7),
+                        id: def.name.id.slice(0, 7),
+                      };
+                      const isFirstForFacility =
+                        hudState.productionQueue.find((q) => q.requires === item.requires)?.id === item.id;
+                      const pct = Math.max(
+                        0,
+                        Math.min(
+                          100,
+                          ((item.totalTime - item.remainingTime) / Math.max(0.1, item.totalTime)) * 100,
+                        ),
+                      );
+                      const secLeft = Math.max(1, Math.ceil(item.remainingTime));
+                      return (
+                        <button
+                          key={item.id}
+                          onClick={() => {
+                            if (!simRef.current) return;
+                            cancelProductionQueueItem(simRef.current, item.id);
+                            showNotice(
+                              lang === 'en'
+                                ? 'Training cancelled (resources & civilians refunded).'
+                                : 'Pelatihan dibatalkan (emas, pangan & warga kembali).',
+                            );
+                          }}
+                          className={`relative overflow-hidden w-full px-2 py-1 rounded-sm border flex items-center justify-between text-[10px] ${
+                            item.pausedByDamage
+                              ? 'bg-[#2C1412]/95 border-[#A63A2E]'
+                              : 'bg-[#1A1510]/95 border-[#6E5634] hover:border-[#D4A13E]'
+                          }`}
+                        >
+                          <span
+                            className={`absolute left-0 bottom-0 h-[2px] transition-all duration-150 ${
+                              item.pausedByDamage
+                                ? 'bg-[#E85B48]'
+                                : item.role === 'defend'
+                                  ? 'bg-[#54C77B]'
+                                  : 'bg-[#E6BA64]'
+                            }`}
+                            style={{ width: `${pct}%` }}
+                          />
+                          <span className="flex items-center gap-1.5 min-w-0">
+                            <span
+                              className={`text-[9px] font-bold uppercase ${
+                                item.role === 'defend' ? 'text-[#7EE092]' : 'text-[#F09C67]'
+                              }`}
+                            >
+                              {item.role === 'defend'
+                                ? lang === 'en'
+                                  ? 'DEF'
+                                  : 'JAGA'
+                                : lang === 'en'
+                                  ? 'ATK'
+                                  : 'SERANG'}
+                            </span>
+                            <span className="text-[#F3E2C1] font-medium truncate">
+                              {lang === 'en' ? shortUnit.en : shortUnit.id}
+                            </span>
+                          </span>
+                          <span className="flex items-center gap-0.5 shrink-0 font-mono-num tabular-nums">
+                            {item.pausedByDamage ? (
+                              <span className="text-[#FF8A7A] font-bold">MOGOK</span>
+                            ) : isFirstForFacility ? (
+                              <>
+                                <Clock className="w-2.5 h-2.5 text-[#E6BA64]" />
+                                <span className="text-[#FFE484] font-bold">{secLeft}s</span>
+                              </>
+                            ) : (
+                              <span className="text-[#9E8B6E]">{lang === 'en' ? 'Wait' : 'Antri'}</span>
+                            )}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+            </div>
+          </div>
+        )}
+
+        <button
+          onClick={() => setCommandDrawerOpen((o) => !o)}
+          className="imperial-panel p-1 rounded-sm pointer-events-auto text-[#E6BA64] hover:bg-[#3A2919]"
+          title="Toggle Fortress Management Panel"
+        >
+          {commandDrawerOpen ? <ChevronLeft className="w-4 h-4" /> : <ChevronRight className="w-4 h-4" />}
+        </button>
+      </aside>
+
+      {/* Bottom Strategic Dock (Minimap + Tactical Buffs + Live Battle Log) */}
+      <footer className="absolute bottom-0 left-0 right-0 z-20 flex items-end justify-between gap-2 p-2 pointer-events-none">
+        <div className="flex items-end gap-2 pointer-events-none">
+          {/* Minimap */}
+          <div className="w-48 imperial-panel p-1.5 rounded-sm pointer-events-auto flex flex-col shrink-0">
+            <canvas
+              ref={minimapRef}
+              width={180}
+              height={110}
+              onClick={(e) => {
+                const rect = e.currentTarget.getBoundingClientRect();
+                const ws = simRef.current?.landscape.worldSize ?? 1600;
+                const wx = ((e.clientX - rect.left) / rect.width) * ws;
+                const wy = ((e.clientY - rect.top) / rect.height) * ws;
+                focusCameraWorld(wx, wy);
+              }}
+              className="w-full h-[104px] imperial-inset cursor-pointer pixel-canvas"
+            />
+            <div className="text-[10px] text-[#B6A489] mt-1 flex justify-between px-0.5">
+              <span>{lang === 'en' ? 'Drag: Pan' : 'Drag: Geser'}</span>
+              <span>{lang === 'en' ? 'Click: Repair · WASD' : 'Klik: Perbaiki · WASD'}</span>
+            </div>
+          </div>
+
+          {/* Tactical Buffs Dock (Applies to Autonomous Army) */}
+          <div className="imperial-panel p-2 rounded-sm pointer-events-auto flex items-center gap-2.5">
+            {leadOfficer && (
+              <div className="hidden sm:flex items-center gap-2 pr-2 border-r border-[#594126] shrink-0">
+                <OfficerPortrait officer={leadOfficer} size={44} />
+                <div className="leading-tight">
+                  <div className="font-display text-xs font-bold text-[#F5DFAD]">
+                    {leadOfficer.name}
+                  </div>
+                  <div className="text-[10px] text-[#B6A489]">
+                    {lang === 'en' ? 'Tactical Buffs' : 'Buff Taktis'}
+                  </div>
+                </div>
+              </div>
+            )}
+
+            <div className="grid grid-cols-3 gap-1.5">
+              {TACTICAL_BUFFS.map((buff) => {
+                const cd = Math.ceil(buffCooldowns[buff.id]);
+                const activeRem =
+                  buff.id === 'fire'
+                    ? hudState.fireBuffRem
+                    : buff.id === 'speed'
+                      ? hudState.speedBuffRem
+                      : hudState.defenseBuffRem;
+                const isActive = activeRem > 0.1;
+                const Icon = buff.id === 'fire' ? Flame : buff.id === 'speed' ? Zap : Shield;
+                return (
+                  <button
+                    key={buff.id}
+                    disabled={cd > 0}
+                    onClick={() => handleTriggerBuff(buff.id)}
+                    title={lang === 'en' ? buff.effectEn : buff.effectId}
+                    className={`px-2.5 py-1.5 rounded-sm text-left min-w-[92px] transition-colors disabled:opacity-55 ${
+                      isActive
+                        ? 'imperial-btn-primary border-[#FFE484]'
+                        : 'imperial-btn hover:border-[#E6BA64]'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-1 text-[11px] font-semibold text-[#F5DFAD]">
+                      <span className="flex items-center gap-1">
+                        <Icon
+                          className={`w-3 h-3 ${
+                            buff.id === 'fire'
+                              ? 'text-[#F59B56]'
+                              : buff.id === 'speed'
+                                ? 'text-[#FFE484]'
+                                : 'text-[#7EE092]'
+                          }`}
+                        />
+                        <span>{lang === 'en' ? buff.nameEn : buff.nameId}</span>
+                      </span>
+                    </div>
+                    <div className="text-[10px] font-mono-num tabular-nums mt-0.5 text-[#B6A489]">
+                      {isActive ? (
+                        <span className="text-[#FFE484] font-bold">
+                          {lang === 'en' ? 'Active' : 'Aktif'} {Math.ceil(activeRem)}s
+                        </span>
+                      ) : cd > 0 ? (
+                        <span>CD {cd}s</span>
+                      ) : (
+                        <span className="text-[#99D17B]">{lang === 'en' ? 'Ready' : 'Siap'}</span>
+                      )}
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        </div>
+
+        {/* Right: Compact Live Battle Log */}
+        <div className="w-80 imperial-panel p-2 rounded-sm pointer-events-auto">
+          <div className="space-y-0.5 max-h-20 overflow-y-auto text-[11px]">
+            {hudState.logs.slice(0, 4).map((l) => (
+              <div
+                key={l.id}
+                className={
+                  l.tone === 'alert'
+                    ? 'text-[#F28268]'
+                    : l.tone === 'victory'
+                      ? 'text-[#7EE092]'
+                      : 'text-[#D6C5AA]'
+                }
+              >
+                • {l.text}
+              </div>
+            ))}
+          </div>
+        </div>
+      </footer>
+
+      {/* Spritesheet Atlas Inspector Modal */}
+      {showAtlasModal && (
+        <div className="fixed inset-0 z-40 flex items-center justify-center bg-black/75 p-4">
+          <div className="imperial-panel p-4 rounded-sm max-w-4xl w-full space-y-3">
+            <div className="flex items-center justify-between border-b border-[#594126] pb-2">
+              <h3 className="font-display text-sm font-bold text-[#F5DFAD]">
+                1:1 Pixel-Perfect Antialiased Spritesheet Atlas
+              </h3>
+              <button
+                onClick={() => setShowAtlasModal(false)}
+                className="imperial-btn px-3 py-1 text-xs rounded-sm"
+              >
+                Close
+              </button>
+            </div>
+            <div className="max-h-[70vh] overflow-auto imperial-inset p-2 flex justify-center">
+              <canvas
+                ref={atlasCanvasPreviewRef}
+                width={2048}
+                height={2048}
+                className="w-full max-w-3xl aspect-square pixel-canvas bg-[#1D242B]"
+              />
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Victory / Defeat Modal */}
+      {hudState.winner && (
+        <div className="fixed inset-0 z-40 flex items-center justify-center bg-black/70">
+          <div className="imperial-panel p-6 rounded-sm max-w-md w-full text-center space-y-4">
+            <div className="w-12 h-12 mx-auto flex items-center justify-center rounded-sm bg-[#3B2A18] border border-[#D4A13E]">
+              {hudState.winner === playerSide ? (
+                <Flag className="w-6 h-6 text-[#E6BA64]" />
+              ) : (
+                <Shield className="w-6 h-6 text-[#E06458]" />
+              )}
+            </div>
+            <h2 className="font-display text-2xl font-bold text-[#F5DFAD]">
+              {hudState.winner === playerSide
+                ? lang === 'en'
+                  ? 'Glorious Victory!'
+                  : 'Kemenangan Gemilang!'
+                : lang === 'en'
+                  ? 'Fortress Fallen'
+                  : 'Benteng Runtuh'}
+            </h2>
+            <p className="text-sm text-[#C7B497] font-mono-num tabular-nums">
+              {lang === 'en'
+                ? `Kills: ${hudState.playerKills} · Losses: ${hudState.playerLosses} · Morale: ${hudState.playerMorale}`
+                : `Musuh Gugur: ${hudState.playerKills} · Pasukan Gugur: ${hudState.playerLosses} · Moral: ${hudState.playerMorale}`}
+            </p>
+            <div className="flex items-center justify-center gap-3 pt-2">
+              <button
+                onClick={initBattle}
+                className="imperial-btn px-4 py-2 text-xs rounded-sm flex items-center gap-1.5"
+              >
+                <FastForward className="w-3.5 h-3.5" />
+                <span>{lang === 'en' ? 'Rematch' : 'Main Ulang'}</span>
+              </button>
+              <button
+                onClick={() => onExitBattle(hudState.winner)}
+                className="imperial-btn-primary px-5 py-2 text-xs rounded-sm"
+              >
+                {lang === 'en' ? 'Back to Skirmish Setup' : 'Kembali ke Pengaturan'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+};

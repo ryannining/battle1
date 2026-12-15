@@ -1,0 +1,4572 @@
+import { UNIT_DEFINITIONS } from '../data/campaigns';
+import { soundFX } from '../lib/audio';
+import type {
+  FacingAngle,
+  FactionSide,
+  FormationType,
+  FortressBounds,
+  FortressMapData,
+  PlacedStructure,
+  SkirmishDifficulty,
+  StructureType,
+  TimeOfDay,
+  UnitAnimState,
+  UnitTypeId,
+  WeatherType,
+} from '../types/game';
+import {
+  buildContinuousLandscape,
+  derivePlacedStructuresFromMap,
+  type ContinuousLandscape,
+} from './landscapeGenerator';
+import type { PixelSpriteAtlas } from './spriteAtlas';
+import {
+  sampleHeightAt,
+  worldToIso25D,
+  type LineDrawItem,
+  type SpriteDrawItem,
+} from './webgl25d';
+
+export const REPAIR_SAFE_RADIUS = 110;
+export const MAX_SOLDIERS_PER_SIDE = 900;
+export const MAX_PLAYER_SQUADS = 24;
+
+export type SquadRole = 'attack' | 'defend';
+export type SquadAiMode = 'advance' | 'defend_base' | 'retreat_recover';
+export type SquadTraitId = 'fierce' | 'stalwart' | 'swift' | 'disciplined' | 'valiant' | 'cautious';
+
+export interface SquadTraitProfile {
+  id: SquadTraitId;
+  labelId: string;
+  labelEn: string;
+  atkMult: number;
+  defMult: number;
+  spdMult: number;
+  courage: number;
+}
+
+export const SQUAD_TRAITS: SquadTraitProfile[] = [
+  { id: 'fierce', labelId: 'Beringas', labelEn: 'Fierce', atkMult: 1.14, defMult: 0.94, spdMult: 1.03, courage: 4 },
+  { id: 'stalwart', labelId: 'Tangguh', labelEn: 'Stalwart', atkMult: 0.98, defMult: 1.16, spdMult: 0.96, courage: 8 },
+  { id: 'swift', labelId: 'Cepat', labelEn: 'Swift', atkMult: 1.04, defMult: 0.96, spdMult: 1.14, courage: 0 },
+  { id: 'disciplined', labelId: 'Disiplin', labelEn: 'Disciplined', atkMult: 1.02, defMult: 1.06, spdMult: 1.0, courage: 16 },
+  { id: 'valiant', labelId: 'Pemberani', labelEn: 'Valiant', atkMult: 1.09, defMult: 1.07, spdMult: 1.03, courage: 12 },
+  { id: 'cautious', labelId: 'Waspada', labelEn: 'Cautious', atkMult: 0.96, defMult: 1.04, spdMult: 1.08, courage: -12 },
+];
+
+export interface SkirmishRecruitOption {
+  unitType: UnitTypeId;
+  label: string;
+  shortLabel: string;
+  goldCost: number;
+  grainCost: number;
+  popCost: number;
+  count: number;
+  trainTime: number;
+  requires: 'barracks' | 'forge';
+  defaultFormation: FormationType;
+}
+
+export const SKIRMISH_RECRUIT_CATALOG: SkirmishRecruitOption[] = [
+  {
+    unitType: 'shieldman',
+    label: 'Shieldmen',
+    shortLabel: 'Perisai',
+    goldCost: 160,
+    grainCost: 95,
+    popCost: 34,
+    count: 34,
+    trainTime: 6.5,
+    requires: 'barracks',
+    defaultFormation: 'shield_wall',
+  },
+  {
+    unitType: 'spearman',
+    label: 'Spearmen',
+    shortLabel: 'Tombak',
+    goldCost: 140,
+    grainCost: 85,
+    popCost: 36,
+    count: 36,
+    trainTime: 5.5,
+    requires: 'barracks',
+    defaultFormation: 'line',
+  },
+  {
+    unitType: 'archer',
+    label: 'Archers',
+    shortLabel: 'Pemanah',
+    goldCost: 170,
+    grainCost: 95,
+    popCost: 30,
+    count: 30,
+    trainTime: 6.0,
+    requires: 'barracks',
+    defaultFormation: 'loose',
+  },
+  {
+    unitType: 'fire_archer',
+    label: 'Fire Archers',
+    shortLabel: 'Panah Api',
+    goldCost: 215,
+    grainCost: 115,
+    popCost: 26,
+    count: 26,
+    trainTime: 7.0,
+    requires: 'barracks',
+    defaultFormation: 'loose',
+  },
+  {
+    unitType: 'heavy_cavalry',
+    label: 'Heavy Cavalry',
+    shortLabel: 'Kavaleri',
+    goldCost: 275,
+    grainCost: 165,
+    popCost: 22,
+    count: 22,
+    trainTime: 8.5,
+    requires: 'barracks',
+    defaultFormation: 'wedge',
+  },
+  {
+    unitType: 'battering_ram',
+    label: 'Battering Ram',
+    shortLabel: 'Ram',
+    goldCost: 250,
+    grainCost: 70,
+    popCost: 12,
+    count: 3,
+    trainTime: 9.0,
+    requires: 'forge',
+    defaultFormation: 'siege_column',
+  },
+  {
+    unitType: 'siege_tower',
+    label: 'Siege Tower',
+    shortLabel: 'Menara',
+    goldCost: 295,
+    grainCost: 85,
+    popCost: 14,
+    count: 3,
+    trainTime: 10.0,
+    requires: 'forge',
+    defaultFormation: 'siege_column',
+  },
+  {
+    unitType: 'trebuchet',
+    label: 'Trebuchet',
+    shortLabel: 'Treb',
+    goldCost: 360,
+    grainCost: 100,
+    popCost: 14,
+    count: 3,
+    trainTime: 11.5,
+    requires: 'forge',
+    defaultFormation: 'line',
+  },
+];
+
+export interface ProductionQueueItem {
+  id: string;
+  side: FactionSide;
+  unitType: UnitTypeId;
+  role: SquadRole;
+  popCost: number;
+  requires: 'barracks' | 'forge';
+  totalTime: number;
+  remainingTime: number;
+  pausedByDamage: boolean;
+}
+
+export interface Soldier {
+  id: number;
+  squadId: string;
+  side: FactionSide;
+  unitType: UnitTypeId;
+  wx: number;
+  wy: number;
+  vx: number;
+  vy: number;
+  hp: number;
+  maxHp: number;
+  cooldown: number;
+  offsetX: number;
+  offsetY: number;
+  scatterJitterX: number;
+  scatterJitterY: number;
+  angle: FacingAngle;
+  animState: UnitAnimState;
+  alive: boolean;
+  deathTime: number;
+  animSeed: number;
+}
+
+export type TacticalStance = 'attack' | 'hold' | 'retreat';
+
+export interface Squad {
+  id: string;
+  name: string;
+  side: FactionSide;
+  factionId: string;
+  color: string;
+  unitType: UnitTypeId;
+  formation: FormationType;
+  role: SquadRole;
+  aiMode: SquadAiMode;
+  traitId: SquadTraitId;
+  traitLabel: string;
+  atkMult: number;
+  defMult: number;
+  spdMult: number;
+  courage: number;
+  initialCount: number;
+  guardX: number;
+  guardY: number;
+  targetX: number;
+  targetY: number;
+  centerX: number;
+  centerY: number;
+  bannerSoldierId: number;
+  cohesionRadius: number;
+  stance: TacticalStance;
+  morale: number;
+  selected: boolean;
+  manualHold?: boolean;
+  orderMoveTimer?: number;
+  attackTargetSquadId?: string;
+  attackTargetStructId?: string;
+  waypoints?: { x: number; y: number }[];
+  pathTargetX?: number;
+  pathTargetY?: number;
+  pathNavVersion?: number;
+  pathRecomputeAt?: number;
+}
+
+export interface Projectile {
+  wx: number;
+  wy: number;
+  startX: number;
+  startY: number;
+  targetX: number;
+  targetY: number;
+  progress: number;
+  speed: number;
+  arcHeight: number;
+  kind: 'arrow' | 'fire_arrow' | 'boulder';
+  side: FactionSide;
+  damage: number;
+  siegeDamage: number;
+}
+
+export interface Particle {
+  wx: number;
+  wy: number;
+  wz: number;
+  vx: number;
+  vy: number;
+  vz: number;
+  life: number;
+  maxLife: number;
+  r: number;
+  g: number;
+  b: number;
+  a: number;
+  size: number;
+}
+
+export interface BattleLogEntry {
+  id: string;
+  text: string;
+  tone: 'info' | 'alert' | 'victory';
+}
+
+export interface StructureCollider {
+  id: string;
+  type: StructureType;
+  ownerSide: FactionSide;
+  cx: number;
+  cy: number;
+  hx: number;
+  hy: number;
+  st: PlacedStructure;
+}
+
+export interface ObstacleGrid {
+  cellSize: number;
+  cols: number;
+  worldSize: number;
+  cells: StructureCollider[][];
+  all: StructureCollider[];
+}
+
+export interface NavGrid {
+  cellSize: number;
+  cols: number;
+  worldSize: number;
+  attackerCost: Uint8Array;
+  defenderCost: Uint8Array;
+  // Reusable zero-GC A* scratch buffers
+  gScore: Float32Array;
+  fScore: Float32Array;
+  parent: Int32Array;
+  visited: Uint32Array;
+  closed: Uint32Array;
+  heap: Int32Array;
+  searchId: number;
+}
+
+export interface SkirmishEconomy {
+  gold: number;
+  grain: number;
+  incomeGold: number;
+  incomeGrain: number;
+  civilianPop: number;
+  militaryPop: number;
+  totalPop: number;
+  popCap: number;
+  popGrowthRate: number;
+  hasBarracks: boolean;
+  hasForge: boolean;
+}
+
+export interface SiegeSimulation {
+  map: FortressMapData;
+  landscape: ContinuousLandscape;
+  structures: PlacedStructure[];
+  obstacleGrid: ObstacleGrid;
+  navGrid: NavGrid;
+  navVersion: number;
+  squads: Squad[];
+  soldiers: Soldier[];
+  projectiles: Projectile[];
+  particles: Particle[];
+  orderPings: { wx: number; wy: number; life: number; maxLife: number; isAttack: boolean }[];
+  weather: WeatherType;
+  timeOfDay: TimeOfDay;
+  difficulty: SkirmishDifficulty;
+  playerColor: string;
+  enemyColor: string;
+  playerTown: FortressBounds;
+  enemyTown: FortressBounds;
+  playerRallyPoint: { x: number; y: number };
+  playerEconomy: SkirmishEconomy;
+  enemyEconomy: SkirmishEconomy;
+  productionQueue: ProductionQueueItem[];
+  playerKills: number;
+  playerLosses: number;
+  recentPlayerKills: number;
+  recentPlayerLosses: number;
+  playerMorale: number;
+  enemyMorale: number;
+  lastRetreatLogAt: number;
+  trailSize: number;
+  trailValues: Float32Array;
+  trailBytes: Uint8Array;
+  trailDirty: boolean;
+  autoRepairPlayer: boolean;
+  autoAttackRecruits: boolean;
+  damagedFriendlySafe: number;
+  damagedFriendlyBlocked: number;
+  playerPalaceHp: number;
+  playerPalaceMaxHp: number;
+  enemyPalaceHp: number;
+  enemyPalaceMaxHp: number;
+  nextSoldierId: number;
+  nextSquadSeq: number;
+  aiDecisionTimer: number;
+  aiWaveCount: number;
+  tick: number;
+  timeAccumulator: number;
+  paused: boolean;
+  speedMultiplier: 1 | 2 | 3;
+  attackerInitialCount: number;
+  defenderInitialCount: number;
+  attackerAlive: number;
+  defenderAlive: number;
+  breachedGates: number;
+  winner: FactionSide | null;
+  activeBuffs: {
+    attackerFireBoostUntil: number;
+    attackerSpeedBoostUntil: number;
+    attackerDefenseBoostUntil: number;
+  };
+  logs: BattleLogEntry[];
+}
+
+function getStructureHalfExtents(
+  st: PlacedStructure,
+): { hx: number; hy: number; ox: number; oy: number; sortOffset: number } | null {
+  // Visual isometric sprites use anchorY ~0.80..0.88 (anchored near the bottom-front vertex),
+  // so the true floor diamond center sits shifted UP-BACK in world space (-ox, -oy).
+  // Aligning collider center & sortY with the true floor diamond prevents troops from clipping
+  // through the upper/back side of buildings!
+  switch (st.type) {
+    case 'none':
+    case 'moat':
+    case 'bridge':
+    case 'rice_paddy':
+      return null;
+    case 'wall_h':
+      return { hx: 17, hy: 8, ox: 0, oy: 0, sortOffset: 0 };
+    case 'wall_v':
+      return { hx: 8, hy: 17, ox: 0, oy: 0, sortOffset: 0 };
+    case 'wall_corner':
+      return { hx: 12, hy: 12, ox: 0, oy: 0, sortOffset: 0 };
+    case 'gatehouse': {
+      const horiz = st.angle === 0 || st.angle === 2;
+      return horiz
+        ? { hx: 31, hy: 11, ox: 0, oy: 0, sortOffset: 0 }
+        : { hx: 11, hy: 31, ox: 0, oy: 0, sortOffset: 0 };
+    }
+    case 'watchtower':
+      return { hx: 14, hy: 14, ox: -5, oy: -5, sortOffset: -5 };
+    case 'palace':
+      return { hx: 26, hy: 26, ox: -16, oy: -16, sortOffset: -15 };
+    case 'barracks':
+      return { hx: 14, hy: 14, ox: -8, oy: -8, sortOffset: -8 };
+    case 'granary':
+      return { hx: 18, hy: 18, ox: -10, oy: -10, sortOffset: -10 };
+    case 'forge':
+      return { hx: 21, hy: 21, ox: -12, oy: -12, sortOffset: -12 };
+    case 'market':
+      return { hx: 22, hy: 22, ox: -13, oy: -13, sortOffset: -13 };
+    case 'house':
+      return { hx: 19, hy: 19, ox: -11, oy: -11, sortOffset: -11 };
+    case 'camp':
+      return { hx: 14, hy: 14, ox: -5, oy: -5, sortOffset: -5 };
+    case 'palisade':
+      return { hx: 14, hy: 14, ox: -2, oy: -2, sortOffset: -2 };
+    default:
+      return null;
+  }
+}
+
+export function buildObstacleGrid(structures: PlacedStructure[], worldSize = 1600): ObstacleGrid {
+  const cellSize = 32;
+  const cols = Math.ceil(worldSize / cellSize) + 1;
+  const cells: StructureCollider[][] = Array.from({ length: cols * cols }, () => []);
+  const all: StructureCollider[] = [];
+
+  for (const st of structures) {
+    const ext = getStructureHalfExtents(st);
+    if (!ext) continue;
+    const col: StructureCollider = {
+      id: st.id,
+      type: st.type,
+      ownerSide: st.ownerSide ?? 'defender',
+      cx: st.x + ext.ox,
+      cy: st.y + ext.oy,
+      hx: ext.hx,
+      hy: ext.hy,
+      st,
+    };
+    all.push(col);
+
+    const minCx = Math.max(0, Math.floor((col.cx - col.hx - 8) / cellSize));
+    const maxCx = Math.min(cols - 1, Math.floor((col.cx + col.hx + 8) / cellSize));
+    const minCy = Math.max(0, Math.floor((col.cy - col.hy - 8) / cellSize));
+    const maxCy = Math.min(cols - 1, Math.floor((col.cy + col.hy + 8) / cellSize));
+    for (let gy = minCy; gy <= maxCy; gy++) {
+      for (let gx = minCx; gx <= maxCx; gx++) {
+        cells[gy * cols + gx].push(col);
+      }
+    }
+  }
+
+  return { cellSize, cols, worldSize, cells, all };
+}
+
+function createNavGrid(obstacleGrid: ObstacleGrid): NavGrid {
+  const cellSize = 20;
+  const cols = Math.ceil(obstacleGrid.worldSize / cellSize);
+  const total = cols * cols;
+  const nav: NavGrid = {
+    cellSize,
+    cols,
+    worldSize: obstacleGrid.worldSize,
+    attackerCost: new Uint8Array(total),
+    defenderCost: new Uint8Array(total),
+    gScore: new Float32Array(total),
+    fScore: new Float32Array(total),
+    parent: new Int32Array(total),
+    visited: new Uint32Array(total),
+    closed: new Uint32Array(total),
+    heap: new Int32Array(total),
+    searchId: 1,
+  };
+  rebuildNavGrid(nav, obstacleGrid);
+  return nav;
+}
+
+function rebuildNavGrid(nav: NavGrid, obstacleGrid: ObstacleGrid) {
+  nav.attackerCost.fill(0);
+  nav.defenderCost.fill(0);
+  const { cellSize, cols } = nav;
+
+  // Stamp solid (2) and soft-clearance margin (1) cells for each intact obstacle
+  const stampForSide = (gridArr: Uint8Array, side: FactionSide) => {
+    for (let i = 0; i < obstacleGrid.all.length; i++) {
+      const c = obstacleGrid.all[i];
+      if (c.st.breached || c.st.hp <= 0) continue;
+      if (c.type === 'gatehouse' && c.ownerSide === side) continue;
+
+      const softPad = 17;
+      const solidPad = 5.5;
+      const minGx = Math.max(0, Math.floor((c.cx - c.hx - softPad) / cellSize));
+      const maxGx = Math.min(cols - 1, Math.floor((c.cx + c.hx + softPad) / cellSize));
+      const minGy = Math.max(0, Math.floor((c.cy - c.hy - softPad) / cellSize));
+      const maxGy = Math.min(cols - 1, Math.floor((c.cy + c.hy + softPad) / cellSize));
+
+      for (let gy = minGy; gy <= maxGy; gy++) {
+        const wy = (gy + 0.5) * cellSize;
+        const dy = Math.abs(wy - c.cy);
+        for (let gx = minGx; gx <= maxGx; gx++) {
+          const wx = (gx + 0.5) * cellSize;
+          const dx = Math.abs(wx - c.cx);
+          const idx = gy * cols + gx;
+          if (dx <= c.hx + solidPad && dy <= c.hy + solidPad) {
+            gridArr[idx] = 2;
+          } else if (gridArr[idx] === 0 && dx <= c.hx + softPad && dy <= c.hy + softPad) {
+            gridArr[idx] = 1;
+          }
+        }
+      }
+    }
+  };
+
+  stampForSide(nav.attackerCost, 'attacker');
+  stampForSide(nav.defenderCost, 'defender');
+}
+
+function hasClearNavLine(
+  nav: NavGrid,
+  side: FactionSide,
+  x0: number,
+  y0: number,
+  x1: number,
+  y1: number,
+  allowGoalMargin = false,
+): boolean {
+  const dist = Math.hypot(x1 - x0, y1 - y0);
+  if (dist < 4) return true;
+  const gridArr = side === 'attacker' ? nav.attackerCost : nav.defenderCost;
+  const { cellSize, cols } = nav;
+  const steps = Math.max(2, Math.ceil(dist / 9));
+  const maxStep = allowGoalMargin ? Math.max(1, steps - 2) : steps;
+  for (let s = 1; s <= maxStep; s++) {
+    const t = s / steps;
+    const wx = x0 + (x1 - x0) * t;
+    const wy = y0 + (y1 - y0) * t;
+    const gx = Math.max(0, Math.min(cols - 1, Math.floor(wx / cellSize)));
+    const gy = Math.max(0, Math.min(cols - 1, Math.floor(wy / cellSize)));
+    if (gridArr[gy * cols + gx] >= 2) return false;
+  }
+  return true;
+}
+
+const NAV_DIRS: readonly [number, number, number][] = [
+  [1, 0, 1.0],
+  [-1, 0, 1.0],
+  [0, 1, 1.0],
+  [0, -1, 1.0],
+  [1, 1, 1.4142],
+  [1, -1, 1.4142],
+  [-1, 1, 1.4142],
+  [-1, -1, 1.4142],
+];
+
+/**
+ * Fast 8-directional Grid A* pathfinder with line-of-sight string-pulling.
+ * Routes infantry, cavalry, archers, AND siege engines cleanly around palisades,
+ * walls, and building clusters without bunching or deadlocking.
+ */
+function findNavPath(
+  nav: NavGrid,
+  side: FactionSide,
+  startX: number,
+  startY: number,
+  goalX: number,
+  goalY: number,
+): { x: number; y: number }[] {
+  const straightDist = Math.hypot(goalX - startX, goalY - startY);
+  if (straightDist < 20) return [{ x: goalX, y: goalY }];
+
+  // Fast O(1) short-circuit when unobstructed straight line exists
+  if (hasClearNavLine(nav, side, startX, startY, goalX, goalY, true)) {
+    return [{ x: goalX, y: goalY }];
+  }
+
+  const gridArr = side === 'attacker' ? nav.attackerCost : nav.defenderCost;
+  const { cellSize, cols, gScore, fScore, parent, visited, closed, heap } = nav;
+
+  const findNearestOpenCell = (wx: number, wy: number, maxRad: number): { gx: number; gy: number } => {
+    const bx = Math.max(1, Math.min(cols - 2, Math.floor(wx / cellSize)));
+    const by = Math.max(1, Math.min(cols - 2, Math.floor(wy / cellSize)));
+    if (gridArr[by * cols + bx] < 2) return { gx: bx, gy: by };
+    let bestGx = bx;
+    let bestGy = by;
+    let bestD2 = Infinity;
+    for (let r = 1; r <= maxRad; r++) {
+      for (let dy = -r; dy <= r; dy++) {
+        for (let dx = -r; dx <= r; dx++) {
+          if (Math.abs(dx) !== r && Math.abs(dy) !== r) continue;
+          const nx = bx + dx;
+          const ny = by + dy;
+          if (nx < 1 || ny < 1 || nx >= cols - 1 || ny >= cols - 1) continue;
+          if (gridArr[ny * cols + nx] < 2) {
+            const cx = (nx + 0.5) * cellSize;
+            const cy = (ny + 0.5) * cellSize;
+            const d2 = (cx - wx) ** 2 + (cy - wy) ** 2;
+            if (d2 < bestD2) {
+              bestD2 = d2;
+              bestGx = nx;
+              bestGy = ny;
+            }
+          }
+        }
+      }
+      if (bestD2 < Infinity) return { gx: bestGx, gy: bestGy };
+    }
+    return { gx: bx, gy: by };
+  };
+
+  const sCell = findNearestOpenCell(startX, startY, 3);
+  const gCell = findNearestOpenCell(goalX, goalY, 4);
+  const startIdx = sCell.gy * cols + sCell.gx;
+  const goalIdx = gCell.gy * cols + gCell.gx;
+  if (startIdx === goalIdx) return [{ x: goalX, y: goalY }];
+
+  nav.searchId += 1;
+  if (nav.searchId >= 0xffffff00) {
+    visited.fill(0);
+    closed.fill(0);
+    nav.searchId = 1;
+  }
+  const sid = nav.searchId;
+
+  const octile = (ax: number, ay: number, bx: number, by: number) => {
+    const dx = Math.abs(ax - bx);
+    const dy = Math.abs(ay - by);
+    return Math.max(dx, dy) + 0.4142 * Math.min(dx, dy);
+  };
+
+  let heapLen = 0;
+  const heapPush = (nodeIdx: number) => {
+    let i = heapLen++;
+    heap[i] = nodeIdx;
+    const f = fScore[nodeIdx];
+    while (i > 0) {
+      const p = (i - 1) >> 1;
+      const pNode = heap[p];
+      if (f >= fScore[pNode]) break;
+      heap[i] = pNode;
+      i = p;
+    }
+    heap[i] = nodeIdx;
+  };
+  const heapPop = (): number => {
+    const top = heap[0];
+    const last = heap[--heapLen];
+    if (heapLen > 0) {
+      let i = 0;
+      const fLast = fScore[last];
+      while (true) {
+        let l = (i << 1) + 1;
+        if (l >= heapLen) break;
+        const r = l + 1;
+        if (r < heapLen && fScore[heap[r]] < fScore[heap[l]]) l = r;
+        if (fLast <= fScore[heap[l]]) break;
+        heap[i] = heap[l];
+        i = l;
+      }
+      heap[i] = last;
+    }
+    return top;
+  };
+
+  visited[startIdx] = sid;
+  gScore[startIdx] = 0;
+  fScore[startIdx] = octile(sCell.gx, sCell.gy, gCell.gx, gCell.gy);
+  parent[startIdx] = -1;
+  heapPush(startIdx);
+
+  let reachedIdx = startIdx;
+  let bestHeuristic = octile(sCell.gx, sCell.gy, gCell.gx, gCell.gy);
+  let expansions = 0;
+  const maxExpansions = 1800;
+
+  while (heapLen > 0 && expansions < maxExpansions) {
+    const cur = heapPop();
+    if (closed[cur] === sid) continue;
+    closed[cur] = sid;
+    expansions++;
+
+    if (cur === goalIdx) {
+      reachedIdx = cur;
+      break;
+    }
+
+    const cx = cur % cols;
+    const cy = (cur - cx) / cols;
+    const curG = gScore[cur];
+
+    for (let d = 0; d < 8; d++) {
+      const [dx, dy, stepCost] = NAV_DIRS[d];
+      const nx = cx + dx;
+      const ny = cy + dy;
+      if (nx < 1 || ny < 1 || nx >= cols - 1 || ny >= cols - 1) continue;
+      const nIdx = ny * cols + nx;
+      if (closed[nIdx] === sid) continue;
+
+      const cellCode = gridArr[nIdx];
+      if (cellCode >= 2) continue;
+
+      // Prevent diagonal corner-cutting across solid obstacle corners
+      if (dx !== 0 && dy !== 0) {
+        if (gridArr[cy * cols + nx] >= 2 || gridArr[ny * cols + cx] >= 2) continue;
+      }
+
+      // Soft clearance buffer encourages squads to swing cleanly around palisade ends
+      const terrainPenalty = cellCode === 1 ? 1.85 : 0;
+      const nextG = curG + stepCost + terrainPenalty;
+
+      if (visited[nIdx] !== sid || nextG < gScore[nIdx]) {
+        visited[nIdx] = sid;
+        gScore[nIdx] = nextG;
+        const h = octile(nx, ny, gCell.gx, gCell.gy);
+        fScore[nIdx] = nextG + h * 1.08;
+        parent[nIdx] = cur;
+        heapPush(nIdx);
+        if (h < bestHeuristic) {
+          bestHeuristic = h;
+          reachedIdx = nIdx;
+        }
+      }
+    }
+  }
+
+  if (reachedIdx === startIdx) {
+    return [{ x: goalX, y: goalY }];
+  }
+
+  // Reconstruct raw grid world points
+  const rawPts: { x: number; y: number }[] = [];
+  let trace = reachedIdx;
+  let guard = 0;
+  while (trace !== -1 && trace !== startIdx && guard < 400) {
+    const tx = trace % cols;
+    const ty = (trace - tx) / cols;
+    rawPts.push({ x: (tx + 0.5) * cellSize, y: (ty + 0.5) * cellSize });
+    trace = parent[trace];
+    guard++;
+  }
+  rawPts.reverse();
+  rawPts.push({ x: goalX, y: goalY });
+
+  // String-pull (line-of-sight smoothing) so squads march in crisp straight segments around obstacles
+  const smoothed: { x: number; y: number }[] = [];
+  let anchorX = startX;
+  let anchorY = startY;
+  let i = 0;
+  while (i < rawPts.length) {
+    let furthest = i;
+    const maxLook = Math.min(rawPts.length - 1, i + 18);
+    for (let j = maxLook; j > i; j--) {
+      const isFinal = j === rawPts.length - 1;
+      if (hasClearNavLine(nav, side, anchorX, anchorY, rawPts[j].x, rawPts[j].y, isFinal)) {
+        furthest = j;
+        break;
+      }
+    }
+    const chosen = rawPts[furthest];
+    smoothed.push(chosen);
+    anchorX = chosen.x;
+    anchorY = chosen.y;
+    i = furthest + 1;
+  }
+
+  // Never start with a waypoint that steps backwards away from the goal; project laterally instead
+  if (smoothed.length > 1 && straightDist > 12) {
+    const fwdX = (goalX - startX) / straightDist;
+    const fwdY = (goalY - startY) / straightDist;
+    const first = smoothed[0];
+    const proj = (first.x - startX) * fwdX + (first.y - startY) * fwdY;
+    if (proj < -3) {
+      const latX = first.x - fwdX * proj;
+      const latY = first.y - fwdY * proj;
+      if (
+        hasClearNavLine(nav, side, startX, startY, latX, latY, false) &&
+        hasClearNavLine(nav, side, latX, latY, smoothed[1].x, smoothed[1].y, smoothed.length === 2)
+      ) {
+        smoothed[0] = { x: latX, y: latY };
+      } else if (
+        hasClearNavLine(nav, side, startX, startY, smoothed[1].x, smoothed[1].y, smoothed.length === 2)
+      ) {
+        smoothed.shift();
+      }
+    }
+  }
+
+  return smoothed.length > 0 ? smoothed : [{ x: goalX, y: goalY }];
+}
+
+export function resolveObstacleCollision(
+  grid: ObstacleGrid,
+  wx: number,
+  wy: number,
+  radius: number,
+  side: FactionSide,
+  tangentSign = 0,
+  slideDirX?: number,
+  slideDirY?: number,
+): { x: number; y: number; hitStructure: PlacedStructure | null } {
+  const maxPos = grid.worldSize - 45;
+  let x = Math.max(45, Math.min(maxPos, wx));
+  let y = Math.max(45, Math.min(maxPos, wy));
+  let hitStructure: PlacedStructure | null = null;
+
+  for (let pass = 0; pass < 2; pass++) {
+    const gx = Math.max(0, Math.min(grid.cols - 1, Math.floor(x / grid.cellSize)));
+    const gy = Math.max(0, Math.min(grid.cols - 1, Math.floor(y / grid.cellSize)));
+    const list = grid.cells[gy * grid.cols + gx];
+    if (!list || list.length === 0) break;
+
+    for (let i = 0; i < list.length; i++) {
+      const c = list[i];
+      if (c.st.breached || c.st.hp <= 0) continue;
+      // Friendly troops can sortie freely through their own intact gatehouses
+      if (c.type === 'gatehouse' && side === c.ownerSide) continue;
+
+      const dx = x - c.cx;
+      const dy = y - c.cy;
+      const ox = c.hx + radius - Math.abs(dx);
+      const oy = c.hy + radius - Math.abs(dy);
+      if (ox > 0 && oy > 0) {
+        hitStructure = c.st;
+        if (ox < oy) {
+          x = c.cx + (dx >= 0 ? 1 : -1) * (c.hx + radius + 0.05);
+          if (slideDirY !== undefined && Math.abs(slideDirY) > 0.08) {
+            y += Math.sign(slideDirY) * 0.65;
+          } else if (tangentSign !== 0) {
+            y += tangentSign * 0.45;
+          }
+        } else {
+          y = c.cy + (dy >= 0 ? 1 : -1) * (c.hy + radius + 0.05);
+          if (slideDirX !== undefined && Math.abs(slideDirX) > 0.08) {
+            x += Math.sign(slideDirX) * 0.65;
+          } else if (tangentSign !== 0) {
+            x += tangentSign * 0.45;
+          }
+        }
+      }
+    }
+  }
+
+  return {
+    x: Math.max(45, Math.min(maxPos, x)),
+    y: Math.max(45, Math.min(maxPos, y)),
+    hitStructure,
+  };
+}
+
+function isPointClearOfBuildings(
+  grid: ObstacleGrid,
+  wx: number,
+  wy: number,
+  pad: number,
+  side: FactionSide,
+): boolean {
+  const gx0 = Math.max(0, Math.min(grid.cols - 1, Math.floor((wx - pad) / grid.cellSize)));
+  const gx1 = Math.max(0, Math.min(grid.cols - 1, Math.floor((wx + pad) / grid.cellSize)));
+  const gy0 = Math.max(0, Math.min(grid.cols - 1, Math.floor((wy - pad) / grid.cellSize)));
+  const gy1 = Math.max(0, Math.min(grid.cols - 1, Math.floor((wy + pad) / grid.cellSize)));
+
+  for (let gy = gy0; gy <= gy1; gy++) {
+    for (let gx = gx0; gx <= gx1; gx++) {
+      const list = grid.cells[gy * grid.cols + gx];
+      if (!list) continue;
+      for (let i = 0; i < list.length; i++) {
+        const c = list[i];
+        if (c.st.breached || c.st.hp <= 0) continue;
+        if (c.type === 'gatehouse' && side === c.ownerSide) continue;
+        if (Math.abs(wx - c.cx) < c.hx + pad && Math.abs(wy - c.cy) < c.hy + pad) {
+          return false;
+        }
+      }
+    }
+  }
+  return true;
+}
+
+/**
+ * If a squad's midpoint / formation center lands inside or straddling a building
+ * (e.g. half the squad above and half below), shift the center cleanly outside
+ * by the building's full width + clearance — prioritizing screen-right (+wx, -wy)
+ * so both halves smoothly reunite on open ground instead of deadlocking.
+ */
+function shiftCenterClearOfBuildings(
+  grid: ObstacleGrid,
+  wx: number,
+  wy: number,
+  clearance: number,
+  side: FactionSide,
+  towardX?: number,
+  towardY?: number,
+): { x: number; y: number; shifted: boolean } {
+  const maxPos = grid.worldSize - 65;
+  let x = Math.max(65, Math.min(maxPos, wx));
+  let y = Math.max(65, Math.min(maxPos, wy));
+  let shifted = false;
+
+  for (let pass = 0; pass < 2; pass++) {
+    let blocking: StructureCollider | null = null;
+    for (let i = 0; i < grid.all.length; i++) {
+      const c = grid.all[i];
+      if (c.st.breached || c.st.hp <= 0) continue;
+      if (c.type === 'gatehouse' && side === c.ownerSide) continue;
+      if (c.type.startsWith('wall_')) continue;
+      if (Math.abs(x - c.cx) < c.hx + clearance && Math.abs(y - c.cy) < c.hy + clearance) {
+        blocking = c;
+        break;
+      }
+    }
+    if (!blocking) break;
+
+    shifted = true;
+    const c = blocking;
+    const shiftX = c.hx + clearance + 5;
+    const shiftY = c.hy + clearance + 5;
+    // Candidate exits shifted cleanly by full building extent; progress toward destination dominates
+    const candidates: { cx: number; cy: number; bias: number }[] = [
+      { cx: c.cx + shiftX, cy: c.cy - shiftY * 0.55, bias: -4 },
+      { cx: c.cx + shiftX, cy: c.cy - shiftY, bias: -3 },
+      { cx: c.cx + shiftX, cy: c.cy, bias: -2 },
+      { cx: c.cx, cy: c.cy - shiftY, bias: -2 },
+      { cx: c.cx + shiftX, cy: c.cy + shiftY, bias: 0 },
+      { cx: c.cx, cy: c.cy + shiftY, bias: 0 },
+      { cx: c.cx - shiftX, cy: c.cy, bias: 0 },
+      { cx: c.cx - shiftX, cy: c.cy - shiftY, bias: 1 },
+      { cx: c.cx - shiftX, cy: c.cy + shiftY, bias: 1 },
+    ];
+
+    let bestX = x;
+    let bestY = y;
+    let bestScore = Infinity;
+    const curDistToward =
+      towardX !== undefined && towardY !== undefined ? Math.hypot(x - towardX, y - towardY) : 0;
+    for (const cand of candidates) {
+      const px = Math.max(65, Math.min(maxPos, cand.cx));
+      const py = Math.max(65, Math.min(maxPos, cand.cy));
+      const clearPenalty = isPointClearOfBuildings(grid, px, py, 5, side) ? 0 : 500;
+      const distFromCur = Math.hypot(px - x, py - y) * 0.32;
+      let towardTerm = 0;
+      if (towardX !== undefined && towardY !== undefined) {
+        const nextDistToward = Math.hypot(px - towardX, py - towardY);
+        const recedePenalty = nextDistToward > curDistToward + 6 ? (nextDistToward - curDistToward) * 2.2 : 0;
+        towardTerm = nextDistToward * 0.65 + recedePenalty;
+      }
+      const score = clearPenalty + cand.bias + distFromCur + towardTerm;
+      if (score < bestScore) {
+        bestScore = score;
+        bestX = px;
+        bestY = py;
+      }
+    }
+    x = bestX;
+    y = bestY;
+  }
+
+  return { x, y, shifted };
+}
+
+/**
+ * Corner-steers a squad center or individual soldier around any non-wall building
+ * directly blocking the segment from (fromX, fromY) to (destX, destY).
+ */
+function steerAroundBlockingBuilding(
+  grid: ObstacleGrid,
+  fromX: number,
+  fromY: number,
+  destX: number,
+  destY: number,
+  pad: number,
+  side: FactionSide,
+  ignoreStructId?: string,
+): { tx: number; ty: number; blocked: boolean } {
+  const dx = destX - fromX;
+  const dy = destY - fromY;
+  const segLen = Math.hypot(dx, dy);
+  if (segLen < 5) return { tx: destX, ty: destY, blocked: false };
+
+  const minSegX = Math.min(fromX, destX);
+  const maxSegX = Math.max(fromX, destX);
+  const minSegY = Math.min(fromY, destY);
+  const maxSegY = Math.max(fromY, destY);
+
+  let hit: StructureCollider | null = null;
+  let bestT = Infinity;
+
+  for (let i = 0; i < grid.all.length; i++) {
+    const c = grid.all[i];
+    if (c.st.breached || c.st.hp <= 0) continue;
+    if (c.type.startsWith('wall_')) continue;
+    if (c.type === 'gatehouse' && side === c.ownerSide) continue;
+    if (ignoreStructId && c.id === ignoreStructId) continue;
+
+    const ex = c.hx + pad;
+    const ey = c.hy + pad;
+    if (
+      c.cx + ex < minSegX ||
+      c.cx - ex > maxSegX ||
+      c.cy + ey < minSegY ||
+      c.cy - ey > maxSegY
+    ) {
+      continue;
+    }
+
+    // Do not steer away if the destination is intentionally attacking this exact enemy building
+    if (c.ownerSide !== side && Math.hypot(destX - c.cx, destY - c.cy) <= Math.hypot(c.hx, c.hy) + 8) {
+      continue;
+    }
+
+    // Ray-vs-AABB slab intersection for t in [0, 0.96]
+    let tMin = 0;
+    let tMax = 0.96;
+    if (Math.abs(dx) < 1e-5) {
+      if (fromX < c.cx - ex || fromX > c.cx + ex) continue;
+    } else {
+      const invDx = 1 / dx;
+      let t1 = (c.cx - ex - fromX) * invDx;
+      let t2 = (c.cx + ex - fromX) * invDx;
+      if (t1 > t2) {
+        const tmp = t1;
+        t1 = t2;
+        t2 = tmp;
+      }
+      tMin = Math.max(tMin, t1);
+      tMax = Math.min(tMax, t2);
+      if (tMin > tMax) continue;
+    }
+
+    if (Math.abs(dy) < 1e-5) {
+      if (fromY < c.cy - ey || fromY > c.cy + ey) continue;
+    } else {
+      const invDy = 1 / dy;
+      let t1 = (c.cy - ey - fromY) * invDy;
+      let t2 = (c.cy + ey - fromY) * invDy;
+      if (t1 > t2) {
+        const tmp = t1;
+        t1 = t2;
+        t2 = tmp;
+      }
+      tMin = Math.max(tMin, t1);
+      tMax = Math.min(tMax, t2);
+      if (tMin > tMax) continue;
+    }
+
+    if (tMax >= 0.02 && tMin < bestT) {
+      bestT = tMin;
+      hit = c;
+    }
+  }
+
+  if (!hit) return { tx: destX, ty: destY, blocked: false };
+
+  const maxPos = grid.worldSize - 55;
+  const cxPad = hit.hx + pad + 10;
+  const cyPad = hit.hy + pad + 10;
+  const fwdX = dx / segLen;
+  const fwdY = dy / segLen;
+  const latX = -fwdY;
+  const latY = fwdX;
+  const latSpan = Math.abs(latX) * cxPad + Math.abs(latY) * cyPad + 3;
+
+  // Prioritize pure lateral (sideways) bypass flanks perpendicular to destination, plus AABB corners
+  const candidates = [
+    { x: hit.cx + latX * latSpan, y: hit.cy + latY * latSpan, bias: -8 },
+    { x: hit.cx - latX * latSpan, y: hit.cy - latY * latSpan, bias: -7 },
+    { x: hit.cx + cxPad, y: hit.cy - cyPad, bias: -1 },
+    { x: hit.cx + cxPad, y: hit.cy + cyPad, bias: 0 },
+    { x: hit.cx - cxPad, y: hit.cy - cyPad, bias: 0 },
+    { x: hit.cx - cxPad, y: hit.cy + cyPad, bias: 1 },
+  ];
+
+  let bestCorner = candidates[0];
+  let bestScore = Infinity;
+  for (const cn of candidates) {
+    const px = Math.max(55, Math.min(maxPos, cn.x));
+    const py = Math.max(55, Math.min(maxPos, cn.y));
+    const blockedPenalty = isPointClearOfBuildings(grid, px, py, 3, side) ? 0 : 340;
+    const stepX = px - fromX;
+    const stepY = py - fromY;
+    const fwdProj = stepX * fwdX + stepY * fwdY;
+    const newDestDist = Math.hypot(destX - px, destY - py);
+    // Heavily penalize moving backwards / farther away from destination -> prefer sideways bypass!
+    const backwardPenalty = fwdProj < -1 ? 160 + Math.abs(fwdProj) * 6.5 : 0;
+    const recedePenalty = newDestDist > segLen + 5 ? (newDestDist - segLen) * 3.0 : 0;
+    const detour = Math.hypot(stepX, stepY) + newDestDist;
+    const score = detour + cn.bias + blockedPenalty + backwardPenalty + recedePenalty;
+    if (score < bestScore) {
+      bestScore = score;
+      bestCorner = { x: px, y: py, bias: cn.bias };
+    }
+  }
+
+  return { tx: bestCorner.x, ty: bestCorner.y, blocked: true };
+}
+
+/**
+ * Symmetric 2-body physics collision resolution (Position-Based Dynamics).
+ * When any two soldiers collide, BOTH move apart proportionally to their inverse mass,
+ * plus crossing squads gently slip sideways past each other so crowds never jam.
+ */
+function resolveSoldierPhysicsCollisions(sim: SiegeSimulation) {
+  const CELL = 20;
+  const grid = new Map<number, Soldier[]>();
+  const living: Soldier[] = [];
+
+  for (let i = 0; i < sim.soldiers.length; i++) {
+    const s = sim.soldiers[i];
+    if (!s.alive) continue;
+    living.push(s);
+    const gx = Math.floor(s.wx / CELL);
+    const gy = Math.floor(s.wy / CELL);
+    const k = ((gx + 512) << 12) | (gy + 512);
+    let arr = grid.get(k);
+    if (!arr) {
+      arr = [];
+      grid.set(k, arr);
+    }
+    arr.push(s);
+  }
+
+  if (living.length < 2) return;
+
+  const getPhys = (u: UnitTypeId): { r: number; invM: number } => {
+    const cat = UNIT_DEFINITIONS[u].category;
+    if (cat === 'siege') return { r: 5.2, invM: 0.22 };
+    if (cat === 'cavalry') return { r: 2.9, invM: 0.58 };
+    return { r: 2.0, invM: 1.0 };
+  };
+
+  const touched = new Set<Soldier>();
+  const maxPos = sim.landscape.worldSize - 45;
+
+  for (let iter = 0; iter < 2; iter++) {
+    for (let i = 0; i < living.length; i++) {
+      const a = living[i];
+      const pA = getPhys(a.unitType);
+      const gx = Math.floor(a.wx / CELL);
+      const gy = Math.floor(a.wy / CELL);
+
+      for (let oy = -1; oy <= 1; oy++) {
+        for (let ox = -1; ox <= 1; ox++) {
+          const bList = grid.get(((gx + ox + 512) << 12) | (gy + oy + 512));
+          if (!bList) continue;
+          for (let j = 0; j < bList.length; j++) {
+            const b = bList[j];
+            if (b.id <= a.id) continue; // Symmetric pair: process each pair (a, b) once!
+
+            const pB = getPhys(b.unitType);
+            const minDist = pA.r + pB.r;
+            let dx = b.wx - a.wx;
+            let dy = b.wy - a.wy;
+            const d2 = dx * dx + dy * dy;
+            if (d2 >= minDist * minDist) continue;
+
+            let dist = Math.sqrt(d2);
+            let nx: number;
+            let ny: number;
+            if (dist < 1e-3) {
+              const ang = ((a.id * 37 + b.id * 17) % 360) * (Math.PI / 180);
+              nx = Math.cos(ang);
+              ny = Math.sin(ang);
+              dist = 0;
+            } else {
+              nx = dx / dist;
+              ny = dy / dist;
+            }
+
+            const overlap = minDist - dist;
+            const totalInv = pA.invM + pB.invM;
+            const wA = pA.invM / totalInv;
+            const wB = pB.invM / totalInv;
+            const push = overlap * 0.68;
+
+            // Both bodies move symmetrically in opposite directions
+            a.wx -= nx * push * wA;
+            a.wy -= ny * push * wA;
+            b.wx += nx * push * wB;
+            b.wy += ny * push * wB;
+
+            // Consistent lateral slip when two crossing friendly squads meet head-on
+            if (a.side === b.side && a.squadId !== b.squadId) {
+              const slipSign = a.squadId < b.squadId ? 1 : -1;
+              const slip = Math.min(overlap, 1.4) * 0.2 * slipSign;
+              const tx = -ny;
+              const ty = nx;
+              a.wx += tx * slip * wA;
+              a.wy += ty * slip * wA;
+              b.wx -= tx * slip * wB;
+              b.wy -= ty * slip * wB;
+            }
+
+            touched.add(a);
+            touched.add(b);
+          }
+        }
+      }
+    }
+  }
+
+  // Keep physics-displaced soldiers cleanly outside buildings, walls, and map bounds
+  touched.forEach((s) => {
+    const rad = UNIT_DEFINITIONS[s.unitType].category === 'siege' ? 4.2 : 1.8;
+    const resolved = resolveObstacleCollision(sim.obstacleGrid, s.wx, s.wy, rad, s.side);
+    s.wx = Math.max(45, Math.min(maxPos, resolved.x));
+    s.wy = Math.max(45, Math.min(maxPos, resolved.y));
+  });
+}
+
+function getBreachOrGateSteer(
+  structures: PlacedStructure[],
+  towns: FortressBounds[],
+  fromX: number,
+  fromY: number,
+  destX: number,
+  destY: number,
+  side: FactionSide,
+): { tx: number; ty: number } {
+  for (const ring of towns) {
+    const fromOutside =
+      fromX < ring.minX - 10 ||
+      fromX > ring.maxX + 10 ||
+      fromY < ring.minY - 10 ||
+      fromY > ring.maxY + 10;
+    const fromInside =
+      fromX > ring.minX + 10 &&
+      fromX < ring.maxX - 10 &&
+      fromY > ring.minY + 10 &&
+      fromY < ring.maxY - 10;
+    const fromInDoorwayBand = !fromOutside && !fromInside;
+
+    const destInside =
+      destX > ring.minX + 10 &&
+      destX < ring.maxX - 10 &&
+      destY > ring.minY + 10 &&
+      destY < ring.maxY - 10;
+    const destOutside =
+      destX < ring.minX - 10 ||
+      destX > ring.maxX + 10 ||
+      destY < ring.minY - 10 ||
+      destY > ring.maxY + 10;
+
+    const crossingIn = (fromOutside || fromInDoorwayBand) && destInside;
+    const crossingOut = (fromInside || fromInDoorwayBand) && destOutside;
+
+    if (crossingIn || crossingOut) {
+      let bestPassable: PlacedStructure | null = null;
+      let bestPassableD2 = Infinity;
+      let bestGate: PlacedStructure | null = null;
+      let bestGateD2 = Infinity;
+
+      for (const st of structures) {
+        const onRing =
+          (Math.abs(st.x - ring.minX) < 16 && st.y >= ring.minY - 16 && st.y <= ring.maxY + 16) ||
+          (Math.abs(st.x - ring.maxX) < 16 && st.y >= ring.minY - 16 && st.y <= ring.maxY + 16) ||
+          (Math.abs(st.y - ring.minY) < 16 && st.x >= ring.minX - 16 && st.x <= ring.maxX + 16) ||
+          (Math.abs(st.y - ring.maxY) < 16 && st.x >= ring.minX - 16 && st.x <= ring.maxX + 16);
+        if (!onRing) continue;
+
+        const d2 = (st.x - fromX) ** 2 + (st.y - fromY) ** 2;
+        const isPassable =
+          (st.breached && (st.type === 'gatehouse' || st.type.startsWith('wall_'))) ||
+          (st.type === 'gatehouse' && !st.breached && st.ownerSide === side);
+
+        if (isPassable) {
+          if (d2 < bestPassableD2) {
+            bestPassableD2 = d2;
+            bestPassable = st;
+          }
+        } else if (st.type === 'gatehouse' && !st.breached) {
+          if (d2 < bestGateD2) {
+            bestGateD2 = d2;
+            bestGate = st;
+          }
+        }
+      }
+
+      if (bestPassable) {
+        // Compute outward unit normal of the wall hosting this doorway
+        let nx = 0;
+        let ny = 0;
+        let lateralDist = 0;
+        if (Math.abs(bestPassable.x - ring.maxX) < 16) {
+          nx = 1;
+          lateralDist = Math.abs(fromY - bestPassable.y);
+        } else if (Math.abs(bestPassable.x - ring.minX) < 16) {
+          nx = -1;
+          lateralDist = Math.abs(fromY - bestPassable.y);
+        } else if (Math.abs(bestPassable.y - ring.maxY) < 16) {
+          ny = 1;
+          lateralDist = Math.abs(fromX - bestPassable.x);
+        } else {
+          ny = -1;
+          lateralDist = Math.abs(fromX - bestPassable.x);
+        }
+
+        // dir = +1 when exiting fortress (outward), -1 when entering fortress (inward)
+        const dir = crossingOut ? 1 : -1;
+
+        // Phase 1: If off-center laterally, align cleanly to the doorway approach funnel first
+        if (lateralDist > 15 && !fromInDoorwayBand) {
+          return {
+            tx: bestPassable.x - nx * dir * 18,
+            ty: bestPassable.y - ny * dir * 18,
+          };
+        }
+        // Phase 2: Push decisively 26 units PAST the doorway so units never stall on the threshold!
+        return {
+          tx: bestPassable.x + nx * dir * 26,
+          ty: bestPassable.y + ny * dir * 26,
+        };
+      }
+      if (bestGate) {
+        return { tx: bestGate.x, ty: bestGate.y };
+      }
+    }
+  }
+
+  return { tx: destX, ty: destY };
+}
+
+function vectorToIsoAngle(dx: number, dy: number): FacingAngle {
+  const ix = dx - dy;
+  const iy = dx + dy;
+  if (ix >= 0 && iy >= 0) return 0; // SE
+  if (ix < 0 && iy >= 0) return 1; // SW
+  if (ix >= 0 && iy < 0) return 2; // NE
+  return 3; // NW
+}
+
+function getOrganicFormationOffset(
+  index: number,
+  total: number,
+  formation: FormationType,
+  spacing: number,
+): { ox: number; oy: number } {
+  const cols = Math.max(4, Math.ceil(Math.sqrt(total * 1.4)));
+  const row = Math.floor(index / cols);
+  const col = index % cols;
+  const jitterX = (((index * 73) % 11) - 5) * 0.55;
+  const jitterY = (((index * 41) % 11) - 5) * 0.55;
+  const rows = Math.max(1, Math.ceil(total / cols));
+
+  switch (formation) {
+    case 'wedge': {
+      const maxR = Math.floor((-1 + Math.sqrt(1 + 8 * Math.max(0, total - 1))) / 2);
+      const r = Math.floor((-1 + Math.sqrt(1 + 8 * index)) / 2);
+      const posInRow = index - (r * (r + 1)) / 2;
+      const meanR = (2 * maxR) / 3;
+      return {
+        ox: (posInRow - r / 2) * spacing + jitterX,
+        oy: (r - meanR) * spacing * 0.8 + jitterY,
+      };
+    }
+    case 'square': {
+      const side = Math.max(3, Math.ceil(Math.sqrt(total)));
+      const sRows = Math.max(1, Math.ceil(total / side));
+      return {
+        ox: ((index % side) - (side - 1) / 2) * spacing + jitterX,
+        oy: (Math.floor(index / side) - (sRows - 1) / 2) * spacing + jitterY,
+      };
+    }
+    case 'shield_wall': {
+      const tightCols = Math.max(5, Math.min(12, Math.ceil(total / 8)));
+      const swRows = Math.max(1, Math.ceil(total / tightCols));
+      return {
+        ox: ((index % tightCols) - (tightCols - 1) / 2) * (spacing * 0.85) + jitterX * 0.45,
+        oy: (Math.floor(index / tightCols) - (swRows - 1) / 2) * (spacing * 0.8) + jitterY * 0.45,
+      };
+    }
+    case 'loose': {
+      return {
+        ox: (col - (cols - 1) / 2) * spacing * 1.5 + jitterX * 2.1,
+        oy: (row - (rows - 1) / 2) * spacing * 1.3 + jitterY * 2.1,
+      };
+    }
+    case 'siege_column': {
+      const narrow = Math.max(2, Math.min(4, Math.ceil(total / 12)));
+      const scRows = Math.max(1, Math.ceil(total / narrow));
+      return {
+        ox: ((index % narrow) - (narrow - 1) / 2) * spacing + jitterX,
+        oy: (Math.floor(index / narrow) - (scRows - 1) / 2) * spacing + jitterY,
+      };
+    }
+    case 'line':
+    default:
+      return {
+        ox: (col - (cols - 1) / 2) * spacing + jitterX,
+        oy: (row - (rows - 1) / 2) * spacing * 0.85 + jitterY,
+      };
+  }
+}
+
+function structureDisplayName(type: StructureType): string {
+  switch (type) {
+    case 'palace':
+      return 'Imperial Palace';
+    case 'gatehouse':
+      return 'Fortress Gatehouse';
+    case 'watchtower':
+      return 'Watchtower';
+    case 'barracks':
+      return 'Barracks';
+    case 'forge':
+      return 'Siege Forge';
+    case 'granary':
+      return 'Granary';
+    case 'market':
+      return 'Market';
+    case 'rice_paddy':
+      return 'Persawahan';
+    case 'wall_h':
+    case 'wall_v':
+    case 'wall_corner':
+      return 'Stone Wall';
+    default:
+      return 'Structure';
+  }
+}
+
+function rollSquadTrait(): {
+  traitId: SquadTraitId;
+  traitLabel: string;
+  atkMult: number;
+  defMult: number;
+  spdMult: number;
+  courage: number;
+} {
+  const base = SQUAD_TRAITS[Math.floor(Math.random() * SQUAD_TRAITS.length)];
+  const jitter = () => 0.94 + Math.random() * 0.12; // ±6% individual squad combat variance
+  return {
+    traitId: base.id,
+    traitLabel: base.labelId,
+    atkMult: Number((base.atkMult * jitter()).toFixed(3)),
+    defMult: Number((base.defMult * jitter()).toFixed(3)),
+    spdMult: Number((base.spdMult * jitter()).toFixed(3)),
+    courage: Math.round(base.courage + (Math.random() - 0.5) * 8),
+  };
+}
+
+export function getMoraleCombatMods(morale: number) {
+  const m = Math.max(0, Math.min(100, morale));
+  return {
+    atkMult: 0.80 + (m / 100) * 0.40, // 0.85x at low morale -> 1.20x at 100 morale
+    defMult: 0.82 + (m / 100) * 0.36, // 0.86x at low morale -> 1.18x at 100 morale
+    retreatBias: (60 - m) * 0.45, // Positive when morale < 60 => troops break earlier
+  };
+}
+
+function recordSoldierKill(sim: SiegeSimulation, victimSide: FactionSide) {
+  if (victimSide === 'defender') {
+    sim.playerKills += 1;
+    sim.recentPlayerKills += 1;
+  } else {
+    sim.playerLosses += 1;
+    sim.recentPlayerLosses += 1;
+  }
+}
+
+function getFortressGuardPost(sim: SiegeSimulation, side: FactionSide, salt = 0): { x: number; y: number } {
+  const town = side === 'attacker' ? sim.playerTown : sim.enemyTown;
+  const maxPos = sim.landscape.worldSize - 70;
+  const posts =
+    side === 'attacker'
+      ? [
+          { x: town.maxX + 68, y: town.centerY },
+          { x: town.centerX, y: town.minY - 64 },
+          { x: town.maxX + 54, y: town.minY - 46 },
+          { x: town.minX - 54, y: town.centerY + 30 },
+        ]
+      : [
+          { x: town.minX - 68, y: town.centerY },
+          { x: town.centerX, y: town.maxY + 64 },
+          { x: town.minX - 54, y: town.maxY + 46 },
+          { x: town.maxX + 54, y: town.centerY - 30 },
+        ];
+  const pick = posts[Math.abs(salt) % posts.length];
+  const safe = resolveObstacleCollision(
+    sim.obstacleGrid,
+    Math.max(70, Math.min(maxPos, pick.x)),
+    Math.max(70, Math.min(maxPos, pick.y)),
+    12,
+    side,
+  );
+  return {
+    x: Math.max(70, Math.min(maxPos, safe.x)),
+    y: Math.max(70, Math.min(maxPos, safe.y)),
+  };
+}
+
+function pushBattleLog(sim: SiegeSimulation, text: string, tone: 'info' | 'alert' | 'victory') {
+  sim.logs.unshift({
+    id: `log_${sim.tick}_${Math.random().toString(36).slice(2, 6)}`,
+    text,
+    tone,
+  });
+  if (sim.logs.length > 16) sim.logs.pop();
+}
+
+function spawnSquadInternal(
+  sim: Pick<SiegeSimulation, 'obstacleGrid' | 'squads' | 'soldiers' | 'nextSoldierId'>,
+  params: {
+    id: string;
+    name: string;
+    side: FactionSide;
+    color: string;
+    unitType: UnitTypeId;
+    wx: number;
+    wy: number;
+    formation: FormationType;
+    stance: TacticalStance;
+    role: SquadRole;
+    guardX?: number;
+    guardY?: number;
+    count: number;
+  },
+): Squad {
+  const { id, name, side, color, unitType, wx, wy, formation, stance, role, count } = params;
+  const def = UNIT_DEFINITIONS[unitType];
+  const spacing = def.category === 'siege' ? 12 : def.category === 'cavalry' ? 4.8 : 2.8;
+  const rad = def.category === 'siege' ? 4.2 : 1.8;
+  const trait = rollSquadTrait();
+
+  const resolvedCmd = resolveObstacleCollision(sim.obstacleGrid, wx, wy, rad, side);
+  const squad: Squad = {
+    id,
+    name,
+    side,
+    factionId: side,
+    color,
+    unitType,
+    formation,
+    role,
+    aiMode: role === 'defend' ? 'defend_base' : 'advance',
+    traitId: trait.traitId,
+    traitLabel: trait.traitLabel,
+    atkMult: trait.atkMult,
+    defMult: trait.defMult,
+    spdMult: trait.spdMult,
+    courage: trait.courage,
+    initialCount: count,
+    guardX: params.guardX ?? resolvedCmd.x,
+    guardY: params.guardY ?? resolvedCmd.y,
+    targetX: resolvedCmd.x,
+    targetY: resolvedCmd.y,
+    centerX: resolvedCmd.x,
+    centerY: resolvedCmd.y,
+    bannerSoldierId: -1,
+    cohesionRadius: def.category === 'siege' ? 32 : 44,
+    stance,
+    morale: Math.max(55, Math.min(95, 76 + Math.round(trait.courage * 0.5))),
+    selected: false,
+  };
+  sim.squads.push(squad);
+
+  const initAngle: FacingAngle = side === 'attacker' ? 2 : 1;
+  let bestBearerId = -1;
+  let bestBearerD2 = Infinity;
+  for (let i = 0; i < count; i++) {
+    const { ox, oy } = getOrganicFormationOffset(i, count, formation, spacing);
+    const pos = resolveObstacleCollision(
+      sim.obstacleGrid,
+      resolvedCmd.x + ox,
+      resolvedCmd.y + oy,
+      rad,
+      side,
+    );
+    const sid = sim.nextSoldierId++;
+    const d2 = ox * ox + oy * oy;
+    if (d2 < bestBearerD2) {
+      bestBearerD2 = d2;
+      bestBearerId = sid;
+    }
+    sim.soldiers.push({
+      id: sid,
+      squadId: id,
+      side,
+      unitType,
+      wx: pos.x,
+      wy: pos.y,
+      vx: 0,
+      vy: 0,
+      hp: def.stats.hp,
+      maxHp: def.stats.hp,
+      cooldown: Math.random() * 1.0,
+      offsetX: ox,
+      offsetY: oy,
+      scatterJitterX: (((i * 29) % 21) - 10) * 1.3,
+      scatterJitterY: (((i * 53) % 21) - 10) * 1.3,
+      angle: initAngle,
+      animState: 'idle',
+      alive: true,
+      deathTime: 0,
+      animSeed: (i * 13) % 10,
+    });
+  }
+  squad.bannerSoldierId = bestBearerId;
+  return squad;
+}
+
+export function createInitialSiegeSimulation(
+  sourceMap: FortressMapData,
+  _playerSide: FactionSide,
+  playerColor: string,
+  enemyColor: string,
+  _armyCounts?: Partial<Record<UnitTypeId, number>>,
+  weather: WeatherType = 'clear',
+  timeOfDay: TimeOfDay = 'noon',
+  difficulty: SkirmishDifficulty = 'normal',
+): SiegeSimulation {
+  const landscape = buildContinuousLandscape(sourceMap);
+  const structures = derivePlacedStructuresFromMap(sourceMap).map((s) => ({
+    ...s,
+    isRepairing: false,
+    repairBlockedByEnemy: false,
+    rebuildCooldown: 0,
+    rebuildCooldownMax: 0,
+    towerCooldown: Math.random() * 1.2,
+  }));
+  const obstacleGrid = buildObstacleGrid(structures, landscape.worldSize);
+
+  // Derive Twin Fortress bounds (Player = attacker on Left/SW, Enemy = defender on Right/NE)
+  const ws = landscape.worldSize;
+  const playerTown: FortressBounds = landscape.townBounds[0] ?? {
+    minX: 160,
+    minY: ws - 384,
+    maxX: 384,
+    maxY: ws - 160,
+    centerX: 272,
+    centerY: ws - 272,
+  };
+  const enemyTown: FortressBounds = landscape.townBounds[1] ?? {
+    minX: ws - 384,
+    minY: 160,
+    maxX: ws - 160,
+    maxY: 384,
+    centerX: ws - 272,
+    centerY: 272,
+  };
+
+  const simStub = {
+    obstacleGrid,
+    squads: [] as Squad[],
+    soldiers: [] as Soldier[],
+    nextSoldierId: 1,
+  };
+
+  const diffScale = difficulty === 'legendary' ? 1.25 : difficulty === 'hard' ? 1.12 : 1.0;
+
+  const pBarracks = structures.find((st) => st.ownerSide === 'attacker' && st.type === 'barracks');
+  const pForge = structures.find((st) => st.ownerSide === 'attacker' && st.type === 'forge');
+  const eBarracks = structures.find((st) => st.ownerSide === 'defender' && st.type === 'barracks');
+  const eForge = structures.find((st) => st.ownerSide === 'defender' && st.type === 'forge');
+
+  // Player Starting Army (4 Attackers + 2 Fortress Defenders, ~160 soldiers so ~130 civilians start working!)
+  const playerConfigs: {
+    type: UnitTypeId;
+    wx: number;
+    wy: number;
+    form: FormationType;
+    label: string;
+    role: SquadRole;
+    count: number;
+  }[] = [
+    {
+      type: 'shieldman',
+      wx: playerTown.maxX + 72,
+      wy: playerTown.centerY,
+      form: 'shield_wall',
+      label: 'Garda Gerbang Timur',
+      role: 'defend',
+      count: 34,
+    },
+    {
+      type: 'archer',
+      wx: playerTown.centerX,
+      wy: playerTown.minY - 68,
+      form: 'line',
+      label: 'Pemanah Benteng Utara',
+      role: 'defend',
+      count: 28,
+    },
+    {
+      type: 'spearman',
+      wx: pBarracks ? pBarracks.x + 38 : playerTown.maxX + 128,
+      wy: pBarracks ? pBarracks.y + 18 : playerTown.minY + 36,
+      form: 'line',
+      label: 'Tombak Penyerbu',
+      role: 'attack',
+      count: 36,
+    },
+    {
+      type: 'archer',
+      wx: playerTown.maxX + 94,
+      wy: playerTown.centerY - 36,
+      form: 'loose',
+      label: 'Pemanah Barisan Depan',
+      role: 'attack',
+      count: 30,
+    },
+    {
+      type: 'heavy_cavalry',
+      wx: playerTown.maxX + 136,
+      wy: playerTown.centerY + 42,
+      form: 'wedge',
+      label: 'Kavaleri Penyerang',
+      role: 'attack',
+      count: 22,
+    },
+    {
+      type: 'trebuchet',
+      wx: pForge ? pForge.x + 38 : playerTown.maxX + 106,
+      wy: pForge ? pForge.y + 14 : playerTown.centerY + 24,
+      form: 'line',
+      label: 'Baterai Trebuchet',
+      role: 'attack',
+      count: 3,
+    },
+  ];
+
+  playerConfigs.forEach((cfg, idx) => {
+    const safePt = resolveObstacleCollision(obstacleGrid, cfg.wx, cfg.wy, 14, 'attacker');
+    spawnSquadInternal(simStub, {
+      id: `p_${idx}`,
+      name: cfg.label,
+      side: 'attacker',
+      color: playerColor,
+      unitType: cfg.type,
+      wx: safePt.x,
+      wy: safePt.y,
+      formation: cfg.form,
+      stance: cfg.role === 'attack' ? 'attack' : 'hold',
+      role: cfg.role,
+      guardX: safePt.x,
+      guardY: safePt.y,
+      count: cfg.count,
+    });
+  });
+
+  // Enemy Starting Army (Right Fortress — 'defender', balanced mix of Attackers + Defenders)
+  const enemyConfigs: {
+    type: UnitTypeId;
+    wx: number;
+    wy: number;
+    form: FormationType;
+    label: string;
+    role: SquadRole;
+    count: number;
+  }[] = [
+    {
+      type: 'shieldman',
+      wx: enemyTown.minX - 72,
+      wy: enemyTown.centerY,
+      form: 'shield_wall',
+      label: 'Garda Gerbang Barat',
+      role: 'defend',
+      count: Math.round(34 * diffScale),
+    },
+    {
+      type: 'archer',
+      wx: enemyTown.centerX,
+      wy: enemyTown.maxY + 68,
+      form: 'line',
+      label: 'Pemanah Benteng Musuh',
+      role: 'defend',
+      count: Math.round(28 * diffScale),
+    },
+    {
+      type: 'spearman',
+      wx: eBarracks ? eBarracks.x - 38 : enemyTown.minX - 128,
+      wy: eBarracks ? eBarracks.y - 18 : enemyTown.maxY - 36,
+      form: 'line',
+      label: 'Tombak Penyerbu Musuh',
+      role: 'attack',
+      count: Math.round(36 * diffScale),
+    },
+    {
+      type: 'crossbowman',
+      wx: enemyTown.minX - 94,
+      wy: enemyTown.centerY + 36,
+      form: 'loose',
+      label: 'Busur Silang Musuh',
+      role: 'attack',
+      count: Math.round(30 * diffScale),
+    },
+    {
+      type: 'heavy_cavalry',
+      wx: enemyTown.minX - 136,
+      wy: enemyTown.centerY - 42,
+      form: 'wedge',
+      label: 'Kavaleri Penyerbu Musuh',
+      role: 'attack',
+      count: Math.round(22 * diffScale),
+    },
+    {
+      type: 'trebuchet',
+      wx: eForge ? eForge.x - 38 : enemyTown.minX - 106,
+      wy: eForge ? eForge.y - 14 : enemyTown.centerY - 24,
+      form: 'line',
+      label: 'Trebuchet Musuh',
+      role: 'attack',
+      count: 3,
+    },
+  ];
+
+  enemyConfigs.forEach((cfg, idx) => {
+    const safePt = resolveObstacleCollision(obstacleGrid, cfg.wx, cfg.wy, 14, 'defender');
+    spawnSquadInternal(simStub, {
+      id: `e_${idx}`,
+      name: cfg.label,
+      side: 'defender',
+      color: enemyColor,
+      unitType: cfg.type,
+      wx: safePt.x,
+      wy: safePt.y,
+      formation: cfg.form,
+      stance: cfg.role === 'attack' ? 'attack' : 'hold',
+      role: cfg.role,
+      guardX: safePt.x,
+      guardY: safePt.y,
+      count: cfg.count,
+    });
+  });
+
+  const atkCount = simStub.soldiers.filter((s) => s.side === 'attacker').length;
+  const defCount = simStub.soldiers.filter((s) => s.side === 'defender').length;
+
+  const playerPalace = structures.find((s) => s.type === 'palace' && s.ownerSide === 'attacker');
+  const enemyPalace = structures.find((s) => s.type === 'palace' && s.ownerSide === 'defender');
+
+  const navGrid = createNavGrid(obstacleGrid);
+
+  const sim: SiegeSimulation = {
+    map: sourceMap,
+    landscape,
+    structures,
+    obstacleGrid,
+    navGrid,
+    navVersion: 1,
+    squads: simStub.squads,
+    soldiers: simStub.soldiers,
+    projectiles: [],
+    particles: [],
+    orderPings: [],
+    weather,
+    timeOfDay,
+    difficulty,
+    playerColor,
+    enemyColor,
+    playerTown,
+    enemyTown,
+    playerRallyPoint: {
+      x: Math.min(ws - 80, playerTown.maxX + 94),
+      y: playerTown.centerY,
+    },
+    playerEconomy: {
+      gold: 380,
+      grain: 260,
+      incomeGold: 12,
+      incomeGrain: 10,
+      civilianPop: 115,
+      militaryPop: atkCount,
+      totalPop: atkCount + 115,
+      popCap: 302,
+      popGrowthRate: 2.2,
+      hasBarracks: true,
+      hasForge: true,
+    },
+    enemyEconomy: {
+      gold: Math.round(360 * diffScale),
+      grain: Math.round(250 * diffScale),
+      incomeGold: 12,
+      incomeGrain: 10,
+      civilianPop: Math.round(115 * diffScale),
+      militaryPop: defCount,
+      totalPop: defCount + Math.round(115 * diffScale),
+      popCap: 302,
+      popGrowthRate: 2.2,
+      hasBarracks: true,
+      hasForge: true,
+    },
+    productionQueue: [],
+    playerKills: 0,
+    playerLosses: 0,
+    recentPlayerKills: 0,
+    recentPlayerLosses: 0,
+    playerMorale: 60,
+    enemyMorale: 60,
+    lastRetreatLogAt: -20,
+    trailSize: 256,
+    trailValues: new Float32Array(256 * 256),
+    trailBytes: new Uint8Array(256 * 256),
+    trailDirty: true,
+    autoRepairPlayer: true,
+    autoAttackRecruits: true,
+    damagedFriendlySafe: 0,
+    damagedFriendlyBlocked: 0,
+    playerPalaceHp: playerPalace?.hp ?? 2600,
+    playerPalaceMaxHp: playerPalace?.maxHp ?? 2600,
+    enemyPalaceHp: enemyPalace?.hp ?? 2600,
+    enemyPalaceMaxHp: enemyPalace?.maxHp ?? 2600,
+    nextSoldierId: simStub.nextSoldierId,
+    nextSquadSeq: 100,
+    aiDecisionTimer: 4.5,
+    aiWaveCount: 0,
+    tick: 0,
+    timeAccumulator: 0,
+    paused: false,
+    speedMultiplier: 1,
+    attackerInitialCount: atkCount,
+    defenderInitialCount: defCount,
+    attackerAlive: atkCount,
+    defenderAlive: defCount,
+    breachedGates: 0,
+    winner: null,
+    activeBuffs: {
+      attackerFireBoostUntil: 0,
+      attackerSpeedBoostUntil: 0,
+      attackerDefenseBoostUntil: 0,
+    },
+    logs: [
+      {
+        id: 'init_1',
+        text: `Skirmish Strategi (${sourceMap.title}): atur penduduk, ekonomi, dan komposisi pasukan!`,
+        tone: 'info',
+      },
+      {
+        id: 'init_2',
+        text: 'Pasukan bertempur otonom & akan mundur memulihkan moral jika terdesak.',
+        tone: 'info',
+      },
+    ],
+  };
+
+  refreshEconomyRates(sim);
+  // Assign initial autonomous attack targets for attacking squads on both sides
+  for (const sq of sim.squads) {
+    if (sq.role === 'attack') {
+      sq.stance = 'attack';
+      pickAutonomousAttackTarget(sim, sq);
+    }
+  }
+  return sim;
+}
+
+function refreshEconomyRates(sim: SiegeSimulation) {
+  const calc = (side: FactionSide, econ: SkirmishEconomy, mult: number) => {
+    let palaceCount = 0;
+    let houseCount = 0;
+    let marketCount = 0;
+    let granaryCount = 0;
+    let paddyCount = 0;
+    let hasBarracks = false;
+    let hasForge = false;
+
+    for (const st of sim.structures) {
+      if (st.ownerSide !== side || st.breached || st.hp <= 0) continue;
+      if (st.type === 'palace') palaceCount++;
+      else if (st.type === 'house') houseCount++;
+      else if (st.type === 'market') marketCount++;
+      else if (st.type === 'granary') granaryCount++;
+      else if (st.type === 'rice_paddy') paddyCount++;
+      else if (st.type === 'barracks' && st.hp >= st.maxHp * 0.55) hasBarracks = true;
+      else if (st.type === 'forge' && st.hp >= st.maxHp * 0.55) hasForge = true;
+    }
+
+    const aliveSide = side === 'attacker' ? sim.attackerAlive : sim.defenderAlive;
+    const queuedPop = sim.productionQueue
+      .filter((q) => q.side === side)
+      .reduce((acc, q) => acc + q.popCost, 0);
+
+    const militaryPop = aliveSide + queuedPop;
+    // Population cap comes from intact Palace (+110) + intact Houses (+48 each)
+    const popCap = palaceCount * 110 + houseCount * 48;
+    const civ = Math.max(0, Math.floor(econ.civilianPop));
+    const totalPop = civ + militaryPop;
+
+    // Gradual population growth comes from intact Rice Paddies & Granaries (pauses if out of grain or at cap)
+    const rawGrowth =
+      econ.grain > 1 && totalPop < popCap
+        ? (palaceCount * 0.22 + paddyCount * 0.34 + granaryCount * 0.45) * mult
+        : 0;
+
+    // Gold & Grain generation depends DIRECTLY on non-soldier civilians!
+    const goldPerCiv = 0.075 + marketCount * 0.048 + palaceCount * 0.022;
+    const grainPerCiv = 0.055 + paddyCount * 0.022 + granaryCount * 0.032;
+    const incomeGold = (1.2 + civ * goldPerCiv) * mult;
+    const incomeGrain = (0.8 + civ * grainPerCiv) * mult;
+
+    econ.militaryPop = militaryPop;
+    econ.totalPop = totalPop;
+    econ.popCap = popCap;
+    econ.popGrowthRate = Number(rawGrowth.toFixed(2));
+    econ.incomeGold = Number(incomeGold.toFixed(1));
+    econ.incomeGrain = Number(incomeGrain.toFixed(1));
+    econ.hasBarracks = hasBarracks;
+    econ.hasForge = hasForge;
+  };
+
+  calc('attacker', sim.playerEconomy, 1.0);
+  const aiMult = sim.difficulty === 'legendary' ? 1.38 : sim.difficulty === 'hard' ? 1.18 : 0.96;
+  calc('defender', sim.enemyEconomy, aiMult);
+}
+
+export function setPlayerRallyPoint(sim: SiegeSimulation, wx: number, wy: number) {
+  const maxPos = sim.landscape.worldSize - 70;
+  sim.playerRallyPoint = {
+    x: Math.max(70, Math.min(maxPos, wx)),
+    y: Math.max(70, Math.min(maxPos, wy)),
+  };
+  pushBattleLog(
+    sim,
+    `Titik kumpul output rekrutmen diatur di (${Math.round(sim.playerRallyPoint.x)}, ${Math.round(sim.playerRallyPoint.y)}).`,
+    'info',
+  );
+  soundFX.playDrum();
+}
+
+export function commandSelectedSquads(
+  sim: SiegeSimulation,
+  side: FactionSide,
+  wx: number,
+  wy: number,
+): number {
+  const selected = sim.squads.filter((s) => s.side === side && s.selected);
+  if (selected.length === 0) return 0;
+
+  const ownTown = side === 'attacker' ? sim.playerTown : sim.enemyTown;
+  const insideOwnBase =
+    wx >= ownTown.minX - 28 &&
+    wx <= ownTown.maxX + 28 &&
+    wy >= ownTown.minY - 28 &&
+    wy <= ownTown.maxY + 28;
+
+  const maxCoord = sim.landscape.worldSize - 65;
+  const clampedX = Math.max(65, Math.min(maxCoord, wx));
+  const clampedY = Math.max(65, Math.min(maxCoord, wy));
+
+  // Arrange multi-squad destinations in a compact 2D tactical grid so large groups stay cohesive
+  const cols = Math.max(1, Math.ceil(Math.sqrt(selected.length)));
+  const rows = Math.ceil(selected.length / cols);
+  const spacing = selected.length > 4 ? 32 : 28;
+
+  selected.forEach((sq, idx) => {
+    const col = idx % cols;
+    const row = Math.floor(idx / cols);
+    const ox = (col - (cols - 1) / 2) * spacing;
+    const oy = (row - (rows - 1) / 2) * spacing;
+    const tx = Math.max(65, Math.min(maxCoord, clampedX + ox));
+    const ty = Math.max(65, Math.min(maxCoord, clampedY + oy));
+    const clearDst = shiftCenterClearOfBuildings(sim.obstacleGrid, tx, ty, 12, side, clampedX, clampedY);
+    const resolved = resolveObstacleCollision(sim.obstacleGrid, clearDst.x, clearDst.y, 8, side);
+    sq.targetX = Math.max(65, Math.min(maxCoord, resolved.x));
+    sq.targetY = Math.max(65, Math.min(maxCoord, resolved.y));
+    sq.stance = insideOwnBase ? 'hold' : 'attack';
+    sq.orderMoveTimer = 3.2;
+    sq.attackTargetSquadId = undefined;
+    sq.attackTargetStructId = undefined;
+  });
+
+  if (side === 'attacker') {
+    sim.orderPings.push({
+      wx: clampedX,
+      wy: clampedY,
+      life: 0.65,
+      maxLife: 0.65,
+      isAttack: !insideOwnBase,
+    });
+    soundFX.playDrum();
+    if (!insideOwnBase) {
+      soundFX.playBattleShout('charge', 0.9);
+    }
+  }
+  return selected.length;
+}
+
+export function recruitSkirmishSquad(
+  sim: SiegeSimulation,
+  side: FactionSide,
+  unitType: UnitTypeId,
+  role: SquadRole = 'attack',
+): { ok: boolean; reason?: string } {
+  const opt = SKIRMISH_RECRUIT_CATALOG.find((c) => c.unitType === unitType);
+  if (!opt) return { ok: false, reason: 'Unit tidak dikenal.' };
+
+  const econ = side === 'attacker' ? sim.playerEconomy : sim.enemyEconomy;
+  const aliveSide = side === 'attacker' ? sim.attackerAlive : sim.defenderAlive;
+  const queuedSoldiers = sim.productionQueue
+    .filter((q) => q.side === side)
+    .reduce((acc, q) => acc + (SKIRMISH_RECRUIT_CATALOG.find((o) => o.unitType === q.unitType)?.count ?? 0), 0);
+
+  if (side === 'attacker') {
+    const activeSquadCount = sim.squads.filter(
+      (sq) => sq.side === 'attacker' && sim.soldiers.some((s) => s.squadId === sq.id && s.alive),
+    ).length;
+    const queuedSquadCount = sim.productionQueue.filter((q) => q.side === 'attacker').length;
+    if (activeSquadCount + queuedSquadCount >= MAX_PLAYER_SQUADS) {
+      return {
+        ok: false,
+        reason: `Batas maksimal ${MAX_PLAYER_SQUADS} regu aktif sudah tercapai.`,
+      };
+    }
+  }
+  if (aliveSide + queuedSoldiers + opt.count > MAX_SOLDIERS_PER_SIDE) {
+    return { ok: false, reason: 'Kapasitas pasukan maksimum tercapai.' };
+  }
+  if (opt.requires === 'barracks' && !econ.hasBarracks) {
+    return {
+      ok: false,
+      reason: 'Barak rusak/mogok! Amankan sekitar & perbaiki Barak terlebih dahulu.',
+    };
+  }
+  if (opt.requires === 'forge' && !econ.hasForge) {
+    return {
+      ok: false,
+      reason: 'Siege Forge rusak/mogok! Perbaiki Forge terlebih dahulu.',
+    };
+  }
+  if (Math.floor(econ.civilianPop) < opt.popCost) {
+    return {
+      ok: false,
+      reason: `Penduduk sipil kurang! Butuh ${opt.popCost} warga (tersedia ${Math.floor(econ.civilianPop)}).`,
+    };
+  }
+  if (econ.gold < opt.goldCost || econ.grain < opt.grainCost) {
+    return { ok: false, reason: 'Emas atau Pangan belum cukup.' };
+  }
+
+  econ.gold -= opt.goldCost;
+  econ.grain -= opt.grainCost;
+  econ.civilianPop = Math.max(0, econ.civilianPop - opt.popCost);
+  refreshEconomyRates(sim);
+
+  const itemId = `prod_${sim.nextSquadSeq++}`;
+  sim.productionQueue.push({
+    id: itemId,
+    side,
+    unitType,
+    role,
+    popCost: opt.popCost,
+    requires: opt.requires,
+    totalTime: opt.trainTime,
+    remainingTime: opt.trainTime,
+    pausedByDamage: false,
+  });
+
+  if (side === 'attacker') {
+    const roleTag = role === 'defend' ? 'Bertahan' : 'Serang';
+    pushBattleLog(
+      sim,
+      `Melatih ${opt.shortLabel} [${roleTag}] (${opt.trainTime.toFixed(0)}d · -${opt.popCost} warga).`,
+      'info',
+    );
+    soundFX.playClick();
+  }
+  return { ok: true };
+}
+
+export function cancelProductionQueueItem(sim: SiegeSimulation, itemId: string): boolean {
+  const idx = sim.productionQueue.findIndex((q) => q.id === itemId && q.side === 'attacker');
+  if (idx === -1) return false;
+  const item = sim.productionQueue[idx];
+  const opt = SKIRMISH_RECRUIT_CATALOG.find((o) => o.unitType === item.unitType);
+  if (opt) {
+    sim.playerEconomy.gold += opt.goldCost;
+    sim.playerEconomy.grain += opt.grainCost;
+  }
+  sim.playerEconomy.civilianPop += item.popCost;
+  sim.productionQueue.splice(idx, 1);
+  refreshEconomyRates(sim);
+  pushBattleLog(
+    sim,
+    `Produksi ${opt?.shortLabel ?? item.unitType} dibatalkan (emas, pangan & ${item.popCost} warga kembali).`,
+    'info',
+  );
+  soundFX.playClick();
+  return true;
+}
+
+export function activateTacticalBuff(
+  sim: SiegeSimulation,
+  kind: 'fire' | 'speed' | 'defense',
+) {
+  const duration = 12;
+  if (kind === 'fire') {
+    sim.activeBuffs.attackerFireBoostUntil = sim.timeAccumulator + duration;
+    pushBattleLog(sim, 'Buff Taktis: Panah Api & Serbuan Api aktif (+45% daya hancur 12d)!', 'victory');
+  } else if (kind === 'speed') {
+    sim.activeBuffs.attackerSpeedBoostUntil = sim.timeAccumulator + duration;
+    pushBattleLog(sim, 'Buff Taktis: Genderang Serbu aktif (+35% serangan & kecepatan 12d)!', 'victory');
+  } else {
+    sim.activeBuffs.attackerDefenseBoostUntil = sim.timeAccumulator + duration;
+    pushBattleLog(sim, 'Buff Taktis: Tembok Perisai aktif (-30% kerusakan masuk 12d)!', 'victory');
+  }
+  soundFX.playHorn();
+  soundFX.playBattleShout('charge', 1.0);
+}
+
+function finalizeProducedSquad(sim: SiegeSimulation, item: ProductionQueueItem) {
+  const opt = SKIRMISH_RECRUIT_CATALOG.find((o) => o.unitType === item.unitType);
+  if (!opt) return;
+  const side = item.side;
+
+  const producer = sim.structures.find(
+    (st) =>
+      st.ownerSide === side &&
+      st.type === opt.requires &&
+      !st.breached &&
+      st.hp >= st.maxHp * 0.55,
+  );
+  const town = side === 'attacker' ? sim.playerTown : sim.enemyTown;
+  const maxPos = sim.landscape.worldSize - 70;
+  const rawSpawnX = producer
+    ? producer.x + (side === 'attacker' ? 36 : -36)
+    : side === 'attacker'
+      ? town.maxX + 64
+      : town.minX - 64;
+  const rawSpawnY = producer
+    ? producer.y + 20 + (Math.random() - 0.5) * 16
+    : town.centerY + (Math.random() - 0.5) * 36;
+  const safeSpawn = resolveObstacleCollision(
+    sim.obstacleGrid,
+    Math.max(70, Math.min(maxPos, rawSpawnX)),
+    Math.max(70, Math.min(maxPos, rawSpawnY)),
+    14,
+    side,
+  );
+  const spawnX = Math.max(70, Math.min(maxPos, safeSpawn.x));
+  const spawnY = Math.max(70, Math.min(maxPos, safeSpawn.y));
+
+  const seq = sim.nextSquadSeq++;
+  const guardPost = getFortressGuardPost(sim, side, seq);
+
+  const newSquad = spawnSquadInternal(sim, {
+    id: `${side === 'attacker' ? 'pr' : 'er'}_${seq}`,
+    name: opt.shortLabel,
+    side,
+    color: side === 'attacker' ? sim.playerColor : sim.enemyColor,
+    unitType: item.unitType,
+    wx: spawnX,
+    wy: spawnY,
+    formation: opt.defaultFormation,
+    stance: item.role === 'defend' ? 'hold' : 'attack',
+    role: item.role,
+    guardX: guardPost.x,
+    guardY: guardPost.y,
+    count: opt.count,
+  });
+
+  if (item.role === 'defend') {
+    newSquad.aiMode = 'defend_base';
+    newSquad.stance = 'hold';
+    newSquad.targetX = guardPost.x;
+    newSquad.targetY = guardPost.y;
+    if (side === 'attacker') {
+      pushBattleLog(
+        sim,
+        `${opt.shortLabel} (${newSquad.traitLabel}) siap menjaga benteng!`,
+        'info',
+      );
+      soundFX.playDrum();
+    }
+  } else {
+    newSquad.aiMode = 'advance';
+    newSquad.stance = 'attack';
+    pickAutonomousAttackTarget(sim, newSquad);
+    if (side === 'attacker') {
+      pushBattleLog(
+        sim,
+        `${opt.shortLabel} (${newSquad.traitLabel}) maju menyerang musuh!`,
+        'info',
+      );
+      soundFX.playDrum();
+    }
+  }
+}
+
+export function setPlayerAutoAttack(sim: SiegeSimulation, enabled: boolean, silent = false) {
+  sim.autoAttackRecruits = enabled;
+  if (enabled) {
+    const livingBySquad = new Map<string, number>();
+    for (let i = 0; i < sim.soldiers.length; i++) {
+      const s = sim.soldiers[i];
+      if (s.alive) livingBySquad.set(s.squadId, (livingBySquad.get(s.squadId) ?? 0) + 1);
+    }
+    for (const sq of sim.squads) {
+      if (sq.side !== 'attacker') continue;
+      if ((livingBySquad.get(sq.id) ?? 0) <= 0) continue;
+      sq.manualHold = false;
+      if (sq.stance !== 'retreat') {
+        sq.stance = 'attack';
+        sq.orderMoveTimer = 0;
+        if (!sq.attackTargetSquadId && !sq.attackTargetStructId) {
+          pickAutonomousAttackTarget(sim, sq, livingBySquad);
+        }
+      }
+    }
+  }
+  if (!silent) {
+    pushBattleLog(
+      sim,
+      enabled
+        ? 'Auto Serang AKTIF — seluruh pasukan & rekrutan baru otomatis mencari musuh!'
+        : 'Auto Serang NONAKTIF — pasukan baru menunggu di Titik Kumpul.',
+      'info',
+    );
+  }
+}
+
+function pickAutonomousAttackTarget(
+  sim: SiegeSimulation,
+  sq: Squad,
+  livingCounts?: Map<string, number>,
+): void {
+  const maxCoord = sim.landscape.worldSize - 65;
+  const def = UNIT_DEFINITIONS[sq.unitType];
+  const enemyTown = sq.side === 'attacker' ? sim.enemyTown : sim.playerTown;
+
+  // Build living count map if not supplied
+  const aliveBySquad = livingCounts ?? new Map<string, number>();
+  if (!livingCounts) {
+    for (let i = 0; i < sim.soldiers.length; i++) {
+      const s = sim.soldiers[i];
+      if (s.alive) aliveBySquad.set(s.squadId, (aliveBySquad.get(s.squadId) ?? 0) + 1);
+    }
+  }
+
+  // Count how many other allied squads are already targeting each enemy squad so squads fan out naturally
+  const crowdByTarget = new Map<string, number>();
+  for (const ally of sim.squads) {
+    if (ally.side === sq.side && ally.id !== sq.id && ally.attackTargetSquadId) {
+      crowdByTarget.set(
+        ally.attackTargetSquadId,
+        (crowdByTarget.get(ally.attackTargetSquadId) ?? 0) + 1,
+      );
+    }
+  }
+
+  // Siege units focus on nearest intact enemy structure (gates, towers, barracks, forge, walls, palace)
+  if (def.category === 'siege') {
+    const structTarget = findNearestEnemyStructureTarget(sim.structures, sq.centerX, sq.centerY, sq.side);
+    if (structTarget) {
+      const st = structTarget.st;
+      const ext = getStructureHalfExtents(st);
+      const sx = st.x + (ext?.ox ?? 0);
+      const sy = st.y + (ext?.oy ?? 0);
+      sq.attackTargetSquadId = undefined;
+      sq.attackTargetStructId = st.id;
+      const dirX = sq.centerX - sx;
+      const dirY = sq.centerY - sy;
+      const dist = Math.hypot(dirX, dirY) || 1;
+      const standoff =
+        sq.unitType === 'trebuchet' ? Math.min(def.stats.range * 0.72, Math.max(135, dist)) : 28;
+      if (sq.unitType === 'trebuchet' && dist <= def.stats.range * 0.82 && dist >= 105) {
+        sq.targetX = sq.centerX;
+        sq.targetY = sq.centerY;
+      } else {
+        sq.targetX = Math.max(65, Math.min(maxCoord, sx + (dirX / dist) * standoff));
+        sq.targetY = Math.max(65, Math.min(maxCoord, sy + (dirY / dist) * standoff));
+      }
+      return;
+    }
+  }
+
+  // Combat squads (infantry, archers, cavalry): score nearest living enemy squads + exposed enemy military buildings
+  let bestSquad: Squad | null = null;
+  let bestSquadScore = Infinity;
+  for (const enemy of sim.squads) {
+    if (enemy.side === sq.side) continue;
+    if ((aliveBySquad.get(enemy.id) ?? 0) <= 0) continue;
+    const dist = Math.hypot(enemy.centerX - sq.centerX, enemy.centerY - sq.centerY);
+    const alreadyTargeted = crowdByTarget.get(enemy.id) ?? 0;
+    // Slight crowding penalty encourages multiple squads to pick distinct nearby enemy squads
+    const score = dist + alreadyTargeted * 68;
+    if (score < bestSquadScore) {
+      bestSquadScore = score;
+      bestSquad = enemy;
+    }
+  }
+
+  // Also consider nearby exposed high-value enemy military buildings (barracks, forge, camp, watchtower)
+  let bestStruct: PlacedStructure | null = null;
+  let bestStructDist = Infinity;
+  for (const st of sim.structures) {
+    if (st.ownerSide === sq.side || st.breached || st.hp <= 0) continue;
+    if (
+      st.type !== 'barracks' &&
+      st.type !== 'forge' &&
+      st.type !== 'camp' &&
+      st.type !== 'palace' &&
+      st.type !== 'gatehouse'
+    ) {
+      continue;
+    }
+    const ext = getStructureHalfExtents(st);
+    const sx = st.x + (ext?.ox ?? 0);
+    const sy = st.y + (ext?.oy ?? 0);
+    const d = Math.hypot(sx - sq.centerX, sy - sq.centerY);
+    // Prefer military production buildings slightly over palace until troops are cleared
+    const weighted = st.type === 'barracks' || st.type === 'forge' ? d * 0.92 : d;
+    if (weighted < bestStructDist) {
+      bestStructDist = weighted;
+      bestStruct = st;
+    }
+  }
+
+  // Choose nearest enemy squad unless an exposed enemy military building is substantially closer
+  if (bestSquad && (!bestStruct || bestSquadScore <= bestStructDist + 110)) {
+    sq.attackTargetSquadId = bestSquad.id;
+    sq.attackTargetStructId = undefined;
+    const dirX = sq.centerX - bestSquad.centerX;
+    const dirY = sq.centerY - bestSquad.centerY;
+    const dist = Math.hypot(dirX, dirY) || 1;
+    // Archers stop slightly back at firing distance; melee/cavalry charge directly into contact
+    const standoff = def.category === 'ranged' ? Math.min(def.stats.range * 0.65, 82) : 6;
+    sq.targetX = Math.max(65, Math.min(maxCoord, bestSquad.centerX + (dirX / dist) * standoff));
+    sq.targetY = Math.max(65, Math.min(maxCoord, bestSquad.centerY + (dirY / dist) * standoff));
+    return;
+  }
+
+  if (bestStruct) {
+    const ext = getStructureHalfExtents(bestStruct);
+    const sx = bestStruct.x + (ext?.ox ?? 0);
+    const sy = bestStruct.y + (ext?.oy ?? 0);
+    sq.attackTargetSquadId = undefined;
+    sq.attackTargetStructId = bestStruct.id;
+    const dirX = sq.centerX - sx;
+    const dirY = sq.centerY - sy;
+    const dist = Math.hypot(dirX, dirY) || 1;
+    const standoff = Math.max((ext?.hx ?? 16) + 10, 26);
+    sq.targetX = Math.max(65, Math.min(maxCoord, sx + (dirX / dist) * standoff));
+    sq.targetY = Math.max(65, Math.min(maxCoord, sy + (dirY / dist) * standoff));
+    return;
+  }
+
+  // Fallback: march on enemy palace / town center
+  sq.attackTargetSquadId = undefined;
+  sq.attackTargetStructId = undefined;
+  sq.targetX = Math.max(65, Math.min(maxCoord, enemyTown.centerX));
+  sq.targetY = Math.max(65, Math.min(maxCoord, enemyTown.centerY));
+}
+
+export function setSelectedSquadsStance(sim: SiegeSimulation, stance: TacticalStance) {
+  const selected = sim.squads.filter((s) => s.side === 'attacker' && s.selected);
+  if (selected.length === 0) return;
+
+  for (const sq of selected) {
+    sq.stance = stance;
+    sq.orderMoveTimer = 0;
+    sq.manualHold = stance === 'hold';
+    if (stance === 'retreat') {
+      sq.attackTargetSquadId = undefined;
+      sq.attackTargetStructId = undefined;
+      // Rally safely to open outdoor staging ground outside East Gate (never jammed between interior buildings!)
+      const safeRetreat = resolveObstacleCollision(
+        sim.obstacleGrid,
+        sim.playerTown.maxX + 74 + (Math.random() - 0.5) * 34,
+        sim.playerTown.centerY + (Math.random() - 0.5) * 48,
+        12,
+        'attacker',
+      );
+      sq.targetX = safeRetreat.x;
+      sq.targetY = safeRetreat.y;
+    } else if (stance === 'hold') {
+      sq.attackTargetSquadId = undefined;
+      sq.attackTargetStructId = undefined;
+      sq.targetX = sq.centerX;
+      sq.targetY = sq.centerY;
+    } else if (stance === 'attack') {
+      // Each squad autonomously chooses its own nearest enemy squad / military target!
+      sq.attackTargetSquadId = undefined;
+      sq.attackTargetStructId = undefined;
+      pickAutonomousAttackTarget(sim, sq);
+    }
+  }
+  const stanceLabel =
+    stance === 'attack'
+      ? 'Serang Otomatis (memilih target musuh terdekat)'
+      : stance === 'retreat'
+        ? 'Mundur ke Benteng'
+        : 'Bertahan di Posisi';
+  pushBattleLog(sim, `${selected.length} regu: ${stanceLabel}.`, 'info');
+  soundFX.playDrum();
+  if (stance === 'attack') {
+    soundFX.playBattleShout('charge', 1.0);
+  }
+}
+
+export function triggerRepairAllSafe(
+  sim: SiegeSimulation,
+  side: FactionSide,
+): { started: number; blocked: number; cooling: number } {
+  let started = 0;
+  let blocked = 0;
+  let cooling = 0;
+  for (const st of sim.structures) {
+    if (st.ownerSide !== side) continue;
+    if (st.type === 'none' || st.type === 'moat' || st.type === 'bridge') continue;
+    if (st.hp >= st.maxHp && !st.breached) continue;
+    if (st.repairBlockedByEnemy) {
+      blocked++;
+    } else if (st.breached && (st.rebuildCooldown ?? 0) > 0) {
+      cooling++;
+    } else {
+      st.isRepairing = true;
+      started++;
+    }
+  }
+  if (side === 'attacker') {
+    if (started > 0) {
+      pushBattleLog(
+        sim,
+        `Memperbaiki ${started} struktur aman.${blocked > 0 ? ` (${blocked} terblokir musuh)` : ''}${cooling > 0 ? ` (${cooling} reruntuhan menunggu jeda)` : ''}`,
+        'info',
+      );
+    } else if (cooling > 0 && blocked === 0) {
+      pushBattleLog(
+        sim,
+        `${cooling} bangunan hancur masih dalam jeda pembersihan puing sebelum bisa diperbaiki.`,
+        'info',
+      );
+    } else if (blocked > 0) {
+      pushBattleLog(
+        sim,
+        `Tidak bisa memperbaiki ${blocked} struktur — singkirkan musuh di sekitar benteng dulu!`,
+        'alert',
+      );
+    }
+  }
+  return { started, blocked, cooling };
+}
+
+export function clickRepairStructure(
+  sim: SiegeSimulation,
+  side: FactionSide,
+  wx: number,
+  wy: number,
+): { status: 'none' | 'started' | 'blocked' | 'cooldown'; structure?: PlacedStructure; cooldownSec?: number } {
+  let best: PlacedStructure | null = null;
+  let bestD2 = 30 * 30;
+  for (const st of sim.structures) {
+    if (st.ownerSide !== side) continue;
+    if (st.type === 'none' || st.type === 'moat' || st.type === 'bridge') continue;
+    if (st.hp >= st.maxHp && !st.breached) continue;
+    const d2 = (st.x - wx) ** 2 + (st.y - wy) ** 2;
+    if (d2 < bestD2) {
+      bestD2 = d2;
+      best = st;
+    }
+  }
+  if (!best) return { status: 'none' };
+  if (best.repairBlockedByEnemy) {
+    pushBattleLog(
+      sim,
+      `Gagal memperbaiki ${structureDisplayName(best.type)} — masih ada musuh dalam jarak aman!`,
+      'alert',
+    );
+    return { status: 'blocked', structure: best };
+  }
+  if (best.breached && (best.rebuildCooldown ?? 0) > 0) {
+    const sec = Math.ceil(best.rebuildCooldown!);
+    pushBattleLog(
+      sim,
+      `${structureDisplayName(best.type)} baru saja hancur — tunggu ${sec} dtk sebelum perbaikan dimulai.`,
+      'info',
+    );
+    return { status: 'cooldown', structure: best, cooldownSec: sec };
+  }
+  best.isRepairing = true;
+  pushBattleLog(sim, `Tukang mulai memperbaiki ${structureDisplayName(best.type)}.`, 'info');
+  return { status: 'started', structure: best };
+}
+
+export function applySquadFormation(sim: SiegeSimulation, squadId: string, formation: FormationType) {
+  const squad = sim.squads.find((s) => s.id === squadId);
+  if (!squad) return;
+  squad.formation = formation;
+  const members = sim.soldiers.filter((s) => s.squadId === squadId && s.alive);
+  const def = UNIT_DEFINITIONS[squad.unitType];
+  const spacing = def.category === 'siege' ? 12 : def.category === 'cavalry' ? 4.8 : 2.8;
+  members.forEach((m, idx) => {
+    const { ox, oy } = getOrganicFormationOffset(idx, members.length, formation, spacing);
+    m.offsetX = ox;
+    m.offsetY = oy;
+  });
+}
+
+export function getWeatherModifiers(weather: WeatherType, timeOfDay: TimeOfDay) {
+  let rangeMult = 1;
+  let speedMult = 1;
+  let fireMult = 1;
+  let accuracyPenalty = 0;
+
+  if (weather === 'rain') {
+    rangeMult *= 0.85;
+    speedMult *= 0.9;
+    fireMult *= 0.72;
+  } else if (weather === 'fog') {
+    rangeMult *= 0.68;
+    accuracyPenalty += 0.15;
+  } else if (weather === 'gale') {
+    fireMult *= 1.32;
+    accuracyPenalty += 0.12;
+  } else if (weather === 'snow') {
+    speedMult *= 0.84;
+    rangeMult *= 0.92;
+  }
+
+  if (timeOfDay === 'night') {
+    rangeMult *= 0.78;
+    accuracyPenalty += 0.1;
+  } else if (timeOfDay === 'dusk' || timeOfDay === 'dawn') {
+    rangeMult *= 0.92;
+  }
+
+  return { rangeMult, speedMult, fireMult, accuracyPenalty };
+}
+
+function findNearestEnemyStructureTarget(
+  structures: PlacedStructure[],
+  wx: number,
+  wy: number,
+  mySide: FactionSide,
+): { st: PlacedStructure; distSq: number } | null {
+  let best: { st: PlacedStructure; distSq: number } | null = null;
+  for (let i = 0; i < structures.length; i++) {
+    const st = structures[i];
+    if (
+      st.ownerSide === mySide ||
+      st.breached ||
+      st.hp <= 0 ||
+      st.type === 'none' ||
+      st.type === 'moat' ||
+      st.type === 'bridge'
+    ) {
+      continue;
+    }
+    const ext = getStructureHalfExtents(st);
+    const dx = st.x + (ext?.ox ?? 0) - wx;
+    const dy = st.y + (ext?.oy ?? 0) - wy;
+    const d2 = dx * dx + dy * dy;
+    if (!best || d2 < best.distSq) {
+      best = { st, distSq: d2 };
+    }
+  }
+  return best;
+}
+
+function getDestroyedRebuildDelay(type: StructureType): number {
+  if (
+    type === 'gatehouse' ||
+    type === 'watchtower' ||
+    type === 'barracks' ||
+    type === 'forge' ||
+    type === 'granary' ||
+    type === 'market' ||
+    type === 'camp' ||
+    type === 'palace'
+  ) {
+    return 14;
+  }
+  return 10;
+}
+
+function applyStructureDamage(sim: SiegeSimulation, st: PlacedStructure, amount: number, sourceLabel: string) {
+  if (st.breached || st.hp <= 0) return;
+  st.hp -= amount;
+  // Active combat damage immediately stops any repair work
+  st.isRepairing = false;
+  if (st.hp <= 0) {
+    st.hp = 0;
+    st.breached = true;
+    const delay = getDestroyedRebuildDelay(st.type);
+    st.rebuildCooldown = delay;
+    st.rebuildCooldownMax = delay;
+    sim.breachedGates += 1;
+    const ownerTag = st.ownerSide === 'attacker' ? 'Benteng Anda' : 'Benteng Musuh';
+    pushBattleLog(
+      sim,
+      `${structureDisplayName(st.type)} (${ownerTag}) hancur oleh ${sourceLabel}!`,
+      st.type === 'palace' ? 'victory' : 'alert',
+    );
+    soundFX.playSiegeImpact();
+    soundFX.playBattleShout('victory', st.type === 'palace' ? 1.25 : 0.9);
+    rebuildNavGrid(sim.navGrid, sim.obstacleGrid);
+    sim.navVersion += 1;
+    refreshEconomyRates(sim);
+  }
+}
+
+function stepEnemyAI(sim: SiegeSimulation) {
+  const econ = sim.enemyEconomy;
+  const enemyThreatNearBase = sim.soldiers.some(
+    (s) =>
+      s.alive &&
+      s.side === 'attacker' &&
+      Math.hypot(s.wx - sim.enemyTown.centerX, s.wy - sim.enemyTown.centerY) < 260,
+  );
+
+  // Enemy AI respects the exact same civilian population & higher Gold/Grain costs!
+  const queuedByEnemy = sim.productionQueue.filter((q) => q.side === 'defender').length;
+  if (queuedByEnemy >= 3) return;
+  if (econ.civilianPop < 36) return; // Preserve civilian economy floor!
+
+  const role: SquadRole = enemyThreatNearBase || Math.random() < 0.28 ? 'defend' : 'attack';
+  const roll = Math.random();
+  let pick: UnitTypeId | null = null;
+  if (econ.hasForge && econ.gold >= 360 && econ.grain >= 100 && roll < 0.18) pick = 'trebuchet';
+  else if (econ.hasForge && econ.gold >= 250 && econ.grain >= 70 && roll < 0.30) pick = 'battering_ram';
+  else if (econ.hasBarracks && econ.gold >= 275 && econ.grain >= 165 && roll < 0.50) pick = 'heavy_cavalry';
+  else if (econ.hasBarracks && econ.gold >= 215 && econ.grain >= 115 && roll < 0.66) pick = 'fire_archer';
+  else if (econ.hasBarracks && econ.gold >= 170 && econ.grain >= 95 && roll < 0.80) pick = 'archer';
+  else if (econ.hasBarracks && econ.gold >= 160 && econ.grain >= 95 && roll < 0.92) pick = 'shieldman';
+  else if (econ.hasBarracks && econ.gold >= 140 && econ.grain >= 85) pick = 'spearman';
+
+  if (pick) {
+    recruitSkirmishSquad(sim, 'defender', pick, role);
+  }
+}
+
+export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
+  if (sim.paused || sim.winner) return;
+  const dt = Math.min(0.05, dtRaw) * sim.speedMultiplier;
+  sim.tick += 1;
+  sim.timeAccumulator += dt;
+
+  const mods = getWeatherModifiers(sim.weather, sim.timeOfDay);
+
+  // Live Skirmish Civilian-Driven Economy & Gradual Population Growth
+  if (sim.tick % 20 === 0) {
+    refreshEconomyRates(sim);
+  }
+  const growSide = (econ: SkirmishEconomy) => {
+    econ.gold = Math.min(9999, econ.gold + econ.incomeGold * dt);
+    econ.grain = Math.min(9999, econ.grain + econ.incomeGrain * dt);
+    if (econ.popGrowthRate > 0 && econ.grain > 1) {
+      const maxCiv = Math.max(0, econ.popCap - econ.militaryPop);
+      if (econ.civilianPop < maxCiv) {
+        econ.civilianPop = Math.min(maxCiv, econ.civilianPop + econ.popGrowthRate * dt);
+      }
+    }
+  };
+  growSide(sim.playerEconomy);
+  growSide(sim.enemyEconomy);
+
+  // Army Morale System from Enemy Kills vs Own Losses (with decaying recent momentum)
+  const decay = Math.exp(-dt * 0.045);
+  sim.recentPlayerKills *= decay;
+  sim.recentPlayerLosses *= decay;
+  const overallRatio =
+    (sim.playerKills - sim.playerLosses) / (sim.playerKills + sim.playerLosses + 24);
+  const recentRatio =
+    (sim.recentPlayerKills - sim.recentPlayerLosses) /
+    (sim.recentPlayerKills + sim.recentPlayerLosses + 10);
+  const targetPlayerMorale = Math.max(12, Math.min(100, 60 + overallRatio * 26 + recentRatio * 24));
+  const targetEnemyMorale = Math.max(12, Math.min(100, 60 - overallRatio * 26 - recentRatio * 24));
+  sim.playerMorale += (targetPlayerMorale - sim.playerMorale) * Math.min(1, dt * 0.75);
+  sim.enemyMorale += (targetEnemyMorale - sim.enemyMorale) * Math.min(1, dt * 0.75);
+
+  const playerMoraleMods = getMoraleCombatMods(sim.playerMorale);
+  const enemyMoraleMods = getMoraleCombatMods(sim.enemyMorale);
+
+  // Spatial bucket hash (cell = 28 world units)
+  const CELL = 28;
+  const buckets = new Map<number, Soldier[]>();
+  const keyOf = (x: number, y: number) =>
+    ((Math.floor(x / CELL) + 512) << 12) | (Math.floor(y / CELL) + 512);
+
+  for (let i = 0; i < sim.soldiers.length; i++) {
+    const s = sim.soldiers[i];
+    if (!s.alive) continue;
+    const k = keyOf(s.wx, s.wy);
+    let arr = buckets.get(k);
+    if (!arr) {
+      arr = [];
+      buckets.set(k, arr);
+    }
+    arr.push(s);
+  }
+
+  // Enemy-Free Structure Repair & Watchtower Defensive Fire
+  let friendlySafeDamaged = 0;
+  let friendlyBlockedDamaged = 0;
+  const safeR2 = REPAIR_SAFE_RADIUS * REPAIR_SAFE_RADIUS;
+  const towerR2 = 128 * 128;
+
+  for (let i = 0; i < sim.structures.length; i++) {
+    const st = sim.structures[i];
+    if (st.type === 'none' || st.type === 'moat' || st.type === 'bridge') continue;
+    const owner: FactionSide = st.ownerSide ?? 'defender';
+
+    // 1. Watchtower & Gatehouse automatic arrow defense
+    if (!st.breached && st.hp > 0 && (st.type === 'watchtower' || st.type === 'gatehouse')) {
+      st.towerCooldown = Math.max(0, (st.towerCooldown ?? 0) - dt);
+      if (st.towerCooldown <= 0) {
+        const cx = Math.floor(st.x / CELL);
+        const cy = Math.floor(st.y / CELL);
+        let nearest: Soldier | null = null;
+        let bestD2 = towerR2;
+        for (let dy = -4; dy <= 4; dy++) {
+          for (let dx = -4; dx <= 4; dx++) {
+            const b = buckets.get(((cx + dx + 512) << 12) | (cy + dy + 512));
+            if (!b) continue;
+            for (let j = 0; j < b.length; j++) {
+              const cand = b[j];
+              if (!cand.alive || cand.side === owner) continue;
+              const d2 = (cand.wx - st.x) ** 2 + (cand.wy - st.y) ** 2;
+              if (d2 < bestD2) {
+                bestD2 = d2;
+                nearest = cand;
+              }
+            }
+          }
+        }
+        if (nearest) {
+          st.towerCooldown = st.type === 'watchtower' ? 1.45 : 1.85;
+          sim.projectiles.push({
+            wx: st.x,
+            wy: st.y,
+            startX: st.x,
+            startY: st.y,
+            targetX: nearest.wx + (Math.random() - 0.5) * 8,
+            targetY: nearest.wy + (Math.random() - 0.5) * 8,
+            progress: 0,
+            speed: 1.45,
+            arcHeight: 30,
+            kind: 'arrow',
+            side: owner,
+            damage: 24,
+            siegeDamage: 2,
+          });
+        } else {
+          st.towerCooldown = 0.45;
+        }
+      }
+    }
+
+    // 2. Enemy-Free Structure Repair Check & Execution
+    const needsRepair = st.hp < st.maxHp || st.breached;
+    if (!needsRepair) {
+      st.isRepairing = false;
+      st.repairBlockedByEnemy = false;
+      st.rebuildCooldown = 0;
+      st.rebuildCooldownMax = 0;
+      continue;
+    }
+
+    // Check spatial buckets for ANY living enemy within REPAIR_SAFE_RADIUS
+    const cx = Math.floor(st.x / CELL);
+    const cy = Math.floor(st.y / CELL);
+    let enemyNearby = false;
+    for (let dy = -4; dy <= 4 && !enemyNearby; dy++) {
+      for (let dx = -4; dx <= 4 && !enemyNearby; dx++) {
+        const b = buckets.get(((cx + dx + 512) << 12) | (cy + dy + 512));
+        if (!b) continue;
+        for (let j = 0; j < b.length; j++) {
+          const cand = b[j];
+          if (!cand.alive || cand.side === owner) continue;
+          const d2 = (cand.wx - st.x) ** 2 + (cand.wy - st.y) ** 2;
+          if (d2 <= safeR2) {
+            enemyNearby = true;
+            break;
+          }
+        }
+      }
+    }
+
+    st.repairBlockedByEnemy = enemyNearby;
+
+    if (enemyNearby) {
+      if (owner === 'attacker') friendlyBlockedDamaged++;
+      st.isRepairing = false;
+      continue;
+    }
+
+    // Destroyed structures must wait through a rubble-clearing cooldown once enemies are gone before repair starts
+    if (st.breached && (st.rebuildCooldown ?? 0) > 0) {
+      st.rebuildCooldown = Math.max(0, (st.rebuildCooldown ?? 0) - dt);
+      st.isRepairing = false;
+      // Subtle smoldering dust/smoke while ruins settle
+      if (Math.random() < 0.08 && sim.particles.length < 620) {
+        sim.particles.push({
+          wx: st.x + (Math.random() - 0.5) * 16,
+          wy: st.y + (Math.random() - 0.5) * 16,
+          wz: 6 + Math.random() * 8,
+          vx: (Math.random() - 0.5) * 3,
+          vy: (Math.random() - 0.5) * 3,
+          vz: 8 + Math.random() * 5,
+          life: 0.9,
+          maxLife: 0.9,
+          r: 0.42,
+          g: 0.39,
+          b: 0.36,
+          a: 0.55,
+          size: 3.4,
+        });
+      }
+      continue;
+    }
+
+    if (owner === 'attacker') {
+      friendlySafeDamaged++;
+    }
+
+    // Safe to repair! Check if auto-repair or manual repair is active
+    const econ = owner === 'attacker' ? sim.playerEconomy : sim.enemyEconomy;
+    const wantsRepair =
+      st.isRepairing ||
+      (owner === 'attacker' && sim.autoRepairPlayer) ||
+      (owner === 'defender' && econ.gold >= 20);
+
+    if (wantsRepair && econ.gold >= 1) {
+      st.isRepairing = true;
+      const isWallOrGate =
+        st.type === 'wall_h' ||
+        st.type === 'wall_v' ||
+        st.type === 'wall_corner' ||
+        st.type === 'gatehouse' ||
+        st.type === 'watchtower';
+      // Repair speed scales down smoothly the farther the structure sits from its home fortress
+      const ownTown = owner === 'attacker' ? sim.playerTown : sim.enemyTown;
+      const distFromFortress = Math.hypot(st.x - ownTown.centerX, st.y - ownTown.centerY);
+      const excessDist = Math.max(0, distFromFortress - 150);
+      const distSpeedMult = Math.max(0.22, 1 / (1 + excessDist / 190));
+
+      const goldCostRate = (isWallOrGate ? 6.5 : 8.5) * distSpeedMult;
+      const healRate = (isWallOrGate ? 68 : 52) * distSpeedMult;
+      econ.gold = Math.max(0, econ.gold - goldCostRate * dt);
+      st.hp = Math.min(st.maxHp, st.hp + healRate * dt);
+
+      // Warm golden construction sparks while repairing
+      if (Math.random() < 0.14 && sim.particles.length < 620) {
+        sim.particles.push({
+          wx: st.x + (Math.random() - 0.5) * 16,
+          wy: st.y + (Math.random() - 0.5) * 16,
+          wz: 10 + Math.random() * 10,
+          vx: (Math.random() - 0.5) * 6,
+          vy: (Math.random() - 0.5) * 6,
+          vz: 14,
+          life: 0.55,
+          maxLife: 0.55,
+          r: 0.96,
+          g: 0.84,
+          b: 0.34,
+          a: 0.95,
+          size: 2.5,
+        });
+      }
+
+      // Restore breached structure once repaired >= 60% HP!
+      if (st.breached && st.hp >= st.maxHp * 0.6) {
+        st.breached = false;
+        // Gently push any soldiers standing inside the newly rebuilt structure outside its collider
+        for (let k = 0; k < sim.soldiers.length; k++) {
+          const s = sim.soldiers[k];
+          if (!s.alive) continue;
+          if (Math.abs(s.wx - st.x) < 38 && Math.abs(s.wy - st.y) < 38) {
+            const pushed = resolveObstacleCollision(sim.obstacleGrid, s.wx, s.wy, 2.2, s.side);
+            s.wx = pushed.x;
+            s.wy = pushed.y;
+          }
+        }
+        rebuildNavGrid(sim.navGrid, sim.obstacleGrid);
+        sim.navVersion += 1;
+        refreshEconomyRates(sim);
+        if (owner === 'attacker') {
+          pushBattleLog(sim, `${structureDisplayName(st.type)} selesai dibangun kembali!`, 'info');
+        }
+      }
+
+      if (st.hp >= st.maxHp) {
+        st.hp = st.maxHp;
+        st.breached = false;
+        st.isRepairing = false;
+      }
+    } else if (econ.gold < 1) {
+      st.isRepairing = false;
+    }
+  }
+
+  sim.damagedFriendlySafe = friendlySafeDamaged;
+  sim.damagedFriendlyBlocked = friendlyBlockedDamaged;
+
+  // Step Unit Production Queues (1 active item per building per side; pauses if building is damaged/stalled)
+  if (sim.productionQueue.length > 0) {
+    const activeFacilities = new Set<string>();
+    for (let i = 0; i < sim.productionQueue.length; i++) {
+      const item = sim.productionQueue[i];
+      const facKey = `${item.side}_${item.requires}`;
+      const econ = item.side === 'attacker' ? sim.playerEconomy : sim.enemyEconomy;
+      const facilityReady = item.requires === 'barracks' ? econ.hasBarracks : econ.hasForge;
+      item.pausedByDamage = !facilityReady;
+      if (!activeFacilities.has(facKey)) {
+        activeFacilities.add(facKey);
+        if (facilityReady) {
+          item.remainingTime -= dt;
+        }
+      }
+    }
+    for (let i = sim.productionQueue.length - 1; i >= 0; i--) {
+      if (sim.productionQueue[i].remainingTime <= 0) {
+        const finished = sim.productionQueue.splice(i, 1)[0];
+        finalizeProducedSquad(sim, finished);
+      }
+    }
+  }
+
+  // Step Enemy AI Commander
+  sim.aiDecisionTimer -= dt;
+  if (sim.aiDecisionTimer <= 0) {
+    sim.aiDecisionTimer = sim.difficulty === 'legendary' ? 2.6 : sim.difficulty === 'hard' ? 3.2 : 4.0;
+    stepEnemyAI(sim);
+  }
+
+  const towns = [sim.playerTown, sim.enemyTown];
+  const livingBySquad = new Map<string, number>();
+  for (let i = 0; i < sim.soldiers.length; i++) {
+    const s = sim.soldiers[i];
+    if (s.alive) livingBySquad.set(s.squadId, (livingBySquad.get(s.squadId) ?? 0) + 1);
+  }
+
+  // Autonomous Squad Tactical Psychology & Role Brain (BOTH Player & Enemy):
+  // - Evaluates local balance, casualties, squad trait courage, and faction army morale
+  // - Retreats to home fortress when losing/low morale -> recovers morale & light HP -> guards or rejoins counter-attack!
+  if (sim.tick % 30 === 0) {
+    const psyDt = 0.5 * sim.speedMultiplier;
+    for (const sq of sim.squads) {
+      const alive = livingBySquad.get(sq.id) ?? 0;
+      if (alive <= 0) continue;
+
+      const ownTown = sq.side === 'attacker' ? sim.playerTown : sim.enemyTown;
+      const armyMorale = sq.side === 'attacker' ? sim.playerMorale : sim.enemyMorale;
+      const moraleMods = sq.side === 'attacker' ? playerMoraleMods : enemyMoraleMods;
+      const distToOwnTown = Math.hypot(sq.centerX - ownTown.centerX, sq.centerY - ownTown.centerY);
+      const survivingRatio = alive / Math.max(1, sq.initialCount);
+
+      // Estimate local enemy vs friendly presence within 165u
+      let localAllies = 0;
+      let localEnemies = 0;
+      const scx = Math.floor(sq.centerX / CELL);
+      const scy = Math.floor(sq.centerY / CELL);
+      for (let dy = -6; dy <= 6; dy++) {
+        for (let dx = -6; dx <= 6; dx++) {
+          const b = buckets.get(((scx + dx + 512) << 12) | (scy + dy + 512));
+          if (!b) continue;
+          for (let j = 0; j < b.length; j++) {
+            const other = b[j];
+            if (!other.alive) continue;
+            const d2 = (other.wx - sq.centerX) ** 2 + (other.wy - sq.centerY) ** 2;
+            if (d2 > 165 * 165) continue;
+            if (other.side === sq.side) localAllies++;
+            else localEnemies++;
+          }
+        }
+      }
+
+      // Check if own fortress / rear farms are currently threatened
+      let baseThreat: Soldier | null = null;
+      let bestThreatD2 = 275 * 275;
+      for (let i = 0; i < sim.soldiers.length; i++) {
+        const s = sim.soldiers[i];
+        if (!s.alive || s.side === sq.side) continue;
+        const d2 = (s.wx - ownTown.centerX) ** 2 + (s.wy - ownTown.centerY) ** 2;
+        if (d2 < bestThreatD2) {
+          bestThreatD2 = d2;
+          baseThreat = s;
+        }
+      }
+
+      // Update squad morale
+      if (distToOwnTown < 165 && localEnemies < localAllies * 0.9) {
+        // Recovering in safety near home fortress
+        sq.morale = Math.min(100, sq.morale + 14 * psyDt);
+        if (sq.aiMode === 'retreat_recover') {
+          // Light field bandaging while resting at home fortress
+          for (let i = 0; i < sim.soldiers.length; i++) {
+            const s = sim.soldiers[i];
+            if (s.alive && s.squadId === sq.id && s.hp < s.maxHp) {
+              s.hp = Math.min(s.maxHp, s.hp + 3.5 * psyDt);
+            }
+          }
+        }
+      } else {
+        const baseline = Math.max(18, Math.min(96, armyMorale + sq.courage));
+        let delta = (baseline - sq.morale) * 0.14;
+        if (localEnemies > localAllies * 1.35) delta -= 12;
+        if (localEnemies > localAllies * 1.9) delta -= 12;
+        if (survivingRatio < 0.65) delta -= (0.65 - survivingRatio) * 28;
+        sq.morale = Math.max(5, Math.min(100, sq.morale + delta * psyDt));
+      }
+
+      // 1. Trigger autonomous retreat if losing or broken while away from home fortress
+      const breakThreshold = Math.max(18, Math.min(62, 36 + moraleMods.retreatBias - sq.courage * 0.7));
+      const outnumberedBadly = localEnemies >= 10 && localEnemies > localAllies * 1.72 && survivingRatio < 0.74;
+      const shattered = survivingRatio < 0.36 && localEnemies > 4;
+      if (
+        sq.aiMode !== 'retreat_recover' &&
+        distToOwnTown > 175 &&
+        (sq.morale < breakThreshold || outnumberedBadly || shattered)
+      ) {
+        sq.aiMode = 'retreat_recover';
+        sq.stance = 'retreat';
+        sq.attackTargetSquadId = undefined;
+        sq.attackTargetStructId = undefined;
+        const rally = getFortressGuardPost(sim, sq.side, sq.id.charCodeAt(sq.id.length - 1));
+        sq.targetX = rally.x;
+        sq.targetY = rally.y;
+        if (sq.side === 'attacker' && sim.timeAccumulator - sim.lastRetreatLogAt > 7) {
+          sim.lastRetreatLogAt = sim.timeAccumulator;
+          pushBattleLog(
+            sim,
+            `${sq.name} (${sq.traitLabel}) terdesak — mundur ke benteng untuk memulihkan moral!`,
+            'alert',
+          );
+        }
+        continue;
+      }
+
+      // 2. While retreating / recovering at home fortress
+      if (sq.aiMode === 'retreat_recover') {
+        if (distToOwnTown > 155) {
+          sq.stance = 'retreat';
+        } else if (sq.morale >= 76) {
+          // Recovered! Guard threatened fortress or rejoin counter-attack wave
+          if (baseThreat) {
+            sq.aiMode = 'defend_base';
+            sq.stance = 'attack';
+            sq.targetX = baseThreat.wx;
+            sq.targetY = baseThreat.wy;
+          } else if (sq.role === 'attack') {
+            sq.aiMode = 'advance';
+            sq.stance = 'attack';
+            pickAutonomousAttackTarget(sim, sq, livingBySquad);
+            if (sq.side === 'attacker') {
+              pushBattleLog(sim, `${sq.name} pulih di benteng dan kembali menyerang balik!`, 'info');
+            }
+          } else {
+            sq.aiMode = 'defend_base';
+            sq.stance = 'hold';
+            sq.targetX = sq.guardX;
+            sq.targetY = sq.guardY;
+          }
+        } else {
+          sq.stance = 'hold';
+          sq.targetX = sq.guardX;
+          sq.targetY = sq.guardY;
+        }
+        continue;
+      }
+
+      // 3. Defend Base mode: intercept enemies approaching walls/farms, otherwise hold guard post
+      if (sq.aiMode === 'defend_base') {
+        if (baseThreat) {
+          sq.stance = 'attack';
+          sq.attackTargetSquadId = undefined;
+          sq.attackTargetStructId = undefined;
+          sq.targetX = baseThreat.wx;
+          sq.targetY = baseThreat.wy;
+        } else {
+          sq.stance = 'hold';
+          sq.attackTargetSquadId = undefined;
+          sq.attackTargetStructId = undefined;
+          sq.targetX = sq.guardX;
+          sq.targetY = sq.guardY;
+        }
+        continue;
+      }
+
+      // 4. Advance mode: ensure attacking squads keep pressing autonomously
+      if (sq.aiMode === 'advance' && sq.stance !== 'attack') {
+        sq.stance = 'attack';
+        pickAutonomousAttackTarget(sim, sq, livingBySquad);
+      }
+    }
+  }
+
+  // Commander banner & tactical anchor updates (leashed to living troops + standard-bearer handoff)
+  for (const sq of sim.squads) {
+    const members = sim.soldiers.filter((s) => s.squadId === sq.id && s.alive);
+    if (members.length === 0) {
+      sq.bannerSoldierId = -1;
+      continue;
+    }
+
+    let sumX = 0;
+    let sumY = 0;
+    let sumOffX = 0;
+    let sumOffY = 0;
+    let fightingCount = 0;
+    let hasLivingBearer = false;
+    for (let i = 0; i < members.length; i++) {
+      const m = members[i];
+      sumX += m.wx;
+      sumY += m.wy;
+      sumOffX += m.offsetX;
+      sumOffY += m.offsetY;
+      if (m.animState === 'attack') fightingCount++;
+      if (m.id === sq.bannerSoldierId) hasLivingBearer = true;
+    }
+    const maxCoord = sim.landscape.worldSize - 65;
+    const avgX = sumX / members.length;
+    const avgY = sumY / members.length;
+    const rawAnchorX = Math.max(65, Math.min(maxCoord, avgX - sumOffX / members.length));
+    const rawAnchorY = Math.max(65, Math.min(maxCoord, avgY - sumOffY / members.length));
+    // If a split squad's midpoint lands inside a building, shift it cleanly to the right/open side by building width!
+    const clearAnchor = shiftCenterClearOfBuildings(
+      sim.obstacleGrid,
+      rawAnchorX,
+      rawAnchorY,
+      14,
+      sq.side,
+      sq.targetX,
+      sq.targetY,
+    );
+    const anchorX = clearAnchor.x;
+    const anchorY = clearAnchor.y;
+
+    if (!hasLivingBearer) {
+      let bestId = members[0].id;
+      let bestD2 = Infinity;
+      for (let i = 0; i < members.length; i++) {
+        const m = members[i];
+        const d2 = (m.wx - avgX) ** 2 + (m.wy - avgY) ** 2;
+        if (d2 < bestD2) {
+          bestD2 = d2;
+          bestId = m.id;
+        }
+      }
+      sq.bannerSoldierId = bestId;
+    }
+
+    sq.targetX = Math.max(65, Math.min(maxCoord, sq.targetX));
+    sq.targetY = Math.max(65, Math.min(maxCoord, sq.targetY));
+
+    if (sq.orderMoveTimer && sq.orderMoveTimer > 0) {
+      sq.orderMoveTimer = Math.max(0, sq.orderMoveTimer - dt);
+    }
+    const def = UNIT_DEFINITIONS[sq.unitType];
+    const leashDist = Math.hypot(sq.centerX - anchorX, sq.centerY - anchorY);
+    const activeMarchOrder = (sq.orderMoveTimer ?? 0) > 0;
+    const inHeavyCombat =
+      !activeMarchOrder && fightingCount > members.length * 0.3 && sq.stance !== 'retreat';
+    const nearWallPerimeter = towns.some(
+      (ring) =>
+        (sq.centerX > ring.minX - 38 &&
+          sq.centerX < ring.maxX + 38 &&
+          sq.centerY > ring.minY - 38 &&
+          sq.centerY < ring.maxY + 38) &&
+        !(
+          sq.centerX > ring.minX + 32 &&
+          sq.centerX < ring.maxX - 32 &&
+          sq.centerY > ring.minY + 32 &&
+          sq.centerY < ring.maxY - 32
+        ),
+    );
+    // Compute / refresh cached Grid A* path around palisades, walls, and building clusters
+    const distToGoal = Math.hypot(sq.targetX - sq.centerX, sq.targetY - sq.centerY);
+    if (distToGoal > 18) {
+      const targetMoved =
+        sq.pathTargetX === undefined ||
+        sq.pathTargetY === undefined ||
+        Math.hypot(sq.targetX - sq.pathTargetX, sq.targetY - sq.pathTargetY) > 24;
+      const navChanged = sq.pathNavVersion !== sim.navVersion;
+      const timerDue = sim.timeAccumulator >= (sq.pathRecomputeAt ?? 0);
+      const curWpBlocked =
+        sq.waypoints && sq.waypoints.length > 0
+          ? !hasClearNavLine(
+              sim.navGrid,
+              sq.side,
+              sq.centerX,
+              sq.centerY,
+              sq.waypoints[0].x,
+              sq.waypoints[0].y,
+              sq.waypoints.length === 1,
+            )
+          : true;
+      const needsPath =
+        !sq.waypoints ||
+        sq.waypoints.length === 0 ||
+        targetMoved ||
+        navChanged ||
+        (timerDue && curWpBlocked);
+
+      if (needsPath) {
+        sq.waypoints = findNavPath(
+          sim.navGrid,
+          sq.side,
+          sq.centerX,
+          sq.centerY,
+          sq.targetX,
+          sq.targetY,
+        );
+        sq.pathTargetX = sq.targetX;
+        sq.pathTargetY = sq.targetY;
+        sq.pathNavVersion = sim.navVersion;
+        sq.pathRecomputeAt = sim.timeAccumulator + 1.8 + (sq.id.charCodeAt(sq.id.length - 1) % 7) * 0.16;
+      }
+
+      // Advance waypoints only when reached OR when BOTH nav-grid and exact building check are clear to wp1
+      while (sq.waypoints && sq.waypoints.length > 1) {
+        const wp0 = sq.waypoints[0];
+        const wp1 = sq.waypoints[1];
+        const d0 = Math.hypot(wp0.x - sq.centerX, wp0.y - sq.centerY);
+        const canSkip =
+          d0 < 22 ||
+          (hasClearNavLine(
+            sim.navGrid,
+            sq.side,
+            sq.centerX,
+            sq.centerY,
+            wp1.x,
+            wp1.y,
+            sq.waypoints.length === 2,
+          ) &&
+            !steerAroundBlockingBuilding(
+              sim.obstacleGrid,
+              sq.centerX,
+              sq.centerY,
+              wp1.x,
+              wp1.y,
+              def.category === 'siege' ? 6 : 8,
+              sq.side,
+              sq.attackTargetStructId,
+            ).blocked);
+        if (canSkip) {
+          sq.waypoints.shift();
+        } else {
+          break;
+        }
+      }
+    } else {
+      sq.waypoints = undefined;
+    }
+
+    const activeWp = sq.waypoints && sq.waypoints.length > 0 ? sq.waypoints[0] : { x: sq.targetX, y: sq.targetY };
+    const hasDetourWp = Boolean(sq.waypoints && sq.waypoints.length > 1);
+    const maxLeash = nearWallPerimeter || activeMarchOrder || clearAnchor.shifted || hasDetourWp ? 88 : 48;
+
+    if (inHeavyCombat) {
+      // Only pull squad center back to soldiers during heavy melee combat
+      const pull = Math.min(1, dt * 2.5);
+      const pulled = resolveObstacleCollision(
+        sim.obstacleGrid,
+        sq.centerX + (anchorX - sq.centerX) * pull,
+        sq.centerY + (anchorY - sq.centerY) * pull,
+        def.category === 'siege' ? 4.2 : 2.0,
+        sq.side,
+      );
+      const safeCenter = shiftCenterClearOfBuildings(
+        sim.obstacleGrid,
+        pulled.x,
+        pulled.y,
+        12,
+        sq.side,
+        activeWp.x,
+        activeWp.y,
+      );
+      sq.centerX = Math.max(65, Math.min(maxCoord, safeCenter.x));
+      sq.centerY = Math.max(65, Math.min(maxCoord, safeCenter.y));
+    } else {
+      const gateSteered =
+        def.category !== 'siege' && !hasDetourWp
+          ? getBreachOrGateSteer(
+              sim.structures,
+              towns,
+              sq.centerX,
+              sq.centerY,
+              activeWp.x,
+              activeWp.y,
+              sq.side,
+            )
+          : { tx: activeWp.x, ty: activeWp.y };
+
+      const steered = steerAroundBlockingBuilding(
+        sim.obstacleGrid,
+        sq.centerX,
+        sq.centerY,
+        gateSteered.tx,
+        gateSteered.ty,
+        def.category === 'siege' ? 6 : 8,
+        sq.side,
+        sq.attackTargetStructId,
+      );
+
+      const cdx = steered.tx - sq.centerX;
+      const cdy = steered.ty - sq.centerY;
+      const cDist = Math.hypot(cdx, cdy);
+      if (cDist > 2) {
+        const retreatBoost = sq.stance === 'retreat' ? 1.2 : 1.0;
+        // If lagging soldiers fall behind maxLeash while marching, slow down gently instead of pulling backward!
+        const leashThrottle = leashDist > maxLeash ? 0.22 : leashDist > maxLeash * 0.78 ? 0.65 : 1.0;
+        const cmdSpd = def.stats.speed * 0.72 * 0.25 * mods.speedMult * retreatBoost * leashThrottle;
+        const step = Math.min(cDist, cmdSpd * dt);
+        const next = resolveObstacleCollision(
+          sim.obstacleGrid,
+          sq.centerX + (cdx / cDist) * step,
+          sq.centerY + (cdy / cDist) * step,
+          def.category === 'siege' ? 4.2 : 2.0,
+          sq.side,
+          1,
+          cdx,
+          cdy,
+        );
+        const safeNext = shiftCenterClearOfBuildings(
+          sim.obstacleGrid,
+          next.x,
+          next.y,
+          10,
+          sq.side,
+          activeWp.x,
+          activeWp.y,
+        );
+        sq.centerX = Math.max(65, Math.min(maxCoord, safeNext.x));
+        sq.centerY = Math.max(65, Math.min(maxCoord, safeNext.y));
+      } else if (sq.stance === 'retreat') {
+        sq.stance = 'hold';
+      }
+    }
+
+    // Autonomous Attack Target Tracking, Periodic Mid-March Interception & Post-Victory Re-Targeting!
+    const goalDist = Math.hypot(sq.targetX - sq.centerX, sq.targetY - sq.centerY);
+    if (sim.tick % 20 === 0 && sq.stance === 'attack' && (sq.orderMoveTimer ?? 0) <= 0) {
+      let needNewTarget = false;
+      let curTargetDist = goalDist;
+
+      if (sq.attackTargetSquadId) {
+        const targetAlive = (livingBySquad.get(sq.attackTargetSquadId) ?? 0) > 0;
+        const targetSq = sim.squads.find((s) => s.id === sq.attackTargetSquadId);
+        if (!targetAlive || !targetSq) {
+          // Won against assigned enemy squad -> immediately acquire next nearest target!
+          sq.attackTargetSquadId = undefined;
+          needNewTarget = true;
+        } else {
+          // Track moving enemy squad smoothly
+          const dirX = sq.centerX - targetSq.centerX;
+          const dirY = sq.centerY - targetSq.centerY;
+          const dist = Math.hypot(dirX, dirY) || 1;
+          curTargetDist = dist;
+          const standoff = def.category === 'ranged' ? Math.min(def.stats.range * 0.65, 82) : 6;
+          sq.targetX = Math.max(65, Math.min(maxCoord, targetSq.centerX + (dirX / dist) * standoff));
+          sq.targetY = Math.max(65, Math.min(maxCoord, targetSq.centerY + (dirY / dist) * standoff));
+        }
+      } else if (sq.attackTargetStructId) {
+        const targetSt = sim.structures.find((st) => st.id === sq.attackTargetStructId);
+        if (!targetSt || targetSt.breached || targetSt.hp <= 0) {
+          // Destroyed assigned enemy structure -> pick next target!
+          sq.attackTargetStructId = undefined;
+          needNewTarget = true;
+        }
+      } else if (goalDist < 24) {
+        // Reached manual attack-move waypoint -> begin autonomous hunting
+        needNewTarget = true;
+      }
+
+      // Periodic mid-march re-evaluation: if a closer enemy squad crosses our path, intercept it!
+      const squadSalt = sq.id.charCodeAt(sq.id.length - 1) * 20;
+      if (!needNewTarget && def.category !== 'siege' && (sim.tick + squadSalt) % 60 === 0) {
+        let closerEnemy: Squad | null = null;
+        let closerDist = Math.min(240, curTargetDist - 42);
+        for (const enemy of sim.squads) {
+          if (enemy.side === sq.side || enemy.id === sq.attackTargetSquadId) continue;
+          if ((livingBySquad.get(enemy.id) ?? 0) <= 0) continue;
+          const d = Math.hypot(enemy.centerX - sq.centerX, enemy.centerY - sq.centerY);
+          if (d < closerDist) {
+            closerDist = d;
+            closerEnemy = enemy;
+          }
+        }
+        if (closerEnemy) {
+          sq.attackTargetSquadId = closerEnemy.id;
+          sq.attackTargetStructId = undefined;
+          const dirX = sq.centerX - closerEnemy.centerX;
+          const dirY = sq.centerY - closerEnemy.centerY;
+          const dist = Math.hypot(dirX, dirY) || 1;
+          const standoff = def.category === 'ranged' ? Math.min(def.stats.range * 0.65, 82) : 6;
+          sq.targetX = Math.max(65, Math.min(maxCoord, closerEnemy.centerX + (dirX / dist) * standoff));
+          sq.targetY = Math.max(65, Math.min(maxCoord, closerEnemy.centerY + (dirY / dist) * standoff));
+        } else if ((sim.tick + squadSalt) % 120 === 0 && curTargetDist > 90) {
+          // Periodic full re-evaluation while marching long distances
+          needNewTarget = true;
+        }
+      }
+
+      if (needNewTarget) {
+        pickAutonomousAttackTarget(sim, sq, livingBySquad);
+      }
+    }
+  }
+
+  const squadMap = new Map(sim.squads.map((s) => [s.id, s]));
+
+  // Individual Soldier AI: Organic Scatter + Commander Cohesion + 4-Angle Facing + Both-Sides Siege
+  for (let i = 0; i < sim.soldiers.length; i++) {
+    const s = sim.soldiers[i];
+    if (!s.alive) continue;
+    const sq = squadMap.get(s.squadId);
+    if (!sq) continue;
+    const def = UNIT_DEFINITIONS[s.unitType];
+    s.cooldown = Math.max(0, s.cooldown - dt);
+
+    const cx = Math.floor(s.wx / CELL);
+    const cy = Math.floor(s.wy / CELL);
+    const searchCells = def.category === 'ranged' || s.unitType === 'trebuchet' ? 5 : 3;
+    const senseRange =
+      (def.category === 'ranged' ? def.stats.range : Math.max(def.stats.range, 62)) * mods.rangeMult;
+    let nearestEnemy: Soldier | null = null;
+    let nearestD2 = senseRange * senseRange;
+
+    let sepX = 0;
+    let sepY = 0;
+
+    for (let dy = -searchCells; dy <= searchCells; dy++) {
+      for (let dx = -searchCells; dx <= searchCells; dx++) {
+        const b = buckets.get(((cx + dx + 512) << 12) | (cy + dy + 512));
+        if (!b) continue;
+        for (let j = 0; j < b.length; j++) {
+          const other = b[j];
+          if (!other.alive || other.id === s.id) continue;
+          const ddx = other.wx - s.wx;
+          const ddy = other.wy - s.wy;
+          const d2 = ddx * ddx + ddy * ddy;
+          if (other.side !== s.side) {
+            if (d2 < nearestD2) {
+              nearestD2 = d2;
+              nearestEnemy = other;
+            }
+          } else if (d2 < 24 && d2 > 0.01) {
+            const inv = 1 / Math.sqrt(d2);
+            sepX -= ddx * inv;
+            sepY -= ddy * inv;
+          }
+        }
+      }
+    }
+
+    // Both sides' siege engines & melee stormers attack adjacent ENEMY structures (gates, walls, barracks, palace!)
+    if (sq.stance !== 'retreat' && def.category !== 'ranged' && s.cooldown <= 0) {
+      const structTarget = findNearestEnemyStructureTarget(sim.structures, s.wx, s.wy, s.side);
+      const maxHitDist = def.category === 'siege' ? def.stats.range * mods.rangeMult + 26 : 42;
+      if (structTarget && structTarget.distSq <= maxHitDist * maxHitDist) {
+        const st = structTarget.st;
+        const canHit =
+          def.category === 'siege' ||
+          st.type === 'gatehouse' ||
+          st.type === 'palace' ||
+          st.type === 'barracks' ||
+          st.type === 'forge' ||
+          st.type === 'granary' ||
+          st.type === 'market' ||
+          st.type === 'house' ||
+          st.type === 'watchtower' ||
+          st.type === 'camp' ||
+          st.type === 'palisade';
+
+        if (canHit) {
+          s.angle = vectorToIsoAngle(st.x - s.wx, st.y - s.wy);
+          s.animState = 'attack';
+
+          if (s.unitType === 'trebuchet') {
+            // Trebuchets require a minimum firing range (95u) so flanking melee/cavalry can counter them
+            if (structTarget.distSq >= 95 * 95) {
+              s.cooldown = 7.2;
+              sim.projectiles.push({
+                wx: s.wx,
+                wy: s.wy,
+                startX: s.wx,
+                startY: s.wy,
+                targetX: st.x + (Math.random() - 0.5) * 14,
+                targetY: st.y + (Math.random() - 0.5) * 14,
+                progress: 0,
+                speed: 0.48,
+                arcHeight: 74,
+                kind: 'boulder',
+                side: s.side,
+                damage: def.stats.attack,
+                siegeDamage:
+                  def.stats.siegeDamage *
+                  (s.side === 'attacker' && sim.timeAccumulator < sim.activeBuffs.attackerFireBoostUntil
+                    ? 1.45
+                    : 1),
+              });
+              soundFX.playSiegeImpact();
+            }
+          } else {
+            s.cooldown = def.category === 'siege' ? 1.25 : 1.05;
+            applyStructureDamage(
+              sim,
+              st,
+              def.category === 'siege' ? def.stats.siegeDamage : Math.max(8, def.stats.siegeDamage),
+              def.name.en,
+            );
+            if (def.category === 'siege' || Math.random() < 0.22) {
+              sim.particles.push({
+                wx: st.x,
+                wy: st.y,
+                wz: 8,
+                vx: (Math.random() - 0.5) * 14,
+                vy: (Math.random() - 0.5) * 14,
+                vz: 18,
+                life: 0.45,
+                maxLife: 0.45,
+                r: 0.95,
+                g: 0.55,
+                b: 0.2,
+                a: 0.9,
+                size: 2.2,
+              });
+            }
+          }
+        }
+      }
+    }
+
+    const attackRangeSq = (def.stats.range * mods.rangeMult) ** 2;
+    const minRangeSq = s.unitType === 'trebuchet' ? 95 * 95 : 0;
+
+    if (
+      sq.stance !== 'retreat' &&
+      nearestEnemy &&
+      nearestD2 <= attackRangeSq &&
+      nearestD2 >= minRangeSq
+    ) {
+      const wasAttacking = s.animState === 'attack';
+      s.angle = vectorToIsoAngle(nearestEnemy.wx - s.wx, nearestEnemy.wy - s.wy);
+      s.animState = 'attack';
+
+      // Stagger initial bow draw when a ranged squad first enters range so arrows don't clump into 1 simultaneous blob
+      if (!wasAttacking && def.category === 'ranged' && s.cooldown <= 0) {
+        s.cooldown = 0.06 + Math.random() * 1.15;
+      }
+
+      if (s.cooldown <= 0) {
+        if (def.category === 'ranged' || s.unitType === 'trebuchet') {
+          if (s.unitType === 'trebuchet') {
+            s.cooldown = 7.2 * (0.9 + Math.random() * 0.2);
+          } else {
+            const baseReload = s.unitType === 'crossbowman' ? 1.05 : 1.55;
+            // Randomize per-shot cadence around base reload so volleys ripple continuously instead of syncing up
+            s.cooldown = baseReload * (0.74 + Math.random() * 0.54);
+          }
+          if (Math.random() > mods.accuracyPenalty) {
+            const isFire =
+              s.unitType === 'fire_archer' ||
+              (s.side === 'attacker' && sim.timeAccumulator < sim.activeBuffs.attackerFireBoostUntil);
+            const attackerMoraleMods = s.side === 'attacker' ? playerMoraleMods : enemyMoraleMods;
+            const scatter = s.unitType === 'trebuchet' ? 52 : 16;
+            sim.projectiles.push({
+              wx: s.wx,
+              wy: s.wy,
+              startX: s.wx,
+              startY: s.wy,
+              targetX: nearestEnemy.wx + (Math.random() - 0.5) * scatter,
+              targetY: nearestEnemy.wy + (Math.random() - 0.5) * scatter,
+              progress: 0,
+              speed: s.unitType === 'trebuchet' ? 0.48 : 1.18 + Math.random() * 0.36,
+              arcHeight: s.unitType === 'trebuchet' ? 74 : 21 + Math.random() * 11,
+              kind: s.unitType === 'trebuchet' ? 'boulder' : isFire ? 'fire_arrow' : 'arrow',
+              side: s.side,
+              damage:
+                def.stats.attack *
+                sq.atkMult *
+                attackerMoraleMods.atkMult *
+                (isFire ? mods.fireMult : 1),
+              siegeDamage: def.stats.siegeDamage * sq.atkMult,
+            });
+            if (Math.random() < 0.03) soundFX.playVolley();
+          }
+        } else {
+          s.cooldown = 0.85;
+          const attackerMoraleMods = s.side === 'attacker' ? playerMoraleMods : enemyMoraleMods;
+          const defenderMoraleMods =
+            nearestEnemy.side === 'attacker' ? playerMoraleMods : enemyMoraleMods;
+          const victimSq = squadMap.get(nearestEnemy.squadId);
+          const atkBonus =
+            (s.side === 'attacker' && sim.timeAccumulator < sim.activeBuffs.attackerSpeedBoostUntil
+              ? 1.35
+              : 1) *
+            sq.atkMult *
+            attackerMoraleMods.atkMult;
+          const defBuffMult =
+            nearestEnemy.side === 'attacker' &&
+            sim.timeAccumulator < sim.activeBuffs.attackerDefenseBoostUntil
+              ? 0.70
+              : 1;
+          const effectiveDef =
+            UNIT_DEFINITIONS[nearestEnemy.unitType].stats.defense *
+            (victimSq?.defMult ?? 1) *
+            defenderMoraleMods.defMult;
+          const dmg = Math.max(3, (def.stats.attack * atkBonus - effectiveDef * 0.25) * defBuffMult);
+          nearestEnemy.hp -= dmg;
+          if (Math.random() < 0.24) {
+            soundFX.playSwordClash(0.75 + Math.random() * 0.4);
+          }
+          if (nearestEnemy.hp <= 0) {
+            nearestEnemy.alive = false;
+            nearestEnemy.animState = 'death';
+            nearestEnemy.deathTime = sim.timeAccumulator;
+            recordSoldierKill(sim, nearestEnemy.side);
+            if (Math.random() < 0.14) {
+              soundFX.playBattleShout('clash', 0.85);
+            }
+            sim.particles.push({
+              wx: nearestEnemy.wx,
+              wy: nearestEnemy.wy,
+              wz: 3,
+              vx: (Math.random() - 0.5) * 12,
+              vy: (Math.random() - 0.5) * 12,
+              vz: 10,
+              life: 0.35,
+              maxLife: 0.35,
+              r: 0.72,
+              g: 0.16,
+              b: 0.14,
+              a: 0.9,
+              size: 2,
+            });
+          }
+        }
+      }
+    } else {
+      const formTargetX = sq.centerX + s.offsetX;
+      const formTargetY = sq.centerY + s.offsetY;
+
+      let destX = formTargetX;
+      let destY = formTargetY;
+
+      const isFollowingFreshOrder = (sq.orderMoveTimer ?? 0) > 0;
+      if (
+        !isFollowingFreshOrder &&
+        nearestEnemy &&
+        def.category !== 'ranged' &&
+        def.category !== 'siege' &&
+        sq.stance !== 'hold' &&
+        sq.stance !== 'retreat'
+      ) {
+        const distToCmd = Math.hypot(nearestEnemy.wx - sq.centerX, nearestEnemy.wy - sq.centerY);
+        if (distToCmd < sq.cohesionRadius * 2.1) {
+          destX = nearestEnemy.wx + s.scatterJitterX * 0.22;
+          destY = nearestEnemy.wy + s.scatterJitterY * 0.22;
+        }
+      } else if (sq.stance === 'attack' && Math.hypot(sq.targetX - sq.centerX, sq.targetY - sq.centerY) > 10) {
+        destX += s.scatterJitterX * 0.35;
+        destY += s.scatterJitterY * 0.35;
+      }
+
+      const hasSqDetour = Boolean(sq.waypoints && sq.waypoints.length > 1);
+      if (hasSqDetour && !hasClearNavLine(sim.navGrid, s.side, s.wx, s.wy, destX, destY, true)) {
+        // Funnel obstructed soldiers around the SAME A* waypoint as the squad center
+        const wp0 = sq.waypoints![0];
+        destX = wp0.x + s.offsetX * 0.35;
+        destY = wp0.y + s.offsetY * 0.35;
+      }
+
+      if (def.category !== 'siege') {
+        const steered = !hasSqDetour
+          ? getBreachOrGateSteer(
+              sim.structures,
+              towns,
+              s.wx,
+              s.wy,
+              destX,
+              destY,
+              s.side,
+            )
+          : { tx: destX, ty: destY };
+        const aroundBld = steerAroundBlockingBuilding(
+          sim.obstacleGrid,
+          s.wx,
+          s.wy,
+          steered.tx,
+          steered.ty,
+          2.2,
+          s.side,
+          sq.attackTargetStructId,
+        );
+        destX = aroundBld.tx;
+        destY = aroundBld.ty;
+      } else {
+        // Siege engines also steer cleanly around friendly palisades & buildings while marching
+        const aroundBld = steerAroundBlockingBuilding(
+          sim.obstacleGrid,
+          s.wx,
+          s.wy,
+          destX,
+          destY,
+          4.5,
+          s.side,
+          sq.attackTargetStructId,
+        );
+        destX = aroundBld.tx;
+        destY = aroundBld.ty;
+      }
+
+      const dx = destX - s.wx + sepX * 0.55;
+      const dy = destY - s.wy + sepY * 0.55;
+      const dist = Math.hypot(dx, dy);
+
+      if (dist > 1.8) {
+        const spdBoost =
+          (s.side === 'attacker' && sim.timeAccumulator < sim.activeBuffs.attackerSpeedBoostUntil
+            ? 1.35
+            : 1) *
+          sq.spdMult *
+          (sq.stance === 'retreat' ? 1.24 : 1.0);
+        const spd = def.stats.speed * 0.78 * 0.25 * mods.speedMult * spdBoost;
+        const step = Math.min(dist, spd * dt);
+        const rad = def.category === 'siege' ? 4.2 : 1.8;
+        const next = resolveObstacleCollision(
+          sim.obstacleGrid,
+          s.wx + (dx / dist) * step,
+          s.wy + (dy / dist) * step,
+          rad,
+          s.side,
+          s.id % 2 === 0 ? 1 : -1,
+          dx,
+          dy,
+        );
+        s.wx = next.x;
+        s.wy = next.y;
+        s.angle = vectorToIsoAngle(dx, dy);
+        s.animState = 'idle';
+      } else {
+        s.animState = nearestEnemy ? 'idle' : 'rest';
+      }
+    }
+  }
+
+  // Symmetric 2-body physics collision resolution so colliding soldiers/squads both yield naturally
+  resolveSoldierPhysicsCollisions(sim);
+
+  // Update projectiles
+  for (let i = sim.projectiles.length - 1; i >= 0; i--) {
+    const p = sim.projectiles[i];
+    p.progress += p.speed * dt;
+    p.wx = p.startX + (p.targetX - p.startX) * p.progress;
+    p.wy = p.startY + (p.targetY - p.startY) * p.progress;
+
+    if ((p.kind === 'boulder' || p.kind === 'fire_arrow') && Math.random() < 0.5) {
+      sim.particles.push({
+        wx: p.wx,
+        wy: p.wy,
+        wz: Math.sin(p.progress * Math.PI) * p.arcHeight,
+        vx: 0,
+        vy: 0,
+        vz: 8,
+        life: 0.35,
+        maxLife: 0.35,
+        r: p.kind === 'boulder' ? 0.95 : 1.0,
+        g: p.kind === 'boulder' ? 0.45 : 0.72,
+        b: 0.14,
+        a: 0.9,
+        size: p.kind === 'boulder' ? 3 : 2,
+      });
+    }
+
+    if (p.progress >= 1) {
+      // Fair radial splash with falloff & casualty cap so one boulder cannot wipe an entire squad
+      const impactRadius = p.kind === 'boulder' ? 11 : p.kind === 'fire_arrow' ? 8 : 6;
+      const r2 = impactRadius * impactRadius;
+      const maxHits = p.kind === 'boulder' ? 6 : p.kind === 'fire_arrow' ? 2 : 1;
+      let hitCount = 0;
+      const cx = Math.floor(p.targetX / CELL);
+      const cy = Math.floor(p.targetY / CELL);
+      for (let dy = -1; dy <= 1 && hitCount < maxHits; dy++) {
+        for (let dx = -1; dx <= 1 && hitCount < maxHits; dx++) {
+          const b = buckets.get(((cx + dx + 512) << 12) | (cy + dy + 512));
+          if (!b) continue;
+          for (const victim of b) {
+            if (hitCount >= maxHits) break;
+            if (victim.side === p.side || !victim.alive) continue;
+            const d2 = (victim.wx - p.targetX) ** 2 + (victim.wy - p.targetY) ** 2;
+            if (d2 <= r2) {
+              const dist = Math.sqrt(d2);
+              const falloff =
+                p.kind === 'boulder' ? Math.max(0.35, 1 - (dist / impactRadius) * 0.65) : 1;
+              const victimSq = squadMap.get(victim.squadId);
+              const vMoraleMods = victim.side === 'attacker' ? playerMoraleMods : enemyMoraleMods;
+              const defBuffMult =
+                victim.side === 'attacker' &&
+                sim.timeAccumulator < sim.activeBuffs.attackerDefenseBoostUntil
+                  ? 0.70
+                  : 1;
+              const armor =
+                UNIT_DEFINITIONS[victim.unitType].stats.defense *
+                (victimSq?.defMult ?? 1) *
+                vMoraleMods.defMult *
+                0.2;
+              const finalDmg = Math.max(4, (p.damage * falloff - armor) * defBuffMult);
+              victim.hp -= finalDmg;
+              hitCount++;
+              if (victim.hp <= 0) {
+                victim.alive = false;
+                victim.animState = 'death';
+                victim.deathTime = sim.timeAccumulator;
+                recordSoldierKill(sim, victim.side);
+              }
+            }
+          }
+        }
+      }
+
+      if (p.kind === 'boulder') {
+        const wall = findNearestEnemyStructureTarget(sim.structures, p.targetX, p.targetY, p.side);
+        if (wall && wall.distSq < 900) {
+          applyStructureDamage(sim, wall.st, p.siegeDamage, 'Trebuchet');
+        }
+        for (let k = 0; k < 7; k++) {
+          sim.particles.push({
+            wx: p.targetX + (Math.random() - 0.5) * 10,
+            wy: p.targetY + (Math.random() - 0.5) * 10,
+            wz: 4,
+            vx: (Math.random() - 0.5) * 24,
+            vy: (Math.random() - 0.5) * 24,
+            vz: 24 + Math.random() * 16,
+            life: 0.65,
+            maxLife: 0.65,
+            r: k % 2 === 0 ? 0.95 : 0.35,
+            g: k % 2 === 0 ? 0.45 : 0.32,
+            b: k % 2 === 0 ? 0.15 : 0.28,
+            a: 0.95,
+            size: 3,
+          });
+        }
+      }
+      sim.projectiles.splice(i, 1);
+    }
+  }
+
+  // Dynamic smoke & embers ONLY on damaged / breached structures (never floating randomly!)
+  if (sim.tick % 5 === 0 && sim.particles.length < 560) {
+    for (let i = 0; i < sim.structures.length; i++) {
+      const st = sim.structures[i];
+      if (st.type === 'none' || st.type === 'moat' || st.type === 'bridge') continue;
+      if (st.hp >= st.maxHp * 0.6 && !st.breached) continue;
+      if (st.isRepairing) continue;
+      if (Math.random() < 0.28) {
+        sim.particles.push({
+          wx: st.x + (Math.random() - 0.5) * 10,
+          wy: st.y + (Math.random() - 0.5) * 10,
+          wz: 12,
+          vx: 5 + Math.random() * 4,
+          vy: -4 - Math.random() * 4,
+          vz: 14 + Math.random() * 6,
+          life: 1.4,
+          maxLife: 1.4,
+          r: 0.22,
+          g: 0.2,
+          b: 0.19,
+          a: 0.5,
+          size: 4 + Math.random() * 3,
+        });
+      }
+      if (st.hp < st.maxHp * 0.35 && Math.random() < 0.22) {
+        sim.particles.push({
+          wx: st.x + (Math.random() - 0.5) * 8,
+          wy: st.y + (Math.random() - 0.5) * 8,
+          wz: 8,
+          vx: (Math.random() - 0.5) * 4,
+          vy: (Math.random() - 0.5) * 4,
+          vz: 12,
+          life: 0.45,
+          maxLife: 0.45,
+          r: 1.0,
+          g: 0.55,
+          b: 0.12,
+          a: 0.9,
+          size: 2.5,
+        });
+      }
+    }
+  }
+
+  // Update particles
+  for (let i = sim.particles.length - 1; i >= 0; i--) {
+    const pt = sim.particles[i];
+    pt.wx += pt.vx * dt;
+    pt.wy += pt.vy * dt;
+    pt.wz += pt.vz * dt;
+    pt.life -= dt;
+    if (pt.life <= 0) {
+      sim.particles.splice(i, 1);
+    }
+  }
+
+  // Update ground command order pings
+  for (let i = sim.orderPings.length - 1; i >= 0; i--) {
+    sim.orderPings[i].life -= dt;
+    if (sim.orderPings[i].life <= 0) {
+      sim.orderPings.splice(i, 1);
+    }
+  }
+
+  // Stamp moving soldier trails onto the 256x256 terrain trail map & gradually recover according to weather
+  if (sim.tick % 2 === 0) {
+    const tSize = sim.trailSize;
+    const invWorld = (tSize - 1) / sim.landscape.worldSize;
+    const tv = sim.trailValues;
+    for (let i = 0; i < sim.soldiers.length; i++) {
+      const s = sim.soldiers[i];
+      if (!s.alive || s.animState === 'rest') continue;
+      const tx = Math.max(1, Math.min(tSize - 2, Math.round(s.wx * invWorld)));
+      const ty = Math.max(1, Math.min(tSize - 2, Math.round(s.wy * invWorld)));
+      const idx = ty * tSize + tx;
+      const isHeavy =
+        s.unitType === 'heavy_cavalry' ||
+        s.unitType === 'horse_archer' ||
+        s.unitType === 'trebuchet' ||
+        s.unitType === 'battering_ram' ||
+        s.unitType === 'siege_tower';
+      const dep = isHeavy ? 0.14 : 0.065;
+      tv[idx] = Math.min(1, tv[idx] + dep);
+      if (isHeavy) {
+        tv[idx - 1] = Math.min(1, tv[idx - 1] + dep * 0.55);
+        tv[idx + 1] = Math.min(1, tv[idx + 1] + dep * 0.55);
+        tv[idx - tSize] = Math.min(1, tv[idx - tSize] + dep * 0.55);
+        tv[idx + tSize] = Math.min(1, tv[idx + tSize] + dep * 0.55);
+      }
+    }
+  }
+
+  if (sim.tick % 4 === 0) {
+    // Weather-driven trail recovery rate: gale blows sand/dust fastest, snow buries tracks steadily, rain/clear linger longer
+    const decayRate =
+      sim.weather === 'gale'
+        ? 0.072
+        : sim.weather === 'snow'
+          ? 0.052
+          : sim.weather === 'rain'
+            ? 0.032
+            : 0.028;
+    const decayStep = decayRate * dt * 4;
+    const tv = sim.trailValues;
+    const tb = sim.trailBytes;
+    const len = tv.length;
+    for (let i = 0; i < len; i++) {
+      const v = tv[i];
+      if (v > 0) {
+        const nv = v > decayStep ? v - decayStep : 0;
+        tv[i] = nv;
+        tb[i] = Math.min(255, (nv * 255) | 0);
+      } else if (tb[i] !== 0) {
+        tb[i] = 0;
+      }
+    }
+    sim.trailDirty = true;
+  }
+
+  // Tally living soldiers & Palace HP + ambient melee crowd clamor when big battles rage
+  let atk = 0;
+  let def = 0;
+  let activeMeleeFighters = 0;
+  for (let i = 0; i < sim.soldiers.length; i++) {
+    const s = sim.soldiers[i];
+    if (!s.alive) continue;
+    if (s.side === 'attacker') atk++;
+    else def++;
+    if (s.animState === 'attack' && UNIT_DEFINITIONS[s.unitType].category !== 'ranged') {
+      activeMeleeFighters++;
+    }
+  }
+  if (sim.tick % 18 === 0 && activeMeleeFighters >= 6) {
+    const crowdIntensity = Math.min(1.25, 0.55 + activeMeleeFighters / 65);
+    soundFX.playSwordClash(crowdIntensity);
+    if (activeMeleeFighters >= 14 && Math.random() < 0.45) {
+      soundFX.playBattleShout('clash', crowdIntensity);
+    }
+  }
+  sim.attackerAlive = atk;
+  sim.defenderAlive = def;
+
+  const pPalace = sim.structures.find((st) => st.type === 'palace' && st.ownerSide === 'attacker');
+  const ePalace = sim.structures.find((st) => st.type === 'palace' && st.ownerSide === 'defender');
+  sim.playerPalaceHp = Math.round(pPalace?.hp ?? 0);
+  sim.playerPalaceMaxHp = pPalace?.maxHp ?? 2600;
+  sim.enemyPalaceHp = Math.round(ePalace?.hp ?? 0);
+  sim.enemyPalaceMaxHp = ePalace?.maxHp ?? 2600;
+
+  if (!sim.winner) {
+    if (ePalace && (ePalace.breached || ePalace.hp <= 0)) {
+      sim.winner = 'attacker';
+      pushBattleLog(sim, 'KEMENANGAN! Istana Benteng Musuh berhasil dihancurkan!', 'victory');
+    } else if (pPalace && (pPalace.breached || pPalace.hp <= 0)) {
+      sim.winner = 'defender';
+      pushBattleLog(sim, 'KEKALAHAN! Istana Benteng Anda telah runtuh.', 'alert');
+    } else if (def === 0 && !sim.enemyEconomy.hasBarracks && !sim.enemyEconomy.hasForge) {
+      sim.winner = 'attacker';
+      pushBattleLog(sim, 'KEMENANGAN! Seluruh pasukan dan fasilitas militer musuh hancur!', 'victory');
+    } else if (atk === 0 && !sim.playerEconomy.hasBarracks && !sim.playerEconomy.hasForge) {
+      sim.winner = 'defender';
+      pushBattleLog(sim, 'KEKALAHAN! Pasukan dan markas Anda telah habis.', 'alert');
+    }
+  }
+}
+
+export function buildWebGLFrameData(
+  sim: SiegeSimulation,
+  atlas: PixelSpriteAtlas,
+  camX: number,
+  camY: number,
+  viewportW: number,
+  viewportH: number,
+  showTrajectories = true,
+) {
+  const sprites: SpriteDrawItem[] = [];
+  const rects: { x: number; y: number; w: number; h: number; r: number; g: number; b: number; a: number }[] = [];
+  const lines: LineDrawItem[] = [];
+  const torchesWorld: { x: number; y: number }[] = [];
+  const animFrame = Math.floor(sim.tick / 16) % 2;
+
+  // 1. Trees from continuous landscape (strict 1:1 pixel-perfect pre-downscaled variants + flips + tint)
+  for (const t of sim.landscape.trees) {
+    const h = sampleHeightAt(sim.landscape, t.x, t.y);
+    const iso = worldToIso25D(t.x, t.y, h);
+    if (
+      iso.x < camX - 48 ||
+      iso.x > camX + viewportW + 48 ||
+      iso.y < camY - 48 ||
+      iso.y > camY + viewportH + 48
+    ) {
+      continue;
+    }
+    const r = atlas.getTreeSprite(t.variant, t.flip, t.sizeTier);
+    sprites.push({
+      sortY: iso.y,
+      x: iso.x - r.w * r.anchorX,
+      y: iso.y - r.h * r.anchorY,
+      w: r.w,
+      h: r.h,
+      u0: r.u0,
+      v0: r.v0,
+      u1: r.u1,
+      v1: r.v1,
+      tintR: t.tint,
+      tintG: t.tint,
+      tintB: t.tint,
+      tintA: 1,
+      emissive: 0,
+    });
+  }
+
+  // 2. 4-Angle Fortress & Town Structures + Ownership Flags + Repair/Damage Bars
+  for (const st of sim.structures) {
+    if (st.type === 'none' || st.type === 'moat') continue;
+    const rawH = sampleHeightAt(sim.landscape, st.x, st.y);
+    const h = st.type === 'bridge' ? rawH + 7.5 : rawH;
+    const iso = worldToIso25D(st.x, st.y, h);
+    if (
+      iso.x < camX - 90 ||
+      iso.x > camX + viewportW + 90 ||
+      iso.y < camY - 90 ||
+      iso.y > camY + viewportH + 90
+    ) {
+      continue;
+    }
+    if (
+      (st.type === 'gatehouse' || st.type === 'watchtower' || st.type === 'camp' || st.type === 'palace') &&
+      !st.breached &&
+      torchesWorld.length < 16
+    ) {
+      torchesWorld.push({ x: st.x, y: st.y });
+    }
+    const r = atlas.getStructureSprite(st.type, st.angle, Boolean(st.breached));
+    const ext = getStructureHalfExtents(st);
+    const repairPulse = st.isRepairing ? 0.08 + 0.08 * Math.sin(sim.tick * 0.25) : 0;
+    sprites.push({
+      sortY:
+        st.type === 'bridge'
+          ? iso.y - 45
+          : st.type === 'rice_paddy'
+            ? iso.y - 75
+            : iso.y + (ext?.sortOffset ?? 0),
+      x: iso.x - r.w * r.anchorX,
+      y: iso.y - r.h * r.anchorY,
+      w: r.w,
+      h: r.h,
+      u0: r.u0,
+      v0: r.v0,
+      u1: r.u1,
+      v1: r.v1,
+      tintR: 1 + repairPulse * 0.8,
+      tintG: 1 + repairPulse * 0.65,
+      tintB: 1 - repairPulse * 0.2,
+      tintA: 1,
+      emissive: st.type === 'forge' ? 0.25 : repairPulse,
+    });
+
+    // Faction ownership pennants atop Palaces & Gatehouses so Player vs Enemy fortress is unmistakable
+    if ((st.type === 'palace' || st.type === 'gatehouse') && !st.breached && st.ownerSide) {
+      const b = atlas.getBannerSprite(st.ownerSide, animFrame);
+      sprites.push({
+        sortY: iso.y + 4,
+        x: iso.x - b.w * b.anchorX,
+        y: iso.y - r.h * r.anchorY - 2,
+        w: b.w,
+        h: b.h,
+        u0: b.u0,
+        v0: b.v0,
+        u1: b.u1,
+        v1: b.v1,
+        tintR: 1,
+        tintG: 1,
+        tintB: 1,
+        tintA: 1,
+        emissive: 0.2,
+      });
+    }
+
+    // Crisp mini HP, Rebuild Cooldown & Repair Status Bar above any damaged or destroyed structure
+    if (st.type !== 'bridge' && (st.hp < st.maxHp || st.breached)) {
+      const sx = iso.x - camX;
+      const sy = iso.y - r.h * r.anchorY - 7 - camY;
+      const barW = st.type === 'palace' ? 38 : st.type === 'gatehouse' ? 30 : 22;
+      const cooling = Boolean(st.breached && (st.rebuildCooldown ?? 0) > 0);
+      // Dark plate backing
+      rects.push({ x: sx - barW * 0.5 - 1, y: sy - 1, w: barW + 2, h: 5, r: 0.08, g: 0.06, b: 0.05, a: 0.88 });
+      if (cooling) {
+        const maxCd = Math.max(1, st.rebuildCooldownMax ?? 10);
+        const cdRatio = Math.max(0, Math.min(1, (st.rebuildCooldown ?? 0) / maxCd));
+        const cdCol = st.repairBlockedByEnemy
+          ? { r: 0.88, g: 0.25, b: 0.22 }
+          : { r: 0.68, g: 0.62, b: 0.54 };
+        rects.push({ x: sx - barW * 0.5, y: sy, w: Math.max(1, barW * cdRatio), h: 3, ...cdCol, a: 0.92 });
+      } else {
+        const ratio = Math.max(0, Math.min(1, st.hp / st.maxHp));
+        // Fill color: Emerald if actively repairing, Crimson if blocked by enemy, Amber if safe damaged
+        const col = st.isRepairing
+          ? { r: 0.34, g: 0.88, b: 0.48 }
+          : st.repairBlockedByEnemy
+            ? { r: 0.92, g: 0.24, b: 0.2 }
+            : { r: 0.95, g: 0.72, b: 0.24 };
+        if (ratio > 0) {
+          rects.push({ x: sx - barW * 0.5, y: sy, w: Math.max(1, barW * ratio), h: 3, ...col, a: 0.96 });
+        }
+      }
+    }
+  }
+
+  // 3. Living & Fallen Soldiers (4 angles x 4 states) + Siege Machines
+  let corpseCount = 0;
+  for (let i = 0; i < sim.soldiers.length; i++) {
+    const s = sim.soldiers[i];
+    if (!s.alive) {
+      if (corpseCount > 700 || sim.timeAccumulator - s.deathTime > 40) continue;
+      corpseCount++;
+    }
+    const h = sampleHeightAt(sim.landscape, s.wx, s.wy);
+    const iso = worldToIso25D(s.wx, s.wy, h);
+    if (
+      iso.x < camX - 30 ||
+      iso.x > camX + viewportW + 30 ||
+      iso.y < camY - 30 ||
+      iso.y > camY + viewportH + 30
+    ) {
+      continue;
+    }
+
+    const r = atlas.getUnitSprite(
+      s.unitType,
+      s.side,
+      s.angle,
+      s.alive ? s.animState : 'death',
+      (animFrame + s.animSeed) % 2,
+    );
+
+    if (s.alive) {
+      const shSize =
+        s.unitType === 'trebuchet' || s.unitType === 'siege_tower' || s.unitType === 'battering_ram'
+          ? 'md'
+          : 'sm';
+      const sh = atlas.getShadowSprite(shSize);
+      sprites.push({
+        sortY: iso.y - 1200,
+        x: iso.x - sh.w * 0.5,
+        y: iso.y - sh.h * 0.4,
+        w: sh.w,
+        h: sh.h,
+        u0: sh.u0,
+        v0: sh.v0,
+        u1: sh.u1,
+        v1: sh.v1,
+        tintR: 1,
+        tintG: 1,
+        tintB: 1,
+        tintA: 0.72,
+        emissive: 0,
+      });
+    }
+
+    sprites.push({
+      sortY: s.alive ? iso.y : iso.y - 1000,
+      x: iso.x - r.w * r.anchorX,
+      y: iso.y - r.h * r.anchorY,
+      w: r.w,
+      h: r.h,
+      u0: r.u0,
+      v0: r.v0,
+      u1: r.u1,
+      v1: r.v1,
+      tintR: s.alive ? 1 : 0.78,
+      tintG: s.alive ? 1 : 0.75,
+      tintB: s.alive ? 1 : 0.75,
+      tintA: 1,
+      emissive: 0,
+    });
+  }
+
+  // 4. Regimental Banners carried directly by living Standard-Bearer soldiers
+  const soldierById = new Map<number, Soldier>();
+  for (let i = 0; i < sim.soldiers.length; i++) {
+    const s = sim.soldiers[i];
+    if (s.alive) soldierById.set(s.id, s);
+  }
+  // 4a. Clean Static Thin Trajectory Lines for Moving Squads (toggleable ON/OFF)
+  if (showTrajectories) {
+    const towns = [sim.playerTown, sim.enemyTown];
+    for (const sq of sim.squads) {
+      let bearer = sq.bannerSoldierId >= 0 ? soldierById.get(sq.bannerSoldierId) : undefined;
+      if (!bearer) {
+        bearer = sim.soldiers.find((s) => s.squadId === sq.id && s.alive);
+        if (bearer) sq.bannerSoldierId = bearer.id;
+      }
+      if (!bearer) continue;
+
+      const isPlayer = sq.side === 'attacker';
+      const distToTarget = Math.hypot(sq.targetX - bearer.wx, sq.targetY - bearer.wy);
+      const minMoveDist = isPlayer ? 16 : 26;
+      if (distToTarget <= minMoveDist) continue;
+
+      const def = UNIT_DEFINITIONS[sq.unitType];
+      const waypoints: { wx: number; wy: number }[] = [{ wx: bearer.wx, wy: bearer.wy }];
+      if (sq.waypoints && sq.waypoints.length > 0) {
+        for (let wi = 0; wi < sq.waypoints.length; wi++) {
+          waypoints.push({ wx: sq.waypoints[wi].x, wy: sq.waypoints[wi].y });
+        }
+      } else {
+        if (def.category !== 'siege') {
+          const steer = getBreachOrGateSteer(
+            sim.structures,
+            towns,
+            bearer.wx,
+            bearer.wy,
+            sq.targetX,
+            sq.targetY,
+            sq.side,
+          );
+          const dSteerToEnd = Math.hypot(steer.tx - sq.targetX, steer.ty - sq.targetY);
+          const dSteerFromStart = Math.hypot(steer.tx - bearer.wx, steer.ty - bearer.wy);
+          if (dSteerToEnd > 14 && dSteerFromStart > 14) {
+            waypoints.push({ wx: steer.tx, wy: steer.ty });
+          }
+        }
+        waypoints.push({ wx: sq.targetX, wy: sq.targetY });
+      }
+
+      const screenPts = waypoints.map((pt) => {
+        const ph = sampleHeightAt(sim.landscape, pt.wx, pt.wy);
+        const pIso = worldToIso25D(pt.wx, pt.wy, ph);
+        return { x: pIso.x - camX, y: pIso.y - camY };
+      });
+
+      let r = 0.98;
+      let g = 0.99;
+      let b = 1.0;
+      let a = 0.65;
+      if (isPlayer) {
+        if (sq.stance === 'attack') {
+          r = 0.22;
+          g = 0.98;
+          b = 0.88;
+          a = sq.selected ? 0.92 : 0.62;
+        } else if (sq.stance === 'retreat') {
+          r = 0.45;
+          g = 0.86;
+          b = 1.0;
+          a = sq.selected ? 0.90 : 0.58;
+        } else {
+          r = 0.98;
+          g = 0.99;
+          b = 1.0;
+          a = sq.selected ? 0.92 : 0.58;
+        }
+      } else {
+        r = 1.0;
+        g = 0.26;
+        b = 0.34;
+        a = 0.52;
+      }
+
+      const shadowAlpha = Math.min(0.55, a * 0.6);
+      let lastUx = 0;
+      let lastUy = 0;
+      let hasDir = false;
+
+      for (let segIdx = 0; segIdx < screenPts.length - 1; segIdx++) {
+        const p0 = screenPts[segIdx];
+        const p1 = screenPts[segIdx + 1];
+        const dx = p1.x - p0.x;
+        const dy = p1.y - p0.y;
+        const segLen = Math.hypot(dx, dy);
+        if (segLen < 6) continue;
+
+        lastUx = dx / segLen;
+        lastUy = dy / segLen;
+        hasDir = true;
+
+        // Subtle 1px dark shadow line underneath + crisp thin color line on top
+        lines.push({
+          x0: p0.x,
+          y0: p0.y + 1,
+          x1: p1.x,
+          y1: p1.y + 1,
+          r: 0.05,
+          g: 0.06,
+          b: 0.09,
+          a: shadowAlpha,
+        });
+        lines.push({
+          x0: p0.x,
+          y0: p0.y,
+          x1: p1.x,
+          y1: p1.y,
+          r,
+          g,
+          b,
+          a,
+        });
+      }
+
+      // Clean minimal 2-stroke V arrowhead at destination
+      if (hasDir) {
+        const endPt = screenPts[screenPts.length - 1];
+        const perpX = -lastUy;
+        const perpY = lastUx;
+        const headLen = sq.selected ? 6.5 : 5.0;
+        const headSpread = sq.selected ? 3.6 : 2.8;
+        const tipAlpha = Math.min(0.98, a + 0.12);
+
+        const lx = endPt.x - lastUx * headLen + perpX * headSpread;
+        const ly = endPt.y - lastUy * headLen + perpY * headSpread;
+        const rx = endPt.x - lastUx * headLen - perpX * headSpread;
+        const ry = endPt.y - lastUy * headLen - perpY * headSpread;
+
+        lines.push({ x0: endPt.x, y0: endPt.y + 1, x1: lx, y1: ly + 1, r: 0.05, g: 0.06, b: 0.09, a: shadowAlpha });
+        lines.push({ x0: endPt.x, y0: endPt.y + 1, x1: rx, y1: ry + 1, r: 0.05, g: 0.06, b: 0.09, a: shadowAlpha });
+        lines.push({ x0: endPt.x, y0: endPt.y, x1: lx, y1: ly, r, g, b, a: tipAlpha });
+        lines.push({ x0: endPt.x, y0: endPt.y, x1: rx, y1: ry, r, g, b, a: tipAlpha });
+      }
+    }
+  }
+
+  for (const sq of sim.squads) {
+    let bearer = sq.bannerSoldierId >= 0 ? soldierById.get(sq.bannerSoldierId) : undefined;
+    if (!bearer) {
+      bearer = sim.soldiers.find((s) => s.squadId === sq.id && s.alive);
+      if (bearer) sq.bannerSoldierId = bearer.id;
+    }
+    if (!bearer) continue;
+
+    const h = sampleHeightAt(sim.landscape, bearer.wx, bearer.wy);
+    const iso = worldToIso25D(bearer.wx, bearer.wy, h);
+    const b = atlas.getBannerSprite(sq.side, animFrame);
+    sprites.push({
+      sortY: iso.y + 1,
+      x: iso.x - b.w * b.anchorX,
+      y: iso.y - b.h * b.anchorY - 2,
+      w: b.w,
+      h: b.h,
+      u0: b.u0,
+      v0: b.v0,
+      u1: b.u1,
+      v1: b.v1,
+      tintR: 1,
+      tintG: 1,
+      tintB: 1,
+      tintA: 1,
+      emissive: 0.15,
+    });
+
+    // Subtle 2px tactical psychology strip above player banners (Sky-Blue = Retreating, Emerald = Defending)
+    if (sq.side === 'attacker' && (sq.aiMode === 'retreat_recover' || sq.aiMode === 'defend_base')) {
+      const sx = iso.x - camX;
+      const sy = iso.y - b.h * b.anchorY - 6 - camY;
+      const isRetreat = sq.aiMode === 'retreat_recover';
+      rects.push({ x: sx - 6, y: sy - 1, w: 12, h: 4, r: 0.08, g: 0.06, b: 0.05, a: 0.8 });
+      rects.push({
+        x: sx - 5,
+        y: sy,
+        w: 10,
+        h: 2,
+        r: isRetreat ? 0.38 : 0.32,
+        g: isRetreat ? 0.80 : 0.86,
+        b: isRetreat ? 0.98 : 0.52,
+        a: 0.95,
+      });
+    }
+  }
+
+  // 5. Projectiles & Particles
+  for (const p of sim.projectiles) {
+    const h = sampleHeightAt(sim.landscape, p.wx, p.wy);
+    const arcZ = Math.sin(p.progress * Math.PI) * p.arcHeight;
+    const iso = worldToIso25D(p.wx, p.wy, h + arcZ);
+    const sx = iso.x - camX;
+    const sy = iso.y - camY;
+    if (p.kind === 'boulder') {
+      rects.push({ x: sx - 2, y: sy - 2, w: 5, h: 5, r: 1.0, g: 0.55, b: 0.16, a: 1 });
+    } else if (p.kind === 'fire_arrow') {
+      rects.push({ x: sx - 1, y: sy - 1, w: 3, h: 2, r: 1.0, g: 0.65, b: 0.22, a: 1 });
+    } else {
+      rects.push({ x: sx, y: sy, w: 2, h: 1, r: 0.94, g: 0.89, b: 0.78, a: 0.95 });
+    }
+  }
+
+  for (const pt of sim.particles) {
+    const h = sampleHeightAt(sim.landscape, pt.wx, pt.wy);
+    const iso = worldToIso25D(pt.wx, pt.wy, h + pt.wz);
+    rects.push({
+      x: iso.x - camX,
+      y: iso.y - camY,
+      w: pt.size,
+      h: pt.size,
+      r: pt.r,
+      g: pt.g,
+      b: pt.b,
+      a: (pt.life / pt.maxLife) * pt.a,
+    });
+  }
+
+  // 6. Screen-Space Weather Streaks
+  if (sim.weather === 'rain') {
+    for (let i = 0; i < 160; i++) {
+      const rx = ((i * 97 + sim.tick * 11) % (viewportW + 80)) - 40;
+      const ry = ((i * 53 + sim.tick * 24) % (viewportH + 40)) - 20;
+      rects.push({ x: rx, y: ry, w: 1, h: 10, r: 0.7, g: 0.85, b: 0.95, a: 0.35 });
+    }
+  } else if (sim.weather === 'snow') {
+    for (let i = 0; i < 140; i++) {
+      const rx = ((i * 89 + Math.floor(Math.sin(sim.tick * 0.04 + i) * 18) + sim.tick * 2) % viewportW);
+      const ry = ((i * 71 + sim.tick * 4) % viewportH);
+      rects.push({ x: rx, y: ry, w: 2, h: 2, r: 0.95, g: 0.97, b: 1.0, a: 0.7 });
+    }
+  } else if (sim.weather === 'gale') {
+    for (let i = 0; i < 65; i++) {
+      const rx = ((i * 113 + sim.tick * 19) % viewportW);
+      const ry = ((i * 67 + Math.floor(Math.sin(sim.tick * 0.06 + i) * 12)) % viewportH);
+      rects.push({ x: rx, y: ry, w: 7, h: 1, r: 0.85, g: 0.78, b: 0.62, a: 0.25 });
+    }
+  }
+
+  return { sprites, rects, lines, torchesWorld };
+}
