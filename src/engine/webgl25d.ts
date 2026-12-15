@@ -127,6 +127,7 @@ uniform float uRainFactor;
 uniform float uSnowFactor;
 uniform float uFogFactor;
 uniform float uGaleFactor;
+uniform float uMarsTheme;
 uniform vec2 uTorches[16];
 uniform int uTorchCount;
 uniform vec4 uTownBounds[2];
@@ -162,10 +163,10 @@ void main() {
   float microTex = hash(floor(vWorldPos * 1.4)) * 0.07 - 0.035;
   float detail = n1 * 0.65 + n2 * 0.35;
 
-  vec3 dryLoam = vec3(0.64, 0.53, 0.36);
-  vec3 richEarth = vec3(0.54, 0.44, 0.29);
-  vec3 grassOlive = vec3(0.39, 0.47, 0.23);
-  vec3 grassLush = vec3(0.46, 0.54, 0.27);
+  vec3 dryLoam = mix(vec3(0.64, 0.53, 0.36), vec3(0.74, 0.33, 0.19), uMarsTheme);
+  vec3 richEarth = mix(vec3(0.54, 0.44, 0.29), vec3(0.55, 0.22, 0.13), uMarsTheme);
+  vec3 grassOlive = mix(vec3(0.39, 0.47, 0.23), vec3(0.62, 0.27, 0.15), uMarsTheme);
+  vec3 grassLush = mix(vec3(0.46, 0.54, 0.27), vec3(0.42, 0.21, 0.16), uMarsTheme);
   vec3 soil = mix(richEarth, dryLoam, n1);
   vec3 meadow = mix(grassOlive, grassLush, n2);
   vec3 ground = mix(soil, meadow, smoothstep(0.28, 0.74, grassVar * 0.68 + detail * 0.32)) + microTex;
@@ -183,8 +184,16 @@ void main() {
       nearFortress = true;
     }
   }
-  vec3 dirtTrack = mix(vec3(0.69, 0.60, 0.45), vec3(0.58, 0.50, 0.37), n2);
-  vec3 stonePaver = mix(vec3(0.73, 0.71, 0.66), vec3(0.64, 0.62, 0.57), n2);
+  vec3 dirtTrack = mix(
+    mix(vec3(0.69, 0.60, 0.45), vec3(0.58, 0.50, 0.37), n2),
+    mix(vec3(0.44, 0.25, 0.19), vec3(0.36, 0.20, 0.16), n2),
+    uMarsTheme
+  );
+  vec3 stonePaver = mix(
+    mix(vec3(0.73, 0.71, 0.66), vec3(0.64, 0.62, 0.57), n2),
+    mix(vec3(0.42, 0.45, 0.50), vec3(0.34, 0.37, 0.42), n2),
+    uMarsTheme
+  );
   vec3 roadColor = insideFortress ? stonePaver : dirtTrack;
   ground = mix(ground, roadColor, smoothstep(0.16, 0.58, road));
   if (insideFortress) {
@@ -231,8 +240,8 @@ void main() {
 
   if (water > 0.20) {
     float ripple = sin(vWorldPos.x * 0.22 + uTime * 2.2) * cos(vWorldPos.y * 0.18 - uTime * 1.7);
-    vec3 deepWater = vec3(0.16, 0.39, 0.44);
-    vec3 shallowWater = vec3(0.27, 0.53, 0.56);
+    vec3 deepWater = mix(vec3(0.16, 0.39, 0.44), vec3(0.12, 0.28, 0.38), uMarsTheme);
+    vec3 shallowWater = mix(vec3(0.27, 0.53, 0.56), vec3(0.22, 0.48, 0.58), uMarsTheme);
     vec3 waterCol = mix(shallowWater, deepWater, smoothstep(0.3, 0.82, water));
     waterCol += vec3(0.05, 0.07, 0.08) * ripple;
 
@@ -660,6 +669,7 @@ export class WebGL25DRenderer {
     timeSec: number;
     weather: WeatherType;
     timeOfDay: TimeOfDay;
+    marsTheme?: boolean;
     torchesWorld: { x: number; y: number }[];
     sprites: SpriteDrawItem[];
     rects: { x: number; y: number; w: number; h: number; r: number; g: number; b: number; a: number }[];
@@ -675,6 +685,7 @@ export class WebGL25DRenderer {
       timeSec,
       weather,
       timeOfDay,
+      marsTheme = false,
       torchesWorld,
       sprites,
       rects,
@@ -741,6 +752,7 @@ export class WebGL25DRenderer {
     gl.uniform1f(gl.getUniformLocation(this.terrainProg, 'uSnowFactor'), snowFactor);
     gl.uniform1f(gl.getUniformLocation(this.terrainProg, 'uFogFactor'), fogFactor);
     gl.uniform1f(gl.getUniformLocation(this.terrainProg, 'uGaleFactor'), galeFactor);
+    gl.uniform1f(gl.getUniformLocation(this.terrainProg, 'uMarsTheme'), marsTheme ? 1.0 : 0.0);
 
     const torchArr = new Float32Array(32);
     const count = Math.min(16, torchesWorld.length);

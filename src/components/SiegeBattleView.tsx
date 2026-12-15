@@ -13,6 +13,7 @@ import {
   Hammer,
   Layers,
   Moon,
+  Music,
   Pause,
   Play,
   RotateCcw,
@@ -40,6 +41,7 @@ import {
   clearSquadSelection,
   clickRepairStructure,
   createInitialSiegeSimulation,
+  getRecruitCatalog,
   getSquadConditionSnapshot,
   getWeatherModifiers,
   MAX_SOLDIERS_PER_SIDE,
@@ -47,7 +49,6 @@ import {
   recruitSkirmishSquad,
   selectSquadAtWorld,
   setSquadCommandMode,
-  SKIRMISH_RECRUIT_CATALOG,
   stepSiegeSimulation,
   triggerRepairAllSafe,
   type ProductionQueueItem,
@@ -64,6 +65,7 @@ import {
 } from '../engine/webgl25d';
 import { soundFX } from '../lib/audio';
 import type {
+  BattleThemeId,
   FactionSide,
   FortressMapData,
   LanguageMode,
@@ -86,6 +88,7 @@ interface SiegeBattleViewProps {
   initialWeather?: WeatherType;
   initialTime?: TimeOfDay;
   voxelThemeId?: string;
+  battleTheme?: BattleThemeId;
   lang: LanguageMode;
   onExitBattle: (winner: FactionSide | null) => void;
 }
@@ -97,6 +100,7 @@ const COMPACT_UNIT_LABEL: Record<UnitTypeId, { en: string; id: string }> = {
   archer: { en: 'Archer', id: 'Pemanah' },
   crossbowman: { en: 'Xbow', id: 'Busur' },
   fire_archer: { en: 'Fire', id: 'P.Api' },
+  laser_rifle: { en: 'Laser', id: 'Laser' },
   heavy_cavalry: { en: 'Cav', id: 'Kavaleri' },
   horse_archer: { en: 'H.Arc', id: 'K.Panah' },
   trebuchet: { en: 'Treb', id: 'Treb' },
@@ -181,6 +185,7 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
   initialWeather = 'clear',
   initialTime = 'noon',
   voxelThemeId,
+  battleTheme = 'three_kingdoms',
   lang,
   onExitBattle,
 }) => {
@@ -265,6 +270,8 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
   });
 
   const [muted, setMuted] = useState(soundFX.muted);
+  const [musicMuted, setMusicMuted] = useState(soundFX.musicMuted);
+  const prevWinnerRef = useRef<FactionSide | null>(null);
   const [showTrajectories, setShowTrajectories] = useState(true);
   const showTrajectoriesRef = useRef(true);
   showTrajectoriesRef.current = showTrajectories;
@@ -319,13 +326,16 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
       initialWeather,
       initialTime,
       difficulty,
+      battleTheme,
     );
     simRef.current = sim;
+    prevWinnerRef.current = null;
+    soundFX.playMusic(battleTheme === 'wars_on_mars' ? 'battle_mars' : 'battle_three_kingdoms');
     selectedSquadIdRef.current = null;
     setSelectedSquad(null);
     setBuffCooldowns({ fire: 0, speed: 0, defense: 0 });
 
-    const targetTheme = voxelThemeId ?? 'default';
+    const targetTheme = `${voxelThemeId ?? 'default'}:${battleTheme}`;
     const needAtlasLoad = !atlasRef.current || loadedThemeRef.current !== targetTheme || !atlasReadyRef.current;
     if (needAtlasLoad) {
       atlasReadyRef.current = false;
@@ -352,7 +362,7 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
           atlasReadyRef.current = true;
           setAtlasReady(true);
           soundFX.playHorn();
-        }, voxelThemeId, (p) => setAtlasProgress(p));
+        }, voxelThemeId, (p) => setAtlasProgress(p), battleTheme);
       } else {
         rendererRef.current.refreshAtlas(atlasRef.current);
         soundFX.playHorn();
@@ -367,10 +377,11 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
   useEffect(() => {
     initBattle();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [map, difficulty, voxelThemeId]);
+  }, [map, difficulty, voxelThemeId, battleTheme]);
 
   useEffect(() => {
     return () => {
+      soundFX.stopMusic();
       rendererRef.current?.dispose();
       rendererRef.current = null;
     };
@@ -468,6 +479,7 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
             timeSec: sim.timeAccumulator,
             weather: sim.weather,
             timeOfDay: sim.timeOfDay,
+            marsTheme: sim.battleTheme === 'wars_on_mars',
             torchesWorld,
             sprites,
             rects,
@@ -554,6 +566,10 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
           const retreatingSquads = activePlayerSq.filter((sq) => sq.aiMode === 'retreat_recover').length;
           const defendingSquads = activePlayerSq.filter((sq) => sq.aiMode === 'defend_base').length;
 
+          if (sim.winner && !prevWinnerRef.current) {
+            prevWinnerRef.current = sim.winner;
+            soundFX.playMusic(sim.winner === playerSide ? 'victory' : 'defeat');
+          }
           setHudState({
             attackerAlive: sim.attackerAlive,
             defenderAlive: sim.defenderAlive,
@@ -1123,6 +1139,16 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
           ))}
           <button
             onClick={() => {
+              soundFX.musicMuted = !soundFX.musicMuted;
+              setMusicMuted(soundFX.musicMuted);
+            }}
+            className={`imperial-btn p-1.5 rounded-sm ${musicMuted ? 'opacity-55' : 'text-[#E6BA64]'}`}
+            title={lang === 'id' ? 'Musik SNES MIDI On/Off' : 'SNES MIDI Music On/Off'}
+          >
+            <Music className="w-3.5 h-3.5" />
+          </button>
+          <button
+            onClick={() => {
               soundFX.muted = !soundFX.muted;
               setMuted(soundFX.muted);
             }}
@@ -1307,16 +1333,17 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
 
               {/* Unit Recruit Buttons (with Gold, Grain & Civilian Pop cost) */}
               <div className="grid grid-cols-2 gap-1">
-                {SKIRMISH_RECRUIT_CATALOG.map((opt) => {
+                {getRecruitCatalog(battleTheme).map((opt) => {
                   const hasBld = opt.requires === 'barracks' ? hudState.hasBarracks : hudState.hasForge;
                   const enoughRes =
                     hudState.gold >= opt.goldCost &&
                     hudState.grain >= opt.grainCost &&
                     hudState.civilianPop >= opt.popCost;
+                  const catalog = getRecruitCatalog(battleTheme);
                   const queuedSideCount = hudState.productionQueue.reduce(
                     (acc, q) =>
                       acc +
-                      (SKIRMISH_RECRUIT_CATALOG.find((o) => o.unitType === q.unitType)?.count ?? 0),
+                      (catalog.find((o) => o.unitType === q.unitType)?.count ?? 0),
                     0,
                   );
                   const atTotalCap =

@@ -525,7 +525,7 @@ export function buildCavalrySample(variant: CavalryVariant): VoxelCharacter {
   }, 1.2); // 20 vox rider rig → 24 vox mounted height (2.4m)
 }
 
-export type SampleVariant = 'spearman' | 'archer' | 'shieldman' | 'halberdier' | 'crossbowman' | 'fire_archer' | CavalryVariant;
+export type SampleVariant = 'spearman' | 'archer' | 'shieldman' | 'halberdier' | 'crossbowman' | 'fire_archer' | 'laser_rifle' | CavalryVariant;
 
 export function buildSampleCharacter(variant: SampleVariant = 'spearman'): VoxelCharacter {
   if (variant === 'heavy_cavalry' || variant === 'horse_archer') return buildCavalrySample(variant);
@@ -536,6 +536,7 @@ export function buildSampleCharacter(variant: SampleVariant = 'spearman'): Voxel
     halberdier: { '1': '#3E5875', '2': '#22344A', '3': '#E2BC96', '4': '#241C15', '5': '#A8B0BA', '6': '#E6BA64', '7': '#744D29', '8': '#3A3F46' },
     crossbowman: { '1': '#6B5A34', '2': '#42371F', '3': '#E2BC96', '4': '#241C15', '5': '#A8B0BA', '6': '#E6BA64', '7': '#744D29', '8': '#8F969E' },
     fire_archer: { '1': '#C2541E', '2': '#7A2E12', '3': '#E2BC96', '4': '#241C15', '5': '#A8B0BA', '6': '#FFB547', '7': '#8A4A22', '8': '#3A3F46', '9': '#FF7A29' },
+    laser_rifle: { '1': '#B8332A', '2': '#5B1F1B', '3': '#38BDF8', '4': '#18202C', '5': '#CBD5E1', '6': '#F59E0B', '7': '#334155', '8': '#64748B', '9': '#22D3EE' },
   };
   const limbFill = (x: number, y: number, z: number) => (y < 2 ? '4' : y < 5 ? '8' : '2');
   void limbFill;
@@ -613,6 +614,26 @@ export function buildSampleCharacter(variant: SampleVariant = 'spearman'): Voxel
         return '0';
       }),
     };
+  } else if (variant === 'laser_rifle') {
+    parts.head = {
+      size: [5, 4, 4], pivot: [0, 16, 0], offset: [-2, 16, -2],
+      layers: boxLayers(5, 4, 4, (x, y, z) => {
+        if (y === 3) return '5';
+        if (z === 3 && y === 2 && x >= 1 && x <= 3) return '9'; // glowing cyan visor
+        if (z === 3 && y === 1) return '4';
+        return '5';
+      }),
+    };
+    parts.weaponR = {
+      size: [2, 3, 7], pivot: [-5, 12, 1], offset: [-6, 11, 0],
+      layers: boxLayers(2, 3, 7, (x, y, z) => {
+        if (x === 0 && y === 1 && z >= 5) return '9'; // glowing muzzle emitter
+        if (x === 0 && y === 2 && z >= 2 && z <= 4) return '3'; // energy rail
+        if (y === 1 && z >= 1) return '7'; // rifle barrel
+        if (y === 0 && z <= 2) return '4'; // stock & grip
+        return '0';
+      }),
+    };
   } else {
     parts.weaponR = {
       size: [1, 5, 1], pivot: [-5, 11, 1], offset: [-5, 9, 1],
@@ -675,7 +696,7 @@ export function buildSampleCharacter(variant: SampleVariant = 'spearman'): Voxel
   };
 
   return {
-    name: ({ spearman: 'Shu Spearman (Sample)', archer: 'Wei Archer (Sample)', shieldman: 'Wu Shieldman (Sample)', halberdier: 'Wei Halberdier (Sample)', crossbowman: 'Shu Crossbowman (Sample)', fire_archer: 'Wu Fire Archer (Sample)' } as Record<string, string>)[variant] ?? 'Infantry (Sample)',
+    name: ({ spearman: 'Shu Spearman (Sample)', archer: 'Wei Archer (Sample)', shieldman: 'Wu Shieldman (Sample)', halberdier: 'Wei Halberdier (Sample)', crossbowman: 'Shu Crossbowman (Sample)', fire_archer: 'Wu Fire Archer (Sample)', laser_rifle: 'Mars Laser Trooper (Sample)' } as Record<string, string>)[variant] ?? 'Infantry (Sample)',
     palette: palettes[variant],
     parts,
     animations,
@@ -2328,6 +2349,7 @@ export function buildAssetById(registryId: string): VoxelCharacter | null {
     case 'char.archer': return buildSampleCharacter('archer');
     case 'char.crossbowman': return buildSampleCharacter('crossbowman');
     case 'char.fire_archer': return buildSampleCharacter('fire_archer');
+    case 'char.laser_rifle': return buildSampleCharacter('laser_rifle');
     case 'char.heavy_cavalry': return buildSampleCharacter('heavy_cavalry');
     case 'char.horse_archer': return buildSampleCharacter('horse_archer');
     case 'siege.trebuchet': return buildStructureSample('trebuchet');
@@ -2360,6 +2382,286 @@ export function buildAssetById(registryId: string): VoxelCharacter | null {
     case 'wall.palisade': return buildPropSample('palisade');
     default: return null;
   }
+}
+
+/** Build a sci-fi Martian themed specimen for a static theme-registry ID (Wars on Mars). */
+export function buildMarsAssetById(registryId: string): VoxelCharacter | null {
+  if (registryId === 'char.laser_rifle') {
+    return buildSampleCharacter('laser_rifle');
+  }
+
+  const base = buildAssetById(registryId);
+  if (!base) return null;
+
+  const cloned: VoxelCharacter = {
+    ...base,
+    name: `${base.name} (Mars)`,
+    palette: { ...base.palette },
+    parts: { ...base.parts },
+  };
+
+  // Helper to apply sci-fi space helmet visor to foot soldiers
+  const applySpaceHelmet = () => {
+    cloned.parts.head = {
+      size: [5, 4, 4],
+      pivot: [0, 16, 0],
+      offset: [-2, 16, -2],
+      layers: boxLayers(5, 4, 4, (x, y, z) => {
+        if (y === 3) return '5';
+        if (z === 3 && y === 2 && x >= 1 && x <= 3) return '9';
+        if (z === 3 && y === 1) return '4';
+        return '5';
+      }),
+    };
+  };
+
+  if (registryId.startsWith('char.')) {
+    if (registryId === 'char.heavy_cavalry' || registryId === 'char.horse_archer') {
+      // Cyber-Rover Steed + Space Armored Rider
+      cloned.palette = {
+        ...cloned.palette,
+        '1': '#B8332A', // armor primary
+        '2': '#334155', // dark alloy
+        '3': '#38BDF8', // visor/energy
+        '4': '#0F172A', // chassis dark
+        '5': '#CBD5E1', // titanium plate
+        '6': '#F59E0B', // amber trim
+        '7': '#475569', // rover frame
+        '8': '#64748B', // rover armor
+        '9': '#22D3EE', // plasma emitter
+      };
+      return cloned;
+    }
+
+    applySpaceHelmet();
+    const isPyro = registryId === 'char.fire_archer';
+    const isShield = registryId === 'char.shieldman';
+    const isSpear = registryId === 'char.spearman' || registryId === 'char.halberdier';
+
+    cloned.palette = {
+      '1': isShield ? '#475569' : isPyro ? '#EA580C' : isSpear ? '#B8332A' : '#3B82F6',
+      '2': '#1E293B',
+      '3': '#38BDF8',
+      '4': '#0F172A',
+      '5': '#CBD5E1',
+      '6': isPyro ? '#F97316' : '#F59E0B',
+      '7': '#334155',
+      '8': '#64748B',
+      '9': isPyro ? '#FB923C' : '#22D3EE',
+    };
+
+    if (isShield) {
+      // Energy Riot Shield
+      cloned.parts.shieldL = {
+        size: [1, 7, 4],
+        pivot: [6, 12, 0],
+        offset: [6, 9, -2],
+        layers: boxLayers(1, 7, 4, (_x, y, z) => {
+          if (y === 0 || y === 6 || z === 0 || z === 3) return '9';
+          if (y >= 2 && y <= 4 && z >= 1 && z <= 2) return '3';
+          return '7';
+        }),
+      };
+    } else if (registryId === 'char.archer' || registryId === 'char.crossbowman' || isPyro) {
+      // Plasma / Laser Carbine
+      cloned.parts.weaponR = {
+        size: [2, 3, 6],
+        pivot: [-5, 12, 1],
+        offset: [-6, 11, 0],
+        layers: boxLayers(2, 3, 6, (x, y, z) => {
+          if (x === 0 && y === 1 && z >= 4) return '9';
+          if (x === 0 && y === 2 && z >= 2 && z <= 3) return '3';
+          if (y === 1 && z >= 1) return '7';
+          if (y === 0 && z <= 2) return '4';
+          return '0';
+        }),
+      };
+    }
+    return cloned;
+  }
+
+  if (registryId.startsWith('siege.')) {
+    cloned.palette = {
+      ...cloned.palette,
+      '1': '#475569',
+      '2': '#334155',
+      '3': '#94A3B8',
+      '4': '#1E293B',
+      '5': '#CBD5E1',
+      '6': '#22D3EE',
+      '7': '#F97316',
+    };
+    return cloned;
+  }
+
+  if (registryId.startsWith('wall.')) {
+    cloned.palette = {
+      '1': '#475569', // titanium plating
+      '2': '#334155', // reinforced steel
+      '3': '#1E293B', // dark seam
+      '4': '#0F172A', // slit / shadow
+      '5': '#94A3B8', // bright alloy rim
+      '6': '#F59E0B', // hazard trim
+    };
+    return cloned;
+  }
+
+  if (registryId === 'structure.palace') {
+    // Mars Geodesic Command Dome + Comms Spire
+    const g = createVoxelGrid(96, 130, 96, -48, 0, -48);
+    // Titanium base platform
+    g.boxFn(6, 0, 6, 89, 14, 89, (x, y, z) => {
+      const dx = Math.abs(x - 47.5);
+      const dz = Math.abs(z - 47.5);
+      if (dx + dz > 72) return '';
+      if (y === 14 && (dx === 41 || dz === 41)) return '6';
+      if (y >= 4 && y <= 10 && (dx < 8 || dz < 8)) return '4';
+      return y < 4 ? '3' : '2';
+    });
+    // Geodesic dome
+    for (let y = 15; y <= 62; y++) {
+      const dy = y - 15;
+      const r = Math.sqrt(Math.max(0, 38 * 38 - dy * dy * 0.65));
+      for (let z = 8; z < 88; z++) {
+        for (let x = 8; x < 88; x++) {
+          const dist = Math.hypot(x - 47.5, z - 47.5);
+          if (dist <= r && dist >= r - 3.2) {
+            if (y === 16 || y === 30) g.set(x, y, z, '6');
+            else if ((x + z) % 10 === 0) g.set(x, y, z, '5');
+            else g.set(x, y, z, '1');
+          }
+        }
+      }
+    }
+    // Comms spire & beacon
+    g.box(45, 60, 45, 50, 118, 50, '2');
+    g.box(46, 119, 46, 49, 127, 49, '6');
+    return {
+      name: 'Mars Command Dome',
+      palette: { '1': '#E2E8F0', '2': '#475569', '3': '#334155', '4': '#0F172A', '5': '#94A3B8', '6': '#22D3EE', '7': '#F59E0B' },
+      parts: { dome: g.toPart([0, 0, 0]) },
+      animations: { idle: { duration: 1, loop: true, tracks: { dome: [[0, [0, 0, 0]]] } } },
+    };
+  }
+
+  if (registryId === 'structure.tower.watch') {
+    // Laser Defense Turret Tower
+    const g = createVoxelGrid(40, 118, 40, -20, 0, -20);
+    g.box(6, 0, 6, 33, 12, 33, '3');
+    g.box(10, 13, 10, 29, 86, 29, '2');
+    g.box(8, 87, 8, 31, 96, 31, '5');
+    g.box(9, 90, 9, 30, 92, 30, '6');
+    // Turret head + emitter
+    g.box(11, 97, 11, 28, 110, 28, '1');
+    g.box(17, 102, 26, 22, 106, 37, '3');
+    g.box(18, 103, 35, 21, 105, 39, '6');
+    return {
+      name: 'Laser Defense Turret',
+      palette: { '1': '#E2E8F0', '2': '#475569', '3': '#1E293B', '5': '#94A3B8', '6': '#22D3EE' },
+      parts: { turret: g.toPart([0, 0, 0]) },
+      animations: { idle: { duration: 1, loop: true, tracks: { turret: [[0, [0, 0, 0]]] } } },
+    };
+  }
+
+  if (registryId === 'structure.rice_paddy') {
+    // Solar Array / Hydroponic Energy Grid
+    const g = createVoxelGrid(96, 18, 96, -48, 0, -48);
+    g.box(2, 0, 2, 93, 2, 93, '6');
+    for (let row = 0; row < 3; row++) {
+      const z0 = 8 + row * 28;
+      g.box(8, 3, z0 + 6, 87, 7, z0 + 10, '4');
+      for (let z = z0; z < z0 + 20; z++) {
+        const y = 6 + Math.floor((z - z0) * 0.45);
+        for (let x = 8; x < 88; x++) {
+          const isBorder = x === 8 || x === 87 || z === z0 || z === z0 + 19 || x % 16 === 0;
+          g.set(x, y, z, isBorder ? '5' : (x + z) % 4 === 0 ? '2' : '1');
+        }
+      }
+    }
+    return {
+      name: 'Solar Array Grid',
+      palette: { '1': '#1E3A8A', '2': '#2563EB', '4': '#64748B', '5': '#CBD5E1', '6': '#334155' },
+      parts: { solar: g.toPart([0, 0, 0]) },
+      animations: { idle: { duration: 1, loop: true, tracks: { solar: [[0, [0, 0, 0]]] } } },
+    };
+  }
+
+  if (registryId.startsWith('structure.')) {
+    cloned.palette = {
+      ...cloned.palette,
+      '1': '#E2E8F0', // white colony composite
+      '2': '#64748B', // slate titanium
+      '3': '#334155', // dark steel
+      '4': '#1E293B', // airlock shadow
+      '5': '#94A3B8', // silver trim
+      '6': '#22D3EE', // cyan energy glow
+      '7': '#F59E0B', // amber beacon
+      '8': '#475569', // alloy panel
+      '9': '#38BDF8', // reactor light
+    };
+    return cloned;
+  }
+
+  if (registryId.startsWith('prop.tree.')) {
+    // Martian Basalt & Crystal Spires
+    const isCrystal = registryId === 'prop.tree.sakura' || registryId === 'prop.tree.pine';
+    const g = createVoxelGrid(34, 64, 34, -17, 0, -17);
+    const spires = [
+      { cx: 17, cz: 17, h: 56, r: 6, col: isCrystal ? '4' : '1' },
+      { cx: 9, cz: 14, h: 36, r: 4, col: isCrystal ? '3' : '2' },
+      { cx: 24, cz: 21, h: 42, r: 4, col: isCrystal ? '5' : '6' },
+      { cx: 15, cz: 25, h: 28, r: 3, col: '2' },
+    ];
+    for (const sp of spires) {
+      for (let y = 0; y < sp.h; y++) {
+        const rad = Math.max(0.8, sp.r * (1 - y / sp.h));
+        for (let z = Math.floor(sp.cz - rad); z <= Math.ceil(sp.cz + rad); z++) {
+          for (let x = Math.floor(sp.cx - rad); x <= Math.ceil(sp.cx + rad); x++) {
+            if (Math.hypot(x - sp.cx, z - sp.cz) <= rad) {
+              g.set(x, y, z, y < 12 ? '1' : y > sp.h - 8 && isCrystal ? '5' : sp.col);
+            }
+          }
+        }
+      }
+    }
+    return {
+      name: 'Martian Crystal Spire',
+      palette: {
+        '1': '#5C2418',
+        '2': '#3E170F',
+        '3': isCrystal ? '#0891B2' : '#9A3412',
+        '4': isCrystal ? '#22D3EE' : '#C2410C',
+        '5': isCrystal ? '#A5F3FC' : '#F97316',
+        '6': '#7C2D12',
+      },
+      parts: { spire: g.toPart([0, 0, 0]) },
+      animations: { idle: { duration: 1, loop: true, tracks: { spire: [[0, [0, 0, 0]]] } } },
+    };
+  }
+
+  if (registryId.startsWith('prop.grass.')) {
+    cloned.palette = {
+      ...cloned.palette,
+      '1': '#7C2D12',
+      '2': '#9A3412',
+      '3': '#C2410C',
+      '4': '#5C2418',
+    };
+    return cloned;
+  }
+
+  if (registryId.startsWith('prop.rock.')) {
+    cloned.palette = {
+      ...cloned.palette,
+      '1': '#7C3324',
+      '2': '#572318',
+      '3': '#9A4532',
+      '4': '#3D170F',
+    };
+    return cloned;
+  }
+
+  return cloned;
 }
 
 // ---------------------------------------------------------------- pose + iso render
@@ -2580,12 +2882,12 @@ export interface VoxelRenderOpts {
 }
 
 /**
- * Soft ground-shadow darkness (peak alpha ÷ 255). The blurred shadow pool is
- * scaled by this after the 2-pass Gaussian-ish blur. Raise value darkens the
- * contact shadow. Note: this scales the sun-projection + contact shadow only —
- * the sky-dome lights (5 hemisphere lamps) affect *surface* shading, not this.
+ * Soft ground-shadow darkness (peak alpha ÷ 255). Calibrated to match the
+ * 6-light voxel shading model (0.75 sky-dome ambient + 0.25 key sun):
+ * cast sun shadow darkens ~27%, tight contact AO darkens up to ~44%, so
+ * ground shadows harmonize with voxel self-shadowing instead of crushing to black.
  */
-const GROUND_SHADOW_MAX_ALPHA = 0.8;
+const GROUND_SHADOW_MAX_ALPHA = 0.44;
 
 export interface GroundShadowMap {
   baseX: number;
@@ -2792,15 +3094,15 @@ export function collectVoxelFaces(
             const sGx = Math.floor(cx + reach * SUN_STEP_X) - gBaseX;
             const sGz = Math.floor(cz + reach * SUN_STEP_Z) - gBaseZ;
             if (sGx >= 0 && sGx < gmW && sGz >= 0 && sGz < gmD) {
-              const sunW = cy <= 18 ? 0.88 : Math.max(0.46, 0.88 - (cy - 18) * 0.008);
+              const sunW = cy <= 18 ? 0.62 : Math.max(0.30, 0.62 - (cy - 18) * 0.006);
               const si = sGz * gmW + sGx;
               if (sunW > groundBuf[si]) groundBuf[si] = sunW;
             }
-            if (cy <= 32) {
+            if (cy <= 28) {
               const dGx = Math.floor(cx) - gBaseX;
               const dGz = Math.floor(cz) - gBaseZ;
               if (dGx >= 0 && dGx < gmW && dGz >= 0 && dGz < gmD) {
-                const contactW = cy <= 4 ? 0.90 : Math.max(0.30, 0.72 - cy * 0.014);
+                const contactW = cy <= 3 ? 0.94 : Math.max(0.22, 0.64 - cy * 0.015);
                 const di = dGz * gmW + dGx;
                 if (contactW > groundBuf[di]) groundBuf[di] = contactW;
               }
@@ -2946,7 +3248,7 @@ export function collectVoxelFaces(
     for (let gz = 0; gz < gmD; gz++) {
       const row = gz * gmW;
       for (let gx = 0; gx < gmW; gx++) {
-        if (groundBuf[row + gx] * MAX_ALPHA * 1.18 >= 0.012) {
+        if (groundBuf[row + gx] * MAX_ALPHA >= 0.012) {
           if (gx < sMinX) sMinX = gx;
           if (gx > sMaxX) sMaxX = gx;
           if (gz < sMinZ) sMinZ = gz;
@@ -2965,7 +3267,7 @@ export function collectVoxelFaces(
         const dstRow = z * sw;
         const wz = baseZ + z;
         for (let x = 0; x < sw; x++) {
-          const v = Math.min(1, groundBuf[srcRow + x] * 1.18);
+          const v = Math.min(1, groundBuf[srcRow + x]);
           const ab = Math.min(255, Math.round(v * MAX_ALPHA * 255));
           alpha[dstRow + x] = ab;
           if (ab >= 3) {
@@ -3007,9 +3309,9 @@ function drawBlurredGroundShadow(
   const data = imgData.data;
   const src = gs.alpha;
   for (let i = 0, j = 0; i < src.length; i++, j += 4) {
-    data[j] = 12;
-    data[j + 1] = 10;
-    data[j + 2] = 8;
+    data[j] = 18;
+    data[j + 1] = 22;
+    data[j + 2] = 32;
     data[j + 3] = src[i];
   }
   smCtx.putImageData(imgData, 0, 0);
@@ -3396,15 +3698,15 @@ function rasterizeVoxelBakeToCanvas(
             const sGx = Math.floor(cx + reach * SUN_STEP_X) - gBaseX;
             const sGz = Math.floor(cz + reach * SUN_STEP_Z) - gBaseZ;
             if (sGx >= 0 && sGx < gmW && sGz >= 0 && sGz < gmD) {
-              const sunW = cy <= 18 ? 0.88 : Math.max(0.46, 0.88 - (cy - 18) * 0.008);
+              const sunW = cy <= 18 ? 0.62 : Math.max(0.30, 0.62 - (cy - 18) * 0.006);
               const si = sGz * gmW + sGx;
               if (sunW > groundBuf[si]) groundBuf[si] = sunW;
             }
-            if (cy <= 32) {
+            if (cy <= 28) {
               const dGx = Math.floor(cx) - gBaseX;
               const dGz = Math.floor(cz) - gBaseZ;
               if (dGx >= 0 && dGx < gmW && dGz >= 0 && dGz < gmD) {
-                const contactW = cy <= 4 ? 0.90 : Math.max(0.30, 0.72 - cy * 0.014);
+                const contactW = cy <= 3 ? 0.94 : Math.max(0.22, 0.64 - cy * 0.015);
                 const di = dGz * gmW + dGx;
                 if (contactW > groundBuf[di]) groundBuf[di] = contactW;
               }
@@ -3554,7 +3856,7 @@ function rasterizeVoxelBakeToCanvas(
     for (let gz = 0; gz < gmD; gz++) {
       const row = gz * gmW;
       for (let gx = 0; gx < gmW; gx++) {
-        if (groundBuf[row + gx] * MAX_ALPHA * 1.18 >= 0.012) {
+        if (groundBuf[row + gx] * MAX_ALPHA >= 0.012) {
           if (gx < sMinX) sMinX = gx;
           if (gx > sMaxX) sMaxX = gx;
           if (gz < sMinZ) sMinZ = gz;
@@ -3568,7 +3870,7 @@ function rasterizeVoxelBakeToCanvas(
       for (let z = 0; z < sd; z++) {
         const srcRow = (sMinZ + z) * gmW + sMinX, dstRow = z * sw;
         for (let x = 0; x < sw; x++) {
-          alpha[dstRow + x] = Math.min(255, Math.round(Math.min(1, groundBuf[srcRow + x] * 1.18) * MAX_ALPHA * 255));
+          alpha[dstRow + x] = Math.min(255, Math.round(Math.min(1, groundBuf[srcRow + x]) * MAX_ALPHA * 255));
         }
       }
       drawBlurredGroundShadow(ctx, { baseX: gBaseX + sMinX, baseZ: gBaseZ + sMinZ, w: sw, d: sd, alpha }, shadowMaskCanvas, s, originX, groundY);

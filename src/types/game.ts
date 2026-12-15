@@ -61,6 +61,8 @@ export type StructureType =
   | 'rice_paddy'
   | 'camp';
 
+export type BattleThemeId = 'three_kingdoms' | 'wars_on_mars';
+
 export type UnitTypeId =
   | 'spearman'
   | 'shieldman'
@@ -68,6 +70,7 @@ export type UnitTypeId =
   | 'archer'
   | 'crossbowman'
   | 'fire_archer'
+  | 'laser_rifle'
   | 'heavy_cavalry'
   | 'horse_archer'
   | 'trebuchet'

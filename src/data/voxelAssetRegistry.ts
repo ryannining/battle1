@@ -42,6 +42,7 @@ export const VOXEL_ASSET_REGISTRY: VoxelAssetDef[] = [
   { id: 'char.archer', kind: 'character', label: { en: 'Archer', id: 'Pemanah' }, gameSlot: { kind: 'unit', id: 'archer' }, requiredAnims: CHAR_ANIMS, maxHeight: 20, defaultDir8: ALL8 },
   { id: 'char.crossbowman', kind: 'character', label: { en: 'Crossbowman', id: 'Prajurit Busur Silang' }, gameSlot: { kind: 'unit', id: 'crossbowman' }, requiredAnims: CHAR_ANIMS, maxHeight: 20, defaultDir8: ALL8 },
   { id: 'char.fire_archer', kind: 'character', label: { en: 'Fire Archer', id: 'Pemanah Api' }, gameSlot: { kind: 'unit', id: 'fire_archer' }, requiredAnims: CHAR_ANIMS, maxHeight: 20, defaultDir8: ALL8 },
+  { id: 'char.laser_rifle', kind: 'character', label: { en: 'Laser Rifleman', id: 'Pasukan Laser' }, gameSlot: { kind: 'unit', id: 'laser_rifle' }, requiredAnims: CHAR_ANIMS, maxHeight: 20, defaultDir8: ALL8 },
   { id: 'char.heavy_cavalry', kind: 'character', label: { en: 'Heavy Cavalry', id: 'Kavaleri Berat' }, gameSlot: { kind: 'unit', id: 'heavy_cavalry' }, requiredAnims: CHAR_ANIMS, maxHeight: 24, defaultDir8: ALL8, note: 'Horse rig sample built-in: body/neck/head/4 legs/tail + rider, lance + shield.' },
   { id: 'char.horse_archer', kind: 'character', label: { en: 'Horse Archer', id: 'Pemanah Berkuda' }, gameSlot: { kind: 'unit', id: 'horse_archer' }, requiredAnims: CHAR_ANIMS, maxHeight: 24, defaultDir8: ALL8, note: 'Horse rig sample built-in: body/neck/head/4 legs/tail + rider with bow.' },
 

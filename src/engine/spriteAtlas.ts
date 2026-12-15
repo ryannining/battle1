@@ -1,4 +1,5 @@
 import type {
+  BattleThemeId,
   FacingAngle,
   FactionSide,
   StructureType,
@@ -9,6 +10,7 @@ import type { VoxelLibraryEntry } from '../types/voxel';
 import {
   bakeSpritesheetNative,
   buildAssetById,
+  buildMarsAssetById,
   collapseVoxelCharacter,
   mapFramesToGameKeys,
   type BakeManifestFrame,
@@ -75,6 +77,7 @@ export interface PixelSpriteAtlas {
     onReady: () => void,
     themeId?: string,
     onProgress?: (progress: number, label?: string) => void,
+    battleTheme?: BattleThemeId,
   ) => void;
 }
 
@@ -234,6 +237,7 @@ export function buildPixelSpriteAtlas(): PixelSpriteAtlas {
         unitType === 'archer' ||
         unitType === 'crossbowman' ||
         unitType === 'fire_archer' ||
+        unitType === 'laser_rifle' ||
         unitType === 'heavy_cavalry' ||
         unitType === 'horse_archer'
           ? unitType
@@ -278,6 +282,7 @@ export function buildPixelSpriteAtlas(): PixelSpriteAtlas {
       onReady: () => void,
       themeId?: string,
       onProgress?: (progress: number, label?: string) => void,
+      battleTheme: BattleThemeId = 'three_kingdoms',
     ) {
       if (loadStarted) return;
       loadStarted = true;
@@ -309,7 +314,9 @@ export function buildPixelSpriteAtlas(): PixelSpriteAtlas {
           ctx.imageSmoothingEnabled = false;
           ctx.drawImage(img, 0, 0);
           const worldScale = WORLD_RENDER_PPV / (man.ppv || 1);
+          let maxBottom = 0;
           for (const [key, r] of Object.entries(man.rects)) {
+            maxBottom = Math.max(maxBottom, r.y + r.h);
             registerRect(
               key,
               r.x,
@@ -321,6 +328,11 @@ export function buildPixelSpriteAtlas(): PixelSpriteAtlas {
               r.anchorX,
               r.anchorY,
             );
+          }
+          if (maxBottom > 0) {
+            cx = PAD;
+            cy = maxBottom + PAD;
+            shelfH = 0;
           }
           return true;
         } catch {
@@ -459,25 +471,15 @@ export function buildPixelSpriteAtlas(): PixelSpriteAtlas {
             // Static offline hosting fallback
           }
 
-          // 1) Try pre-baked single-file atlas saved on server for this theme
-          const serverPrebaked = await applyPrebakedAtlas(
-            `/api/voxel-themes/${encodeURIComponent(activeThemeId)}/atlas.json`,
-            `/api/voxel-themes/${encodeURIComponent(activeThemeId)}/atlas.png`,
-          );
-          if (serverPrebaked) {
-            atlasObj.version += 1;
-            report(1, 'prebaked');
-            onReady();
-            return;
-          }
+          const isMarsBattle = battleTheme === 'wars_on_mars';
 
-          // 2) Try static pre-baked default atlas if activeThemeId === 'default' and no custom overrides
-          if (activeThemeId === 'default' && serverEntries.length === 0) {
-            const staticPrebaked = await applyPrebakedAtlas(
-              '/voxel-default-atlas.json',
-              '/voxel-default-atlas.png',
+          // 1) Try pre-baked single-file atlas saved on server for this theme (skip if Mars builtin override)
+          if (!isMarsBattle || (activeThemeId !== 'default' && activeThemeId !== 'gurun')) {
+            const serverPrebaked = await applyPrebakedAtlas(
+              `/api/voxel-themes/${encodeURIComponent(activeThemeId)}/atlas.json`,
+              `/api/voxel-themes/${encodeURIComponent(activeThemeId)}/atlas.png`,
             );
-            if (staticPrebaked) {
+            if (serverPrebaked) {
               atlasObj.version += 1;
               report(1, 'prebaked');
               onReady();
@@ -485,17 +487,61 @@ export function buildPixelSpriteAtlas(): PixelSpriteAtlas {
             }
           }
 
-          // 3) Single-pass off-screen voxel bake of all 36 registry slots (theme overrides + builtin defaults)
-          const libVox = [...serverEntries].reverse().filter((e) => e?.gameSlot);
+          // 2) Try static pre-baked default atlas if activeThemeId === 'default' and no custom overrides (Three Kingdoms only)
+          if (!isMarsBattle && activeThemeId === 'default' && serverEntries.length === 0) {
+            const staticPrebaked = await applyPrebakedAtlas(
+              '/voxel-default-atlas.json',
+              '/voxel-default-atlas.png',
+            );
+            if (staticPrebaked) {
+              // Bake any newly added builtin registry units (e.g. char.laser_rifle) missing from the prebaked atlas
+              if (!rects.has('laser_rifle_attacker_0_idle_0')) {
+                const laserCh = buildAssetById('char.laser_rifle');
+                const laserDef = VOXEL_REGISTRY_BY_ID['char.laser_rifle'];
+                if (laserCh && laserDef) {
+                  const baked = bakeSpritesheetNative(laserCh, {
+                    angles: laserDef.defaultDir8,
+                    anims: Object.keys(laserCh.animations ?? {}),
+                    framesPerClip: 2,
+                    pxPerVoxel: BAKE_PPV_DEFAULT,
+                    groundShadow: true,
+                  });
+                  applyVoxelEntry(
+                    {
+                      id: 'builtin_char.laser_rifle',
+                      name: 'Laser Rifleman (Default)',
+                      at: 0,
+                      character: laserCh,
+                      registryId: laserDef.id,
+                      gameSlot: laserDef.gameSlot,
+                      assetKind: 'character',
+                      manifest: baked.manifest,
+                    },
+                    baked.canvas,
+                  );
+                }
+              }
+              atlasObj.version += 1;
+              report(1, 'prebaked');
+              onReady();
+              return;
+            }
+          }
+
+          // 3) Single-pass off-screen voxel bake of all registry slots (theme overrides + builtin defaults or Mars sci-fi)
+          const libVox =
+            isMarsBattle && (activeThemeId === 'default' || activeThemeId === 'gurun')
+              ? []
+              : [...serverEntries].reverse().filter((e) => e?.gameSlot);
           const customIds = new Set(libVox.map((e) => e.registryId).filter(Boolean) as string[]);
           const allEntries: VoxelLibraryEntry[] = [...libVox];
           for (const def of VOXEL_ASSET_REGISTRY) {
             if (customIds.has(def.id)) continue;
-            const ch = buildAssetById(def.id);
+            const ch = isMarsBattle ? buildMarsAssetById(def.id) : buildAssetById(def.id);
             if (ch) {
               allEntries.push({
                 id: `builtin_${def.id}`,
-                name: `${def.label.en} (Default)`,
+                name: `${def.label.en} (${isMarsBattle ? 'Mars' : 'Default'})`,
                 at: 0,
                 character: ch,
                 registryId: def.id,
