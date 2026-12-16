@@ -35,6 +35,7 @@ import {
   extractCharacterJSON,
   fetchLlmModels,
   inferKind,
+  measureVoxelBounds,
   renderVoxel,
   repairCharacter,
   validateCharacter,
@@ -181,6 +182,8 @@ export function VoxelGeneratorView({ lang, onBack, initialThemeId, onThemeChange
   const [baked, setBaked] = useState<BakeResult | null>(null);
   const [baking, setBaking] = useState(false);
 
+  const [showJsonEditor, setShowJsonEditor] = useState(false);
+  const [showChatGuide, setShowChatGuide] = useState(true);
   const [jsonDraft, setJsonDraft] = useState('');
   const [jsonError, setJsonError] = useState('');
   const [themes, setThemes] = useState<VoxelThemeSummary[]>([{ id: 'default', name: 'Default', updatedAt: 0, entryCount: VOXEL_ASSET_REGISTRY.length, builtin: true }]);
@@ -234,16 +237,20 @@ export function VoxelGeneratorView({ lang, onBack, initialThemeId, onThemeChange
     try { localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings)); } catch { /* ignore */ }
   }, [settings]);
 
-  // Sync JSON editor when specimen replaced externally
+  // Sync JSON editor only when explicitly opened (avoids freezing on multi-MB buildings)
   const lastSyncedChar = useRef<VoxelCharacter | null>(null);
   useEffect(() => {
     if (lastSyncedChar.current !== current) {
       lastSyncedChar.current = current;
-      setJsonDraft(JSON.stringify(current, null, 1));
       setJsonError('');
       setBaked(null);
     }
-  }, [current]);
+    if (showJsonEditor) {
+      setJsonDraft(JSON.stringify(current, null, 1));
+    } else if (jsonDraft) {
+      setJsonDraft('');
+    }
+  }, [current, showJsonEditor]);
 
   // Auto-scroll chat
   useEffect(() => {
@@ -251,24 +258,86 @@ export function VoxelGeneratorView({ lang, onBack, initialThemeId, onThemeChange
     if (el) el.scrollTop = el.scrollHeight;
   }, [messages, busy]);
 
-  // Preview render loop
+  // Pre-bake animation frames once per (current, activeAnim, dir8, outline, shadow)
+  // so playback is pure 60fps canvas blit instead of real-time CPU raytracing!
   useEffect(() => {
     let raf = 0;
     let last = performance.now();
+    const canvas0 = canvasRef.current;
+    const yaw = VOXEL_8_ANGLES.find((a) => a.id === dir8)?.yawDeg ?? 90;
+    const clip = current.animations?.[activeAnim];
+    const dur = clip?.duration ?? 0;
+    const W = canvas0?.width ?? 480;
+    const H = canvas0?.height ?? 480;
+
+    let fixedScale: number | undefined;
+    let fixedOrigin: [number, number] | undefined;
+    {
+      const sampleDur = Math.max(0.01, dur || 1);
+      let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+      for (const ratio of dur > 0.01 ? [0, 0.125, 0.25, 0.375, 0.5, 0.625, 0.75, 0.875, 1] : [0]) {
+        const b = measureVoxelBounds(current, yaw, activeAnim, ratio * sampleDur, shadow);
+        if (!Number.isFinite(b.minX)) continue;
+        if (b.minX < minX) minX = b.minX;
+        if (b.maxX > maxX) maxX = b.maxX;
+        if (b.minY < minY) minY = b.minY;
+        if (b.maxY > maxY) maxY = b.maxY;
+      }
+      if (Number.isFinite(minX)) {
+        const bw = Math.max(0.001, maxX - minX);
+        const bh = Math.max(0.001, maxY - minY);
+        const pad = Math.max(2, Math.min(W, H) * 0.04);
+        const s = Math.min((W - pad * 2) / bw, (H - pad * 2) / bh);
+        fixedScale = s;
+        fixedOrigin = [(W - bw * s) * 0.5 - minX * s, H - pad - maxY * s];
+      }
+    }
+
+    const frameCount = dur > 0.01 ? 10 : 1;
+    const bakedFrames: HTMLCanvasElement[] = [];
+    for (let i = 0; i < frameCount; i++) {
+      const fc = document.createElement('canvas');
+      fc.width = W;
+      fc.height = H;
+      const fctx = fc.getContext('2d');
+      if (fctx) {
+        fctx.imageSmoothingEnabled = false;
+        const t = frameCount === 1 ? 0 : (i / frameCount) * dur;
+        renderVoxel(fctx, current, {
+          yawDeg: yaw,
+          anim: activeAnim,
+          timeSec: t,
+          width: W,
+          height: H,
+          outline,
+          shadow,
+          fixedScale,
+          fixedOrigin,
+        });
+      }
+      bakedFrames.push(fc);
+    }
+
+    let lastDrawnIdx = -1;
     const loop = (now: number) => {
       const dt = Math.min(0.1, (now - last) / 1000);
       last = now;
-      if (playingRef.current) timeRef.current += dt;
+      if (playingRef.current && dur > 0.01) timeRef.current += dt;
+      const idx =
+        dur > 0.01
+          ? Math.min(
+              bakedFrames.length - 1,
+              Math.floor((((timeRef.current % dur) + dur) % dur / dur) * bakedFrames.length),
+            )
+          : 0;
       const canvas = canvasRef.current;
-      if (canvas) {
+      if (canvas && idx !== lastDrawnIdx) {
         const ctx = canvas.getContext('2d');
-        if (ctx) {
-          const yaw = VOXEL_8_ANGLES.find((a) => a.id === dir8)?.yawDeg ?? 90;
-          ctx.imageSmoothingEnabled = true;
-          renderVoxel(ctx, current, {
-            yawDeg: yaw, anim: activeAnim, timeSec: timeRef.current,
-            width: canvas.width, height: canvas.height, outline, shadow,
-          });
+        if (ctx && bakedFrames[idx]) {
+          ctx.imageSmoothingEnabled = false;
+          ctx.clearRect(0, 0, canvas.width, canvas.height);
+          ctx.drawImage(bakedFrames[idx], 0, 0);
+          lastDrawnIdx = idx;
         }
       }
       setDisplayTime((prev) => (Math.abs(prev - timeRef.current) > 0.04 ? timeRef.current % 1000 : prev));
@@ -302,17 +371,19 @@ export function VoxelGeneratorView({ lang, onBack, initialThemeId, onThemeChange
     setMessages((prev) => [...prev, { id: uid(), role: 'system', text, at: Date.now() }]);
   };
 
-  const applyCharacter = useCallback((char: VoxelCharacter, fixes: string[], note?: string) => {
+  const applyCharacter = useCallback((char: VoxelCharacter, fixes: string[], note?: string, silent = false) => {
     setCurrent(char);
-    setVersion((v) => {
-      const next = v + 1;
-      setMessages((prev) => [...prev, {
-        id: uid(), role: 'assistant', at: Date.now(),
-        text: note ?? `${L('Specimen diperbarui', 'Specimen updated')} — ${char.name ?? 'Voxel'}`,
-        character: char, version: next, fixes,
-      }]);
-      return next;
-    });
+    if (!silent) {
+      setVersion((v) => {
+        const next = v + 1;
+        setMessages((prev) => [...prev, {
+          id: uid(), role: 'assistant', at: Date.now(),
+          text: note ?? `${L('Specimen diperbarui', 'Specimen updated')} — ${char.name ?? 'Voxel'}`,
+          character: char, version: next, fixes,
+        }]);
+        return next;
+      });
+    }
     timeRef.current = 0;
   }, [lang]);
 
@@ -320,7 +391,7 @@ export function VoxelGeneratorView({ lang, onBack, initialThemeId, onThemeChange
     soundFX.playClick();
     setAssetKind('character');
     const char = buildSampleCharacter(variant);
-    applyCharacter(char, [], `${L('Contoh dimuat', 'Sample loaded')}: ${char.name}`);
+    applyCharacter(char, [], undefined, true);
     setPreviewAnim('idle');
   };
 
@@ -507,7 +578,7 @@ export function VoxelGeneratorView({ lang, onBack, initialThemeId, onThemeChange
     try {
       const anims = bakeAnims.filter((a) => current.animations?.[a]);
       const result = bakeMode === 'native'
-        ? bakeSpritesheetNative(current, { angles: bakeAngles, anims, framesPerClip, pxPerVoxel: 1 })
+        ? bakeSpritesheetNative(current, { angles: bakeAngles, anims, framesPerClip, pxPerVoxel: 1, groundShadow: shadow })
         : bakeSpritesheet(current, {
             angles: bakeAngles,
             anims,
@@ -693,9 +764,10 @@ export function VoxelGeneratorView({ lang, onBack, initialThemeId, onThemeChange
   };
 
   const loadLibraryEntry = (e: VoxelLibraryEntry) => {
+    soundFX.playClick();
     if (e.assetKind) setAssetKind(e.assetKind);
     if (e.registryId) setSlotChoice(e.registryId);
-    applyCharacter(e.character, [], `${L('Tema dimuat', 'Loaded from theme')}: ${e.name}`);
+    applyCharacter(e.character, [], undefined, true);
   };
 
   /** Populate all 36 built-in registry presets into the currently selected server theme so users can customize & save them. */
@@ -972,10 +1044,10 @@ export function VoxelGeneratorView({ lang, onBack, initialThemeId, onThemeChange
         </section>
       )}
 
-      {/* Body */}
+      {/* Body: 3-column layout (Left: Chat Agent | Center: Preview + Bake | Right: Theme & Asset List) */}
       <div className="flex-1 min-h-0 grid lg:grid-cols-12">
-        {/* Left: preview + bake + json + library */}
-        <div className="lg:col-span-7 overflow-y-auto p-4 space-y-4 min-h-0">
+        {/* Center (order-2 on desktop): preview + bake + json */}
+        <div className="lg:col-span-5 lg:order-2 overflow-y-auto p-3 space-y-3 min-h-0">
           {/* Preview */}
           <section className="imperial-panel p-4 rounded-sm space-y-3">
             <div className="flex items-center justify-between gap-2 flex-wrap">
@@ -991,7 +1063,7 @@ export function VoxelGeneratorView({ lang, onBack, initialThemeId, onThemeChange
             </div>
 
             <div className="imperial-inset rounded-sm p-2" style={checkerStyle}>
-              <canvas ref={canvasRef} width={720} height={720} className="w-full max-w-[520px] mx-auto block aspect-square" />
+              <canvas ref={canvasRef} width={480} height={480} style={{ imageRendering: 'pixelated' }} className="w-full max-w-[440px] mx-auto block aspect-square pixel-canvas" />
             </div>
 
             <div className="flex items-center gap-2 flex-wrap">
@@ -1130,22 +1202,38 @@ export function VoxelGeneratorView({ lang, onBack, initialThemeId, onThemeChange
             )}
           </section>
 
-          {/* JSON editor */}
+          {/* JSON editor (collapsed by default to avoid lag on large voxel models) */}
           <section className="imperial-panel p-4 rounded-sm space-y-2">
             <div className="flex items-center justify-between gap-2 flex-wrap">
               <h3 className="font-display text-xs font-bold text-[#F5DFAD]">Specimen JSON {L('(edit manual / revisi tanpa AI)', '(manual edit / revision without AI)')}</h3>
               <div className="flex gap-1.5">
-                <button onClick={applyJsonDraft} className="imperial-btn-primary px-2.5 py-1 text-[11px] rounded-sm">{L('Terapkan', 'Apply')}</button>
-                <button onClick={() => { void navigator.clipboard?.writeText(jsonDraft); pushSystem(L('JSON disalin ke clipboard', 'JSON copied to clipboard')); }} className="imperial-btn px-2.5 py-1 text-[11px] rounded-sm">{L('Salin', 'Copy')}</button>
+                {showJsonEditor && (
+                  <>
+                    <button onClick={applyJsonDraft} className="imperial-btn-primary px-2.5 py-1 text-[11px] rounded-sm">{L('Terapkan', 'Apply')}</button>
+                    <button onClick={() => { void navigator.clipboard?.writeText(jsonDraft); pushSystem(L('JSON disalin ke clipboard', 'JSON copied to clipboard')); }} className="imperial-btn px-2.5 py-1 text-[11px] rounded-sm">{L('Salin', 'Copy')}</button>
+                  </>
+                )}
+                <button
+                  onClick={() => setShowJsonEditor((v) => !v)}
+                  className="imperial-btn px-2.5 py-1 text-[11px] rounded-sm"
+                >
+                  {showJsonEditor ? L('Tutup Editor', 'Hide Editor') : L('Buka Editor JSON', 'Open JSON Editor')}
+                </button>
               </div>
             </div>
-            <textarea value={jsonDraft} onChange={(e) => setJsonDraft(e.target.value)} spellCheck={false} className="w-full h-56 imperial-inset p-2.5 text-[10px] font-mono-num rounded-sm leading-snug" />
-            {jsonError && <p className="text-[11px] text-[#F08A7A] break-words">{jsonError}</p>}
-            <p className="text-[10px] text-[#8F7C62]">{L('Repair otomatis: layer dipad/trim ke ukuran persis, part wajib hilang dibuat minimal/mirror, animasi wajib ditambah kosong.', 'Auto-repair: layers padded/trimmed to exact size, missing required parts synthesized/mirrored, missing animations added empty.')}</p>
+            {showJsonEditor && (
+              <>
+                <textarea value={jsonDraft} onChange={(e) => setJsonDraft(e.target.value)} spellCheck={false} className="w-full h-56 imperial-inset p-2.5 text-[10px] font-mono-num rounded-sm leading-snug" />
+                {jsonError && <p className="text-[11px] text-[#F08A7A] break-words">{jsonError}</p>}
+                <p className="text-[10px] text-[#8F7C62]">{L('Repair otomatis: layer dipad/trim ke ukuran persis, part wajib hilang dibuat minimal/mirror, animasi wajib ditambah kosong.', 'Auto-repair: layers padded/trimmed to exact size, missing required parts synthesized/mirrored, missing animations added empty.')}</p>
+              </>
+            )}
           </section>
+        </div>
 
-          {/* Server Voxel Themes & Specimen Library */}
-          <section className="imperial-panel p-4 rounded-sm space-y-3">
+        {/* Right (order-3 on desktop): Server Voxel Themes & Always-Visible Asset List */}
+        <div className="lg:col-span-3 lg:order-3 overflow-y-auto p-3 space-y-3 min-h-0 border-t lg:border-t-0 lg:border-l border-[#594126] bg-[#1A120A]">
+          <section className="imperial-panel p-3 rounded-sm space-y-2.5">
             <div className="flex items-center justify-between gap-2 flex-wrap">
               <h3 className="font-display text-xs font-bold text-[#F5DFAD] flex items-center gap-1.5">
                 <FolderOpen className="w-3.5 h-3.5 text-[#D4A13E]" /> {L('Tema Voxel Server (Tersinkron lintas PC)', 'Server Voxel Themes (Synced across PCs)')}
@@ -1386,17 +1474,27 @@ export function VoxelGeneratorView({ lang, onBack, initialThemeId, onThemeChange
                   : L(`Tema "${selectedThemeId}" belum memiliki override khusus (slot kosong otomatis memakai Default).`, `Theme "${selectedThemeId}" has no custom overrides yet (empty slots fall back to Default).`)}
               </p>
             )}
-            <div className="space-y-1.5 max-h-72 overflow-y-auto">
+            <div className="space-y-1.5 max-h-[52vh] overflow-y-auto pr-1">
               {library.map((e) => (
-                <div key={e.id} className="flex items-center gap-2 imperial-inset px-2.5 py-1.5 rounded-sm text-[11px]">
+                <div
+                  key={e.id}
+                  onClick={() => loadLibraryEntry(e)}
+                  className={`flex items-center gap-2 imperial-inset px-2.5 py-1.5 rounded-sm text-[11px] cursor-pointer hover:border-[#D4A13E]/60 transition-colors ${
+                    current.name === e.character.name ? 'border-[#D4A13E] bg-[#2D2013]' : ''
+                  }`}
+                >
                   {e.sheetDataUrl && <img src={e.sheetDataUrl} alt="" className="w-8 h-8 object-contain shrink-0" />}
                   <div className="flex-1 min-w-0">
                     <div className="font-bold text-[#F5DFAD] truncate">{e.name}</div>
-                    <div className="text-[#8F7C62]">{new Date(e.at).toLocaleString()} · {Object.keys(e.character.parts ?? {}).length} parts{e.sheetDataUrl ? ' · ada spritesheet' : ''}{e.registryId ? ` · ${e.registryId}` : e.gameSlot ? ` · ${slotLabel(e.gameSlot)}` : ''}</div>
+                    <div className="text-[#8F7C62] text-[10px] truncate">{Object.keys(e.character.parts ?? {}).length} parts{e.registryId ? ` · ${e.registryId}` : e.gameSlot ? ` · ${slotLabel(e.gameSlot)}` : ''}</div>
                   </div>
-                  <button onClick={() => loadLibraryEntry(e)} className="imperial-btn px-2 py-1 text-[11px] rounded-sm">{L('Muat', 'Load')}</button>
-                  <button onClick={() => void deleteLibraryEntry(e.id)} disabled={themeBusy} className="imperial-btn px-2 py-1 text-[11px] rounded-sm disabled:opacity-40" title="Delete">
-                    <Trash2 className="w-3.5 h-3.5" />
+                  <button
+                    onClick={(ev) => { ev.stopPropagation(); void deleteLibraryEntry(e.id); }}
+                    disabled={themeBusy}
+                    className="imperial-btn px-1.5 py-1 text-[11px] rounded-sm disabled:opacity-40 shrink-0"
+                    title="Delete"
+                  >
+                    <Trash2 className="w-3 h-3" />
                   </button>
                 </div>
               ))}
@@ -1404,57 +1502,95 @@ export function VoxelGeneratorView({ lang, onBack, initialThemeId, onThemeChange
           </section>
         </div>
 
-        {/* Right: chat agent */}
+        {/* Left (order-1 on desktop): chat agent */}
         <div
-          className="lg:col-span-5 flex flex-col min-h-[480px] lg:min-h-0 border-t lg:border-t-0 lg:border-l border-[#594126] bg-[#171008]"
+          className="lg:col-span-4 lg:order-1 flex flex-col min-h-[420px] lg:min-h-0 border-t lg:border-t-0 lg:border-r border-[#594126] bg-[#171008]"
           onDragOver={(e) => e.preventDefault()}
           onDrop={(e) => { e.preventDefault(); void addFiles(e.dataTransfer.files); }}
         >
-          <div className="px-4 py-2.5 border-b border-[#594126] flex items-center justify-between gap-2 shrink-0">
-            <h2 className="font-display text-sm font-bold text-[#F5DFAD] flex items-center gap-1.5">
-              <Sparkles className="w-4 h-4 text-[#D4A13E]" />
-              {L('Chat Agent Voxel', 'Voxel Chat Agent')}
-            </h2>
-            <button onClick={() => { setMessages([{ id: uid(), role: 'system', at: Date.now(), text: L('Percakapan dibersihkan. Specimen saat ini tetap aktif untuk revisi.', 'Conversation cleared. Current specimen stays active for revision.') }]); }} className="imperial-btn px-2 py-1 text-[11px] rounded-sm flex items-center gap-1">
-              <Trash2 className="w-3 h-3" /> {L('Bersihkan', 'Clear')}
-            </button>
+          <div className="px-3 py-2 border-b border-[#594126] flex items-center justify-between gap-2 shrink-0">
+            <div className="flex items-center gap-2 min-w-0">
+              <h2 className="font-display text-sm font-bold text-[#F5DFAD] flex items-center gap-1.5 truncate">
+                <Sparkles className="w-4 h-4 text-[#D4A13E] shrink-0" />
+                {L('Chat Agent Voxel', 'Voxel Chat Agent')}
+              </h2>
+              <button
+                onClick={() => setShowSettings((s) => !s)}
+                className={`px-1.5 py-0.5 text-[10px] rounded-sm border shrink-0 ${
+                  settings.baseUrl.trim() && settings.model.trim() && (settings.apiKey.trim() || /localhost|127\.0\.0\.1/.test(settings.baseUrl))
+                    ? 'bg-[#1F341D] border-[#7EE092]/50 text-[#A7F3B5]'
+                    : 'bg-[#3A2714] border-[#E6BA64]/60 text-[#F5DFAD]'
+                }`}
+              >
+                {settings.baseUrl.trim() && settings.model.trim() && (settings.apiKey.trim() || /localhost|127\.0\.0\.1/.test(settings.baseUrl))
+                  ? 'AI Siap'
+                  : L('Atur API Key', 'Set API Key')}
+              </button>
+            </div>
+            <div className="flex items-center gap-1 shrink-0">
+              <button onClick={() => setShowChatGuide((g) => !g)} className="imperial-btn px-2 py-1 text-[10px] rounded-sm">
+                {showChatGuide ? L('Tutup Panduan', 'Hide Guide') : L('? Panduan', '? Guide')}
+              </button>
+              <button onClick={() => { setMessages([{ id: uid(), role: 'system', at: Date.now(), text: L('Percakapan dibersihkan. Aset aktif tetap siap direvisi.', 'Conversation cleared. Current asset stays ready for revision.') }]); }} className="imperial-btn px-2 py-1 text-[10px] rounded-sm flex items-center gap-1">
+                <Trash2 className="w-3 h-3" /> {L('Bersihkan', 'Clear')}
+              </button>
+            </div>
           </div>
 
-          <div className="px-4 py-2 flex gap-1.5 flex-wrap items-center border-b border-[#3b2a18] shrink-0">
-            <div className="flex gap-1">
-              <button onClick={() => setAssetKind('character')} className={`px-2 py-1 text-[11px] rounded-sm ${assetKind === 'character' ? 'imperial-btn-primary' : 'imperial-btn'}`}>{L('Karakter', 'Character')}</button>
-              <button onClick={() => setAssetKind('prop')} className={`px-2 py-1 text-[11px] rounded-sm ${assetKind === 'prop' ? 'imperial-btn-primary' : 'imperial-btn'}`}>{L('Properti', 'Prop')}</button>
+          {showChatGuide && (
+            <div className="px-3 py-2 bg-[#22170D] border-b border-[#3b2a18] text-[10px] text-[#D6C5AA] space-y-1 shrink-0">
+              <div className="font-bold text-[#F5DFAD]">{L('Cara Pakai (3 Langkah):', 'How to Use (3 Steps):')}</div>
+              <div>1. {L('Klik aset di panel kanan (atau pilih contoh di bawah) untuk dijadikan dasar.', 'Click an asset on the right (or pick a sample below) as a starting base.')}</div>
+              <div>2. {L('Ketik perintah ubah/buat di chat (mis. "ganti helm jadi emas, baju merah") atau tempel gambar (Ctrl+V).', 'Type an edit/create prompt in chat (e.g. "gold helmet, red armor") or paste an image (Ctrl+V).')}</div>
+              <div>3. {L('Hasil langsung tampil di Preview tengah → klik "Simpan ke Tema" & "Bake Semua ke Server" di kanan.', 'Result appears in the center Preview → click "Save to Theme" & "Bake All to Server" on the right.')}</div>
             </div>
-            <span className="text-[11px] text-[#B6A489] py-1">{L('Contoh', 'Sample')}:</span>
-            {assetKind === 'character' ? (
-              <>
-                <button onClick={() => loadSample('spearman')} className="imperial-btn px-2 py-1 text-[11px] rounded-sm">Shu Spearman</button>
-                <button onClick={() => loadSample('archer')} className="imperial-btn px-2 py-1 text-[11px] rounded-sm">Wei Archer</button>
-                <button onClick={() => loadSample('shieldman')} className="imperial-btn px-2 py-1 text-[11px] rounded-sm">Wu Shieldman</button>
-                <button onClick={() => loadSample('halberdier')} className="imperial-btn px-2 py-1 text-[11px] rounded-sm">Halberdier</button>
-                <button onClick={() => loadSample('crossbowman')} className="imperial-btn px-2 py-1 text-[11px] rounded-sm">Crossbowman</button>
-                <button onClick={() => loadSample('fire_archer')} className="imperial-btn px-2 py-1 text-[11px] rounded-sm">Fire Archer</button>
-                <button onClick={() => loadSample('heavy_cavalry')} className="imperial-btn px-2 py-1 text-[11px] rounded-sm">Kavaleri Berat</button>
-                <button onClick={() => loadSample('horse_archer')} className="imperial-btn px-2 py-1 text-[11px] rounded-sm">Pemanah Berkuda</button>
-              </>
-            ) : (
-              <>
-                <button onClick={() => loadPropSample('pine')} className="imperial-btn px-2 py-1 text-[11px] rounded-sm">Pinus</button>
-                <button onClick={() => loadPropSample('sakura')} className="imperial-btn px-2 py-1 text-[11px] rounded-sm">Sakura</button>
-                <button onClick={() => loadPropSample('house')} className="imperial-btn px-2 py-1 text-[11px] rounded-sm">Rumah</button>
-                <button onClick={() => loadPropSample('tower')} className="imperial-btn px-2 py-1 text-[11px] rounded-sm">Menara</button>
-                <button onClick={() => loadPropSample('grass')} className="imperial-btn px-2 py-1 text-[11px] rounded-sm">Rumput</button>
-                <button onClick={() => loadPropSample('rock')} className="imperial-btn px-2 py-1 text-[11px] rounded-sm">Batu</button>
-                <button onClick={() => loadPropSample('rockCluster')} className="imperial-btn px-2 py-1 text-[11px] rounded-sm">Gugusan Batu</button>
-                <button onClick={() => loadPropSample('wall')} className="imperial-btn px-2 py-1 text-[11px] rounded-sm">Tembok</button>
-                <button onClick={() => loadPropSample('wallCorner')} className="imperial-btn px-2 py-1 text-[11px] rounded-sm">Sudut Tembok</button>
-                <button onClick={() => loadRegistryPreset('structure.rice_paddy')} className="imperial-btn px-2 py-1 text-[11px] rounded-sm">Sawah</button>
-                <button onClick={() => loadRegistryPreset('siege.trebuchet')} className="imperial-btn px-2 py-1 text-[11px] rounded-sm">Trebuchet</button>
-                <button onClick={() => loadRegistryPreset('siege.siege_tower')} className="imperial-btn px-2 py-1 text-[11px] rounded-sm">Menara Kepung</button>
-                <button onClick={() => loadRegistryPreset('siege.battering_ram')} className="imperial-btn px-2 py-1 text-[11px] rounded-sm">Ram</button>
-                <button onClick={() => loadRegistryPreset('siege.ladder_crew')} className="imperial-btn px-2 py-1 text-[11px] rounded-sm">Tangga</button>
-              </>
-            )}
+          )}
+
+          <div className="px-3 py-2 flex gap-1.5 items-center border-b border-[#3b2a18] shrink-0">
+            <button onClick={() => setAssetKind('character')} className={`px-2 py-1 text-[11px] rounded-sm ${assetKind === 'character' ? 'imperial-btn-primary' : 'imperial-btn'}`}>{L('Karakter', 'Char')}</button>
+            <button onClick={() => setAssetKind('prop')} className={`px-2 py-1 text-[11px] rounded-sm ${assetKind === 'prop' ? 'imperial-btn-primary' : 'imperial-btn'}`}>{L('Properti', 'Prop')}</button>
+            <select
+              value=""
+              onChange={(e) => {
+                const v = e.target.value;
+                if (!v) return;
+                if (v.startsWith('char:')) loadSample(v.slice(5) as SampleVariant);
+                else if (v.startsWith('prop:')) loadPropSample(v.slice(5) as PropSampleVariant);
+                else if (v.startsWith('reg:')) loadRegistryPreset(v.slice(4));
+              }}
+              className="flex-1 min-w-0 imperial-inset px-2 py-1 text-[11px] rounded-sm text-[#F5DFAD]"
+            >
+              <option value="">{L('— Muat Contoh Cepat —', '— Load Quick Sample —')}</option>
+              {assetKind === 'character' ? (
+                <>
+                  <option value="char:spearman">Shu Spearman</option>
+                  <option value="char:archer">Wei Archer</option>
+                  <option value="char:shieldman">Wu Shieldman</option>
+                  <option value="char:halberdier">Halberdier</option>
+                  <option value="char:crossbowman">Crossbowman</option>
+                  <option value="char:fire_archer">Fire Archer</option>
+                  <option value="char:heavy_cavalry">Kavaleri Berat</option>
+                  <option value="char:horse_archer">Pemanah Berkuda</option>
+                </>
+              ) : (
+                <>
+                  <option value="prop:pine">Pinus</option>
+                  <option value="prop:sakura">Sakura</option>
+                  <option value="prop:house">Rumah</option>
+                  <option value="prop:tower">Menara</option>
+                  <option value="prop:grass">Rumput</option>
+                  <option value="prop:rock">Batu</option>
+                  <option value="prop:rockCluster">Gugusan Batu</option>
+                  <option value="prop:wall">Tembok</option>
+                  <option value="prop:wallCorner">Sudut Tembok</option>
+                  <option value="reg:structure.rice_paddy">Sawah</option>
+                  <option value="reg:siege.trebuchet">Trebuchet</option>
+                  <option value="reg:siege.siege_tower">Tabib / Medic</option>
+                  <option value="reg:siege.battering_ram">Balista</option>
+                  <option value="reg:siege.ladder_crew">Tangga</option>
+                </>
+              )}
+            </select>
           </div>
 
           <div ref={scrollRef} className="flex-1 overflow-y-auto px-4 py-3 space-y-3 min-h-0">
@@ -1472,6 +1608,21 @@ export function VoxelGeneratorView({ lang, onBack, initialThemeId, onThemeChange
           </div>
 
           <div className="border-t border-[#594126] p-3 space-y-2 shrink-0">
+            <div className="flex gap-1 flex-wrap">
+              {[
+                L('Ganti zirah jadi warna emas & merah', 'Change armor to gold & red'),
+                L('Tambah perisai besar & helm berbulu', 'Add large shield & plumed helmet'),
+                L('Ubah gaya jadi tema Mars futuristik', 'Restyle as futuristic Mars theme'),
+              ].map((promptTxt) => (
+                <button
+                  key={promptTxt}
+                  onClick={() => setInput(promptTxt)}
+                  className="px-2 py-0.5 text-[10px] rounded-sm bg-[#251A10] hover:bg-[#352617] border border-[#594126] text-[#D6C5AA]"
+                >
+                  + {promptTxt}
+                </button>
+              ))}
+            </div>
             {attachments.length > 0 && (
               <div className="flex gap-2 flex-wrap">
                 {attachments.map((url, i) => (

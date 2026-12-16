@@ -12,6 +12,9 @@ class SoundEngine {
   private lastChargeMs = 0;
   private lastLaserMs = 0;
   private lastLaserHitMs = 0;
+  private lastGruntMs = 0;
+  private lastDeathMs = 0;
+  private lastSiegeDestroyMs = 0;
   private _muted = false;
   private _musicMuted = false;
 
@@ -349,25 +352,25 @@ class SoundEngine {
     this.connectWithPan(ctx, nGain, pan);
     noise.start(now, Math.random() * 0.4, 0.12);
 
-    // 2. Dual inharmonic ringing steel partials (blade clang)
-    const baseFreq = 1350 + Math.random() * 1450;
-    const ratios = [1.0, 1.63 + Math.random() * 0.25];
+    // 2. Triple inharmonic ringing steel partials (visceral blade clang)
+    const baseFreq = 1480 + Math.random() * 1550;
+    const ratios = [1.0, 1.54 + Math.random() * 0.22, 2.35 + Math.random() * 0.3];
     for (let i = 0; i < ratios.length; i++) {
       const osc = ctx.createOscillator();
       osc.type = i === 0 ? 'triangle' : 'sine';
       osc.frequency.setValueAtTime(baseFreq * ratios[i], now);
-      osc.frequency.exponentialRampToValueAtTime(baseFreq * ratios[i] * 0.94, now + 0.12);
+      osc.frequency.exponentialRampToValueAtTime(baseFreq * ratios[i] * 0.92, now + 0.14);
 
       const oGain = ctx.createGain();
-      const peak = (i === 0 ? 0.048 : 0.028) * vol;
+      const peak = (i === 0 ? 0.056 : i === 1 ? 0.034 : 0.018) * vol;
       oGain.gain.setValueAtTime(0.001, now);
-      oGain.gain.linearRampToValueAtTime(peak, now + 0.003);
-      oGain.gain.exponentialRampToValueAtTime(0.001, now + 0.085 + Math.random() * 0.075);
+      oGain.gain.linearRampToValueAtTime(peak, now + 0.002);
+      oGain.gain.exponentialRampToValueAtTime(0.001, now + 0.095 + Math.random() * 0.085);
 
       osc.connect(oGain);
       this.connectWithPan(ctx, oGain, pan);
       osc.start(now);
-      osc.stop(now + 0.17);
+      osc.stop(now + 0.19);
     }
 
     // 3. Occasional dull wooden shield knock
@@ -468,6 +471,142 @@ class SoundEngine {
       cord.stop(start + dur + 0.03);
       breath.start(start, Math.random() * 0.4, dur + 0.03);
     }
+  }
+
+  public playHitGrunt(intensity = 1.0) {
+    const ctx = this.ensureContext();
+    if (!ctx) return;
+    const ms = performance.now();
+    if (ms - this.lastGruntMs < 135 + Math.random() * 90) return;
+    this.lastGruntMs = ms;
+
+    const now = ctx.currentTime;
+    const vol = Math.min(1.2, Math.max(0.35, intensity));
+    const pan = (Math.random() - 0.5) * 1.3;
+    const dur = 0.11 + Math.random() * 0.07;
+
+    // Flesh/armor impact thud
+    const thud = ctx.createOscillator();
+    thud.type = 'sine';
+    thud.frequency.setValueAtTime(145 + Math.random() * 40, now);
+    thud.frequency.exponentialRampToValueAtTime(52, now + 0.06);
+    const tg = ctx.createGain();
+    tg.gain.setValueAtTime(0.065 * vol, now);
+    tg.gain.exponentialRampToValueAtTime(0.001, now + 0.065);
+    thud.connect(tg);
+    this.connectWithPan(ctx, tg, pan);
+    thud.start(now);
+    thud.stop(now + 0.07);
+
+    // Short pain grunt ("UGH!")
+    const formant = ctx.createBiquadFilter();
+    formant.type = 'bandpass';
+    formant.frequency.setValueAtTime(520 + Math.random() * 220, now);
+    formant.frequency.exponentialRampToValueAtTime(280, now + dur);
+    formant.Q.value = 3.2;
+
+    const cord = ctx.createOscillator();
+    cord.type = 'sawtooth';
+    const pitch = 135 + Math.random() * 55;
+    cord.frequency.setValueAtTime(pitch, now);
+    cord.frequency.exponentialRampToValueAtTime(pitch * 0.68, now + dur);
+
+    const vg = ctx.createGain();
+    vg.gain.setValueAtTime(0.001, now);
+    vg.gain.linearRampToValueAtTime(0.048 * vol, now + 0.015);
+    vg.gain.exponentialRampToValueAtTime(0.001, now + dur);
+
+    cord.connect(formant);
+    formant.connect(vg);
+    this.connectWithPan(ctx, vg, pan);
+    cord.start(now);
+    cord.stop(now + dur + 0.01);
+  }
+
+  public playDeathCry(intensity = 1.0) {
+    const ctx = this.ensureContext();
+    if (!ctx) return;
+    const ms = performance.now();
+    if (ms - this.lastDeathMs < 185 + Math.random() * 140) return;
+    this.lastDeathMs = ms;
+
+    const now = ctx.currentTime;
+    const vol = Math.min(1.25, Math.max(0.4, intensity));
+    const pan = (Math.random() - 0.5) * 1.4;
+    const dur = 0.28 + Math.random() * 0.22;
+
+    const formant = ctx.createBiquadFilter();
+    formant.type = 'bandpass';
+    const fStart = 720 + Math.random() * 260;
+    formant.frequency.setValueAtTime(fStart, now);
+    formant.frequency.exponentialRampToValueAtTime(290, now + dur);
+    formant.Q.value = 2.8;
+
+    const cord = ctx.createOscillator();
+    cord.type = 'sawtooth';
+    const pitch = 165 + Math.random() * 75;
+    cord.frequency.setValueAtTime(pitch, now);
+    cord.frequency.exponentialRampToValueAtTime(72 + Math.random() * 18, now + dur);
+
+    const breath = ctx.createBufferSource();
+    breath.buffer = this.getNoiseBuffer(ctx);
+    const bMix = ctx.createGain();
+    bMix.gain.value = 0.55;
+
+    const cMix = ctx.createGain();
+    cMix.gain.value = 0.65;
+
+    const vg = ctx.createGain();
+    vg.gain.setValueAtTime(0.001, now);
+    vg.gain.linearRampToValueAtTime(0.062 * vol, now + 0.03);
+    vg.gain.exponentialRampToValueAtTime(0.001, now + dur);
+
+    cord.connect(cMix);
+    cMix.connect(formant);
+    breath.connect(bMix);
+    bMix.connect(formant);
+    formant.connect(vg);
+    this.connectWithPan(ctx, vg, pan);
+
+    cord.start(now);
+    cord.stop(now + dur + 0.01);
+    breath.start(now, Math.random() * 0.2, dur + 0.02);
+  }
+
+  public playSiegeCollapse() {
+    const ctx = this.ensureContext();
+    if (!ctx) return;
+    const ms = performance.now();
+    if (ms - this.lastSiegeDestroyMs < 240) return;
+    this.lastSiegeDestroyMs = ms;
+
+    const now = ctx.currentTime;
+    const boom = ctx.createOscillator();
+    boom.type = 'triangle';
+    boom.frequency.setValueAtTime(98, now);
+    boom.frequency.exponentialRampToValueAtTime(28, now + 0.38);
+    const bg = ctx.createGain();
+    bg.gain.setValueAtTime(0.22, now);
+    bg.gain.exponentialRampToValueAtTime(0.001, now + 0.4);
+    boom.connect(bg);
+    bg.connect(ctx.destination);
+    boom.start(now);
+    boom.stop(now + 0.42);
+
+    const crack = ctx.createBufferSource();
+    crack.buffer = this.getNoiseBuffer(ctx);
+    const bp = ctx.createBiquadFilter();
+    bp.type = 'bandpass';
+    bp.frequency.setValueAtTime(1100, now);
+    bp.frequency.exponentialRampToValueAtTime(320, now + 0.32);
+    bp.Q.value = 1.6;
+    const cg = ctx.createGain();
+    cg.gain.setValueAtTime(0.18, now);
+    cg.gain.exponentialRampToValueAtTime(0.001, now + 0.34);
+    crack.connect(bp);
+    bp.connect(cg);
+    cg.connect(ctx.destination);
+    crack.start(now, Math.random() * 0.2, 0.36);
   }
 
   public playClick() {

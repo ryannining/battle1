@@ -413,7 +413,7 @@ export function buildContinuousLandscape(map: FortressMapData): ContinuousLandsc
       if (p.x > maxX) maxX = p.x;
       if (p.y > maxY) maxY = p.y;
     }
-    const step = 20;
+    const step = 16;
     for (let fy = Math.max(16, minY); fy <= Math.min(worldSize - 16, maxY); fy += step) {
       for (let fx = Math.max(16, minX); fx <= Math.min(worldSize - 16, maxX); fx += step) {
         const jx = fx + (hash2d(fx, fy + 17) - 0.5) * 11;
@@ -423,12 +423,12 @@ export function buildContinuousLandscape(map: FortressMapData): ContinuousLandsc
         const iy = Math.max(0, Math.min(heightSize - 1, Math.floor((jy / worldSize) * (heightSize - 1))));
         const mIdx = (iy * heightSize + ix) * 4;
         if (terrainMasks[mIdx] > 24 || terrainMasks[mIdx + 1] > 28) continue;
-        if (trees.some((tr) => Math.hypot(tr.x - jx, tr.y - jy) < 13)) continue;
+        if (trees.some((tr) => Math.hypot(tr.x - jx, tr.y - jy) < 10)) continue;
         const roll = hash2d(jx + zi * 7, jy);
         trees.push({
           x: jx,
           y: jy,
-          variant: roll < 0.45 ? 0 : roll < 0.8 ? 2 : roll < 0.92 ? 1 : 3,
+          variant: roll < 0.25 ? 0 : roll < 0.5 ? 2 : roll < 0.66 ? 4 : roll < 0.82 ? 5 : roll < 0.93 ? 1 : 3,
           flip: hash2d(jy, jx) > 0.5,
           sizeTier: hash2d(jx * 2, jy * 2) > 0.4 ? 1 : 0,
           tint: 0.86 + hash2d(jx, jy) * 0.16,
@@ -441,7 +441,7 @@ export function buildContinuousLandscape(map: FortressMapData): ContinuousLandsc
   const scatters: ContinuousLandscape['scatters'] = [];
   const scatterMargin = 38;
   const scatterSpan = Math.max(200, worldSize - scatterMargin * 2);
-  const scatterAttempts = worldSize >= 1400 ? 520 : 220;
+  const scatterAttempts = worldSize >= 1400 ? 1550 : 700;
   for (let i = 0; i < scatterAttempts; i++) {
     const sx = hash2d(i + 41, 211) * scatterSpan + scatterMargin;
     const sy = hash2d(i + 41, 307) * scatterSpan + scatterMargin;
@@ -451,26 +451,30 @@ export function buildContinuousLandscape(map: FortressMapData): ContinuousLandsc
     if (terrainMasks[mIdx] > 20 || terrainMasks[mIdx + 1] > 28 || terrainMasks[mIdx + 2] > 24) continue;
     const inTown = townBounds.some((tb) => sx > tb.minX - 18 && sx < tb.maxX + 18 && sy > tb.minY - 18 && sy < tb.maxY + 18);
     if (inTown) continue;
-    const nearStruct = structures.some((st) => Math.hypot(st.x - sx, st.y - sy) < (st.type === 'rice_paddy' ? 44 : 30));
+    const nearStruct = structures.some((st) => Math.hypot(st.x - sx, st.y - sy) < (st.type === 'rice_paddy' ? 42 : 28));
     if (nearStruct) continue;
-    const nearTree = trees.some((tr) => Math.hypot(tr.x - sx, tr.y - sy) < 14);
+    const nearTree = trees.some((tr) => Math.hypot(tr.x - sx, tr.y - sy) < 12);
     if (nearTree) continue;
 
     const elev = heightmap[iy * heightSize + ix];
+    const grassness = terrainMasks[mIdx + 3] / 255;
     const roll = hash2d(i, 409);
     let kind: ContinuousLandscape['scatters'][number]['kind'];
-    if (elev > 14 && roll < 0.55) {
-      kind = roll < 0.22 ? 'rock_boulder' : roll < 0.4 ? 'rock_cluster' : 'rock_small';
-    } else if (roll < 0.14) {
+    if (elev > 14 && roll < 0.52) {
+      kind = roll < 0.18 ? 'rock_boulder' : roll < 0.34 ? 'rock_cluster' : 'rock_small';
+    } else if (grassness < 0.45) {
+      // Dirt/soil patches get more small pebbles & dry tufts
+      kind = roll < 0.56 ? 'rock_small' : roll < 0.72 ? 'rock_cluster' : 'grass_tuft';
+    } else if (roll < 0.16) {
       kind = 'rock_small';
     } else if (roll < 0.22) {
       kind = 'rock_cluster';
-    } else if (roll < 0.58) {
+    } else if (roll < 0.72) {
       kind = 'grass_tuft';
     } else {
       kind = 'grass_tall';
     }
-    scatters.push({ x: sx, y: sy, kind, tint: 0.90 + hash2d(i, 503) * 0.16 });
+    scatters.push({ x: sx, y: sy, kind, tint: 0.88 + hash2d(i, 503) * 0.18 });
   }
 
   return {

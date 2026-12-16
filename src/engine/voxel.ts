@@ -2295,67 +2295,118 @@ export function buildStructureSample(variant: StructureSampleVariant): VoxelChar
   }
 
   if (variant === 'siege_tower') {
-    const pal = { '1': '#7A5230', '2': '#4D321C', '3': '#A6784A', '4': '#5A5E66', '5': '#A63628', '6': '#E6BA64' };
-    const wheels = createVoxelGrid(52, 12, 52, -26, 0, -26);
-    for (const wx of [4, 41]) {
-      for (const wz of [0, 48]) wheels.box(wx, 0, wz, wx + 6, 8, wz + 3, '4');
-    }
-    wheels.box(3, 8, 3, 48, 11, 48, '2');
-
-    const tower = createVoxelGrid(42, 82, 42, -21, 12, -21);
-    tower.boxFn(0, 0, 0, 41, 81, 41, (x, y, z) => {
-      const edge = x <= 2 || x >= 39 || z <= 2 || z >= 39;
-      if (!edge) return '';
-      if (y >= 74) return (x + z) % 7 < 4 ? '5' : '0';
-      if ((x <= 3 || x >= 38) && (z <= 3 || z >= 38)) return '2';
-      if (z >= 39 && y >= 54 && y <= 68 && x >= 12 && x <= 29) return '6';
-      return y % 16 <= 1 ? '2' : (x + y) % 5 === 0 ? '3' : '1';
-    });
-
-    const ramp = createVoxelGrid(24, 34, 4, -12, 58, 21);
-    ramp.boxFn(0, 0, 0, 23, 33, 3, (x, y) => (x <= 1 || x >= 22 ? '4' : y % 5 === 0 ? '3' : '1'));
-
+    // Field Medic (Tabib Medan): 10cm/voxel human healer with white/sage robe, crimson cross & glowing herb staff
+    const pal: Record<string, string> = {
+      '1': '#EDE4D0', // ivory healer robe
+      '2': '#3B7A57', // sage-green shoulder mantle
+      '3': '#E2BC96', // skin
+      '4': '#241C15', // boots/hair
+      '5': '#C9342B', // crimson medical cross
+      '6': '#E6BA64', // gold trim
+      '7': '#6E4728', // wooden staff
+      '8': '#3A3F46', // leggings
+      L: '#78FF9C',   // glowing jade healing lantern
+    };
+    const parts: Record<string, VoxelPart> = {
+      legL: { size: [2, 8, 2], pivot: [1, 8, 0], offset: [0, 0, -1], layers: boxLayers(2, 8, 2, (_x, y) => (y < 2 ? '4' : y < 5 ? '8' : '1')) },
+      legR: { size: [2, 8, 2], pivot: [-2, 8, 0], offset: [-3, 0, -1], layers: boxLayers(2, 8, 2, (_x, y) => (y < 2 ? '4' : y < 5 ? '8' : '1')) },
+      torso: {
+        size: [6, 7, 4],
+        pivot: [0, 8, 0],
+        offset: [-3, 8, -2],
+        layers: boxLayers(6, 7, 4, (x, y, z) => {
+          if (y === 0) return '6';
+          if (y >= 5) return '2';
+          if (z === 3 && ((x === 2 || x === 3) && y >= 2 && y <= 4 || (y === 3 && x >= 1 && x <= 4))) return '5';
+          return '1';
+        }),
+      },
+      head: {
+        size: [4, 5, 4],
+        pivot: [0, 15, 0],
+        offset: [-2, 15, -2],
+        layers: boxLayers(4, 5, 4, (x, y, z) => {
+          if (y === 4) return '2';
+          if (y === 3) return z === 3 && (x === 1 || x === 2) ? '5' : '2';
+          return z === 3 ? '3' : '4';
+        }),
+      },
+      armL: { size: [2, 6, 3], pivot: [4, 14, 0], offset: [3, 9, -1], layers: boxLayers(2, 6, 3, (_x, y, z) => (y < 2 ? '3' : z === 2 && y <= 3 ? '5' : '1')) },
+      armR: { size: [2, 6, 2], pivot: [-4, 14, 0], offset: [-5, 9, -1], layers: boxLayers(2, 6, 2, (_x, y) => (y < 2 ? '3' : '1')) },
+      weapon: {
+        size: [3, 15, 3],
+        pivot: [-4, 10, 1],
+        offset: [-5, 2, 0],
+        layers: boxLayers(3, 15, 3, (x, y, z) => {
+          if (y >= 12) return x === 1 && z === 1 ? 'L' : (y === 14 ? '6' : '0');
+          if (y === 11) return '6';
+          return x === 1 && z === 1 ? '7' : '0';
+        }),
+      },
+    };
     return {
-      name: 'Siege Tower (10cm)',
+      name: 'Tabib Medan (10cm)',
       palette: pal,
-      parts: { wheels: wheels.toPart([0, 0, 0]), tower: tower.toPart([0, 12, 0]), ramp: ramp.toPart([0, 58, 21]) },
+      lights: { L: { glow: 1.5 } },
+      parts,
       animations: {
-        idle: { duration: 1.0, loop: true, tracks: { ramp: kf([[0, [-10, 0, 0]], [0.5, [-6, 0, 0]], [1, [-10, 0, 0]]]) } },
-        attack: { duration: 0.8, loop: false, tracks: { ramp: kf([[0, [-10, 0, 0]], [0.55, [76, 0, 0]], [1, [0, 0, 0]]]) } },
+        idle: { duration: 1.2, loop: true, tracks: { torso: kf([[0, [0, 0, 0]], [0.5, [0, 0, 0], [0, 0.3, 0]], [1, [0, 0, 0]]]) } },
+        walk: {
+          duration: 0.65,
+          loop: true,
+          tracks: {
+            legL: kf([[0, [24, 0, 0]], [0.5, [-24, 0, 0]], [1, [24, 0, 0]]]),
+            legR: kf([[0, [-24, 0, 0]], [0.5, [24, 0, 0]], [1, [-24, 0, 0]]]),
+            armL: kf([[0, [-16, 0, 0]], [0.5, [16, 0, 0]], [1, [-16, 0, 0]]]),
+            armR: kf([[0, [16, 0, 0]], [0.5, [-16, 0, 0]], [1, [16, 0, 0]]]),
+          },
+        },
+        attack: {
+          duration: 0.8,
+          loop: false,
+          tracks: {
+            armR: kf([[0, [0, 0, 0]], [0.45, [-62, 0, 0]], [1, [0, 0, 0]]]),
+            weapon: kf([[0, [0, 0, 0]], [0.45, [-45, 0, 0], [0, 3, 1]], [1, [0, 0, 0]]]),
+          },
+        },
+        death: {
+          duration: 0.65,
+          loop: false,
+          tracks: { torso: kf([[0, [0, 0, 0]], [1, [82, 0, 0], [0, -3, 2]]]) },
+        },
       },
     };
   }
 
   if (variant === 'battering_ram') {
-    const pal = { '1': '#7A5230', '2': '#4D321C', '3': '#A6784A', '4': '#5A5E66', '5': '#8B3A2B', '6': '#E6BA64' };
-    // Authored strictly facing +Z forward (iron ram head at +Z)
-    const frame = createVoxelGrid(42, 40, 66, -21, 0, -33);
-    for (const wx of [0, 38]) {
-      for (const wz of [8, 52]) frame.box(wx, 0, wz, wx + 3, 8, wz + 6, '4');
+    // Heavy Ballista (Balista Berat): wheeled oak carriage + wide torsion bow arms + iron-tipped siege bolt (+Z forward)
+    const pal = { '1': '#7A5230', '2': '#4D321C', '3': '#A6784A', '4': '#5A5E66', '5': '#C4CCD6', '6': '#E6BA64' };
+    const base = createVoxelGrid(38, 22, 52, -19, 0, -26);
+    for (const wx of [1, 34]) {
+      for (const wz of [6, 40]) base.box(wx, 0, wz, wx + 2, 7, wz + 6, '4');
     }
-    for (const px of [3, 36]) {
-      for (const pz of [6, 31, 57]) frame.box(px, 6, pz, px + 2, 26, pz + 2, '2');
-    }
-    for (let y = 26; y < 40; y++) {
-      const inset = y - 26;
-      frame.box(inset, y, 3, 41 - inset, y, 62, y % 2 === 0 ? '5' : '1');
-    }
+    base.box(6, 5, 4, 31, 8, 47, '2');
+    base.box(14, 8, 18, 23, 17, 28, '1');
+    base.box(15, 17, 2, 22, 20, 49, '3'); // bolt rail
 
-    const ramBeam = createVoxelGrid(9, 9, 72, -4, 13, -34);
-    ramBeam.boxFn(0, 0, 0, 8, 8, 71, (x, y, z) => {
-      if ((y === 0 || y === 8) && (x === 0 || x === 8)) return '0';
-      if (z >= 56) return '4';
-      if (z >= 52) return '6';
-      return '3';
-    });
+    const bow = createVoxelGrid(54, 10, 22, -27, 16, 4);
+    for (let x = 0; x < 26; x++) {
+      const bz = Math.floor((25 - x) * 0.38);
+      bow.box(x, 2, bz, x, 6, bz + 3, x < 3 ? '4' : '1');
+      bow.box(53 - x, 2, bz, 53 - x, 6, bz + 3, x < 3 ? '4' : '1');
+    }
+    bow.box(2, 4, 0, 51, 4, 0, '6'); // taut bowstring
+    // Loaded heavy iron-tipped siege bolt
+    bow.box(26, 4, 1, 27, 5, 19, '3');
+    bow.box(25, 3, 18, 28, 6, 21, '5');
 
     return {
-      name: 'Battering Ram (10cm)',
+      name: 'Balista Berat (10cm)',
       palette: pal,
-      parts: { frame: frame.toPart([0, 0, 0]), ramBeam: ramBeam.toPart([0, 18, 0]) },
+      parts: { base: base.toPart([0, 0, 0]), bow: bow.toPart([0, 18, 12]) },
       animations: {
-        idle: { duration: 1.0, loop: true, tracks: { ramBeam: kf([[0, [0, 0, 0], [0, 0, 0]], [0.5, [0, 0, 0], [0, 0, -1.5]], [1, [0, 0, 0], [0, 0, 0]]]) } },
-        attack: { duration: 0.7, loop: false, tracks: { ramBeam: kf([[0, [0, 0, 0], [0, 0, -5]], [0.5, [0, 0, 0], [0, 0, 12]], [1, [0, 0, 0], [0, 0, 0]]]) } },
+        idle: { duration: 1.0, loop: true, tracks: { bow: kf([[0, [0, 0, 0]], [0.5, [-2, 0, 0]], [1, [0, 0, 0]]]) } },
+        attack: { duration: 0.7, loop: false, tracks: { bow: kf([[0, [0, 0, 0], [0, 0, -2]], [0.4, [0, 0, 0], [0, 0, 3]], [1, [0, 0, 0], [0, 0, 0]]]) } },
       },
     };
   }
@@ -2481,32 +2532,61 @@ export function buildAssetById(registryId: string): VoxelCharacter | null {
         name: 'Lizard (Kadal)',
         palette: { '1': '#5C8A47', '2': '#7BA85D', '3': '#3E5E30', '4': '#1E2418' },
         parts: { lizard: g.toPart([0, 0, 0]) },
-        animations: { idle: { duration: 1, loop: true, tracks: { lizard: [[0, [0, 0, 0]]] } } },
+        animations: {
+          idle: {
+            duration: 0.6,
+            loop: true,
+            tracks: {
+              lizard: [[0, [0, -10, 0]], [0.3, [0, 10, 0]], [0.6, [0, -10, 0]]],
+            },
+          },
+        },
       };
     }
     case 'fauna.deer': {
-      // Graceful chestnut deer (Kijang) with slender legs & small antlers
-      const g = createVoxelGrid(8, 15, 14, -4, 0, -7);
-      // 4 slender legs
-      g.box(2, 0, 2, 2, 4, 3, '3');
-      g.box(5, 0, 2, 5, 4, 3, '3');
-      g.box(2, 0, 8, 2, 4, 9, '3');
-      g.box(5, 0, 8, 5, 4, 9, '3');
-      // body + white tail
-      g.box(2, 5, 2, 5, 8, 9, '1');
-      g.box(3, 5, 3, 4, 5, 8, '4');
-      g.box(3, 7, 1, 4, 8, 1, '4');
-      // neck & head
-      g.box(3, 8, 8, 4, 11, 10, '1');
-      g.box(3, 10, 9, 4, 12, 12, '2');
-      // small antlers
-      g.box(2, 13, 9, 2, 14, 10, '3');
-      g.box(5, 13, 9, 5, 14, 10, '3');
+      // Graceful chestnut deer (Kijang) with articulated legs & head for 4-dir walking animation
+      const bodyG = createVoxelGrid(8, 10, 14, -4, 0, -7);
+      bodyG.box(2, 5, 2, 5, 8, 9, '1');
+      bodyG.box(3, 5, 3, 4, 5, 8, '4');
+      bodyG.box(3, 7, 1, 4, 8, 1, '4');
+      const headG = createVoxelGrid(8, 15, 14, -4, 0, -7);
+      headG.box(3, 8, 8, 4, 11, 10, '1');
+      headG.box(3, 10, 9, 4, 12, 12, '2');
+      headG.box(2, 13, 9, 2, 14, 10, '3');
+      headG.box(5, 13, 9, 5, 14, 10, '3');
+      const legFL = createVoxelGrid(8, 6, 14, -4, 0, -7);
+      legFL.box(2, 0, 8, 2, 4, 9, '3');
+      const legFR = createVoxelGrid(8, 6, 14, -4, 0, -7);
+      legFR.box(5, 0, 8, 5, 4, 9, '3');
+      const legBL = createVoxelGrid(8, 6, 14, -4, 0, -7);
+      legBL.box(2, 0, 2, 2, 4, 3, '3');
+      const legBR = createVoxelGrid(8, 6, 14, -4, 0, -7);
+      legBR.box(5, 0, 2, 5, 4, 3, '3');
       return {
         name: 'Deer (Kijang)',
         palette: { '1': '#9C663B', '2': '#B88052', '3': '#54351E', '4': '#EDE6D8' },
-        parts: { deer: g.toPart([0, 0, 0]) },
-        animations: { idle: { duration: 1, loop: true, tracks: { deer: [[0, [0, 0, 0]]] } } },
+        parts: {
+          body: bodyG.toPart([0, 6, 0]),
+          head: headG.toPart([0, 9, 2]),
+          leg_fl: legFL.toPart([-1.5, 4.5, 2]),
+          leg_fr: legFR.toPart([1.5, 4.5, 2]),
+          leg_bl: legBL.toPart([-1.5, 4.5, -4]),
+          leg_br: legBR.toPart([1.5, 4.5, -4]),
+        },
+        animations: {
+          idle: {
+            duration: 0.7,
+            loop: true,
+            tracks: {
+              body: [[0, [0, 0, 0], [0, 0, 0]], [0.35, [0, 0, 0], [0, 0.35, 0]], [0.7, [0, 0, 0], [0, 0, 0]]],
+              head: [[0, [-6, 0, 0]], [0.35, [6, 0, 0]], [0.7, [-6, 0, 0]]],
+              leg_fl: [[0, [-26, 0, 0]], [0.35, [26, 0, 0]], [0.7, [-26, 0, 0]]],
+              leg_br: [[0, [-26, 0, 0]], [0.35, [26, 0, 0]], [0.7, [-26, 0, 0]]],
+              leg_fr: [[0, [26, 0, 0]], [0.35, [-26, 0, 0]], [0.7, [26, 0, 0]]],
+              leg_bl: [[0, [26, 0, 0]], [0.35, [-26, 0, 0]], [0.7, [26, 0, 0]]],
+            },
+          },
+        },
       };
     }
     case 'fauna.junglefowl': {
@@ -2524,7 +2604,15 @@ export function buildAssetById(registryId: string): VoxelCharacter | null {
         name: 'Jungle Fowl (Ayam Hutan)',
         palette: { '1': '#B84A27', '2': '#263342', '3': '#E6B85C', '4': '#D93426', '5': '#C49A45' },
         parts: { fowl: g.toPart([0, 0, 0]) },
-        animations: { idle: { duration: 1, loop: true, tracks: { fowl: [[0, [0, 0, 0]]] } } },
+        animations: {
+          idle: {
+            duration: 0.55,
+            loop: true,
+            tracks: {
+              fowl: [[0, [-8, 0, 0], [0, 0, 0]], [0.275, [8, 0, 0], [0, 0.3, 0]], [0.55, [-8, 0, 0], [0, 0, 0]]],
+            },
+          },
+        },
       };
     }
     case 'fx.fire': {
@@ -3384,12 +3472,10 @@ const DOME_LIGHTS: V3[] = Array.from({ length: 5 }, (_, i) => {
   return [r * Math.cos(phi), y, r * Math.sin(phi)] as V3;
 });
 
-const RAY_STEPS = [1.1, 2.3, 3.9, 6.0, 9.0, 13.0];
-const DOME_STEPS = [1.0, 2.2, 4.5, 7.5];
 const dot3 = (a: V3, b: V3) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
 const IS_LE = typeof Uint32Array !== 'undefined' && new Uint8Array(new Uint32Array([0x01020304]).buffer)[0] === 4;
 
-// Reusable typed buffers for zero-GC 3D raytracing, separable blurred ground shadow & Z-buffer baking
+// Reusable typed buffers for zero-GC 3D DDA raytracing with 4x4x4 brick skipping, blurred ground shadow & Z-buffer baking
 let sharedAoBits = new Uint32Array(65536);
 function ensureAoBits(totalBits: number): Uint32Array {
   const words = (totalBits + 31) >>> 5;
@@ -3398,6 +3484,169 @@ function ensureAoBits(totalBits: number): Uint32Array {
   }
   sharedAoBits.fill(0, 0, words);
   return sharedAoBits;
+}
+
+let sharedBrickBits = new Uint32Array(8192);
+function ensureBrickBits(totalBricks: number): Uint32Array {
+  const words = (totalBricks + 31) >>> 5;
+  if (sharedBrickBits.length < words) {
+    sharedBrickBits = new Uint32Array(words);
+  }
+  sharedBrickBits.fill(0, 0, words);
+  return sharedBrickBits;
+}
+
+function traceOccRayDDA(
+  occBits: Uint32Array,
+  brickBits: Uint32Array,
+  bMinX: number, bMinY: number, bMinZ: number,
+  gSx: number, gSy: number, gSz: number,
+  gRowStride: number, gLayerStride: number,
+  bRowStride: number, bLayerStride: number,
+  rx0: number, ry0: number, rz0: number,
+  dx: number, dy: number, dz: number,
+  maxDist: number,
+): boolean {
+  const sx = rx0 - bMinX;
+  const sy = ry0 - bMinY;
+  const sz = rz0 - bMinZ;
+  let ix = Math.floor(sx);
+  let iy = Math.floor(sy);
+  let iz = Math.floor(sz);
+
+  const stepX = dx >= 0 ? 1 : -1;
+  const stepY = dy >= 0 ? 1 : -1;
+  const stepZ = dz >= 0 ? 1 : -1;
+  const invDx = Math.abs(dx) > 1e-6 ? 1 / Math.abs(dx) : 1e9;
+  const invDy = Math.abs(dy) > 1e-6 ? 1 / Math.abs(dy) : 1e9;
+  const invDz = Math.abs(dz) > 1e-6 ? 1 / Math.abs(dz) : 1e9;
+  let tMaxX = dx > 1e-6 ? (ix + 1 - sx) * invDx : dx < -1e-6 ? (sx - ix) * invDx : 1e9;
+  let tMaxY = dy > 1e-6 ? (iy + 1 - sy) * invDy : dy < -1e-6 ? (sy - iy) * invDy : 1e9;
+  let tMaxZ = dz > 1e-6 ? (iz + 1 - sz) * invDz : dz < -1e-6 ? (sz - iz) * invDz : 1e9;
+
+  let t = 0;
+  if (ix < 0 || ix >= gSx || iy < 0 || iy >= gSy || iz < 0 || iz >= gSz) {
+    const tx0 = dx > 1e-6 ? (0 - sx) / dx : dx < -1e-6 ? (gSx - sx) / dx : -1e9;
+    const tx1 = dx > 1e-6 ? (gSx - sx) / dx : dx < -1e-6 ? (0 - sx) / dx : 1e9;
+    const ty0 = dy > 1e-6 ? (0 - sy) / dy : dy < -1e-6 ? (gSy - sy) / dy : -1e9;
+    const ty1 = dy > 1e-6 ? (gSy - sy) / dy : dy < -1e-6 ? (0 - sy) / dy : 1e9;
+    const tz0 = dz > 1e-6 ? (0 - sz) / dz : dz < -1e-6 ? (gSz - sz) / dz : -1e9;
+    const tz1 = dz > 1e-6 ? (gSz - sz) / dz : dz < -1e-6 ? (0 - sz) / dz : 1e9;
+    const tEnter = Math.max(0, Math.min(tx0, tx1), Math.min(ty0, ty1), Math.min(tz0, tz1));
+    const tExit = Math.min(Math.max(tx0, tx1), Math.max(ty0, ty1), Math.max(tz0, tz1));
+    if (tEnter > tExit || tEnter > maxDist) return false;
+    t = tEnter + 1e-4;
+    ix = Math.floor(sx + dx * t);
+    iy = Math.floor(sy + dy * t);
+    iz = Math.floor(sz + dz * t);
+    tMaxX = dx > 1e-6 ? (ix + 1 - sx) * invDx : dx < -1e-6 ? (sx - ix) * invDx : 1e9;
+    tMaxY = dy > 1e-6 ? (iy + 1 - sy) * invDy : dy < -1e-6 ? (sy - iy) * invDy : 1e9;
+    tMaxZ = dz > 1e-6 ? (iz + 1 - sz) * invDz : dz < -1e-6 ? (sz - iz) * invDz : 1e9;
+  }
+
+  for (let iter = 0; iter < 160 && t <= maxDist; iter++) {
+    if (ix < 0 || ix >= gSx || iy < 0 || iy >= gSy || iz < 0 || iz >= gSz) return false;
+    const bx = ix >>> 2;
+    const by = iy >>> 2;
+    const bz = iz >>> 2;
+    const kbi = by * bLayerStride + bz * bRowStride + bx;
+    if ((brickBits[kbi >>> 5] & (1 << (kbi & 31))) === 0) {
+      const bxExit = dx > 1e-6 ? ((bx + 1) * 4 - sx) * invDx : dx < -1e-6 ? (sx - bx * 4) * invDx : 1e9;
+      const byExit = dy > 1e-6 ? ((by + 1) * 4 - sy) * invDy : dy < -1e-6 ? (sy - by * 4) * invDy : 1e9;
+      const bzExit = dz > 1e-6 ? ((bz + 1) * 4 - sz) * invDz : dz < -1e-6 ? (sz - bz * 4) * invDz : 1e9;
+      const nextT = Math.min(bxExit, byExit, bzExit) + 1e-4;
+      if (nextT > maxDist) return false;
+      t = nextT;
+      ix = Math.floor(sx + dx * t);
+      iy = Math.floor(sy + dy * t);
+      iz = Math.floor(sz + dz * t);
+      tMaxX = dx > 1e-6 ? (ix + 1 - sx) * invDx : dx < -1e-6 ? (sx - ix) * invDx : 1e9;
+      tMaxY = dy > 1e-6 ? (iy + 1 - sy) * invDy : dy < -1e-6 ? (sy - iy) * invDy : 1e9;
+      tMaxZ = dz > 1e-6 ? (iz + 1 - sz) * invDz : dz < -1e-6 ? (sz - iz) * invDz : 1e9;
+      continue;
+    }
+
+    const bi = iy * gLayerStride + iz * gRowStride + ix;
+    if ((occBits[bi >>> 5] & (1 << (bi & 31))) !== 0) return true;
+
+    if (tMaxX < tMaxY) {
+      if (tMaxX < tMaxZ) {
+        t = tMaxX;
+        ix += stepX;
+        tMaxX += invDx;
+      } else {
+        t = tMaxZ;
+        iz += stepZ;
+        tMaxZ += invDz;
+      }
+    } else {
+      if (tMaxY < tMaxZ) {
+        t = tMaxY;
+        iy += stepY;
+        tMaxY += invDy;
+      } else {
+        t = tMaxZ;
+        iz += stepZ;
+        tMaxZ += invDz;
+      }
+    }
+  }
+  return false;
+}
+
+/**
+ * Simulate a white ground plane (y = 0.05, normal [0, 1, 0]) under the exact same
+ * 6-ray DDA lighting equation as voxel faces, then convert light loss (1 - shade/litRef)
+ * directly into shadow alpha.
+ */
+function traceGroundShadowGrid(
+  occBits: Uint32Array,
+  brickBits: Uint32Array,
+  bMinX: number, bMinY: number, bMinZ: number,
+  gSx: number, gSy: number, gSz: number,
+  gRowStride: number, gLayerStride: number,
+  bRowStride: number, bLayerStride: number,
+  groundBuf: Float32Array,
+  gBaseX: number, gBaseZ: number,
+  gmW: number, gmD: number,
+  maxY: number,
+): void {
+  const sunMaxDist = Math.max(18, Math.min(110, maxY * 1.35 + 6));
+  const domeLen = DOME_LIGHTS.length;
+  const sunTerm = 0.44 * SUN[1];
+  const litRef = 0.12 + 0.44 + sunTerm; // brightness of unoccluded white ground
+  for (let gz = 0; gz < gmD; gz++) {
+    const wz = gBaseZ + gz + 0.5;
+    const row = gz * gmW;
+    for (let gx = 0; gx < gmW; gx++) {
+      const wx = gBaseX + gx + 0.5;
+      const sunHit = traceOccRayDDA(
+        occBits, brickBits,
+        bMinX, bMinY, bMinZ, gSx, gSy, gSz,
+        gRowStride, gLayerStride, bRowStride, bLayerStride,
+        wx, 0.05, wz, SUN[0], SUN[1], SUN[2], sunMaxDist,
+      );
+      let open = 0;
+      for (let di = 0; di < domeLen; di++) {
+        const dl = DOME_LIGHTS[di];
+        if (
+          !traceOccRayDDA(
+            occBits, brickBits,
+            bMinX, bMinY, bMinZ, gSx, gSy, gSz,
+            gRowStride, gLayerStride, bRowStride, bLayerStride,
+            wx, 0.05, wz, dl[0], dl[1], dl[2], 9.0,
+          )
+        ) {
+          open++;
+        }
+      }
+      const skyVis = open / domeLen;
+      const sunVis = sunHit ? 0.0 : 1.0;
+      const whiteGroundShade = 0.12 + 0.44 * skyVis + sunTerm * sunVis;
+      const shadowAlpha = Math.max(0, Math.min(1, 1 - whiteGroundShade / litRef));
+      if (shadowAlpha > 0.004) groundBuf[row + gx] = shadowAlpha;
+    }
+  }
 }
 
 let sharedShadowA = new Float32Array(65536);
@@ -3493,7 +3742,7 @@ export interface VoxelRenderOpts {
  * cast sun shadow darkens ~27%, tight contact AO darkens up to ~44%, so
  * ground shadows harmonize with voxel self-shadowing instead of crushing to black.
  */
-const GROUND_SHADOW_MAX_ALPHA = 0.56;
+const GROUND_SHADOW_MAX_ALPHA = 1.0;
 
 export interface GroundShadowMap {
   baseX: number;
@@ -3590,6 +3839,12 @@ export function collectVoxelFaces(
   const occBits = useGrid ? ensureAoBits(totalGridVoxels) : null;
   const gRowStride = gSx;
   const gLayerStride = gSx * gSz;
+  const bSx = (gSx + 3) >>> 2;
+  const bSy = (gSy + 3) >>> 2;
+  const bSz = (gSz + 3) >>> 2;
+  const bRowStride = bSx;
+  const bLayerStride = bSx * bSz;
+  const brickBits = occBits ? ensureBrickBits(bSx * bSy * bSz) : null;
 
   const isOcc = (cx: number, cy: number, cz: number): boolean => {
     if (!occBits) return false;
@@ -3637,6 +3892,10 @@ export function collectVoxelFaces(
             if (ix >= 0 && ix < gSx && iy >= 0 && iy < gSy && iz >= 0 && iz < gSz) {
               const bi = iy * gLayerStride + iz * gRowStride + ix;
               occBits[bi >>> 5] |= 1 << (bi & 31);
+              if (brickBits) {
+                const kbi = (iy >>> 2) * bLayerStride + (iz >>> 2) * bRowStride + (ix >>> 2);
+                brickBits[kbi >>> 5] |= 1 << (kbi & 31);
+              }
             }
           }
         }
@@ -3696,27 +3955,6 @@ export function collectVoxelFaces(
           const cy = M[3] * wx + M[4] * wy + M[5] * wz + T[1];
           const cz = M[6] * wx + M[7] * wy + M[8] * wz + T[2];
 
-          // Single-pass directional sun + soft contact/overhang shadow projection (blurred smoothly below)
-          if (groundBuf && cy >= 0.3) {
-            const reach = cy < 88 ? cy : 88;
-            const sGx = Math.floor(cx + reach * SUN_STEP_X) - gBaseX;
-            const sGz = Math.floor(cz + reach * SUN_STEP_Z) - gBaseZ;
-            if (sGx >= 0 && sGx < gmW && sGz >= 0 && sGz < gmD) {
-              const sunW = cy <= 8 ? 0.78 : Math.max(0.28, 0.78 - (cy - 8) * 0.008);
-              const si = sGz * gmW + sGx;
-              if (sunW > groundBuf[si]) groundBuf[si] = sunW;
-            }
-            if (cy <= 24) {
-              const dGx = Math.floor(cx) - gBaseX;
-              const dGz = Math.floor(cz) - gBaseZ;
-              if (dGx >= 0 && dGx < gmW && dGz >= 0 && dGz < gmD) {
-                const contactW = cy <= 3 ? 0.95 : Math.max(0.22, 0.66 - cy * 0.018);
-                const di = dGz * gmW + dGx;
-                if (contactW > groundBuf[di]) groundBuf[di] = contactW;
-              }
-            }
-          }
-
           const px = cx - cz;
           const py = (cx + cz) * 0.5 - cy;
           const baseDepth = cx * VIEW[0] + cy * VIEW[1] + cz * VIEW[2];
@@ -3733,7 +3971,7 @@ export function collectVoxelFaces(
             // 6-light ray tracing on surface: 5 sky-dome rays (0.15 each = 0.75) + 1 key sun (0.25/0.50); floor 0.25
             let skyVis = 1.0;
             let sunVis = vf.nDotSun > 0.06 ? 1.0 : 0.0;
-            if (occBits) {
+            if (occBits && brickBits) {
               const rx0 = cx + vf.wn[0] * 1.06;
               const ry0 = cy + vf.wn[1] * 1.06;
               const rz0 = cz + vf.wn[2] * 1.06;
@@ -3743,36 +3981,30 @@ export function collectVoxelFaces(
                 let open = 0;
                 for (let di = 0; di < domes.length; di++) {
                   const dl = domes[di];
-                  let hit = false;
-                  for (let si = 0; si < DOME_STEPS.length; si++) {
-                    const t = DOME_STEPS[si];
-                    const qx = Math.floor(rx0 + dl[0] * t) - bMinX;
-                    const qy = Math.floor(ry0 + dl[1] * t) - bMinY;
-                    const qz = Math.floor(rz0 + dl[2] * t) - bMinZ;
-                    if (qx < 0 || qx >= gSx || qy < 0 || qy >= gSy || qz < 0 || qz >= gSz) break;
-                    const bi = qy * gLayerStride + qz * gRowStride + qx;
-                    if ((occBits[bi >>> 5] & (1 << (bi & 31))) !== 0) {
-                      hit = true;
-                      break;
-                    }
+                  if (
+                    !traceOccRayDDA(
+                      occBits, brickBits,
+                      bMinX, bMinY, bMinZ, gSx, gSy, gSz,
+                      gRowStride, gLayerStride, bRowStride, bLayerStride,
+                      rx0, ry0, rz0, dl[0], dl[1], dl[2], 9.0,
+                    )
+                  ) {
+                    open++;
                   }
-                  if (!hit) open++;
                 }
                 skyVis = open / domes.length;
               }
 
               if (sunVis > 0) {
-                for (let si = 0; si < RAY_STEPS.length; si++) {
-                  const t = RAY_STEPS[si];
-                  const qx = Math.floor(rx0 + SUN[0] * t) - bMinX;
-                  const qy = Math.floor(ry0 + SUN[1] * t) - bMinY;
-                  const qz = Math.floor(rz0 + SUN[2] * t) - bMinZ;
-                  if (qx < 0 || qx >= gSx || qy < 0 || qy >= gSy || qz < 0 || qz >= gSz) break;
-                  const bi = qy * gLayerStride + qz * gRowStride + qx;
-                  if ((occBits[bi >>> 5] & (1 << (bi & 31))) !== 0) {
-                    sunVis = 0.0;
-                    break;
-                  }
+                if (
+                  traceOccRayDDA(
+                    occBits, brickBits,
+                    bMinX, bMinY, bMinZ, gSx, gSy, gSz,
+                    gRowStride, gLayerStride, bRowStride, bLayerStride,
+                    rx0, ry0, rz0, SUN[0], SUN[1], SUN[2], 48.0,
+                  )
+                ) {
+                  sunVis = 0.0;
                 }
               }
             }
@@ -3819,9 +4051,17 @@ export function collectVoxelFaces(
     }
   }
 
-  // Build 1 single 2-pass separable blurred soft shadow map (subtle opacity, zero polygon overhead)
+  // Raytrace ground shadow & contact AO (1 sun ray + 5 sky-dome rays per ground cell)
   let groundShadow: GroundShadowMap | undefined;
   if (groundBuf && shadowBufs) {
+    if (occBits && brickBits) {
+      traceGroundShadowGrid(
+        occBits, brickBits,
+        bMinX, bMinY, bMinZ, gSx, gSy, gSz,
+        gRowStride, gLayerStride, bRowStride, bLayerStride,
+        groundBuf, gBaseX, gBaseZ, gmW, gmD, wMaxY,
+      );
+    }
     if (occBits) {
       const iy0 = 0 - bMinY;
       const iy1 = 1 - bMinY;
@@ -3855,11 +4095,7 @@ export function collectVoxelFaces(
       }
     }
 
-    const span = Math.max(wMaxX - wMinX, wMaxZ - wMinZ);
-    const blurR = span <= 48 ? 2 : span <= 95 ? 3 : 4;
-    boxBlur1DPass(groundBuf, shadowBufs.tmp, gmW, gmD, blurR);
-    boxBlur1DPass(groundBuf, shadowBufs.tmp, gmW, gmD, blurR);
-    boxBlur1DPass(groundBuf, shadowBufs.tmp, gmW, gmD, blurR);
+    // Crisp unblurred voxel ground shadow (no box blur)
 
     let sMinX = gmW, sMaxX = -1, sMinZ = gmD, sMaxZ = -1;
     const MAX_ALPHA = GROUND_SHADOW_MAX_ALPHA;
@@ -3906,9 +4142,14 @@ export function collectVoxelFaces(
   return { faces, minX, maxX, minY, maxY, groundShadow };
 }
 
-export function measureVoxelBounds(char: VoxelCharacter, yawDeg: number, anim: string, timeSec: number): Omit<VoxelBounds, 'faces'> {
-  const { faces: _f, ...bounds } = collectVoxelFaces(char, yawDeg, anim, timeSec);
-  return bounds;
+export function measureVoxelBounds(
+  char: VoxelCharacter,
+  yawDeg: number,
+  anim: string,
+  timeSec: number,
+  wantGroundShadow = false,
+): { minX: number; maxX: number; minY: number; maxY: number } {
+  return measureFastBakeBounds(char, yawDeg, anim, timeSec, wantGroundShadow);
 }
 
 function drawBlurredGroundShadow(
@@ -3934,8 +4175,7 @@ function drawBlurredGroundShadow(
   }
   smCtx.putImageData(imgData, 0, 0);
   ctx.save();
-  ctx.imageSmoothingEnabled = true;
-  ctx.imageSmoothingQuality = 'high';
+  ctx.imageSmoothingEnabled = false;
   ctx.transform(
     s,
     0.5 * s,
@@ -3969,7 +4209,7 @@ function renderVoxelFromBounds(
   } else {
     const pad = Math.max(2, Math.min(W, H) * 0.04);
     s = Math.min((W - pad * 2) / bw, (H - pad * 2) / bh);
-    originX = W / 2; // ground center x=0,z=0 projects to (0,0)
+    originX = (W - bw * s) * 0.5 - minX * s;
     groundY = H - pad - maxY * s;
   }
 
@@ -4005,8 +4245,62 @@ function renderVoxelFromBounds(
   }
 }
 
+let previewFastCanvas: HTMLCanvasElement | null = null;
+
 export function renderVoxel(ctx: CanvasRenderingContext2D, char: VoxelCharacter, opts: VoxelRenderOpts): void {
   const wantShadow = Boolean(opts.shadow);
+  if (!opts.outline && typeof document !== 'undefined') {
+    const W = opts.width;
+    const H = opts.height;
+    const rw = Math.min(240, W);
+    const rh = Math.min(240, H);
+    const ratio = rw / Math.max(1, W);
+    let s = opts.fixedScale;
+    let originX = opts.fixedOrigin?.[0];
+    let groundY = opts.fixedOrigin?.[1];
+    if (s === undefined || originX === undefined || groundY === undefined) {
+      const b = measureFastBakeBounds(char, opts.yawDeg, opts.anim, opts.timeSec, wantShadow);
+      const bw = Math.max(0.001, b.maxX - b.minX);
+      const bh = Math.max(0.001, b.maxY - b.minY);
+      const pad = Math.max(2, Math.min(W, H) * 0.04);
+      s = Math.min((W - pad * 2) / bw, (H - pad * 2) / bh);
+      originX = (W - bw * s) * 0.5 - b.minX * s;
+      groundY = H - pad - b.maxY * s;
+    }
+    if (!previewFastCanvas) previewFastCanvas = document.createElement('canvas');
+    if (previewFastCanvas.width !== rw || previewFastCanvas.height !== rh) {
+      previewFastCanvas.width = rw;
+      previewFastCanvas.height = rh;
+    }
+    const fctx = previewFastCanvas.getContext('2d');
+    if (fctx) {
+      const mask = wantShadow ? getPreviewShadowMask(rw, rh) : undefined;
+      rasterizeVoxelBakeToCanvas(
+        fctx,
+        char,
+        opts.yawDeg,
+        opts.anim,
+        opts.timeSec,
+        rw,
+        rh,
+        s * ratio,
+        originX * ratio,
+        groundY * ratio,
+        mask,
+        0,
+      );
+      ctx.clearRect(0, 0, W, H);
+      if (opts.background) {
+        ctx.fillStyle = opts.background;
+        ctx.fillRect(0, 0, W, H);
+      }
+      ctx.save();
+      ctx.imageSmoothingEnabled = false;
+      ctx.drawImage(previewFastCanvas, 0, 0, rw, rh, 0, 0, W, H);
+      ctx.restore();
+      return;
+    }
+  }
   const bounds = collectVoxelFaces(char, opts.yawDeg, opts.anim, opts.timeSec, {
     collectGroundShadow: wantShadow,
   });
@@ -4107,8 +4401,7 @@ function measureFastBakeBounds(
   }
 
   if (wantGroundShadow && Number.isFinite(shMinX)) {
-    const span = Math.max(wMaxX - wMinX, wMaxZ - wMinZ);
-    const blurPad = (span <= 48 ? 2 : span <= 95 ? 3 : 4) * 3 + 3;
+    const blurPad = 2;
     const x0 = Math.floor(shMinX) - blurPad;
     const x1 = Math.ceil(shMaxX) + blurPad;
     const z0 = Math.floor(shMinZ) - blurPad;
@@ -4141,6 +4434,7 @@ function rasterizeVoxelBakeToCanvas(
   groundY: number,
   shadowMaskCanvas?: HTMLCanvasElement,
   frameIdx = 0,
+  depthOutCtx?: CanvasRenderingContext2D,
 ): void {
   const lightDefs = char.lights;
   ctx.clearRect(0, 0, W, H);
@@ -4197,6 +4491,12 @@ function rasterizeVoxelBakeToCanvas(
   const occBits = totalGridVoxels <= 16_000_000 ? ensureAoBits(totalGridVoxels) : null;
   const gRowStride = gSx;
   const gLayerStride = gSx * gSz;
+  const bSx = (gSx + 3) >>> 2;
+  const bSy = (gSy + 3) >>> 2;
+  const bSz = (gSz + 3) >>> 2;
+  const bRowStride = bSx;
+  const bLayerStride = bSx * bSz;
+  const brickBits = occBits ? ensureBrickBits(bSx * bSy * bSz) : null;
 
   const wantGroundShadow = Boolean(shadowMaskCanvas);
   const gmPad = Math.min(72, Math.max(20, Math.ceil(Math.max(0, wMaxY) * 0.65) + 14));
@@ -4232,6 +4532,10 @@ function rasterizeVoxelBakeToCanvas(
             if (ix >= 0 && ix < gSx && iy >= 0 && iy < gSy && iz >= 0 && iz < gSz) {
               const bi = iy * gLayerStride + iz * gRowStride + ix;
               occBits[bi >>> 5] |= 1 << (bi & 31);
+              if (brickBits) {
+                const kbi = (iy >>> 2) * bLayerStride + (iz >>> 2) * bRowStride + (ix >>> 2);
+                brickBits[kbi >>> 5] |= 1 << (kbi & 31);
+              }
             }
           }
         }
@@ -4313,26 +4617,6 @@ function rasterizeVoxelBakeToCanvas(
           const cy = M[3] * wx + M[4] * wy + M[5] * wz + T[1];
           const cz = M[6] * wx + M[7] * wy + M[8] * wz + T[2];
 
-          if (groundBuf && cy >= 0.3) {
-            const reach = cy < 88 ? cy : 88;
-            const sGx = Math.floor(cx + reach * SUN_STEP_X) - gBaseX;
-            const sGz = Math.floor(cz + reach * SUN_STEP_Z) - gBaseZ;
-            if (sGx >= 0 && sGx < gmW && sGz >= 0 && sGz < gmD) {
-              const sunW = cy <= 8 ? 0.78 : Math.max(0.28, 0.78 - (cy - 8) * 0.008);
-              const si = sGz * gmW + sGx;
-              if (sunW > groundBuf[si]) groundBuf[si] = sunW;
-            }
-            if (cy <= 24) {
-              const dGx = Math.floor(cx) - gBaseX;
-              const dGz = Math.floor(cz) - gBaseZ;
-              if (dGx >= 0 && dGx < gmW && dGz >= 0 && dGz < gmD) {
-                const contactW = cy <= 3 ? 0.95 : Math.max(0.22, 0.66 - cy * 0.018);
-                const di = dGz * gmW + dGx;
-                if (contactW > groundBuf[di]) groundBuf[di] = contactW;
-              }
-            }
-          }
-
           const csx = originX + (cx - cz) * s;
           const csy = groundY + ((cx + cz) * 0.5 - cy) * s;
           const baseDepth = cx * VIEW[0] + cy * VIEW[1] + cz * VIEW[2];
@@ -4349,7 +4633,7 @@ function rasterizeVoxelBakeToCanvas(
 
             let skyVis = 1.0;
             let sunVis = vf.nDotSun > 0.06 ? 1.0 : 0.0;
-            if (occBits) {
+            if (occBits && brickBits) {
               const rx0 = cx + vf.wn[0] * 1.06;
               const ry0 = cy + vf.wn[1] * 1.06;
               const rz0 = cz + vf.wn[2] * 1.06;
@@ -4358,29 +4642,29 @@ function rasterizeVoxelBakeToCanvas(
                 let open = 0;
                 for (let di = 0; di < domes.length; di++) {
                   const dl = domes[di];
-                  let hit = false;
-                  for (let si = 0; si < DOME_STEPS.length; si++) {
-                    const t = DOME_STEPS[si];
-                    const qx = Math.floor(rx0 + dl[0] * t) - bMinX;
-                    const qy = Math.floor(ry0 + dl[1] * t) - bMinY;
-                    const qz = Math.floor(rz0 + dl[2] * t) - bMinZ;
-                    if (qx < 0 || qx >= gSx || qy < 0 || qy >= gSy || qz < 0 || qz >= gSz) break;
-                    const bi = qy * gLayerStride + qz * gRowStride + qx;
-                    if ((occBits[bi >>> 5] & (1 << (bi & 31))) !== 0) { hit = true; break; }
+                  if (
+                    !traceOccRayDDA(
+                      occBits, brickBits,
+                      bMinX, bMinY, bMinZ, gSx, gSy, gSz,
+                      gRowStride, gLayerStride, bRowStride, bLayerStride,
+                      rx0, ry0, rz0, dl[0], dl[1], dl[2], 9.0,
+                    )
+                  ) {
+                    open++;
                   }
-                  if (!hit) open++;
                 }
                 skyVis = open / domes.length;
               }
               if (sunVis > 0) {
-                for (let si = 0; si < RAY_STEPS.length; si++) {
-                  const t = RAY_STEPS[si];
-                  const qx = Math.floor(rx0 + SUN[0] * t) - bMinX;
-                  const qy = Math.floor(ry0 + SUN[1] * t) - bMinY;
-                  const qz = Math.floor(rz0 + SUN[2] * t) - bMinZ;
-                  if (qx < 0 || qx >= gSx || qy < 0 || qy >= gSy || qz < 0 || qz >= gSz) break;
-                  const bi = qy * gLayerStride + qz * gRowStride + qx;
-                  if ((occBits[bi >>> 5] & (1 << (bi & 31))) !== 0) { sunVis = 0.0; break; }
+                if (
+                  traceOccRayDDA(
+                    occBits, brickBits,
+                    bMinX, bMinY, bMinZ, gSx, gSy, gSz,
+                    gRowStride, gLayerStride, bRowStride, bLayerStride,
+                    rx0, ry0, rz0, SUN[0], SUN[1], SUN[2], 48.0,
+                  )
+                ) {
+                  sunVis = 0.0;
                 }
               }
             }
@@ -4445,8 +4729,16 @@ function rasterizeVoxelBakeToCanvas(
     }
   }
 
-  // Draw blurred soft ground shadow first
+  // Raytrace ground shadow & contact AO first, then blit Z-buffered voxel image on top
   if (groundBuf && shadowBufs && shadowMaskCanvas) {
+    if (occBits && brickBits) {
+      traceGroundShadowGrid(
+        occBits, brickBits,
+        bMinX, bMinY, bMinZ, gSx, gSy, gSz,
+        gRowStride, gLayerStride, bRowStride, bLayerStride,
+        groundBuf, gBaseX, gBaseZ, gmW, gmD, wMaxY,
+      );
+    }
     if (occBits) {
       const iy0 = 0 - bMinY, iy1 = 1 - bMinY;
       if (iy0 >= 0 && iy1 < gSy) {
@@ -4475,11 +4767,7 @@ function rasterizeVoxelBakeToCanvas(
         }
       }
     }
-    const span = Math.max(wMaxX - wMinX, wMaxZ - wMinZ);
-    const blurR = span <= 48 ? 2 : span <= 95 ? 3 : 4;
-    boxBlur1DPass(groundBuf, shadowBufs.tmp, gmW, gmD, blurR);
-    boxBlur1DPass(groundBuf, shadowBufs.tmp, gmW, gmD, blurR);
-    boxBlur1DPass(groundBuf, shadowBufs.tmp, gmW, gmD, blurR);
+    // Crisp unblurred voxel ground shadow (no box blur)
 
     let sMinX = gmW, sMaxX = -1, sMinZ = gmD, sMaxZ = -1;
     const MAX_ALPHA = GROUND_SHADOW_MAX_ALPHA;
@@ -4521,6 +4809,19 @@ function rasterizeVoxelBakeToCanvas(
       ctx.restore();
     }
   }
+
+  // Bake per-pixel Z-buffer (0 = empty/ground shadow, 1..255 = encoded 3D voxel depth)
+  if (depthOutCtx) {
+    const depthImg = depthOutCtx.createImageData(W, H);
+    const depth32 = new Uint32Array(depthImg.data.buffer);
+    const total = W * H;
+    for (let pix = 0; pix < total; pix++) {
+      if (rgba32[pix] === 0) continue;
+      const enc = Math.max(1, Math.min(255, Math.round(128 + zBuf[pix] * (127 / 96))));
+      depth32[pix] = IS_LE ? ((255 << 24) | (enc << 16) | (enc << 8) | enc) : ((enc << 24) | (enc << 16) | (enc << 8) | 255);
+    }
+    depthOutCtx.putImageData(depthImg, 0, 0);
+  }
 }
 
 // ---------------------------------------------------------------- bake
@@ -4531,6 +4832,7 @@ export interface BakeManifestFrame {
 }
 export interface BakeResult {
   canvas: HTMLCanvasElement;
+  depthCanvas?: HTMLCanvasElement;
   manifest: { spriteSize: number; cellWidth?: number; cellHeight?: number; pxPerVoxel?: number; cols: number; rows: number; frames: BakeManifestFrame[] };
 }
 
@@ -4643,6 +4945,13 @@ export function bakeSpritesheetNative(
   const sctx = sheet.getContext('2d')!;
   sctx.imageSmoothingEnabled = true;
   sctx.imageSmoothingQuality = 'high';
+
+  const depthSheet = document.createElement('canvas');
+  depthSheet.width = sheet.width;
+  depthSheet.height = sheet.height;
+  const dsctx = depthSheet.getContext('2d')!;
+  dsctx.imageSmoothingEnabled = false;
+
   const frames: BakeManifestFrame[] = [];
   const SS = Math.max(2, Math.min(3, Math.floor(880 / Math.max(cellW, cellH)) || 2));
 
@@ -4651,6 +4960,12 @@ export function bakeSpritesheetNative(
   cell.height = cellH * SS;
   const cctx = cell.getContext('2d')!;
   cctx.imageSmoothingEnabled = false;
+
+  const depthCell = document.createElement('canvas');
+  depthCell.width = cell.width;
+  depthCell.height = cell.height;
+  const dcctx = depthCell.getContext('2d')!;
+  dcctx.imageSmoothingEnabled = false;
 
   const shadowMaskCanvas = opts.groundShadow ? document.createElement('canvas') : undefined;
 
@@ -4669,12 +4984,14 @@ export function bakeSpritesheetNative(
       originY * SS,
       shadowMaskCanvas,
       job.f,
+      dcctx,
     );
     const dx = job.f * cellW, dy = job.row * cellH;
     sctx.drawImage(cell, 0, 0, cell.width, cell.height, dx, dy, cellW, cellH);
+    dsctx.drawImage(depthCell, 0, 0, depthCell.width, depthCell.height, dx, dy, cellW, cellH);
     frames.push({ key: `${job.angleId}_${job.anim}_${fKey(job.f)}`, angle: job.gameAngle, angle8: job.angleId, anim: job.anim, frame: job.f, x: dx, y: dy, w: cellW, h: cellH, anchorX, anchorY });
   }
-  return { canvas: sheet, manifest: { spriteSize: cellH, cellWidth: cellW, cellHeight: cellH, pxPerVoxel: ppv, cols, rows, frames } };
+  return { canvas: sheet, depthCanvas: depthSheet, manifest: { spriteSize: cellH, cellWidth: cellW, cellHeight: cellH, pxPerVoxel: ppv, cols, rows, frames } };
 }
 function fKey(f: number): number { return f; }
 
@@ -5041,27 +5358,37 @@ export function mapFramesToGameKeys(
   };
 
   if (slot.kind === 'tree') {
-    const allIdle = frames.filter((f) => f.anim === 'idle');
-    const idleFrames = [0, 1, 2, 3].map((idx) => {
-      if (allIdle.length >= 4) {
-        const pick = Math.floor((idx * allIdle.length) / 4);
-        return allIdle[pick] ?? allIdle[0];
-      }
-      return find(0, 'idle', idx) ?? find(0, 'idle', 0) ?? allIdle[0] ?? frames[0];
-    });
-    // Backwards-compatible static keys + 4-frame wind sway animation keys
-    push(`tree_${slot.variant}`, idleFrames[0], false, 0.85);
-    push(`tree_${slot.variant + 4}`, idleFrames[0], true, 0.85);
-    push(`tree_${slot.variant + 8}`, idleFrames[0], false, 1.15);
-    push(`tree_${slot.variant + 12}`, idleFrames[0], true, 1.15);
+    const dir0 = frames.filter((f) => dir8Of(f) === 0 && f.anim === 'idle');
+    const dir2 = frames.filter((f) => dir8Of(f) === 2 && f.anim === 'idle');
+    const idleA = dir0.length ? dir0 : frames.filter((f) => f.anim === 'idle');
+    const idleB = dir2.length ? dir2 : idleA;
+    const pick4 = (arr: BakeManifestFrame[]) =>
+      [0, 1, 2, 3].map((idx) => {
+        if (arr.length >= 4) return arr[Math.floor((idx * arr.length) / 4)] ?? arr[0];
+        return arr[idx % Math.max(1, arr.length)] ?? frames[0];
+      });
+    const framesA = pick4(idleA);
+    const framesB = pick4(idleB);
+    // Rotate 3D tree (dir8=0 vs dir8=2) without flipX so sun lighting & ground shadow stay consistent!
+    push(`tree_${slot.variant}`, framesA[0], false, 0.85);
+    push(`tree_${slot.variant + 4}`, framesB[0], false, 0.85);
+    push(`tree_${slot.variant + 8}`, framesA[0], false, 1.15);
+    push(`tree_${slot.variant + 12}`, framesB[0], false, 1.15);
     for (let f = 0; f < 4; f++) {
-      push(`tree_${slot.variant}_${f}`, idleFrames[f], false, 0.85);
-      push(`tree_${slot.variant + 4}_${f}`, idleFrames[f], true, 0.85);
-      push(`tree_${slot.variant + 8}_${f}`, idleFrames[f], false, 1.15);
-      push(`tree_${slot.variant + 12}_${f}`, idleFrames[f], true, 1.15);
+      push(`tree_${slot.variant}_${f}`, framesA[f], false, 0.85);
+      push(`tree_${slot.variant + 4}_${f}`, framesB[f], false, 0.85);
+      push(`tree_${slot.variant + 8}_${f}`, framesA[f], false, 1.15);
+      push(`tree_${slot.variant + 12}_${f}`, framesB[f], false, 1.15);
     }
   } else if (slot.kind === 'scatter') {
     push(`scatter_${slot.id}`, find(0, 'idle', 0) ?? frames[0]);
+    if (slot.id.startsWith('fauna_')) {
+      for (const a of [0, 1, 2, 3] as VoxelAngleId[]) {
+        for (const f of [0, 1]) {
+          push(`scatter_${slot.id}_${a}_${f}`, findGame(a, 'idle', f) ?? find(0, 'idle', f) ?? frames[0]);
+        }
+      }
+    }
   } else if (slot.kind === 'siege') {
     for (const a of [0, 1, 2, 3] as VoxelAngleId[]) {
       for (const anim of ['idle', 'attack'] as const) {

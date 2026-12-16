@@ -53,10 +53,12 @@ export const VOXEL_ASSET_REGISTRY: VoxelAssetDef[] = [
   { id: 'siege.ladder_crew', kind: 'siege', label: { en: 'Ladder Crew', id: 'Regu Tangga' }, gameSlot: { kind: 'siege', id: 'ladder_crew' }, requiredAnims: ['idle', 'attack'], maxHeight: 48, defaultDir8: EVEN4 },
 
   // ---- Trees -> multi-tree forest grove sprites (4-frame wind sway + flip & sizeTier) ----
-  { id: 'prop.tree.pine', kind: 'tree', label: { en: 'Pine Grove', id: 'Rumpun Pinus' }, gameSlot: { kind: 'tree', variant: 0 }, requiredAnims: ['idle'], maxHeight: 96, defaultDir8: [0] },
-  { id: 'prop.tree.sakura', kind: 'tree', label: { en: 'Sakura Grove', id: 'Rumpun Sakura' }, gameSlot: { kind: 'tree', variant: 1 }, requiredAnims: ['idle'], maxHeight: 96, defaultDir8: [0] },
-  { id: 'prop.tree.broadleaf', kind: 'tree', label: { en: 'Broadleaf Forest', id: 'Rumpun Rimba' }, gameSlot: { kind: 'tree', variant: 2 }, requiredAnims: ['idle'], maxHeight: 96, defaultDir8: [0] },
-  { id: 'prop.tree.dead', kind: 'tree', label: { en: 'Deadwood Grove', id: 'Rumpun Pohon Tua' }, gameSlot: { kind: 'tree', variant: 3 }, requiredAnims: ['idle'], maxHeight: 96, defaultDir8: [0] },
+  { id: 'prop.tree.pine', kind: 'tree', label: { en: 'Pine Grove', id: 'Rumpun Pinus' }, gameSlot: { kind: 'tree', variant: 0 }, requiredAnims: ['idle'], maxHeight: 96, defaultDir8: [0, 2] },
+  { id: 'prop.tree.sakura', kind: 'tree', label: { en: 'Sakura Grove', id: 'Rumpun Sakura' }, gameSlot: { kind: 'tree', variant: 1 }, requiredAnims: ['idle'], maxHeight: 96, defaultDir8: [0, 2] },
+  { id: 'prop.tree.broadleaf', kind: 'tree', label: { en: 'Broadleaf Forest', id: 'Rumpun Rimba' }, gameSlot: { kind: 'tree', variant: 2 }, requiredAnims: ['idle'], maxHeight: 96, defaultDir8: [0, 2] },
+  { id: 'prop.tree.dead', kind: 'tree', label: { en: 'Deadwood Grove', id: 'Rumpun Pohon Tua' }, gameSlot: { kind: 'tree', variant: 3 }, requiredAnims: ['idle'], maxHeight: 96, defaultDir8: [0, 2] },
+  { id: 'prop.tree.willow', kind: 'tree', label: { en: 'Weeping Willow Grove', id: 'Rumpun Pohon Dedalu' }, gameSlot: { kind: 'tree', variant: 4 }, requiredAnims: ['idle'], maxHeight: 96, defaultDir8: [0, 2] },
+  { id: 'prop.tree.bamboo', kind: 'tree', label: { en: 'Bamboo Grove', id: 'Rumpun Bambu Lebat' }, gameSlot: { kind: 'tree', variant: 5 }, requiredAnims: ['idle'], maxHeight: 96, defaultDir8: [0, 2] },
 
   // ---- Grass & rocks -> scatter slots (atlas keys scatter_<id>) ----
   { id: 'prop.grass.tuft', kind: 'grass', label: { en: 'Grass Tuft', id: 'Rumpun Rumput' }, gameSlot: { kind: 'scatter', id: 'grass_tuft' }, requiredAnims: ['idle'], maxHeight: 8, defaultDir8: [0] },
@@ -64,11 +66,11 @@ export const VOXEL_ASSET_REGISTRY: VoxelAssetDef[] = [
   { id: 'prop.rock.small', kind: 'rock', label: { en: 'Small Rock', id: 'Batu Kecil' }, gameSlot: { kind: 'scatter', id: 'rock_small' }, requiredAnims: [], maxHeight: 8, defaultDir8: [0] },
   { id: 'prop.rock.cluster', kind: 'rock', label: { en: 'Rock Cluster', id: 'Gugusan Batu' }, gameSlot: { kind: 'scatter', id: 'rock_cluster' }, requiredAnims: [], maxHeight: 12, defaultDir8: [0] },
   { id: 'prop.rock.boulder', kind: 'rock', label: { en: 'Boulder', id: 'Batu Besar' }, gameSlot: { kind: 'scatter', id: 'rock_boulder' }, requiredAnims: [], maxHeight: 18, defaultDir8: [0] },
-  { id: 'fauna.mars_crawler', kind: 'rock', label: { en: 'Mars Sand-Crawler', id: 'Kumbang Pasir Mars' }, gameSlot: { kind: 'scatter', id: 'fauna_crawler' }, requiredAnims: [], maxHeight: 12, defaultDir8: [0] },
-  { id: 'fauna.mars_drone', kind: 'rock', label: { en: 'Colony Recon Drone', id: 'Drone Pengintai' }, gameSlot: { kind: 'scatter', id: 'fauna_drone' }, requiredAnims: [], maxHeight: 16, defaultDir8: [0] },
-  { id: 'fauna.lizard', kind: 'rock', label: { en: 'Lizard', id: 'Kadal' }, gameSlot: { kind: 'scatter', id: 'fauna_lizard' }, requiredAnims: [], maxHeight: 8, defaultDir8: [0] },
-  { id: 'fauna.deer', kind: 'rock', label: { en: 'Deer', id: 'Kijang' }, gameSlot: { kind: 'scatter', id: 'fauna_deer' }, requiredAnims: [], maxHeight: 16, defaultDir8: [0] },
-  { id: 'fauna.junglefowl', kind: 'rock', label: { en: 'Jungle Fowl', id: 'Ayam Hutan' }, gameSlot: { kind: 'scatter', id: 'fauna_junglefowl' }, requiredAnims: [], maxHeight: 10, defaultDir8: [0] },
+  { id: 'fauna.mars_crawler', kind: 'rock', label: { en: 'Mars Sand-Crawler', id: 'Kumbang Pasir Mars' }, gameSlot: { kind: 'scatter', id: 'fauna_crawler' }, requiredAnims: [], maxHeight: 12, defaultDir8: EVEN4 },
+  { id: 'fauna.mars_drone', kind: 'rock', label: { en: 'Colony Recon Drone', id: 'Drone Pengintai' }, gameSlot: { kind: 'scatter', id: 'fauna_drone' }, requiredAnims: [], maxHeight: 16, defaultDir8: EVEN4 },
+  { id: 'fauna.lizard', kind: 'rock', label: { en: 'Lizard', id: 'Kadal' }, gameSlot: { kind: 'scatter', id: 'fauna_lizard' }, requiredAnims: [], maxHeight: 8, defaultDir8: EVEN4 },
+  { id: 'fauna.deer', kind: 'rock', label: { en: 'Deer', id: 'Kijang' }, gameSlot: { kind: 'scatter', id: 'fauna_deer' }, requiredAnims: [], maxHeight: 16, defaultDir8: EVEN4 },
+  { id: 'fauna.junglefowl', kind: 'rock', label: { en: 'Jungle Fowl', id: 'Ayam Hutan' }, gameSlot: { kind: 'scatter', id: 'fauna_junglefowl' }, requiredAnims: [], maxHeight: 10, defaultDir8: EVEN4 },
   { id: 'fx.fire', kind: 'rock', label: { en: 'Voxel Fire', id: 'Api Voxel' }, gameSlot: { kind: 'scatter', id: 'fx_fire' }, requiredAnims: [], maxHeight: 12, defaultDir8: [0] },
   { id: 'fx.smoke', kind: 'rock', label: { en: 'Voxel Smoke', id: 'Asap Voxel' }, gameSlot: { kind: 'scatter', id: 'fx_smoke' }, requiredAnims: [], maxHeight: 10, defaultDir8: [0] },
 

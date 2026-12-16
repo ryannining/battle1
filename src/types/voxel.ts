@@ -74,7 +74,7 @@ export type VoxelThemeKind = 'character' | 'siege' | 'tree' | 'grass' | 'rock' |
 
 /** Where a baked library specimen plugs into the main game sprite atlas. */
 export type VoxelGameSlot =
-  | { kind: 'tree'; variant: 0 | 1 | 2 | 3 }
+  | { kind: 'tree'; variant: 0 | 1 | 2 | 3 | 4 | 5 }
   | { kind: 'structure'; id: string } // StructureType id (incl. wall_h/wall_v/wall_corner/rice_paddy)
   | { kind: 'unit'; id: string } // UnitTypeId (soldiers/cavalry: has attacker/defender)
   | { kind: 'siege'; id: string } // Siege engine id (no side split: idle/attack)

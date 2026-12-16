@@ -3,6 +3,7 @@ import {
   Castle,
   CloudRain,
   CloudSnow,
+  Crown,
   Dices,
   Globe,
   Moon,
@@ -22,7 +23,7 @@ import { FortressEditorView } from './components/FortressEditorView';
 import { VoxelGeneratorView } from './components/VoxelGeneratorView';
 import { OfficerPortrait } from './components/HistoricalArt';
 import { SiegeBattleView } from './components/SiegeBattleView';
-import { CAMPAIGN_PACKS, MARS_WARS_PACK } from './data/campaigns';
+import { CAMPAIGN_PACKS, GRAND_KINGDOM_PACK, MARS_WARS_PACK } from './data/campaigns';
 import { buildContinuousLandscape } from './engine/landscapeGenerator';
 import { generateSkirmishMap, randomSeedCode } from './engine/skirmishGenerator';
 import { soundFX } from './lib/audio';
@@ -108,7 +109,12 @@ const DIFFICULTY_OPTIONS: { id: SkirmishDifficulty; label: string }[] = [
 
 export default function App() {
   const [battleTheme, setBattleTheme] = useState<BattleThemeId>('three_kingdoms');
-  const basePack = battleTheme === 'wars_on_mars' ? MARS_WARS_PACK : CAMPAIGN_PACKS[0];
+  const basePack =
+    battleTheme === 'wars_on_mars'
+      ? MARS_WARS_PACK
+      : battleTheme === 'grand_kingdom'
+        ? GRAND_KINGDOM_PACK
+        : CAMPAIGN_PACKS[0];
   const [screen, setScreen] = useState<GameScreen>('TITLE_MENU');
   const [lang, setLang] = useState<LanguageMode>('id');
   const [musicMuted, setMusicMuted] = useState<boolean>(soundFX.musicMuted);
@@ -130,7 +136,10 @@ export default function App() {
 
   const previewCanvasRef = useRef<HTMLCanvasElement | null>(null);
 
-  const generatedMap = useMemo(() => generateSkirmishMap(seed, biome), [seed, biome]);
+  const generatedMap = useMemo(
+    () => generateSkirmishMap(seed, biome, battleTheme),
+    [seed, biome, battleTheme],
+  );
   const activeMap = customBattleMap ?? generatedMap;
 
   const playerFaction =
@@ -150,7 +159,15 @@ export default function App() {
       .then((res) => {
         if (cancelled) return;
         setVoxelThemes(res.themes);
-        setActiveVoxelThemeId(res.activeThemeId);
+        setActiveVoxelThemeId((prev) =>
+          battleTheme === 'wars_on_mars'
+            ? 'mars'
+            : battleTheme === 'grand_kingdom'
+              ? 'grand_kingdom'
+              : prev !== 'default'
+                ? prev
+                : res.activeThemeId,
+        );
       })
       .catch(() => { /* fallback to default */ });
     return () => {
@@ -289,16 +306,32 @@ export default function App() {
 
   const handleSelectBattleTheme = (nextTheme: BattleThemeId) => {
     setBattleTheme(nextTheme);
-    const nextPack = nextTheme === 'wars_on_mars' ? MARS_WARS_PACK : CAMPAIGN_PACKS[0];
+    const nextPack =
+      nextTheme === 'wars_on_mars'
+        ? MARS_WARS_PACK
+        : nextTheme === 'grand_kingdom'
+          ? GRAND_KINGDOM_PACK
+          : CAMPAIGN_PACKS[0];
     setPlayerFactionId(nextPack.factions[0].id);
     setEnemyFactionId(nextPack.factions[1].id);
-    if (nextTheme === 'wars_on_mars' && voxelThemes.some((t) => t.id === 'mars')) {
+    if (nextTheme === 'wars_on_mars') {
       setActiveVoxelThemeId('mars');
-    } else if (nextTheme === 'three_kingdoms' && activeVoxelThemeId === 'mars') {
+      void activateServerVoxelTheme('mars').catch(() => {});
+    } else if (nextTheme === 'grand_kingdom') {
+      setActiveVoxelThemeId('grand_kingdom');
+      void activateServerVoxelTheme('grand_kingdom').catch(() => {});
+    } else if (activeVoxelThemeId === 'mars' || activeVoxelThemeId === 'grand_kingdom') {
       setActiveVoxelThemeId('default');
+      void activateServerVoxelTheme('default').catch(() => {});
     }
     soundFX.playClick();
-    soundFX.playMusic(nextTheme === 'wars_on_mars' ? 'menu_mars' : 'menu_three_kingdoms');
+    soundFX.playMusic(
+      nextTheme === 'wars_on_mars'
+        ? 'menu_mars'
+        : nextTheme === 'grand_kingdom'
+          ? 'menu_grand_kingdom'
+          : 'menu_three_kingdoms',
+    );
   };
 
   const handleRandomize = () => {
@@ -328,25 +361,33 @@ export default function App() {
                   className={`w-9 h-9 flex items-center justify-center rounded-sm border font-display text-lg font-bold ${
                     battleTheme === 'wars_on_mars'
                       ? 'bg-[#6B1C16] border-[#F97316] text-[#FDE68A]'
-                      : 'bg-[#78261E] border-[#E6BA64] text-[#F5DFAD]'
+                      : battleTheme === 'grand_kingdom'
+                        ? 'bg-[#5E1A14] border-[#F5C451] text-[#FEF08A]'
+                        : 'bg-[#78261E] border-[#E6BA64] text-[#F5DFAD]'
                   }`}
                 >
-                  {battleTheme === 'wars_on_mars' ? '火' : '漢'}
+                  {battleTheme === 'wars_on_mars' ? '火' : battleTheme === 'grand_kingdom' ? '皇' : '漢'}
                 </span>
                 <div>
                   <h1 className="font-display text-xl font-bold text-[#F5DFAD]">
                     {battleTheme === 'wars_on_mars'
                       ? 'Wars on Mars: Red Frontier Skirmish'
-                      : 'Three Kingdoms: Twin-Fortress Skirmish'}
+                      : battleTheme === 'grand_kingdom'
+                        ? 'Grand Dynasty: Imperial Siege'
+                        : 'Three Kingdoms: Twin-Fortress Skirmish'}
                   </h1>
                   <p className="text-xs text-[#B6A489]">
                     {battleTheme === 'wars_on_mars'
                       ? lang === 'en'
                         ? '2189 AD · Martian Regolith · Laser Riflemen & Plasma Mortars · SNES MIDI Synth'
                         : '2189 M · Medan Mars · Pasukan Senapan Laser & Mortir Plasma · Musik SNES MIDI'
-                      : lang === 'en'
-                        ? 'Offline 2.5D Isometric Skirmish RTS · Auto-Generated Maps & Towns · SNES MIDI Synth'
-                        : 'Skirmish 2 Benteng Offline 2.5D · Peta & Kota Otomatis · Musik SNES MIDI'}
+                      : battleTheme === 'grand_kingdom'
+                        ? lang === 'en'
+                          ? '190 AD · Double-Ringed Imperial Citadels, Winding Rivers & Dense Forests · SNES MIDI'
+                          : '190 M · Benteng Agung Berlapis, Sungai Meliuk & Hutan Lebat · Musik SNES MIDI'
+                        : lang === 'en'
+                          ? 'Offline 2.5D Isometric Skirmish RTS · Auto-Generated Maps & Towns · SNES MIDI Synth'
+                          : 'Skirmish 2 Benteng Offline 2.5D · Peta & Kota Otomatis · Musik SNES MIDI'}
                   </p>
                 </div>
               </div>
@@ -358,7 +399,13 @@ export default function App() {
                     soundFX.musicMuted = nextMuted;
                     setMusicMuted(nextMuted);
                     if (!nextMuted) {
-                      soundFX.playMusic(battleTheme === 'wars_on_mars' ? 'menu_mars' : 'menu_three_kingdoms');
+                      soundFX.playMusic(
+                        battleTheme === 'wars_on_mars'
+                          ? 'menu_mars'
+                          : battleTheme === 'grand_kingdom'
+                            ? 'menu_grand_kingdom'
+                            : 'menu_three_kingdoms',
+                      );
                     }
                   }}
                   className={`imperial-btn px-2.5 py-1.5 text-xs rounded-sm flex items-center gap-1.5 ${
@@ -404,7 +451,7 @@ export default function App() {
               {/* Left 7 Cols: Theme, Factions, Biome, Environment, Difficulty */}
               <section className="col-span-12 lg:col-span-7 imperial-panel p-5 rounded-sm space-y-4">
                 {/* Battle Theme Switcher */}
-                <div className="grid grid-cols-2 gap-2 pb-2 border-b border-[#47331F]">
+                <div className="grid grid-cols-3 gap-2 pb-2 border-b border-[#47331F]">
                   <button
                     onClick={() => handleSelectBattleTheme('three_kingdoms')}
                     className={`p-2 rounded-sm border text-left transition-colors flex items-center gap-2.5 ${
@@ -438,6 +485,24 @@ export default function App() {
                       </div>
                       <div className="text-[10px] text-[#FCA5A5]">
                         {lang === 'id' ? 'Tema Baru · Senapan Laser & Plasma' : 'New Theme · Laser Rifles & Plasma'}
+                      </div>
+                    </div>
+                  </button>
+                  <button
+                    onClick={() => handleSelectBattleTheme('grand_kingdom')}
+                    className={`p-2 rounded-sm border text-left transition-colors flex items-center gap-2.5 ${
+                      battleTheme === 'grand_kingdom'
+                        ? 'bg-[#452414] border-[#F5C451]'
+                        : 'bg-[#1D150F] border-[#4A3622] hover:border-[#8C6A3F]'
+                    }`}
+                  >
+                    <Crown className="w-4 h-4 text-[#F5C451] shrink-0" />
+                    <div>
+                      <div className="font-display text-xs font-bold text-[#FEF08A]">
+                        {lang === 'id' ? 'Kerajaan Epik' : 'Grand Dynasty'}
+                      </div>
+                      <div className="text-[10px] text-[#E6C98A]">
+                        {lang === 'id' ? 'Benteng Berlapis · Hutan & Sungai' : 'Double Citadel · Lush & Epic'}
                       </div>
                     </div>
                   </button>

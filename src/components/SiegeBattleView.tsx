@@ -49,6 +49,7 @@ import {
   MAX_SOLDIERS_PER_SIDE,
   promoteSquadToAttack,
   recruitSkirmishSquad,
+  sampleFogAt,
   selectSquadAtWorld,
   setPlayerRallyPoint,
   setSquadCommandMode,
@@ -61,10 +62,12 @@ import {
 } from '../engine/siegeEngine';
 import { buildPixelSpriteAtlas, type PixelSpriteAtlas } from '../engine/spriteAtlas';
 import {
+  DEFAULT_ZBUFFER_EFFECTS,
   sampleHeightAt,
   screenIsoToWorld,
   WebGL25DRenderer,
   worldToIso25D,
+  type ZBufferEffects,
 } from '../engine/webgl25d';
 import { soundFX } from '../lib/audio';
 import type {
@@ -185,7 +188,9 @@ const RENDER_SETTINGS_STORAGE_KEY = 'tk_render_settings_v1';
 interface SavedRenderSettings {
   resScale?: RenderResolutionScale;
   bilinearFilter?: boolean;
+  terrainDetail?: boolean;
   projectileBlend?: ProjectileBlendMode;
+  zEffects?: Partial<ZBufferEffects>;
 }
 
 function loadSavedRenderSettings(): SavedRenderSettings {
@@ -196,12 +201,26 @@ function loadSavedRenderSettings(): SavedRenderSettings {
     const out: SavedRenderSettings = {};
     if (parsed.resScale === 1 || parsed.resScale === 0.5) out.resScale = parsed.resScale;
     if (typeof parsed.bilinearFilter === 'boolean') out.bilinearFilter = parsed.bilinearFilter;
+    if (typeof parsed.terrainDetail === 'boolean') out.terrainDetail = parsed.terrainDetail;
     if (
       parsed.projectileBlend === 'additive' ||
       parsed.projectileBlend === 'normal' ||
       parsed.projectileBlend === 'subtract'
     ) {
       out.projectileBlend = parsed.projectileBlend;
+    }
+    if (parsed.zEffects && typeof parsed.zEffects === 'object') {
+      out.zEffects = {
+        enabled: typeof parsed.zEffects.enabled === 'boolean' ? parsed.zEffects.enabled : DEFAULT_ZBUFFER_EFFECTS.enabled,
+        xraySilhouette: typeof parsed.zEffects.xraySilhouette === 'boolean' ? parsed.zEffects.xraySilhouette : DEFAULT_ZBUFFER_EFFECTS.xraySilhouette,
+        softParticles: typeof parsed.zEffects.softParticles === 'boolean' ? parsed.zEffects.softParticles : DEFAULT_ZBUFFER_EFFECTS.softParticles,
+        dynamicGlow: typeof parsed.zEffects.dynamicGlow === 'boolean' ? parsed.zEffects.dynamicGlow : DEFAULT_ZBUFFER_EFFECTS.dynamicGlow,
+        ssao: typeof parsed.zEffects.ssao === 'boolean' ? parsed.zEffects.ssao : DEFAULT_ZBUFFER_EFFECTS.ssao,
+        depthHaze: typeof parsed.zEffects.depthHaze === 'boolean' ? parsed.zEffects.depthHaze : DEFAULT_ZBUFFER_EFFECTS.depthHaze,
+        depthOfField: typeof parsed.zEffects.depthOfField === 'boolean' ? parsed.zEffects.depthOfField : DEFAULT_ZBUFFER_EFFECTS.depthOfField,
+        ssr: typeof parsed.zEffects.ssr === 'boolean' ? parsed.zEffects.ssr : DEFAULT_ZBUFFER_EFFECTS.ssr,
+        debugZBuffer: typeof parsed.zEffects.debugZBuffer === 'boolean' ? parsed.zEffects.debugZBuffer : DEFAULT_ZBUFFER_EFFECTS.debugZBuffer,
+      };
     }
     return out;
   } catch {
@@ -315,7 +334,19 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
   const showTrajectoriesRef = useRef(true);
   showTrajectoriesRef.current = showTrajectories;
   const [showAtlasModal, setShowAtlasModal] = useState(false);
+  const [atlasViewerTab, setAtlasViewerTab] = useState<'assets' | 'sheet'>('assets');
+  const [assetFilter, setAssetFilter] = useState<'all' | 'struct' | 'nature' | 'unit' | 'ruin'>('all');
   const [showSettingsModal, setShowSettingsModal] = useState(false);
+  const showSettingsModalRef = useRef(false);
+  showSettingsModalRef.current = showSettingsModal;
+  const [perfStats, setPerfStats] = useState<{
+    fps: number;
+    frameMs: number;
+    simMs: number;
+    renderMs: number;
+    sprites: number;
+    history: number[];
+  }>({ fps: 60, frameMs: 16.6, simMs: 1.0, renderMs: 2.0, sprites: 0, history: [] });
   const [savedRenderSettings] = useState<SavedRenderSettings>(() => loadSavedRenderSettings());
   const [resScale, setResScale] = useState<RenderResolutionScale>(savedRenderSettings.resScale ?? 1);
   const resScaleRef = useRef<RenderResolutionScale>(resScale);
@@ -323,22 +354,31 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
   const [bilinearFilter, setBilinearFilter] = useState<boolean>(savedRenderSettings.bilinearFilter ?? false);
   const bilinearFilterRef = useRef<boolean>(bilinearFilter);
   bilinearFilterRef.current = bilinearFilter;
+  const [terrainDetail, setTerrainDetail] = useState<boolean>(savedRenderSettings.terrainDetail ?? false);
+  const terrainDetailRef = useRef<boolean>(terrainDetail);
+  terrainDetailRef.current = terrainDetail;
   const [projectileBlend, setProjectileBlend] = useState<ProjectileBlendMode>(
     savedRenderSettings.projectileBlend ?? initialProjectileBlend,
   );
   const projBlendRef = useRef<ProjectileBlendMode>(projectileBlend);
   projBlendRef.current = projectileBlend;
+  const [zEffects, setZEffects] = useState<ZBufferEffects>(() => ({
+    ...DEFAULT_ZBUFFER_EFFECTS,
+    ...(savedRenderSettings.zEffects ?? {}),
+  }));
+  const zEffectsRef = useRef<ZBufferEffects>(zEffects);
+  zEffectsRef.current = zEffects;
 
   useEffect(() => {
     try {
       window.localStorage.setItem(
         RENDER_SETTINGS_STORAGE_KEY,
-        JSON.stringify({ resScale, bilinearFilter, projectileBlend }),
+        JSON.stringify({ resScale, bilinearFilter, terrainDetail, projectileBlend, zEffects }),
       );
     } catch {
       // ignore storage quota/privacy errors
     }
-  }, [resScale, bilinearFilter, projectileBlend]);
+  }, [resScale, bilinearFilter, terrainDetail, projectileBlend, zEffects]);
   const [commandDrawerOpen, setCommandDrawerOpen] = useState(true);
   const [actionNotice, setActionNotice] = useState<string | null>(null);
   const selectedSquadIdRef = useRef<string | null>(null);
@@ -393,7 +433,13 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
     );
     simRef.current = sim;
     prevWinnerRef.current = null;
-    soundFX.playMusic(battleTheme === 'wars_on_mars' ? 'battle_mars' : 'battle_three_kingdoms');
+    soundFX.playMusic(
+      battleTheme === 'wars_on_mars'
+        ? 'battle_mars'
+        : battleTheme === 'grand_kingdom'
+          ? 'battle_grand_kingdom'
+          : 'battle_three_kingdoms',
+    );
     selectedSquadIdRef.current = null;
     setSelectedSquad(null);
     setBuffCooldowns({ fire: 0, speed: 0, defense: 0 });
@@ -454,14 +500,14 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
   }, []);
 
   useEffect(() => {
-    if (!showAtlasModal || !atlasCanvasPreviewRef.current || !atlasRef.current) return;
+    if (!showAtlasModal || atlasViewerTab !== 'sheet' || !atlasCanvasPreviewRef.current || !atlasRef.current) return;
     const ctx = atlasCanvasPreviewRef.current.getContext('2d');
     if (ctx) {
       ctx.imageSmoothingEnabled = false;
       ctx.clearRect(0, 0, 2048, 2048);
       ctx.drawImage(atlasRef.current.canvas, 0, 0, 2048, 2048);
     }
-  }, [showAtlasModal]);
+  }, [showAtlasModal, atlasViewerTab]);
 
   useEffect(() => {
     const onDown = (e: KeyboardEvent) => {
@@ -526,7 +572,9 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
       const canvas = mainCanvasRef.current;
 
       if (sim && renderer && atlas && canvas && atlasReadyRef.current) {
+        const tSim0 = performance.now();
         stepSiegeSimulation(sim, dt);
+        const simElapsed = performance.now() - tSim0;
 
         const w = Math.floor(canvas.clientWidth);
         const h = Math.floor(canvas.clientHeight);
@@ -543,7 +591,12 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
             renderer.uploadTrails(sim.trailBytes, sim.trailSize);
             sim.trailDirty = false;
           }
+          if (sim.fogDirty) {
+            renderer.uploadFog(sim.fogBytes, sim.fogSize);
+            sim.fogDirty = false;
+          }
 
+          const tRen0 = performance.now();
           const renderZoom = zoom * rScale;
           const { sprites, rects, lines, projLines, torchesWorld } = buildWebGLFrameData(
             sim,
@@ -566,13 +619,29 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
             weather: sim.weather,
             timeOfDay: sim.timeOfDay,
             marsTheme: sim.battleTheme === 'wars_on_mars',
+            terrainDetail: terrainDetailRef.current,
             projectileBlend: projBlendRef.current,
+            zEffects: zEffectsRef.current,
             torchesWorld,
             sprites,
             rects,
             lines,
             projLines,
           });
+          const renderElapsed = performance.now() - tRen0;
+
+          if (showSettingsModalRef.current && sim.tick % 12 === 0) {
+            const instFps = dt > 0.0005 ? Math.min(144, Math.round(1 / dt)) : 60;
+            const totalMs = simElapsed + renderElapsed;
+            setPerfStats((prev) => ({
+              fps: Math.round(prev.fps * 0.4 + instFps * 0.6),
+              frameMs: Number((prev.frameMs * 0.4 + totalMs * 0.6).toFixed(1)),
+              simMs: Number(simElapsed.toFixed(1)),
+              renderMs: Number(renderElapsed.toFixed(1)),
+              sprites: sprites.length,
+              history: [...prev.history.slice(-47), instFps],
+            }));
+          }
         }
 
         // Minimap rendering
@@ -632,11 +701,25 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
               mctx.fillRect((st.x / ws) * mw - 1, (st.y / ws) * mh - 1, 2.4, 2.4);
             }
 
-            for (let i = 0; i < sim.soldiers.length; i += 2) {
+            for (let i = 0; i < sim.soldiers.length; i += 1) {
               const s = sim.soldiers[i];
               if (!s.alive) continue;
-              mctx.fillStyle = s.side === 'attacker' ? '#E84A3A' : '#4E94F0';
-              mctx.fillRect((s.wx / ws) * mw, (s.wy / ws) * mh, 1.8, 1.8);
+              if (!s.isScout && i % 2 !== 0) continue;
+              if (s.side === 'defender' && sampleFogAt(sim, s.wx, s.wy) < 165) continue;
+              mctx.fillStyle = s.isScout ? '#6EE7B7' : s.side === 'attacker' ? '#E84A3A' : '#4E94F0';
+              const sz = s.isScout ? 2.4 : 1.8;
+              mctx.fillRect((s.wx / ws) * mw, (s.wy / ws) * mh, sz, sz);
+            }
+            // Dim unscouted areas on minimap
+            const fs = sim.fogSize;
+            const step = 4;
+            mctx.fillStyle = 'rgba(10, 8, 6, 0.68)';
+            for (let gy = 0; gy < fs; gy += step) {
+              for (let gx = 0; gx < fs; gx += step) {
+                if (sim.fogBytes[gy * fs + gx] < 80) {
+                  mctx.fillRect((gx / fs) * mw, (gy / fs) * mh, (step / fs) * mw + 0.5, (step / fs) * mh + 0.5);
+                }
+              }
             }
           }
         }
@@ -998,6 +1081,23 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
             </div>
           </div>
 
+          <div className="flex items-center justify-between">
+            <span className="text-[11px] font-bold text-[#D6C5AA]">
+              {lang === 'id' ? 'Detail Noise Tanah' : 'Terrain Noise Detail'}
+            </span>
+            <button
+              onClick={() => {
+                setTerrainDetail((v) => !v);
+                soundFX.playClick();
+              }}
+              className={`px-2 py-0.5 text-[10px] rounded-sm ${
+                terrainDetail ? 'imperial-btn-primary' : 'imperial-btn'
+              }`}
+            >
+              {terrainDetail ? 'ON' : 'OFF'}
+            </button>
+          </div>
+
           <div className="space-y-1.5">
             <div className="text-[11px] font-bold text-[#D6C5AA]">
               {lang === 'id' ? 'Blend Proyektil Laser' : 'Projectile Blend Mode'}
@@ -1021,6 +1121,98 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
                   {label}
                 </button>
               ))}
+            </div>
+          </div>
+
+          <div className="space-y-1.5 border-t border-[#4B3923] pt-2">
+            <div className="flex items-center justify-between">
+              <span className="text-[11px] font-bold text-[#D6C5AA]">
+                {lang === 'id' ? 'Baked Z-Buffer (Overlap 3D)' : 'Baked Z-Buffer (3D Overlap)'}
+              </span>
+              <button
+                onClick={() => {
+                  setZEffects((prev) => ({ ...prev, enabled: !prev.enabled }));
+                  soundFX.playClick();
+                }}
+                className={`px-2 py-0.5 text-[10px] rounded-sm ${
+                  zEffects.enabled ? 'imperial-btn-primary' : 'imperial-btn'
+                }`}
+              >
+                {zEffects.enabled ? 'ON' : 'OFF'}
+              </button>
+            </div>
+            <div className={`space-y-1 ${zEffects.enabled ? '' : 'opacity-45 pointer-events-none'}`}>
+              {(
+                [
+                  ['xraySilhouette', lang === 'id' ? '1. Siluet X-Ray Pasukan' : '1. Unit X-Ray Silhouette'],
+                  ['softParticles', lang === 'id' ? '2. Soft Particles (Asap/Api)' : '2. Soft Particles'],
+                  ['dynamicGlow', lang === 'id' ? '3. Glow Dinamis (Laser/Api)' : '3. Dynamic Impact Glow'],
+                  ['ssao', lang === 'id' ? '4. SSAO (Bayangan Kontak)' : '4. Screen-Space AO'],
+                  ['depthHaze', lang === 'id' ? '5. Kabut Kedalaman (Haze)' : '5. Atmospheric Depth Haze'],
+                  ['depthOfField', lang === 'id' ? '6. Depth of Field (Diorama)' : '6. Tilt-Shift DoF'],
+                  ['ssr', lang === 'id' ? '7. Refleksi Air Sungai (SSR)' : '7. Water Reflections (SSR)'],
+                  ['debugZBuffer', lang === 'id' ? 'Debug: Lihat Z-Buffer' : 'Debug: View Z-Buffer'],
+                ] as const
+              ).map(([key, label]) => (
+                <button
+                  key={key}
+                  onClick={() => {
+                    setZEffects((prev) => ({ ...prev, [key]: !prev[key] }));
+                    soundFX.playClick();
+                  }}
+                  className="w-full flex items-center justify-between px-2 py-1 text-[10px] rounded-sm bg-[#241B12] hover:bg-[#312519] border border-[#4B3923] text-[#E9DEC7]"
+                >
+                  <span>{label}</span>
+                  <span className={zEffects[key] ? 'text-emerald-400 font-bold' : 'text-[#8C7B65]'}>
+                    {zEffects[key] ? 'ON' : 'OFF'}
+                  </span>
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div className="space-y-1.5 border-t border-[#4B3923] pt-2">
+            <div className="flex items-center justify-between text-[11px]">
+              <span className="font-bold text-[#D6C5AA]">
+                {lang === 'id' ? 'Grafik FPS / Performa' : 'FPS & Performance'}
+              </span>
+              <span
+                className={`font-mono-num font-bold ${
+                  perfStats.fps >= 50
+                    ? 'text-emerald-400'
+                    : perfStats.fps >= 30
+                      ? 'text-amber-300'
+                      : 'text-rose-400'
+                }`}
+              >
+                {perfStats.fps} FPS
+              </span>
+            </div>
+            <div className="imperial-inset rounded-sm p-1.5 bg-[#120D08]">
+              <svg viewBox="0 0 240 44" className="w-full h-11 block overflow-visible">
+                <line x1="0" y1="22" x2="240" y2="22" stroke="#3B2B1A" strokeDasharray="3 3" strokeWidth="1" />
+                {perfStats.history.length > 1 && (
+                  <polyline
+                    fill="none"
+                    stroke={perfStats.fps >= 50 ? '#34D399' : perfStats.fps >= 30 ? '#FBBF24' : '#FB7185'}
+                    strokeWidth="1.8"
+                    strokeLinejoin="round"
+                    points={perfStats.history
+                      .map((f, idx) => {
+                        const x = (idx / Math.max(1, perfStats.history.length - 1)) * 240;
+                        const y = 42 - Math.min(1, Math.max(0, f / 65)) * 38;
+                        return `${x.toFixed(1)},${y.toFixed(1)}`;
+                      })
+                      .join(' ')}
+                  />
+                )}
+              </svg>
+              <div className="flex justify-between text-[9px] font-mono-num text-[#B6A489] mt-1">
+                <span>CPU+GPU: {perfStats.frameMs}ms</span>
+                <span>Sim: {perfStats.simMs}ms</span>
+                <span>Ren: {perfStats.renderMs}ms</span>
+                <span>Spr: {perfStats.sprites}</span>
+              </div>
             </div>
           </div>
         </div>
@@ -2061,29 +2253,150 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
         </div>
       )}
 
-      {/* Spritesheet Atlas Inspector Modal */}
-      {showAtlasModal && (
+      {/* Theme Asset Viewer & Spritesheet Atlas Inspector Modal */}
+      {showAtlasModal && atlasRef.current && (
         <div className="fixed inset-0 z-40 flex items-center justify-center bg-black/75 p-4">
-          <div className="imperial-panel p-4 rounded-sm max-w-4xl w-full space-y-3">
-            <div className="flex items-center justify-between border-b border-[#594126] pb-2">
-              <h3 className="font-display text-sm font-bold text-[#F5DFAD]">
-                1:1 Native Voxel Spritesheet Atlas (4096×4096 · {zoomPct}% Zoom Active)
-              </h3>
-              <button
-                onClick={() => setShowAtlasModal(false)}
-                className="imperial-btn px-3 py-1 text-xs rounded-sm"
-              >
-                Close
-              </button>
-            </div>
-            <div className="max-h-[70vh] overflow-auto imperial-inset p-2 flex justify-center">
-              <canvas
-                ref={atlasCanvasPreviewRef}
-                width={2048}
-                height={2048}
-                className="w-full max-w-3xl aspect-square pixel-canvas bg-[#1D242B]"
-              />
-            </div>
+          <div className="imperial-panel p-4 rounded-sm max-w-5xl w-full space-y-3">
+            {(() => {
+              const info = atlasRef.current!.getLoadInfo();
+              const allRects = atlasRef.current!.listSpriteRects();
+              const filteredRects = allRects.filter((r) => {
+                if (r.key.startsWith('digit_') || r.key.startsWith('shadow_')) return false;
+                if (assetFilter === 'struct') return r.key.startsWith('struct_') && !r.key.endsWith('_breached');
+                if (assetFilter === 'ruin') return r.key.endsWith('_breached');
+                if (assetFilter === 'nature') return r.key.startsWith('tree_') || r.key.startsWith('scatter_');
+                if (assetFilter === 'unit') {
+                  return (
+                    r.key.includes('_attacker_0_idle_0') ||
+                    r.key.startsWith('siege_') && r.key.endsWith('_0_idle_0') ||
+                    r.key.startsWith('banner_')
+                  );
+                }
+                return (
+                  (r.key.startsWith('struct_') && (r.key.endsWith('_0_0') || r.key.endsWith('_0_breached') || r.key.endsWith('_breached'))) ||
+                  r.key.startsWith('tree_') && r.key.endsWith('_0') ||
+                  r.key.startsWith('scatter_') ||
+                  r.key.includes('_attacker_0_idle_0') ||
+                  (r.key.startsWith('siege_') && r.key.endsWith('_0_idle_0'))
+                );
+              });
+              return (
+                <>
+                  <div className="flex items-center justify-between border-b border-[#594126] pb-2 flex-wrap gap-2">
+                    <div className="space-y-0.5">
+                      <h3 className="font-display text-sm font-bold text-[#F5DFAD]">
+                        {lang === 'id' ? 'Viewer Aset Tema Voxel Aktif' : 'Active Theme Asset Viewer'}
+                      </h3>
+                      <div className="text-[11px] font-mono-num text-[#C7B497]">
+                        Theme: <span className="text-[#FDE68A]">{info.themeId}</span> · Battle:{' '}
+                        <span className="text-[#93C5FD]">{battleTheme}</span> · Source:{' '}
+                        <span className="text-[#86EFAC]">{info.source}</span> · Server Entries:{' '}
+                        <span className="text-[#FDE68A]">{info.serverEntries}</span> · Sprites:{' '}
+                        <span>{allRects.length}</span>
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        onClick={() => setAtlasViewerTab('assets')}
+                        className={`px-2.5 py-1 text-xs rounded-sm ${atlasViewerTab === 'assets' ? 'imperial-btn-primary' : 'imperial-btn'}`}
+                      >
+                        {lang === 'id' ? 'Daftar Aset' : 'Asset List'}
+                      </button>
+                      <button
+                        onClick={() => setAtlasViewerTab('sheet')}
+                        className={`px-2.5 py-1 text-xs rounded-sm ${atlasViewerTab === 'sheet' ? 'imperial-btn-primary' : 'imperial-btn'}`}
+                      >
+                        Atlas 4096×4096
+                      </button>
+                      <button
+                        onClick={() => setShowAtlasModal(false)}
+                        className="imperial-btn px-3 py-1 text-xs rounded-sm"
+                      >
+                        ✕
+                      </button>
+                    </div>
+                  </div>
+
+                  {atlasViewerTab === 'assets' ? (
+                    <div className="space-y-2">
+                      <div className="flex items-center gap-1.5 flex-wrap">
+                        {([
+                          ['all', lang === 'id' ? 'Ringkasan Utama' : 'Summary'],
+                          ['struct', lang === 'id' ? 'Bangunan & Tembok' : 'Structures & Walls'],
+                          ['nature', lang === 'id' ? 'Pohon & Alam' : 'Trees & Nature'],
+                          ['unit', lang === 'id' ? 'Pasukan & Kepung' : 'Units & Siege'],
+                          ['ruin', lang === 'id' ? 'Reruntuhan' : 'Ruins'],
+                        ] as const).map(([fid, label]) => (
+                          <button
+                            key={fid}
+                            onClick={() => setAssetFilter(fid)}
+                            className={`px-2 py-1 text-[11px] rounded-sm ${assetFilter === fid ? 'imperial-btn-primary' : 'imperial-btn'}`}
+                          >
+                            {label}
+                          </button>
+                        ))}
+                      </div>
+                      <div className="max-h-[65vh] overflow-auto imperial-inset p-2 grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-2">
+                        {filteredRects.length === 0 ? (
+                          <div className="col-span-full py-8 text-center text-xs text-[#C7B497]">
+                            {lang === 'id' ? 'Tidak ada sprite untuk filter ini.' : 'No sprites for this filter.'}
+                          </div>
+                        ) : (
+                          filteredRects.map((item) => (
+                            <div
+                              key={item.key}
+                              className="bg-[#18130E] border border-[#4A3622] rounded-sm p-2 flex flex-col items-center gap-1.5"
+                            >
+                              <canvas
+                                width={84}
+                                height={84}
+                                className="w-[84px] h-[84px] bg-[#242C35] rounded-sm pixel-canvas"
+                                ref={(el) => {
+                                  if (!el || !atlasRef.current) return;
+                                  const ctx = el.getContext('2d');
+                                  if (!ctx) return;
+                                  ctx.imageSmoothingEnabled = false;
+                                  ctx.clearRect(0, 0, 84, 84);
+                                  const scale = Math.min(78 / item.pxW, 78 / item.pxH);
+                                  const dw = Math.max(1, Math.round(item.pxW * scale));
+                                  const dh = Math.max(1, Math.round(item.pxH * scale));
+                                  ctx.drawImage(
+                                    atlasRef.current.canvas,
+                                    item.pxX,
+                                    item.pxY,
+                                    item.pxW,
+                                    item.pxH,
+                                    Math.round((84 - dw) / 2),
+                                    Math.round((84 - dh) / 2),
+                                    dw,
+                                    dh,
+                                  );
+                                }}
+                              />
+                              <div className="text-[10px] font-mono-num text-[#F5DFAD] truncate w-full text-center" title={item.key}>
+                                {item.key}
+                              </div>
+                              <div className="text-[10px] font-mono-num text-[#A8967A]">
+                                {item.pxW}×{item.pxH}px · map {item.worldW.toFixed(1)}×{item.worldH.toFixed(1)}
+                              </div>
+                            </div>
+                          ))
+                        )}
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="max-h-[70vh] overflow-auto imperial-inset p-2 flex justify-center">
+                      <canvas
+                        ref={atlasCanvasPreviewRef}
+                        width={2048}
+                        height={2048}
+                        className="w-full max-w-3xl aspect-square pixel-canvas bg-[#1D242B]"
+                      />
+                    </div>
+                  )}
+                </>
+              );
+            })()}
           </div>
         </div>
       )}

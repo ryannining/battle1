@@ -1,4 +1,5 @@
 import type {
+  BattleThemeId,
   FacingAngle,
   FactionSide,
   FortressBounds,
@@ -60,9 +61,11 @@ export function randomSeedCode(): string {
 export function generateSkirmishMap(
   seed: string,
   biome: SkirmishBiome = 'river_valley',
+  battleTheme: BattleThemeId = 'three_kingdoms',
 ): FortressMapData {
   const cleanSeed = seed.trim() || 'GUAN-208';
-  const rng = createRng(`${cleanSeed}_${biome}`);
+  const isGrandKingdom = battleTheme === 'grand_kingdom';
+  const rng = createRng(`${cleanSeed}_${biome}_${battleTheme}`);
   const seedOffset = rng() * 500;
 
   // Grand 1600 x 1600 battlefield with 320 x 320 high-res heightmap/mask (5u per texel for smooth moats & rivers)
@@ -72,18 +75,18 @@ export function generateSkirmishMap(
   // Twin Fortress Bounds snapped to 32-unit isometric wall steps!
   // Player Fortress (West/Left on isometric screen: low X, high Y -> isoX ≈ -1180)
   // Enemy Fortress (East/Right on isometric screen: high X, low Y -> isoX ≈ +1180)
-  // Leaves ~950 world units of sweeping open plains & river valley in the middle for epic clashes!
-  const shiftP = (Math.floor(rng() * 3) - 1) * 32;
-  const shiftE = (Math.floor(rng() * 3) - 1) * 32;
-  const pMinX = 160 + Math.max(0, shiftP);
-  const pMinY = 1216 + Math.min(0, shiftP);
-  const pMaxX = pMinX + 224;
-  const pMaxY = pMinY + 224;
+  const shiftP = isGrandKingdom ? 0 : (Math.floor(rng() * 3) - 1) * 32;
+  const shiftE = isGrandKingdom ? 0 : (Math.floor(rng() * 3) - 1) * 32;
+  const townSpan = isGrandKingdom ? 288 : 224;
+  const pMinX = (isGrandKingdom ? 128 : 160) + Math.max(0, shiftP);
+  const pMinY = (isGrandKingdom ? 1184 : 1216) + Math.min(0, shiftP);
+  const pMaxX = pMinX + townSpan;
+  const pMaxY = pMinY + townSpan;
 
-  const eMinX = 1216 + Math.min(0, shiftE);
-  const eMinY = 160 + Math.max(0, shiftE);
-  const eMaxX = eMinX + 224;
-  const eMaxY = eMinY + 224;
+  const eMinX = (isGrandKingdom ? 1184 : 1216) + Math.min(0, shiftE);
+  const eMinY = (isGrandKingdom ? 128 : 160) + Math.max(0, shiftE);
+  const eMaxX = eMinX + townSpan;
+  const eMaxY = eMinY + townSpan;
 
   const playerTown: FortressBounds = {
     minX: pMinX,
@@ -112,18 +115,37 @@ export function generateSkirmishMap(
   const c5 = (rng() - 0.5) * 185;
   const hasRiver = biome !== 'twin_plains' || rng() > 0.3;
 
-  const riverPoints: SplinePoint[] = [
-    { x: 40 + c1 * 0.25, y: -80, width: randW(1.0) },
-    { x: 145 + c1 * 0.35, y: 80, width: randW(0.95) },
-    { x: 340 + c1, y: 260 - c1 * 0.35, width: randW(1.15) },
-    { x: 520 - c2 * 0.85, y: 470 + c2 * 0.32, width: randW(0.85) },
-    { x: 705 + c3 * 0.9, y: 690 - c3 * 0.38, width: randW(1.22) },
-    { x: 895 - c4 * 0.85, y: 905 + c4 * 0.35, width: randW(0.9) },
-    { x: 1090 + c5 * 0.9, y: 1125 - c5 * 0.35, width: randW(1.18) },
-    { x: 1275 - c1 * 0.6, y: 1330 + c1 * 0.28, width: randW(0.92) },
-    { x: 1455 + c5 * 0.35, y: 1520, width: randW(1.0) },
-    { x: 1560 + c5 * 0.25, y: 1680, width: randW(1.0) },
-  ];
+  const riverPoints: SplinePoint[] = isGrandKingdom
+    ? (() => {
+        const pts: SplinePoint[] = [{ x: -40, y: -90, width: randW(1.0) }];
+        const bendCount = 16;
+        for (let i = 0; i <= bendCount; i++) {
+          const t = i / bendCount;
+          const baseX = 70 + t * 1460;
+          const baseY = 60 + t * 1480;
+          const sign = i % 2 === 0 ? 1 : -1;
+          const amp = (115 + rng() * 105) * Math.sin(t * Math.PI);
+          pts.push({
+            x: baseX + sign * amp * 0.72,
+            y: baseY - sign * amp * 0.72,
+            width: randW(i % 3 === 0 ? 1.24 : 0.88),
+          });
+        }
+        pts.push({ x: 1640, y: 1690, width: randW(1.0) });
+        return pts;
+      })()
+    : [
+        { x: 40 + c1 * 0.25, y: -80, width: randW(1.0) },
+        { x: 145 + c1 * 0.35, y: 80, width: randW(0.95) },
+        { x: 340 + c1, y: 260 - c1 * 0.35, width: randW(1.15) },
+        { x: 520 - c2 * 0.85, y: 470 + c2 * 0.32, width: randW(0.85) },
+        { x: 705 + c3 * 0.9, y: 690 - c3 * 0.38, width: randW(1.22) },
+        { x: 895 - c4 * 0.85, y: 905 + c4 * 0.35, width: randW(0.9) },
+        { x: 1090 + c5 * 0.9, y: 1125 - c5 * 0.35, width: randW(1.18) },
+        { x: 1275 - c1 * 0.6, y: 1330 + c1 * 0.28, width: randW(0.92) },
+        { x: 1455 + c5 * 0.35, y: 1520, width: randW(1.0) },
+        { x: 1560 + c5 * 0.25, y: 1680, width: randW(1.0) },
+      ];
 
   // Sample actual Catmull-Rom river centerline so EVERY arched bridge sits dead-center on the water!
   const sampledRiver = sampleSpline(riverPoints, 20);
@@ -296,6 +318,20 @@ export function generateSkirmishMap(
       width: 14,
       points: buildSquareMoatPoints(eMinX, eMinY, eMaxX, eMaxY, moatPad),
     });
+    if (isGrandKingdom) {
+      splines.push({
+        id: 'moat_player_inner',
+        kind: 'moat',
+        width: 9,
+        points: buildSquareMoatPoints(pMinX + 26, pMaxY - 114, pMinX + 114, pMaxY - 26, 12),
+      });
+      splines.push({
+        id: 'moat_enemy_inner',
+        kind: 'moat',
+        width: 9,
+        points: buildSquareMoatPoints(eMaxX - 114, eMinY + 26, eMaxX - 26, eMinY + 114, 12),
+      });
+    }
   }
 
   // Impassable dense forest zones along the top edge (closed splines)
@@ -327,6 +363,70 @@ export function generateSkirmishMap(
       { x: 255, y: 155 },
     ],
   });
+  if (isGrandKingdom) {
+    splines.push({
+      id: 'forest_flank_sw',
+      kind: 'forest_zone',
+      width: 22,
+      closed: true,
+      points: [
+        { x: 36, y: 690 },
+        { x: 195, y: 675 },
+        { x: 285, y: 805 },
+        { x: 240, y: 955 },
+        { x: 115, y: 1015 },
+        { x: 32, y: 890 },
+      ],
+    });
+    splines.push({
+      id: 'forest_flank_ne',
+      kind: 'forest_zone',
+      width: 22,
+      closed: true,
+      points: [
+        { x: 740, y: 28 },
+        { x: 1030, y: 28 },
+        { x: 1095, y: 145 },
+        { x: 965, y: 235 },
+        { x: 790, y: 205 },
+        { x: 710, y: 105 },
+      ],
+    });
+    splines.push({
+      id: 'forest_flank_se',
+      kind: 'forest_zone',
+      width: 22,
+      closed: true,
+      points: [
+        { x: 1320, y: 980 },
+        { x: 1530, y: 940 },
+        { x: 1575, y: 1180 },
+        { x: 1455, y: 1320 },
+        { x: 1295, y: 1220 },
+        { x: 1265, y: 1080 },
+      ],
+    });
+    splines.push({
+      id: 'trench_grand_west',
+      kind: 'trench',
+      width: 10,
+      points: [
+        { x: playerTown.maxX + 180, y: playerTown.minY + 120 },
+        { x: playerTown.maxX + 210, y: playerTown.centerY + 20 },
+        { x: playerTown.maxX + 175, y: playerTown.maxY - 90 },
+      ],
+    });
+    splines.push({
+      id: 'trench_grand_east',
+      kind: 'trench',
+      width: 10,
+      points: [
+        { x: enemyTown.minX - 180, y: enemyTown.maxY - 120 },
+        { x: enemyTown.minX - 210, y: enemyTown.centerY - 20 },
+        { x: enemyTown.minX - 175, y: enemyTown.minY + 90 },
+      ],
+    });
+  }
 
   // Generate 160x160 Heightmap with flat elevated plateaus under BOTH fortresses + open central battle plains
   const heightmap: number[] = new Array(heightSize * heightSize);
@@ -410,15 +510,16 @@ export function generateSkirmishMap(
 
     // Gated wall segments (+28, +64, [gatehouse +112], +160, +196) & solid wall (+28, +62, +96, +128, +162, +196)
     // overlap cleanly by 3-11 voxels with corners & gatehouses so there are ZERO perimeter gaps!
-    const gatedOffsets = [28, 64, 160, 196];
-    const solidOffsets = [28, 62, 96, 128, 162, 196];
+    const mid = Math.round(townSpan / 2);
+    const gatedOffsets = isGrandKingdom ? [28, 62, 96, 192, 226, 260] : [28, 64, 160, 196];
+    const solidOffsets = isGrandKingdom ? [28, 62, 96, 128, 160, 192, 226, 260] : [28, 62, 96, 128, 162, 196];
 
     // North Wall (always open on Player side for N flank road; optional on Enemy side)
     const northGate = isPlayer;
     if (northGate) {
       for (const ox of gatedOffsets) addStruct('wall_h', minX + ox, minY, 0, side);
-      addStruct('gatehouse', minX + 112, minY, 2, side);
-      if (biome === 'river_valley') addStruct('bridge', minX + 112, minY - moatPad, 1, side);
+      addStruct('gatehouse', minX + mid, minY, 2, side);
+      if (biome === 'river_valley') addStruct('bridge', minX + mid, minY - moatPad, 1, side);
     } else {
       for (const ox of solidOffsets) addStruct('wall_h', minX + ox, minY, 0, side);
     }
@@ -427,8 +528,8 @@ export function generateSkirmishMap(
     const southGate = !isPlayer && bridgeCount === 3;
     if (southGate) {
       for (const ox of gatedOffsets) addStruct('wall_h', minX + ox, maxY, 0, side);
-      addStruct('gatehouse', minX + 112, maxY, 0, side);
-      if (biome === 'river_valley') addStruct('bridge', minX + 112, maxY + moatPad, 1, side);
+      addStruct('gatehouse', minX + mid, maxY, 0, side);
+      if (biome === 'river_valley') addStruct('bridge', minX + mid, maxY + moatPad, 1, side);
     } else {
       for (const ox of solidOffsets) addStruct('wall_h', minX + ox, maxY, 0, side);
     }
@@ -437,8 +538,8 @@ export function generateSkirmishMap(
     const westGate = !isPlayer;
     if (westGate) {
       for (const oy of gatedOffsets) addStruct('wall_v', minX, minY + oy, 1, side);
-      addStruct('gatehouse', minX, minY + 112, 3, side);
-      if (biome === 'river_valley') addStruct('bridge', minX - moatPad, minY + 112, 0, side);
+      addStruct('gatehouse', minX, minY + mid, 3, side);
+      if (biome === 'river_valley') addStruct('bridge', minX - moatPad, minY + mid, 0, side);
     } else {
       for (const oy of solidOffsets) addStruct('wall_v', minX, minY + oy, 1, side);
     }
@@ -447,16 +548,60 @@ export function generateSkirmishMap(
     const eastGate = isPlayer;
     if (eastGate) {
       for (const oy of gatedOffsets) addStruct('wall_v', maxX, minY + oy, 1, side);
-      addStruct('gatehouse', maxX, minY + 112, 1, side);
-      if (biome === 'river_valley') addStruct('bridge', maxX + moatPad, minY + 112, 0, side);
+      addStruct('gatehouse', maxX, minY + mid, 1, side);
+      if (biome === 'river_valley') addStruct('bridge', maxX + moatPad, minY + mid, 0, side);
     } else {
       for (const oy of solidOffsets) addStruct('wall_v', maxX, minY + oy, 1, side);
     }
 
+    // Grand Kingdom Inner Citadel Keep around the Palace (double-ringed imperial stronghold!)
+    if (isGrandKingdom) {
+      const kMinX = isPlayer ? minX + 26 : maxX - 114;
+      const kMinY = isPlayer ? maxY - 114 : minY + 26;
+      const kMaxX = kMinX + 88;
+      const kMaxY = kMinY + 88;
+      addStruct('watchtower', kMinX, kMinY, 0, side);
+      addStruct('watchtower', kMaxX, kMinY, 1, side);
+      addStruct('watchtower', kMinX, kMaxY, 0, side);
+      addStruct('watchtower', kMaxX, kMaxY, 1, side);
+      addStruct('wall_h', kMinX + 28, kMinY, 0, side);
+      addStruct('wall_h', kMinX + 60, kMinY, 0, side);
+      addStruct('wall_h', kMinX + 28, kMaxY, 0, side);
+      addStruct('wall_h', kMinX + 60, kMaxY, 0, side);
+      addStruct('wall_v', kMinX, kMinY + 28, 1, side);
+      addStruct('wall_v', kMinX, kMinY + 60, 1, side);
+      if (isPlayer) {
+        addStruct('gatehouse', kMaxX, kMinY + 44, 1, side);
+        addStruct('bridge', kMaxX + 12, kMinY + 44, 0, side);
+      } else {
+        addStruct('gatehouse', kMinX, kMinY + 44, 3, side);
+        addStruct('bridge', kMinX - 12, kMinY + 44, 0, side);
+      }
+      // Extra dense outer quarters filling the 288x288 Grand Dynasty city
+      const extraQuarter: { type: StructureType; x: number; y: number; ang: FacingAngle }[] = isPlayer
+        ? [
+            { type: 'house', x: minX + 228, y: minY + 42, ang: 0 },
+            { type: 'barracks', x: minX + 228, y: minY + 82, ang: 1 },
+            { type: 'house', x: minX + 228, y: minY + 190, ang: 0 },
+            { type: 'forge', x: minX + 228, y: minY + 232, ang: 1 },
+            { type: 'granary', x: minX + 178, y: minY + 232, ang: 0 },
+            { type: 'market', x: minX + 136, y: minY + 232, ang: 1 },
+          ]
+        : [
+            { type: 'house', x: minX + 60, y: minY + 246, ang: 1 },
+            { type: 'barracks', x: minX + 60, y: minY + 206, ang: 0 },
+            { type: 'house', x: minX + 60, y: minY + 98, ang: 1 },
+            { type: 'forge', x: minX + 60, y: minY + 56, ang: 0 },
+            { type: 'granary', x: minX + 110, y: minY + 56, ang: 1 },
+            { type: 'market', x: minX + 152, y: minY + 56, ang: 0 },
+          ];
+      extraQuarter.forEach((it) => addStruct(it.type, it.x, it.y, it.ang, side));
+    }
+
     // Bustling Han Walled Capital: 4 densely built quarters + Imperial Palace Ward (15 interior buildings!)
     const palacePos = isPlayer
-      ? { x: minX + 60, y: minY + 174, ang: 1 as FacingAngle }
-      : { x: minX + 164, y: minY + 50, ang: 0 as FacingAngle };
+      ? { x: minX + (isGrandKingdom ? 70 : 60), y: isGrandKingdom ? maxY - 70 : minY + 174, ang: 1 as FacingAngle }
+      : { x: isGrandKingdom ? maxX - 70 : minX + 164, y: minY + (isGrandKingdom ? 70 : 50), ang: 0 as FacingAngle };
     addStruct('palace', palacePos.x, palacePos.y, palacePos.ang, side);
 
     const wardItems: { type: StructureType; x: number; y: number; ang: FacingAngle }[] = isPlayer
