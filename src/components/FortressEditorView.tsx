@@ -68,6 +68,7 @@ const SPLINE_TOOLS: EditorTool[] = [
   { kind: 'spline', splineKind: 'road', width: 20, label: 'Draw Road Spline' },
   { kind: 'spline', splineKind: 'trench', width: 11, label: 'Draw Siege Trench' },
   { kind: 'spline', splineKind: 'moat', width: 15, label: 'Draw Fortress Moat' },
+  { kind: 'spline', splineKind: 'forest_zone', width: 20, label: 'Draw Forest Zone (Closed)' },
 ];
 
 const STRUCT_TOOLS: EditorTool[] = [
@@ -315,18 +316,53 @@ export const FortressEditorView: React.FC<FortressEditorViewProps> = ({
         });
       }
 
-      for (const pt of activeSplineRef.current) {
+      const activePts = activeSplineRef.current;
+      const lines: { x0: number; y0: number; x1: number; y1: number; r: number; g: number; b: number; a: number }[] = [];
+      for (let i = 0; i < activePts.length; i++) {
+        const pt = activePts[i];
         const elev = sampleHeightAt(landscape, pt.x, pt.y);
         const iso = worldToIso25D(pt.x, pt.y, elev);
+        const sx = (iso.x - camRef.current.x) * zoom;
+        const sy = (iso.y - camRef.current.y) * zoom;
         rects.push({
-          x: (iso.x - camRef.current.x) * zoom - 3,
-          y: (iso.y - camRef.current.y) * zoom - 3,
+          x: sx - 3,
+          y: sy - 3,
           w: 6,
           h: 6,
           r: 0.96,
           g: 0.78,
           b: 0.3,
           a: 0.95,
+        });
+        if (i > 0) {
+          const prev = activePts[i - 1];
+          const pIso = worldToIso25D(prev.x, prev.y, sampleHeightAt(landscape, prev.x, prev.y));
+          lines.push({
+            x0: (pIso.x - camRef.current.x) * zoom,
+            y0: (pIso.y - camRef.current.y) * zoom,
+            x1: sx,
+            y1: sy,
+            r: 0.4,
+            g: 0.92,
+            b: 0.55,
+            a: 0.9,
+          });
+        }
+      }
+      if (toolRef.current.kind === 'spline' && toolRef.current.splineKind === 'forest_zone' && activePts.length >= 3) {
+        const first = activePts[0];
+        const last = activePts[activePts.length - 1];
+        const fIso = worldToIso25D(first.x, first.y, sampleHeightAt(landscape, first.x, first.y));
+        const lIso = worldToIso25D(last.x, last.y, sampleHeightAt(landscape, last.x, last.y));
+        lines.push({
+          x0: (lIso.x - camRef.current.x) * zoom,
+          y0: (lIso.y - camRef.current.y) * zoom,
+          x1: (fIso.x - camRef.current.x) * zoom,
+          y1: (fIso.y - camRef.current.y) * zoom,
+          r: 0.4,
+          g: 0.92,
+          b: 0.55,
+          a: 0.75,
         });
       }
 
@@ -379,6 +415,7 @@ export const FortressEditorView: React.FC<FortressEditorViewProps> = ({
         torchesWorld: [],
         sprites,
         rects,
+        lines,
       });
       animId = requestAnimationFrame(render);
     };
@@ -415,7 +452,13 @@ export const FortressEditorView: React.FC<FortressEditorViewProps> = ({
   };
 
   const commitActiveSpline = () => {
-    if (tool.kind !== 'spline' || activeSplinePoints.length < 2) {
+    if (tool.kind !== 'spline') {
+      setActiveSplinePoints([]);
+      return;
+    }
+    const isClosed = tool.splineKind === 'forest_zone';
+    const minPts = isClosed ? 3 : 2;
+    if (activeSplinePoints.length < minPts) {
       setActiveSplinePoints([]);
       return;
     }
@@ -425,6 +468,7 @@ export const FortressEditorView: React.FC<FortressEditorViewProps> = ({
         id: `sp_${Date.now()}`,
         kind: tool.splineKind,
         width: tool.width,
+        closed: isClosed,
         points: activeSplinePoints,
       },
     ]);

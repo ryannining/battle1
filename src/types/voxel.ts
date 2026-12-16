@@ -20,9 +20,17 @@ export interface VoxelAnimClip {
   tracks: Record<string, VoxelKeyframe[]>;
 }
 
+export interface VoxelLightDef {
+  /** Self-illumination brightness multiplier (e.g. 1.4 = bright unshaded glow). */
+  glow?: number;
+  /** Optional frame blink pattern [onFrames, offFrames], e.g. [2, 2] = 2 frames ON, 2 frames OFF. */
+  blink?: [number, number];
+}
+
 export interface VoxelCharacter {
   name?: string;
   palette: Record<string, string>; // single-char key -> #RRGGBB, "0" = empty
+  lights?: Record<string, VoxelLightDef>;
   parts: Record<string, VoxelPart>;
   animations: Record<string, VoxelAnimClip>;
 }

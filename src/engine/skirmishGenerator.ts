@@ -65,9 +65,9 @@ export function generateSkirmishMap(
   const rng = createRng(`${cleanSeed}_${biome}`);
   const seedOffset = rng() * 500;
 
-  // Grand 1600 x 1600 battlefield with wide central valley for large-scale field battles!
+  // Grand 1600 x 1600 battlefield with 320 x 320 high-res heightmap/mask (5u per texel for smooth moats & rivers)
   const worldSize = 1600;
-  const heightSize = 160;
+  const heightSize = 320;
 
   // Twin Fortress Bounds snapped to 32-unit isometric wall steps!
   // Player Fortress (West/Left on isometric screen: low X, high Y -> isoX ≈ -1180)
@@ -102,18 +102,27 @@ export function generateSkirmishMap(
     centerY: (eMinY + eMaxY) / 2,
   };
 
-  // Grand Central Winding River flowing NW -> SE in world (= Top -> Bottom through center of isometric map)
-  const riverCurveA = (rng() - 0.5) * 145;
-  const riverCurveB = (rng() - 0.5) * 155;
-  const riverCurveC = (rng() - 0.5) * 130;
+  // Grand Central Meandering River (8 winding S-curve nodes with per-node randomized width)
+  const baseW = biome === 'river_valley' ? 29 : 23;
+  const randW = (mult = 1) => Math.round(baseW * mult * (0.72 + rng() * 0.62));
+  const c1 = (rng() - 0.5) * 190;
+  const c2 = (rng() - 0.5) * 210;
+  const c3 = (rng() - 0.5) * 200;
+  const c4 = (rng() - 0.5) * 210;
+  const c5 = (rng() - 0.5) * 185;
   const hasRiver = biome !== 'twin_plains' || rng() > 0.3;
 
   const riverPoints: SplinePoint[] = [
-    { x: 160 + riverCurveA * 0.4, y: 70 },
-    { x: 470 + riverCurveA, y: 430 - riverCurveA * 0.35 },
-    { x: 795 + riverCurveB * 0.65, y: 805 - riverCurveB * 0.45 },
-    { x: 1125 + riverCurveC, y: 1165 - riverCurveC * 0.35 },
-    { x: 1440 + riverCurveC * 0.4, y: 1530 },
+    { x: 40 + c1 * 0.25, y: -80, width: randW(1.0) },
+    { x: 145 + c1 * 0.35, y: 80, width: randW(0.95) },
+    { x: 340 + c1, y: 260 - c1 * 0.35, width: randW(1.15) },
+    { x: 520 - c2 * 0.85, y: 470 + c2 * 0.32, width: randW(0.85) },
+    { x: 705 + c3 * 0.9, y: 690 - c3 * 0.38, width: randW(1.22) },
+    { x: 895 - c4 * 0.85, y: 905 + c4 * 0.35, width: randW(0.9) },
+    { x: 1090 + c5 * 0.9, y: 1125 - c5 * 0.35, width: randW(1.18) },
+    { x: 1275 - c1 * 0.6, y: 1330 + c1 * 0.28, width: randW(0.92) },
+    { x: 1455 + c5 * 0.35, y: 1520, width: randW(1.0) },
+    { x: 1560 + c5 * 0.25, y: 1680, width: randW(1.0) },
   ];
 
   // Sample actual Catmull-Rom river centerline so EVERY arched bridge sits dead-center on the water!
@@ -288,6 +297,36 @@ export function generateSkirmishMap(
       points: buildSquareMoatPoints(eMinX, eMinY, eMaxX, eMaxY, moatPad),
     });
   }
+
+  // Impassable dense forest zones along the top edge (closed splines)
+  splines.push({
+    id: 'forest_top_west',
+    kind: 'forest_zone',
+    width: 20,
+    closed: true,
+    points: [
+      { x: 24, y: 210 },
+      { x: 185, y: 240 },
+      { x: 250, y: 385 },
+      { x: 215, y: 555 },
+      { x: 95, y: 620 },
+      { x: 24, y: 490 },
+    ],
+  });
+  splines.push({
+    id: 'forest_top_east',
+    kind: 'forest_zone',
+    width: 20,
+    closed: true,
+    points: [
+      { x: 245, y: 24 },
+      { x: 520, y: 24 },
+      { x: 650, y: 110 },
+      { x: 560, y: 215 },
+      { x: 375, y: 245 },
+      { x: 255, y: 155 },
+    ],
+  });
 
   // Generate 160x160 Heightmap with flat elevated plateaus under BOTH fortresses + open central battle plains
   const heightmap: number[] = new Array(heightSize * heightSize);

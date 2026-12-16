@@ -36,6 +36,7 @@ import type {
   FortressMapData,
   GameScreen,
   LanguageMode,
+  ProjectileBlendMode,
   SkirmishBiome,
   SkirmishDifficulty,
   TimeOfDay,
@@ -120,6 +121,7 @@ export default function App() {
   const [difficulty, setDifficulty] = useState<SkirmishDifficulty>('normal');
   const [weather, setWeather] = useState<WeatherType>('clear');
   const [timeOfDay, setTimeOfDay] = useState<TimeOfDay>('noon');
+  const [projectileBlend, setProjectileBlend] = useState<ProjectileBlendMode>('additive');
   const [customBattleMap, setCustomBattleMap] = useState<FortressMapData | null>(null);
   const [voxelThemes, setVoxelThemes] = useState<VoxelThemeSummary[]>([
     { id: 'default', name: 'Default', updatedAt: 0, entryCount: 36, builtin: true },
@@ -646,6 +648,20 @@ export default function App() {
                       ))}
                     </select>
                   </div>
+                  <div className="flex items-center gap-2">
+                    <span className="text-[11px] font-bold text-[#D6C5AA]">
+                      {lang === 'id' ? 'Blend Proyektil:' : 'Projectile Blend:'}
+                    </span>
+                    <select
+                      value={projectileBlend}
+                      onChange={(e) => setProjectileBlend(e.target.value as ProjectileBlendMode)}
+                      className="imperial-inset px-2 py-1 text-xs rounded-sm text-[#F5DFAD]"
+                    >
+                      <option value="additive">Additive (Glow)</option>
+                      <option value="normal">Normal</option>
+                      <option value="subtract">Subtract</option>
+                    </select>
+                  </div>
                 </div>
 
                 {/* Primary Launch Action */}
@@ -754,6 +770,7 @@ export default function App() {
             initialTime={timeOfDay}
             voxelThemeId={activeVoxelThemeId}
             battleTheme={battleTheme}
+            initialProjectileBlend={projectileBlend}
             lang={lang}
             onExitBattle={() => {
               soundFX.stopMusic();

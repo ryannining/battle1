@@ -19,6 +19,7 @@ import type {
 import {
   buildContinuousLandscape,
   derivePlacedStructuresFromMap,
+  pointInPolygon,
   type ContinuousLandscape,
 } from './landscapeGenerator';
 import type { PixelSpriteAtlas } from './spriteAtlas';
@@ -33,8 +34,8 @@ export const REPAIR_SAFE_RADIUS = 110;
 export const MAX_SOLDIERS_PER_SIDE = 900;
 export const MAX_PLAYER_SQUADS = 24;
 
-export type SquadRole = 'attack' | 'defend';
-export type SquadAiMode = 'advance' | 'defend_base' | 'retreat_recover';
+export type SquadRole = 'attack' | 'defend' | 'rally';
+export type SquadAiMode = 'advance' | 'defend_base' | 'retreat_recover' | 'rally_gather' | 'rally_ready';
 export type SquadTraitId = 'fierce' | 'stalwart' | 'swift' | 'disciplined' | 'valiant' | 'cautious';
 
 export interface SquadTraitProfile {
@@ -356,7 +357,7 @@ export interface Squad {
 export interface AmbientCitizen {
   id: number;
   side: FactionSide;
-  role: 'townsfolk' | 'merchant' | 'laborer' | 'farmer';
+  role: 'townsfolk' | 'merchant' | 'laborer' | 'farmer' | 'fauna' | 'drone';
   wx: number;
   wy: number;
   safeX: number;
@@ -371,6 +372,7 @@ export interface AmbientCitizen {
   tintG: number;
   tintB: number;
   visualType: UnitTypeId;
+  customScatterId?: string;
   isMoving: boolean;
 }
 
@@ -402,7 +404,7 @@ function calcProjectileMotion(
   if (kind === 'laser') {
     const laserVel = 360 * jitter;
     const flightSec = Math.max(0.11, Math.min(0.62, dist / laserVel));
-    return { speed: 1 / flightSec, arcHeight: 1.5 };
+    return { speed: 1 / flightSec, arcHeight: 0 };
   }
   if (kind === 'plasma') {
     const flightSec = Math.max(1.5, Math.min(3.8, dist / 65));
@@ -434,6 +436,7 @@ export interface Particle {
   b: number;
   a: number;
   size: number;
+  spriteKind?: 'fire' | 'smoke';
 }
 
 export interface BattleLogEntry {
@@ -607,16 +610,33 @@ function getStructureHalfExtents(
   }
 }
 
-export function buildObstacleGrid(structures: PlacedStructure[], worldSize = 1600): ObstacleGrid {
+export function buildObstacleGrid(
+  structures: PlacedStructure[],
+  worldSize = 1600,
+  forestZones: { x: number; y: number }[][] = [],
+): ObstacleGrid {
   const cellSize = 32;
   const cols = Math.ceil(worldSize / cellSize) + 1;
   const cells: StructureCollider[][] = Array.from({ length: cols * cols }, () => []);
   const all: StructureCollider[] = [];
 
+  const registerCollider = (col: StructureCollider) => {
+    all.push(col);
+    const minCx = Math.max(0, Math.floor((col.cx - col.hx - 8) / cellSize));
+    const maxCx = Math.min(cols - 1, Math.floor((col.cx + col.hx + 8) / cellSize));
+    const minCy = Math.max(0, Math.floor((col.cy - col.hy - 8) / cellSize));
+    const maxCy = Math.min(cols - 1, Math.floor((col.cy + col.hy + 8) / cellSize));
+    for (let gy = minCy; gy <= maxCy; gy++) {
+      for (let gx = minCx; gx <= maxCx; gx++) {
+        cells[gy * cols + gx].push(col);
+      }
+    }
+  };
+
   for (const st of structures) {
     const ext = getStructureHalfExtents(st);
     if (!ext) continue;
-    const col: StructureCollider = {
+    registerCollider({
       id: st.id,
       type: st.type,
       ownerSide: st.ownerSide ?? 'defender',
@@ -625,16 +645,44 @@ export function buildObstacleGrid(structures: PlacedStructure[], worldSize = 160
       hx: ext.hx,
       hy: ext.hy,
       st,
-    };
-    all.push(col);
+    });
+  }
 
-    const minCx = Math.max(0, Math.floor((col.cx - col.hx - 8) / cellSize));
-    const maxCx = Math.min(cols - 1, Math.floor((col.cx + col.hx + 8) / cellSize));
-    const minCy = Math.max(0, Math.floor((col.cy - col.hy - 8) / cellSize));
-    const maxCy = Math.min(cols - 1, Math.floor((col.cy + col.hy + 8) / cellSize));
-    for (let gy = minCy; gy <= maxCy; gy++) {
-      for (let gx = minCx; gx <= maxCx; gx++) {
-        cells[gy * cols + gx].push(col);
+  // Stamp impassable dense forest zones into obstacle grid (blocks troops & A* pathfinding)
+  for (let zi = 0; zi < forestZones.length; zi++) {
+    const poly = forestZones[zi];
+    if (poly.length < 3) continue;
+    let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+    for (const p of poly) {
+      if (p.x < minX) minX = p.x;
+      if (p.y < minY) minY = p.y;
+      if (p.x > maxX) maxX = p.x;
+      if (p.y > maxY) maxY = p.y;
+    }
+    const step = 20;
+    for (let fy = Math.max(8, minY); fy <= Math.min(worldSize - 8, maxY); fy += step) {
+      for (let fx = Math.max(8, minX); fx <= Math.min(worldSize - 8, maxX); fx += step) {
+        if (!pointInPolygon(fx, fy, poly)) continue;
+        const dummySt: PlacedStructure = {
+          id: `forest_obs_${zi}_${Math.round(fx)}_${Math.round(fy)}`,
+          type: 'none',
+          x: fx,
+          y: fy,
+          angle: 0,
+          hp: 99999,
+          maxHp: 99999,
+          breached: false,
+        };
+        registerCollider({
+          id: dummySt.id,
+          type: 'wall_h',
+          ownerSide: 'defender',
+          cx: fx,
+          cy: fy,
+          hx: 11,
+          hy: 11,
+          st: dummySt,
+        });
       }
     }
   }
@@ -1816,7 +1864,7 @@ export function createInitialSiegeSimulation(
     rebuildCooldownMax: 0,
     towerCooldown: Math.random() * 1.2,
   }));
-  const obstacleGrid = buildObstacleGrid(structures, landscape.worldSize);
+  const obstacleGrid = buildObstacleGrid(structures, landscape.worldSize, landscape.forestZones);
 
   // Derive Twin Fortress bounds (Player = attacker on Left/SW, Enemy = defender on Right/NE)
   const ws = landscape.worldSize;
@@ -1846,193 +1894,10 @@ export function createInitialSiegeSimulation(
 
   const diffScale = difficulty === 'legendary' ? 1.22 : difficulty === 'hard' ? 1.10 : 1.0;
   const isMars = battleTheme === 'wars_on_mars';
-  const rangedUnit: UnitTypeId = isMars ? 'laser_rifle' : 'archer';
-  const rangedCount = isMars ? 28 : 30;
-  const wallRangedCount = isMars ? 24 : 28;
 
-  const pickFrontProducer = (side: FactionSide, type: 'barracks' | 'forge'): PlacedStructure | undefined => {
-    const candidates = structures.filter((st) => st.ownerSide === side && st.type === type);
-    if (!candidates.length) return undefined;
-    candidates.sort((a, b) => (side === 'attacker' ? b.x - a.x : a.x - b.x));
-    return candidates[0];
-  };
-  const pBarracks = pickFrontProducer('attacker', 'barracks');
-  const pForge = pickFrontProducer('attacker', 'forge');
-  const eBarracks = pickFrontProducer('defender', 'barracks');
-  const eForge = pickFrontProducer('defender', 'forge');
-
-  // Player Starting Army (4 Attackers + 2 Fortress Defenders, ~160 soldiers so ~130 civilians start working!)
-  const playerConfigs: {
-    type: UnitTypeId;
-    wx: number;
-    wy: number;
-    form: FormationType;
-    label: string;
-    role: SquadRole;
-    count: number;
-  }[] = [
-    {
-      type: 'shieldman',
-      wx: playerTown.maxX + 78,
-      wy: playerTown.centerY + 44,
-      form: 'shield_wall',
-      label: isMars ? 'Exo-Shield Sektor Timur' : 'Garda Gerbang Timur',
-      role: 'defend',
-      count: 34,
-    },
-    {
-      type: rangedUnit,
-      wx: playerTown.centerX + 44,
-      wy: playerTown.minY - 70,
-      form: 'line',
-      label: isMars ? 'Penembak Laser Utara' : 'Pemanah Benteng Utara',
-      role: 'defend',
-      count: wallRangedCount,
-    },
-    {
-      type: 'spearman',
-      wx: pBarracks ? pBarracks.x + 38 : playerTown.maxX + 128,
-      wy: pBarracks ? pBarracks.y + 18 : playerTown.minY + 36,
-      form: 'line',
-      label: isMars ? 'Shock Lancer Penyerbu' : 'Tombak Penyerbu',
-      role: 'attack',
-      count: 36,
-    },
-    {
-      type: rangedUnit,
-      wx: playerTown.maxX + 94,
-      wy: playerTown.centerY - 36,
-      form: 'loose',
-      label: isMars ? 'Skuadron Senapan Laser' : 'Pemanah Barisan Depan',
-      role: 'attack',
-      count: rangedCount,
-    },
-    {
-      type: 'heavy_cavalry',
-      wx: playerTown.maxX + 136,
-      wy: playerTown.centerY + 42,
-      form: 'wedge',
-      label: isMars ? 'Kavaleri Rover' : 'Kavaleri Penyerang',
-      role: 'attack',
-      count: 22,
-    },
-    {
-      type: 'trebuchet',
-      wx: pForge ? pForge.x + 38 : playerTown.maxX + 106,
-      wy: pForge ? pForge.y + 14 : playerTown.centerY + 24,
-      form: 'line',
-      label: isMars ? 'Mortir Plasma' : 'Baterai Trebuchet',
-      role: 'attack',
-      count: 3,
-    },
-  ];
-
-  playerConfigs.forEach((cfg, idx) => {
-    const safePt = resolveObstacleCollision(obstacleGrid, cfg.wx, cfg.wy, 14, 'attacker');
-    spawnSquadInternal(simStub, {
-      id: `p_${idx}`,
-      name: cfg.label,
-      side: 'attacker',
-      color: playerColor,
-      unitType: cfg.type,
-      wx: safePt.x,
-      wy: safePt.y,
-      formation: cfg.form,
-      stance: cfg.role === 'attack' ? 'attack' : 'hold',
-      role: cfg.role,
-      guardX: safePt.x,
-      guardY: safePt.y,
-      count: cfg.count,
-    });
-  });
-
-  // Enemy Starting Army (Right Fortress — 'defender', balanced mix of Attackers + Defenders)
-  const enemyConfigs: {
-    type: UnitTypeId;
-    wx: number;
-    wy: number;
-    form: FormationType;
-    label: string;
-    role: SquadRole;
-    count: number;
-  }[] = [
-    {
-      type: 'shieldman',
-      wx: enemyTown.minX - 78,
-      wy: enemyTown.centerY - 44,
-      form: 'shield_wall',
-      label: isMars ? 'Exo-Shield Musuh' : 'Garda Gerbang Barat',
-      role: 'defend',
-      count: Math.round(34 * diffScale),
-    },
-    {
-      type: rangedUnit,
-      wx: enemyTown.centerX - 44,
-      wy: enemyTown.maxY + 70,
-      form: 'line',
-      label: isMars ? 'Penembak Laser Benteng' : 'Pemanah Benteng Musuh',
-      role: 'defend',
-      count: Math.round(wallRangedCount * diffScale),
-    },
-    {
-      type: 'spearman',
-      wx: eBarracks ? eBarracks.x - 38 : enemyTown.minX - 128,
-      wy: eBarracks ? eBarracks.y - 18 : enemyTown.maxY - 36,
-      form: 'line',
-      label: isMars ? 'Shock Lancer Musuh' : 'Tombak Penyerbu Musuh',
-      role: 'attack',
-      count: Math.round(36 * diffScale),
-    },
-    {
-      type: rangedUnit,
-      wx: enemyTown.minX - 94,
-      wy: enemyTown.centerY + 36,
-      form: 'loose',
-      label: isMars ? 'Skuadron Laser Musuh' : 'Pemanah Depan Musuh',
-      role: 'attack',
-      count: Math.round(rangedCount * diffScale),
-    },
-    {
-      type: 'heavy_cavalry',
-      wx: enemyTown.minX - 136,
-      wy: enemyTown.centerY - 42,
-      form: 'wedge',
-      label: isMars ? 'Rover Lancer Musuh' : 'Kavaleri Penyerbu Musuh',
-      role: 'attack',
-      count: Math.round(22 * diffScale),
-    },
-    {
-      type: 'trebuchet',
-      wx: eForge ? eForge.x - 38 : enemyTown.minX - 106,
-      wy: eForge ? eForge.y - 14 : enemyTown.centerY - 24,
-      form: 'line',
-      label: isMars ? 'Mortir Plasma Musuh' : 'Trebuchet Musuh',
-      role: 'attack',
-      count: 3,
-    },
-  ];
-
-  enemyConfigs.forEach((cfg, idx) => {
-    const safePt = resolveObstacleCollision(obstacleGrid, cfg.wx, cfg.wy, 14, 'defender');
-    spawnSquadInternal(simStub, {
-      id: `e_${idx}`,
-      name: cfg.label,
-      side: 'defender',
-      color: enemyColor,
-      unitType: cfg.type,
-      wx: safePt.x,
-      wy: safePt.y,
-      formation: cfg.form,
-      stance: cfg.role === 'attack' ? 'attack' : 'hold',
-      role: cfg.role,
-      guardX: safePt.x,
-      guardY: safePt.y,
-      count: cfg.count,
-    });
-  });
-
-  const atkCount = simStub.soldiers.filter((s) => s.side === 'attacker').length;
-  const defCount = simStub.soldiers.filter((s) => s.side === 'defender').length;
+  // Both sides start with 0 troops — build and rally your army from scratch!
+  const atkCount = 0;
+  const defCount = 0;
 
   const playerPalace = structures.find((s) => s.type === 'palace' && s.ownerSide === 'attacker');
   const enemyPalace = structures.find((s) => s.type === 'palace' && s.ownerSide === 'defender');
@@ -2136,6 +2001,124 @@ export function createInitialSiegeSimulation(
   seedCityCitizens('attacker', playerTown);
   seedCityCitizens('defender', enemyTown);
 
+  // Seed roaming Mars Fauna (Sand-Crawlers) & Colony Recon Drones in the open valley
+  if (isMars) {
+    const scatters = landscape.scatters ?? [];
+    const crawlerCount = 16;
+    for (let i = 0; i < crawlerCount; i++) {
+      const anchor = scatters[(i * 17 + 5) % Math.max(1, scatters.length)];
+      const bx = anchor ? anchor.x : 450 + ((i * 173) % 700);
+      const by = anchor ? anchor.y : 450 + ((i * 251) % 700);
+      const wps = [
+        { x: Math.max(90, Math.min(ws - 90, bx - 35)), y: Math.max(90, Math.min(ws - 90, by - 25)) },
+        { x: Math.max(90, Math.min(ws - 90, bx + 40)), y: Math.max(90, Math.min(ws - 90, by - 15)) },
+        { x: Math.max(90, Math.min(ws - 90, bx + 20)), y: Math.max(90, Math.min(ws - 90, by + 35)) },
+      ];
+      ambientCitizens.push({
+        id: cid++,
+        side: 'attacker',
+        role: 'fauna',
+        wx: wps[0].x,
+        wy: wps[0].y,
+        safeX: wps[0].x,
+        safeY: wps[0].y,
+        waypoints: wps,
+        wpIdx: 1,
+        waitTimer: (i % 4) * 0.5,
+        speed: 14 + (i % 4) * 2.5,
+        angle: (i % 4) as FacingAngle,
+        animSeed: i,
+        tintR: 1,
+        tintG: 1,
+        tintB: 1,
+        visualType: 'spearman',
+        customScatterId: 'fauna_crawler',
+        isMoving: true,
+      });
+    }
+    // Colony Recon Drones patrolling perimeter of both bases
+    for (const [side, town] of [['attacker', playerTown], ['defender', enemyTown]] as const) {
+      for (let i = 0; i < 4; i++) {
+        const off = 145 + i * 25;
+        const wps = [
+          { x: town.centerX - off, y: town.centerY - off * 0.5 },
+          { x: town.centerX + off, y: town.centerY - off * 0.5 },
+          { x: town.centerX + off, y: town.centerY + off * 0.5 },
+          { x: town.centerX - off, y: town.centerY + off * 0.5 },
+        ];
+        ambientCitizens.push({
+          id: cid++,
+          side,
+          role: 'drone',
+          wx: wps[i % 4].x,
+          wy: wps[i % 4].y,
+          safeX: town.centerX,
+          safeY: town.centerY,
+          waypoints: wps,
+          wpIdx: (i + 1) % 4,
+          waitTimer: 0,
+          speed: 24,
+          angle: 0,
+          animSeed: i,
+          tintR: 1,
+          tintG: 1,
+          tintB: 1,
+          visualType: 'spearman',
+          customScatterId: 'fauna_drone',
+          isMoving: true,
+        });
+      }
+    }
+  } else {
+    // Three Kingdoms Wildlife: Kadal (Lizard), Kijang (Deer), Ayam Hutan (Jungle Fowl)
+    const scatters = landscape.scatters ?? [];
+    const trees = landscape.trees ?? [];
+    const wildlifeSpecs: { scatterId: string; count: number; speed: number; useTrees: boolean }[] = [
+      { scatterId: 'fauna_deer', count: 12, speed: 20, useTrees: true },
+      { scatterId: 'fauna_lizard', count: 14, speed: 15, useTrees: false },
+      { scatterId: 'fauna_junglefowl', count: 14, speed: 12, useTrees: true },
+    ];
+    let wSeed = 0;
+    for (const spec of wildlifeSpecs) {
+      for (let i = 0; i < spec.count; i++) {
+        wSeed++;
+        const anchor =
+          spec.useTrees && trees.length > 0
+            ? trees[(i * 19 + wSeed * 7) % trees.length]
+            : scatters[(i * 23 + wSeed * 11) % Math.max(1, scatters.length)];
+        const bx = anchor ? anchor.x : 420 + ((wSeed * 193) % 760);
+        const by = anchor ? anchor.y : 420 + ((wSeed * 257) % 760);
+        const spread = spec.scatterId === 'fauna_deer' ? 52 : 28;
+        const wps = [
+          { x: Math.max(85, Math.min(ws - 85, bx - spread)), y: Math.max(85, Math.min(ws - 85, by - spread * 0.6)) },
+          { x: Math.max(85, Math.min(ws - 85, bx + spread)), y: Math.max(85, Math.min(ws - 85, by - spread * 0.4)) },
+          { x: Math.max(85, Math.min(ws - 85, bx + spread * 0.4)), y: Math.max(85, Math.min(ws - 85, by + spread)) },
+        ];
+        ambientCitizens.push({
+          id: cid++,
+          side: 'attacker',
+          role: 'fauna',
+          wx: wps[0].x,
+          wy: wps[0].y,
+          safeX: wps[0].x,
+          safeY: wps[0].y,
+          waypoints: wps,
+          wpIdx: 1,
+          waitTimer: (i % 5) * 0.45,
+          speed: spec.speed + (i % 3) * 2,
+          angle: (i % 4) as FacingAngle,
+          animSeed: wSeed,
+          tintR: 1,
+          tintG: 1,
+          tintB: 1,
+          visualType: 'spearman',
+          customScatterId: spec.scatterId,
+          isMoving: true,
+        });
+      }
+    }
+  }
+
   const sim: SiegeSimulation = {
     battleTheme,
     map: sourceMap,
@@ -2162,26 +2145,26 @@ export function createInitialSiegeSimulation(
       y: playerTown.centerY,
     },
     playerEconomy: {
-      gold: 380,
-      grain: 260,
-      incomeGold: 12,
-      incomeGrain: 10,
-      civilianPop: 115,
+      gold: 520,
+      grain: 340,
+      incomeGold: 14,
+      incomeGrain: 12,
+      civilianPop: 180,
       militaryPop: atkCount,
-      totalPop: atkCount + 115,
+      totalPop: atkCount + 180,
       popCap: 302,
       popGrowthRate: 2.2,
       hasBarracks: true,
       hasForge: true,
     },
     enemyEconomy: {
-      gold: Math.round(360 * diffScale),
-      grain: Math.round(250 * diffScale),
-      incomeGold: 12,
-      incomeGrain: 10,
-      civilianPop: Math.round(115 * diffScale),
+      gold: Math.round(520 * diffScale),
+      grain: Math.round(340 * diffScale),
+      incomeGold: 14,
+      incomeGrain: 12,
+      civilianPop: Math.min(260, Math.round(180 * diffScale)),
       militaryPop: defCount,
-      totalPop: defCount + Math.round(115 * diffScale),
+      totalPop: defCount + Math.min(260, Math.round(180 * diffScale)),
       popCap: 302,
       popGrowthRate: 2.2,
       hasBarracks: true,
@@ -2209,7 +2192,7 @@ export function createInitialSiegeSimulation(
     enemyPalaceMaxHp: enemyPalace?.maxHp ?? 2600,
     nextSoldierId: simStub.nextSoldierId,
     nextSquadSeq: 100,
-    aiDecisionTimer: 4.5,
+    aiDecisionTimer: 1.2,
     aiWaveCount: 0,
     tick: 0,
     timeAccumulator: 0,
@@ -2350,18 +2333,100 @@ function refreshEconomyRates(sim: SiegeSimulation) {
   calc('defender', sim.enemyEconomy, aiMult);
 }
 
+function computeRallySlot(
+  sim: SiegeSimulation,
+  unitType: UnitTypeId,
+  seq: number,
+): { x: number; y: number } {
+  const rx = sim.playerRallyPoint.x;
+  const ry = sim.playerRallyPoint.y;
+  const dx = sim.enemyTown.centerX - rx;
+  const dy = sim.enemyTown.centerY - ry;
+  const len = Math.max(1, Math.hypot(dx, dy));
+  const ux = dx / len;
+  const uy = dy / len;
+  // Perpendicular vector for lateral spread
+  const px = -uy;
+  const py = ux;
+
+  // Priority depth toward enemy:
+  // 1. Cavalry / Mini EV in front (+32)
+  // 2. Melee infantry & assault siege in vanguard (+10)
+  // 3. Ranged / Laser Riflemen yield behind infantry (-24)
+  // 4. Artillery / Trebuchet / Plasma Mortar far rear (-54)
+  const cat = UNIT_DEFINITIONS[unitType].category;
+  let forwardOffset = 10;
+  if (cat === 'cavalry') forwardOffset = 32;
+  else if (unitType === 'trebuchet') forwardOffset = -54;
+  else if (cat === 'ranged') forwardOffset = -24;
+  else if (cat === 'siege') forwardOffset = 6;
+
+  const lateralSlot = ((seq % 5) - 2) * 24;
+  const maxPos = sim.landscape.worldSize - 70;
+  const rawX = Math.max(70, Math.min(maxPos, rx + ux * forwardOffset + px * lateralSlot));
+  const rawY = Math.max(70, Math.min(maxPos, ry + uy * forwardOffset + py * lateralSlot));
+  return resolveObstacleCollision(sim.obstacleGrid, rawX, rawY, 12, 'attacker');
+}
+
 export function setPlayerRallyPoint(sim: SiegeSimulation, wx: number, wy: number) {
   const maxPos = sim.landscape.worldSize - 70;
   sim.playerRallyPoint = {
     x: Math.max(70, Math.min(maxPos, wx)),
     y: Math.max(70, Math.min(maxPos, wy)),
   };
+  // Re-route any squads currently OTW to the rally flag
+  for (let i = 0; i < sim.squads.length; i++) {
+    const sq = sim.squads[i];
+    if (sq.side === 'attacker' && sq.aiMode === 'rally_gather') {
+      const slot = computeRallySlot(sim, sq.unitType, i);
+      sq.guardX = slot.x;
+      sq.guardY = slot.y;
+      sq.targetX = slot.x;
+      sq.targetY = slot.y;
+    }
+  }
   pushBattleLog(
     sim,
-    `Titik kumpul output rekrutmen diatur di (${Math.round(sim.playerRallyPoint.x)}, ${Math.round(sim.playerRallyPoint.y)}).`,
+    `Bendera Titik Kumpul dipasang di (${Math.round(sim.playerRallyPoint.x)}, ${Math.round(sim.playerRallyPoint.y)}).`,
     'info',
   );
   soundFX.playDrum();
+}
+
+export function launchRallyWave(sim: SiegeSimulation): number {
+  const rx = sim.playerRallyPoint.x;
+  const ry = sim.playerRallyPoint.y;
+  let launched = 0;
+  for (const sq of sim.squads) {
+    if (sq.side !== 'attacker') continue;
+    // Never change squads that are still OTW to the rally point!
+    if (sq.aiMode === 'rally_gather') continue;
+    const nearFlag = Math.hypot(sq.centerX - rx, sq.centerY - ry) <= 155;
+    const isReadyAtFlag =
+      sq.aiMode === 'rally_ready' ||
+      (nearFlag && (sq.stance === 'hold' || sq.manualHold));
+    if (!isReadyAtFlag) continue;
+
+    sq.role = 'attack';
+    sq.aiMode = 'advance';
+    sq.stance = 'attack';
+    sq.manualHold = false;
+    sq.orderMoveTimer = 0;
+    sq.attackTargetSquadId = undefined;
+    sq.attackTargetStructId = undefined;
+    pickAutonomousAttackTarget(sim, sq);
+    launched++;
+  }
+  if (launched > 0) {
+    soundFX.playHorn();
+    soundFX.playBattleShout('charge', 1.1);
+    pushBattleLog(
+      sim,
+      `Bendera Kumpul diaktifkan! ${launched} skuadron yang sudah siap maju menyerang!`,
+      'victory',
+    );
+  }
+  return launched;
 }
 
 export function commandSelectedSquads(
@@ -2487,7 +2552,7 @@ export function recruitSkirmishSquad(
   });
 
   if (side === 'attacker') {
-    const roleTag = role === 'defend' ? 'Bertahan' : 'Serang';
+    const roleTag = role === 'defend' ? 'Bertahan' : role === 'rally' ? 'Kumpul' : 'Serang';
     pushBattleLog(
       sim,
       `Melatih ${opt.shortLabel} [${roleTag}] (${opt.trainTime.toFixed(0)}d · -${opt.popCost} warga).`,
@@ -2502,7 +2567,7 @@ export function cancelProductionQueueItem(sim: SiegeSimulation, itemId: string):
   const idx = sim.productionQueue.findIndex((q) => q.id === itemId && q.side === 'attacker');
   if (idx === -1) return false;
   const item = sim.productionQueue[idx];
-  const opt = SKIRMISH_RECRUIT_CATALOG.find((o) => o.unitType === item.unitType);
+  const opt = getRecruitCatalog(sim.battleTheme).find((o) => o.unitType === item.unitType);
   if (opt) {
     sim.playerEconomy.gold += opt.goldCost;
     sim.playerEconomy.grain += opt.grainCost;
@@ -2539,7 +2604,7 @@ export function activateTacticalBuff(
 }
 
 function finalizeProducedSquad(sim: SiegeSimulation, item: ProductionQueueItem) {
-  const opt = SKIRMISH_RECRUIT_CATALOG.find((o) => o.unitType === item.unitType);
+  const opt = getRecruitCatalog(sim.battleTheme).find((o) => o.unitType === item.unitType);
   if (!opt) return;
   const side = item.side;
 
@@ -2604,6 +2669,21 @@ function finalizeProducedSquad(sim: SiegeSimulation, item: ProductionQueueItem) 
       );
       soundFX.playDrum();
     }
+  } else if (item.role === 'rally' && side === 'attacker') {
+    const slot = computeRallySlot(sim, item.unitType, seq);
+    newSquad.aiMode = 'rally_gather';
+    newSquad.stance = 'hold';
+    newSquad.manualHold = false;
+    newSquad.guardX = slot.x;
+    newSquad.guardY = slot.y;
+    newSquad.targetX = slot.x;
+    newSquad.targetY = slot.y;
+    pushBattleLog(
+      sim,
+      `${opt.shortLabel} (${newSquad.traitLabel}) menuju Bendera Titik Kumpul!`,
+      'info',
+    );
+    soundFX.playDrum();
   } else {
     newSquad.aiMode = 'advance';
     newSquad.stance = 'attack';
@@ -3590,22 +3670,23 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
     if (st.breached && (st.rebuildCooldown ?? 0) > 0) {
       st.rebuildCooldown = Math.max(0, (st.rebuildCooldown ?? 0) - dt);
       st.isRepairing = false;
-      // Subtle smoldering dust/smoke while ruins settle
-      if (Math.random() < 0.08 && sim.particles.length < 620) {
+      // Subtle smoldering voxel smoke while ruins settle
+      if (Math.random() < 0.10 && sim.particles.length < 620) {
         sim.particles.push({
           wx: st.x + (Math.random() - 0.5) * 16,
           wy: st.y + (Math.random() - 0.5) * 16,
-          wz: 6 + Math.random() * 8,
+          wz: 6 + Math.random() * 6,
           vx: (Math.random() - 0.5) * 3,
-          vy: (Math.random() - 0.5) * 3,
-          vz: 8 + Math.random() * 5,
-          life: 0.9,
-          maxLife: 0.9,
-          r: 0.42,
-          g: 0.39,
-          b: 0.36,
-          a: 0.55,
-          size: 3.4,
+          vy: -2 - Math.random() * 2,
+          vz: 9 + Math.random() * 5,
+          life: 1.2,
+          maxLife: 1.2,
+          r: 1,
+          g: 1,
+          b: 1,
+          a: 0.28 + Math.random() * 0.32,
+          size: 0.95 + Math.random() * 0.55,
+          spriteKind: 'smoke',
         });
       }
       continue;
@@ -3913,6 +3994,26 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
           sq.targetX = sq.guardX;
           sq.targetY = sq.guardY;
         }
+        continue;
+      }
+
+      // 2b. Rally Gather -> Rally Ready (stop & hold position once arrived so rear ranged units don't push frontlines)
+      if (sq.aiMode === 'rally_gather') {
+        sq.stance = 'hold';
+        const distToSlot = Math.hypot(sq.centerX - sq.targetX, sq.centerY - sq.targetY);
+        if (distToSlot <= 24) {
+          sq.aiMode = 'rally_ready';
+          sq.stance = 'hold';
+          sq.manualHold = true;
+          sq.targetX = sq.centerX;
+          sq.targetY = sq.centerY;
+        }
+        continue;
+      }
+
+      if (sq.aiMode === 'rally_ready') {
+        sq.stance = 'hold';
+        sq.manualHold = true;
         continue;
       }
 
@@ -4854,38 +4955,40 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
       if (st.type === 'none' || st.type === 'moat' || st.type === 'bridge') continue;
       if (st.hp >= st.maxHp * 0.6 && !st.breached) continue;
       if (st.isRepairing) continue;
-      if (Math.random() < 0.28) {
+      if (Math.random() < 0.32) {
         sim.particles.push({
-          wx: st.x + (Math.random() - 0.5) * 10,
-          wy: st.y + (Math.random() - 0.5) * 10,
-          wz: 12,
-          vx: 5 + Math.random() * 4,
-          vy: -4 - Math.random() * 4,
-          vz: 14 + Math.random() * 6,
-          life: 1.4,
-          maxLife: 1.4,
-          r: 0.22,
-          g: 0.2,
-          b: 0.19,
-          a: 0.5,
-          size: 4 + Math.random() * 3,
+          wx: st.x + (Math.random() - 0.5) * 14,
+          wy: st.y + (Math.random() - 0.5) * 14,
+          wz: 8,
+          vx: 4 + Math.random() * 4,
+          vy: -3 - Math.random() * 4,
+          vz: 13 + Math.random() * 6,
+          life: 1.6,
+          maxLife: 1.6,
+          r: 1,
+          g: 1,
+          b: 1,
+          a: 0.32 + Math.random() * 0.42,
+          size: 1.15 + Math.random() * 0.65,
+          spriteKind: 'smoke',
         });
       }
-      if (st.hp < st.maxHp * 0.35 && Math.random() < 0.22) {
+      if (st.hp < st.maxHp * 0.35 && Math.random() < 0.28) {
         sim.particles.push({
-          wx: st.x + (Math.random() - 0.5) * 8,
-          wy: st.y + (Math.random() - 0.5) * 8,
-          wz: 8,
+          wx: st.x + (Math.random() - 0.5) * 12,
+          wy: st.y + (Math.random() - 0.5) * 12,
+          wz: 5,
           vx: (Math.random() - 0.5) * 4,
           vy: (Math.random() - 0.5) * 4,
-          vz: 12,
-          life: 0.45,
-          maxLife: 0.45,
-          r: 1.0,
-          g: 0.55,
-          b: 0.12,
-          a: 0.9,
-          size: 2.5,
+          vz: 10 + Math.random() * 4,
+          life: 0.55,
+          maxLife: 0.55,
+          r: 1,
+          g: 1,
+          b: 1,
+          a: 0.65 + Math.random() * 0.33,
+          size: 1.0 + Math.random() * 0.5,
+          spriteKind: 'fire',
         });
       }
     }
@@ -5087,6 +5190,7 @@ export function buildWebGLFrameData(
   const sprites: SpriteDrawItem[] = [];
   const rects: { x: number; y: number; w: number; h: number; r: number; g: number; b: number; a: number }[] = [];
   const lines: LineDrawItem[] = [];
+  const projLines: LineDrawItem[] = [];
   const torchesWorld: { x: number; y: number }[] = [];
   const animFrame = Math.floor(sim.timeAccumulator * 4) % 2;
   const viewWorldW = viewportW / Math.max(0.25, zoom);
@@ -5160,6 +5264,7 @@ export function buildWebGLFrameData(
   }
 
   // 2. 4-Angle Fortress & Town Structures + Ownership Flags + Repair/Damage Bars
+  const structFrame = Math.floor(sim.timeAccumulator * 4) % 4;
   for (const st of sim.structures) {
     if (st.type === 'none' || st.type === 'moat') continue;
     const rawH = sampleHeightAt(sim.landscape, st.x, st.y);
@@ -5180,7 +5285,7 @@ export function buildWebGLFrameData(
     ) {
       torchesWorld.push({ x: st.x, y: st.y });
     }
-    const r = atlas.getStructureSprite(st.type, st.angle, Boolean(st.breached));
+    const r = atlas.getStructureSprite(st.type, st.angle, Boolean(st.breached), structFrame);
     const ext = getStructureHalfExtents(st);
     const repairPulse = st.isRepairing ? 0.08 + 0.08 * Math.sin(sim.timeAccumulator * 15) : 0;
     const drawH = r.h;
@@ -5258,7 +5363,21 @@ export function buildWebGLFrameData(
     }
   }
 
-  // 3. Living & Fallen Soldiers (4 angles x 4 states) + Siege Machines
+  // 3. Living & Fallen Soldiers (4 angles x 4 states) + Siege Machines + Faction Palette Tint
+  const parseHexTint = (hex: string, strength: number): [number, number, number] => {
+    const clean = hex.replace('#', '');
+    const n = parseInt(clean.length === 6 ? clean : 'D04030', 16);
+    const fr = ((n >> 16) & 255) / 255;
+    const fg = ((n >> 8) & 255) / 255;
+    const fb = (n & 255) / 255;
+    const base = 1 - strength;
+    return [base + fr * strength, base + fg * strength, base + fb * strength];
+  };
+  const playerSoldTint = parseHexTint(sim.playerColor, 0.14);
+  const enemySoldTint = parseHexTint(sim.enemyColor, 0.46);
+  const playerBannerTint = parseHexTint(sim.playerColor, 0.85);
+  const enemyBannerTint = parseHexTint(sim.enemyColor, 0.85);
+
   let corpseCount = 0;
   for (let i = 0; i < sim.soldiers.length; i++) {
     const s = sim.soldiers[i];
@@ -5290,6 +5409,8 @@ export function buildWebGLFrameData(
       unitFrame,
     );
 
+    const fTint = s.side === 'attacker' ? playerSoldTint : enemySoldTint;
+    const deadMul = s.alive ? 1 : 0.76;
     sprites.push({
       sortY: s.alive ? iso.y : iso.y - 1000,
       x: iso.x - r.w * r.anchorX,
@@ -5300,9 +5421,9 @@ export function buildWebGLFrameData(
       v0: r.v0,
       u1: r.u1,
       v1: r.v1,
-      tintR: s.alive ? 1 : 0.78,
-      tintG: s.alive ? 1 : 0.75,
-      tintB: s.alive ? 1 : 0.75,
+      tintR: fTint[0] * deadMul,
+      tintG: fTint[1] * deadMul,
+      tintB: fTint[2] * deadMul,
       tintA: 1,
       emissive: 0,
     });
@@ -5322,13 +5443,17 @@ export function buildWebGLFrameData(
       continue;
     }
     const frame = c.isMoving ? (animFrame + c.animSeed) % 2 : 0;
-    const r = atlas.getUnitSprite(c.visualType, c.side, c.angle, c.isMoving ? 'idle' : 'rest', frame);
-    const cw = r.w * 0.88;
-    const ch = r.h * 0.88;
+    const r =
+      (c.customScatterId ? atlas.getScatterSprite(c.customScatterId) : null) ??
+      atlas.getUnitSprite(c.visualType, c.side, c.angle, c.isMoving ? 'idle' : 'rest', frame);
+    const scale = c.customScatterId ? 1.0 : 0.88;
+    const cw = r.w * scale;
+    const ch = r.h * scale;
+    const hoverY = c.role === 'drone' ? Math.sin(sim.timeAccumulator * 4 + c.animSeed) * 1.5 - 3 : 0;
     sprites.push({
       sortY: iso.y,
       x: iso.x - cw * r.anchorX,
-      y: iso.y - ch * r.anchorY,
+      y: iso.y - ch * r.anchorY + hoverY,
       w: cw,
       h: ch,
       u0: r.u0,
@@ -5361,6 +5486,7 @@ export function buildWebGLFrameData(
       if (!bearer) continue;
 
       const isPlayer = sq.side === 'attacker';
+      if (!isPlayer) continue;
       const distToTarget = Math.hypot(sq.targetX - bearer.wx, sq.targetY - bearer.wy);
       const minMoveDist = isPlayer ? 16 : 26;
       if (distToTarget <= minMoveDist) continue;
@@ -5487,6 +5613,7 @@ export function buildWebGLFrameData(
     }
   }
 
+  const bannerFrame = Math.floor(sim.timeAccumulator * 6) % 4;
   for (const sq of sim.squads) {
     let bearer = sq.bannerSoldierId >= 0 ? soldierById.get(sq.bannerSoldierId) : undefined;
     if (!bearer) {
@@ -5497,22 +5624,23 @@ export function buildWebGLFrameData(
 
     const h = sampleHeightAt(sim.landscape, bearer.wx, bearer.wy);
     const iso = worldToIso25D(bearer.wx, bearer.wy, h);
-    const b = atlas.getBannerSprite(sq.side, animFrame);
+    const b = atlas.getBannerSprite(sq.side, bannerFrame);
+    const bTint = sq.side === 'attacker' ? playerBannerTint : enemyBannerTint;
     sprites.push({
       sortY: iso.y + 1,
-      x: iso.x - b.w * b.anchorX,
-      y: iso.y - b.h * b.anchorY - 2,
+      x: iso.x - b.w * b.anchorX + 1.5,
+      y: iso.y - b.h * b.anchorY - 3,
       w: b.w,
       h: b.h,
       u0: b.u0,
       v0: b.v0,
       u1: b.u1,
       v1: b.v1,
-      tintR: 1,
-      tintG: 1,
-      tintB: 1,
+      tintR: bTint[0],
+      tintG: bTint[1],
+      tintB: bTint[2],
       tintA: 1,
-      emissive: 0.15,
+      emissive: 0.1,
     });
 
     // Selected squad gold bracket highlight + tactical psychology strip above banners
@@ -5545,43 +5673,95 @@ export function buildWebGLFrameData(
     }
   }
 
-  // 5. Projectiles & Particles
+  // 4c. Player Rally Point Flag (Gold/Cyan Beacon Ring + Flagpole + Waving Banner)
+  {
+    const rx = sim.playerRallyPoint.x;
+    const ry = sim.playerRallyPoint.y;
+    const rh = sampleHeightAt(sim.landscape, rx, ry);
+    const rIso = worldToIso25D(rx, ry, rh);
+    const sx = (rIso.x - camX) * zoom;
+    const sy = (rIso.y - camY) * zoom;
+    const pulse = 0.78 + 0.22 * Math.sin(sim.timeAccumulator * 4.2);
+
+    // Isometric diamond ring on ground
+    const ringR = 14;
+    const pN = worldToIso25D(rx, ry - ringR, sampleHeightAt(sim.landscape, rx, ry - ringR));
+    const pE = worldToIso25D(rx + ringR, ry, sampleHeightAt(sim.landscape, rx + ringR, ry));
+    const pS = worldToIso25D(rx, ry + ringR, sampleHeightAt(sim.landscape, rx, ry + ringR));
+    const pW = worldToIso25D(rx - ringR, ry, sampleHeightAt(sim.landscape, rx - ringR, ry));
+    const pts = [pN, pE, pS, pW].map((pt) => ({ x: (pt.x - camX) * zoom, y: (pt.y - camY) * zoom }));
+    for (let k = 0; k < 4; k++) {
+      const a = pts[k];
+      const b = pts[(k + 1) % 4];
+      lines.push({ x0: a.x, y0: a.y, x1: b.x, y1: b.y, r: 0.98, g: 0.82, b: 0.24, a: 0.9 * pulse });
+    }
+
+    // Crisp Flagpole + Waving Gold-Crimson Rally Banner
+    const poleH = Math.round(22 * uiScale);
+    lines.push({ x0: sx, y0: sy, x1: sx, y1: sy - poleH, r: 0.95, g: 0.86, b: 0.55, a: 0.98 });
+    const flagW = Math.round(12 * uiScale);
+    const flagH = Math.round(7 * uiScale);
+    const wave = Math.sin(sim.timeAccumulator * 6) * 1.5 * uiScale;
+    rects.push({
+      x: sx,
+      y: sy - poleH,
+      w: flagW,
+      h: flagH,
+      r: 0.96,
+      g: 0.68,
+      b: 0.16,
+      a: 0.96,
+    });
+    rects.push({
+      x: sx + flagW * 0.45,
+      y: sy - poleH + Math.round(wave * 0.4),
+      w: Math.max(2, Math.round(flagW * 0.55)),
+      h: Math.max(2, Math.round(flagH * 0.65)),
+      r: 0.85,
+      g: 0.24,
+      b: 0.18,
+      a: 0.96,
+    });
+  }
+
+  // 5. Projectiles & Particles (true 3D linear/parabolic height interpolation so lasers/arrows never bend over terrain!)
   const projScale = Math.max(1, Math.sqrt(zoom));
   for (const p of sim.projectiles) {
-    const h = sampleHeightAt(sim.landscape, p.wx, p.wy);
+    const startH = sampleHeightAt(sim.landscape, p.startX, p.startY) + 5;
+    const targetH = sampleHeightAt(sim.landscape, p.targetX, p.targetY) + 3;
+    const baseZ = startH + (targetH - startH) * p.progress;
     const arcZ = Math.sin(p.progress * Math.PI) * p.arcHeight;
-    const iso = worldToIso25D(p.wx, p.wy, h + arcZ);
+    const iso = worldToIso25D(p.wx, p.wy, baseZ + arcZ);
     const sx = (iso.x - camX) * zoom;
     const sy = (iso.y - camY) * zoom;
     if (p.kind === 'laser') {
-      // Crisp glowing laser bolt along flight direction
-      const tailProg = Math.max(0, p.progress - 0.14);
+      // Short, thin, semi-transparent glowing laser bolt (fixed ~13u world length, no square tip)
+      const totalDist = Math.max(1, Math.hypot(p.targetX - p.startX, p.targetY - p.startY));
+      const boltFrac = Math.min(0.18, 13 / totalDist);
+      const tailProg = Math.max(0, p.progress - boltFrac);
       const tx = p.startX + (p.targetX - p.startX) * tailProg;
       const ty = p.startY + (p.targetY - p.startY) * tailProg;
-      const th = sampleHeightAt(sim.landscape, tx, ty);
+      const tBaseZ = startH + (targetH - startH) * tailProg;
       const tArcZ = Math.sin(tailProg * Math.PI) * p.arcHeight;
-      const tIso = worldToIso25D(tx, ty, th + tArcZ);
+      const tIso = worldToIso25D(tx, ty, tBaseZ + tArcZ);
       const tsx = (tIso.x - camX) * zoom;
       const tsy = (tIso.y - camY) * zoom;
       const isPlayer = p.side === 'attacker';
-      const r = isPlayer ? 0.2 : 1.0;
-      const g = isPlayer ? 0.95 : 0.24;
-      const b = isPlayer ? 1.0 : 0.28;
-      // Outer colored glow + bright white-hot core
-      lines.push({ x0: tsx, y0: tsy, x1: sx, y1: sy, r, g, b, a: 0.95 });
-      lines.push({ x0: tsx, y0: tsy + 1, x1: sx, y1: sy + 1, r, g, b, a: 0.65 });
-      lines.push({
-        x0: (tsx + sx) * 0.5,
-        y0: (tsy + sy) * 0.5,
+      const r = isPlayer ? 0.25 : 1.0;
+      const g = isPlayer ? 0.88 : 0.30;
+      const b = isPlayer ? 1.0 : 0.26;
+      // Soft transparent outer glow + thin bright inner core
+      projLines.push({ x0: tsx, y0: tsy, x1: sx, y1: sy, r, g, b, a: 0.38 });
+      projLines.push({
+        x0: tsx + (sx - tsx) * 0.4,
+        y0: tsy + (sy - tsy) * 0.4,
         x1: sx,
         y1: sy,
-        r: 1.0,
-        g: 1.0,
-        b: 1.0,
-        a: 0.95,
+        r: isPlayer ? 0.78 : 1.0,
+        g: isPlayer ? 0.96 : 0.74,
+        b: isPlayer ? 1.0 : 0.68,
+        a: 0.68,
       });
-      const tipSz = Math.max(2, Math.round(2.5 * projScale));
-      rects.push({ x: sx - tipSz * 0.5, y: sy - tipSz * 0.5, w: tipSz, h: tipSz, r, g, b, a: 0.95 });
     } else if (p.kind === 'plasma') {
       const sz = Math.round(5.5 * projScale);
       rects.push({ x: sx - sz * 0.5, y: sy - sz * 0.5, w: sz, h: sz, r: 0.25, g: 0.95, b: 1.0, a: 0.95 });
@@ -5600,6 +5780,31 @@ export function buildWebGLFrameData(
   for (const pt of sim.particles) {
     const h = sampleHeightAt(sim.landscape, pt.wx, pt.wy);
     const iso = worldToIso25D(pt.wx, pt.wy, h + pt.wz);
+    const fadeAlpha = Math.max(0, Math.min(1, (pt.life / pt.maxLife) * pt.a));
+    if (pt.spriteKind) {
+      const fx = atlas.getScatterSprite(pt.spriteKind === 'fire' ? 'fx_fire' : 'fx_smoke');
+      if (fx) {
+        const fw = fx.w * pt.size;
+        const fh = fx.h * pt.size;
+        sprites.push({
+          sortY: iso.y + 6,
+          x: iso.x - fw * fx.anchorX,
+          y: iso.y - fh * fx.anchorY,
+          w: fw,
+          h: fh,
+          u0: fx.u0,
+          v0: fx.v0,
+          u1: fx.u1,
+          v1: fx.v1,
+          tintR: pt.r,
+          tintG: pt.g,
+          tintB: pt.b,
+          tintA: fadeAlpha,
+          emissive: pt.spriteKind === 'fire' ? 0.85 : 0,
+        });
+        continue;
+      }
+    }
     const sz = Math.max(1, Math.round(pt.size * zoom));
     rects.push({
       x: (iso.x - camX) * zoom,
@@ -5609,7 +5814,7 @@ export function buildWebGLFrameData(
       r: pt.r,
       g: pt.g,
       b: pt.b,
-      a: (pt.life / pt.maxLife) * pt.a,
+      a: fadeAlpha,
     });
   }
 
@@ -5635,5 +5840,5 @@ export function buildWebGLFrameData(
     }
   }
 
-  return { sprites, rects, lines, torchesWorld };
+  return { sprites, rects, lines, projLines, torchesWorld };
 }

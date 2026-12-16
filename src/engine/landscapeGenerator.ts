@@ -33,11 +33,90 @@ export function sampleSpline(points: SplinePoint[], samplesPerSeg = 16): SplineP
           (-p0.y + p2.y) * t +
           (2 * p0.y - 5 * p1.y + 4 * p2.y - p3.y) * t2 +
           (-p0.y + 3 * p1.y - 3 * p2.y + p3.y) * t3);
-      out.push({ x, y });
+      const w =
+        p1.width != null && p2.width != null
+          ? p1.width + (p2.width - p1.width) * (t * t * (3 - 2 * t))
+          : p1.width ?? p2.width;
+      out.push(w != null ? { x, y, width: w } : { x, y });
     }
   }
   out.push(points[points.length - 1]);
   return out;
+}
+
+export function distanceAndWidthToSpline(
+  px: number,
+  py: number,
+  sampled: SplinePoint[],
+  defaultWidth: number,
+): { dist: number; width: number } {
+  let minD2 = Infinity;
+  let bestWidth = defaultWidth;
+  for (let i = 0; i < sampled.length - 1; i++) {
+    const ax = sampled[i].x;
+    const ay = sampled[i].y;
+    const bx = sampled[i + 1].x;
+    const by = sampled[i + 1].y;
+    const dx = bx - ax;
+    const dy = by - ay;
+    const len2 = dx * dx + dy * dy;
+    let t = len2 > 0 ? ((px - ax) * dx + (py - ay) * dy) / len2 : 0;
+    t = Math.max(0, Math.min(1, t));
+    const cx = ax + dx * t;
+    const cy = ay + dy * t;
+    const d2 = (px - cx) * (px - cx) + (py - cy) * (py - cy);
+    if (d2 < minD2) {
+      minD2 = d2;
+      const wa = sampled[i].width ?? defaultWidth;
+      const wb = sampled[i + 1].width ?? defaultWidth;
+      bestWidth = wa + (wb - wa) * t;
+    }
+  }
+  return { dist: Math.sqrt(minD2), width: bestWidth };
+}
+
+export function sampleClosedSpline(points: SplinePoint[], samplesPerSeg = 12): SplinePoint[] {
+  if (points.length < 3) return points;
+  const n = points.length;
+  const out: SplinePoint[] = [];
+  for (let i = 0; i < n; i++) {
+    const p0 = points[(i - 1 + n) % n];
+    const p1 = points[i];
+    const p2 = points[(i + 1) % n];
+    const p3 = points[(i + 2) % n];
+    for (let s = 0; s < samplesPerSeg; s++) {
+      const t = s / samplesPerSeg;
+      const t2 = t * t;
+      const t3 = t2 * t;
+      const x =
+        0.5 *
+        (2 * p1.x +
+          (-p0.x + p2.x) * t +
+          (2 * p0.x - 5 * p1.x + 4 * p2.x - p3.x) * t2 +
+          (-p0.x + 3 * p1.x - 3 * p2.x + p3.x) * t3);
+      const y =
+        0.5 *
+        (2 * p1.y +
+          (-p0.y + p2.y) * t +
+          (2 * p0.y - 5 * p1.y + 4 * p2.y - p3.y) * t2 +
+          (-p0.y + 3 * p1.y - 3 * p2.y + p3.y) * t3);
+      out.push({ x, y });
+    }
+  }
+  return out;
+}
+
+export function pointInPolygon(px: number, py: number, poly: SplinePoint[]): boolean {
+  let inside = false;
+  for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
+    const xi = poly[i].x;
+    const yi = poly[i].y;
+    const xj = poly[j].x;
+    const yj = poly[j].y;
+    const intersect = yi > py !== yj > py && px < ((xj - xi) * (py - yi)) / (yj - yi + 1e-9) + xi;
+    if (intersect) inside = !inside;
+  }
+  return inside;
 }
 
 export function distanceToSpline(
@@ -93,6 +172,7 @@ export interface ContinuousLandscape {
   sampledRoads: { width: number; pts: SplinePoint[] }[];
   sampledTrenches: { width: number; pts: SplinePoint[] }[];
   sampledMoats: { width: number; pts: SplinePoint[] }[];
+  forestZones: SplinePoint[][];
   trees: { x: number; y: number; variant: number; flip: boolean; sizeTier: 0 | 1; tint: number }[];
   scatters: {
     x: number;
@@ -120,6 +200,9 @@ export function buildContinuousLandscape(map: FortressMapData): ContinuousLandsc
   const sampledMoats = splines
     .filter((s) => s.kind === 'moat')
     .map((s) => ({ width: s.width, pts: sampleSpline(s.points, 10) }));
+  const forestZones = splines
+    .filter((s) => s.kind === 'forest_zone' && s.points.length >= 3)
+    .map((s) => sampleClosedSpline(s.points, 10));
 
   const heightmap = new Float32Array(heightSize * heightSize);
   const terrainMasks = new Uint8Array(heightSize * heightSize * 4);
@@ -149,24 +232,9 @@ export function buildContinuousLandscape(map: FortressMapData): ContinuousLandsc
       let waterMask = 0;
       let roadMask = 0;
       let trenchMask = 0;
-      const grassMask = Math.max(0, Math.min(255, Math.round(smoothNoise(wx * 0.025 + 9, wy * 0.025) * 255)));
-
-      for (const r of sampledRivers) {
-        const d = distanceToSpline(wx, wy, r.pts);
-        if (d < r.width) {
-          const factor = 1 - d / r.width;
-          waterMask = Math.max(waterMask, Math.round(factor * 255));
-          h -= factor * 8.5;
-        }
-      }
-
-      for (const m of sampledMoats) {
-        const d = distanceToSpline(wx, wy, m.pts);
-        if (d < m.width) {
-          const factor = 1 - d / m.width;
-          waterMask = Math.max(waterMask, Math.round(factor * 245));
-          h -= factor * 5.5;
-        }
+      let grassMask = Math.max(0, Math.min(255, Math.round(smoothNoise(wx * 0.025 + 9, wy * 0.025) * 255)));
+      if (forestZones.length > 0 && forestZones.some((fz) => pointInPolygon(wx, wy, fz))) {
+        grassMask = 255;
       }
 
       for (const rd of sampledRoads) {
@@ -175,13 +243,32 @@ export function buildContinuousLandscape(map: FortressMapData): ContinuousLandsc
           roadMask = Math.max(roadMask, Math.round((1 - d / rd.width) * 255));
         }
       }
+      const crossingFlatten = 1 - (roadMask / 255) * 0.75;
+
+      for (const r of sampledRivers) {
+        const { dist: d, width: w } = distanceAndWidthToSpline(wx, wy, r.pts, r.width);
+        if (d < w) {
+          const factor = 1 - d / w;
+          waterMask = Math.max(waterMask, Math.round(factor * 255));
+          h -= factor * 2.0 * crossingFlatten;
+        }
+      }
+
+      for (const m of sampledMoats) {
+        const d = distanceToSpline(wx, wy, m.pts);
+        if (d < m.width) {
+          const factor = 1 - d / m.width;
+          waterMask = Math.max(waterMask, Math.round(factor * 245));
+          h -= factor * 1.4 * crossingFlatten;
+        }
+      }
 
       for (const tr of sampledTrenches) {
         const d = distanceToSpline(wx, wy, tr.pts);
         if (d < tr.width) {
           const factor = 1 - d / tr.width;
           trenchMask = Math.max(trenchMask, Math.round(factor * 255));
-          h -= factor * 4.2;
+          h -= factor * 1.4;
         }
       }
 
@@ -316,6 +403,40 @@ export function buildContinuousLandscape(map: FortressMapData): ContinuousLandsc
     }
   });
 
+  // Dense impassable forest groves inside closed forest_zone splines
+  for (let zi = 0; zi < forestZones.length; zi++) {
+    const poly = forestZones[zi];
+    let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+    for (const p of poly) {
+      if (p.x < minX) minX = p.x;
+      if (p.y < minY) minY = p.y;
+      if (p.x > maxX) maxX = p.x;
+      if (p.y > maxY) maxY = p.y;
+    }
+    const step = 20;
+    for (let fy = Math.max(16, minY); fy <= Math.min(worldSize - 16, maxY); fy += step) {
+      for (let fx = Math.max(16, minX); fx <= Math.min(worldSize - 16, maxX); fx += step) {
+        const jx = fx + (hash2d(fx, fy + 17) - 0.5) * 11;
+        const jy = fy + (hash2d(fx + 31, fy) - 0.5) * 11;
+        if (!pointInPolygon(jx, jy, poly)) continue;
+        const ix = Math.max(0, Math.min(heightSize - 1, Math.floor((jx / worldSize) * (heightSize - 1))));
+        const iy = Math.max(0, Math.min(heightSize - 1, Math.floor((jy / worldSize) * (heightSize - 1))));
+        const mIdx = (iy * heightSize + ix) * 4;
+        if (terrainMasks[mIdx] > 24 || terrainMasks[mIdx + 1] > 28) continue;
+        if (trees.some((tr) => Math.hypot(tr.x - jx, tr.y - jy) < 13)) continue;
+        const roll = hash2d(jx + zi * 7, jy);
+        trees.push({
+          x: jx,
+          y: jy,
+          variant: roll < 0.45 ? 0 : roll < 0.8 ? 2 : roll < 0.92 ? 1 : 3,
+          flip: hash2d(jy, jx) > 0.5,
+          sizeTier: hash2d(jx * 2, jy * 2) > 0.4 ? 1 : 0,
+          tint: 0.86 + hash2d(jx, jy) * 0.16,
+        });
+      }
+    }
+  }
+
   // Natural ground scatter pass: grass tufts, tall grass, small rocks, rock clusters & boulders
   const scatters: ContinuousLandscape['scatters'] = [];
   const scatterMargin = 38;
@@ -361,6 +482,7 @@ export function buildContinuousLandscape(map: FortressMapData): ContinuousLandsc
     sampledRoads,
     sampledTrenches,
     sampledMoats,
+    forestZones,
     trees,
     scatters,
     townBounds,

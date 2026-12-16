@@ -1,4 +1,4 @@
-import type { TimeOfDay, WeatherType } from '../types/game';
+import type { ProjectileBlendMode, TimeOfDay, WeatherType } from '../types/game';
 import type { ContinuousLandscape } from './landscapeGenerator';
 import type { PixelSpriteAtlas } from './spriteAtlas';
 
@@ -163,10 +163,10 @@ void main() {
   float microTex = hash(floor(vWorldPos * 1.4)) * 0.07 - 0.035;
   float detail = n1 * 0.65 + n2 * 0.35;
 
-  vec3 dryLoam = mix(vec3(0.64, 0.53, 0.36), vec3(0.74, 0.33, 0.19), uMarsTheme);
-  vec3 richEarth = mix(vec3(0.54, 0.44, 0.29), vec3(0.55, 0.22, 0.13), uMarsTheme);
-  vec3 grassOlive = mix(vec3(0.39, 0.47, 0.23), vec3(0.62, 0.27, 0.15), uMarsTheme);
-  vec3 grassLush = mix(vec3(0.46, 0.54, 0.27), vec3(0.42, 0.21, 0.16), uMarsTheme);
+  vec3 dryLoam = mix(vec3(0.64, 0.53, 0.36), vec3(0.58, 0.41, 0.31), uMarsTheme);
+  vec3 richEarth = mix(vec3(0.54, 0.44, 0.29), vec3(0.49, 0.34, 0.26), uMarsTheme);
+  vec3 grassOlive = mix(vec3(0.39, 0.47, 0.23), vec3(0.51, 0.37, 0.29), uMarsTheme);
+  vec3 grassLush = mix(vec3(0.46, 0.54, 0.27), vec3(0.44, 0.32, 0.26), uMarsTheme);
   vec3 soil = mix(richEarth, dryLoam, n1);
   vec3 meadow = mix(grassOlive, grassLush, n2);
   vec3 ground = mix(soil, meadow, smoothstep(0.28, 0.74, grassVar * 0.68 + detail * 0.32)) + microTex;
@@ -174,24 +174,30 @@ void main() {
   // Road & Stone Courtyard Paver spline blending across all generated Fortresses
   bool insideFortress = false;
   bool nearFortress = false;
+  float moatZone = 0.0;
   for (int i = 0; i < 2; i++) {
     if (i >= uTownCount) break;
     vec4 tb = uTownBounds[i];
     if (vWorldPos.x > tb.x - 10.0 && vWorldPos.x < tb.z + 10.0 && vWorldPos.y > tb.y - 10.0 && vWorldPos.y < tb.w + 10.0) {
       insideFortress = true;
     }
-    if (vWorldPos.x > tb.x - 36.0 && vWorldPos.x < tb.z + 36.0 && vWorldPos.y > tb.y - 36.0 && vWorldPos.y < tb.w + 36.0) {
+    if (vWorldPos.x > tb.x - 64.0 && vWorldPos.x < tb.z + 64.0 && vWorldPos.y > tb.y - 64.0 && vWorldPos.y < tb.w + 64.0) {
       nearFortress = true;
     }
+    float distBox = max(
+      max(tb.x - vWorldPos.x, vWorldPos.x - tb.z),
+      max(tb.y - vWorldPos.y, vWorldPos.y - tb.w)
+    );
+    moatZone = max(moatZone, 1.0 - smoothstep(48.0, 68.0, distBox));
   }
   vec3 dirtTrack = mix(
     mix(vec3(0.69, 0.60, 0.45), vec3(0.58, 0.50, 0.37), n2),
-    mix(vec3(0.44, 0.25, 0.19), vec3(0.36, 0.20, 0.16), n2),
+    mix(vec3(0.45, 0.38, 0.34), vec3(0.39, 0.33, 0.30), n2),
     uMarsTheme
   );
   vec3 stonePaver = mix(
     mix(vec3(0.73, 0.71, 0.66), vec3(0.64, 0.62, 0.57), n2),
-    mix(vec3(0.42, 0.45, 0.50), vec3(0.34, 0.37, 0.42), n2),
+    mix(vec3(0.52, 0.51, 0.49), vec3(0.45, 0.44, 0.42), n2),
     uMarsTheme
   );
   vec3 roadColor = insideFortress ? stonePaver : dirtTrack;
@@ -235,23 +241,41 @@ void main() {
   // Wherever a road crosses water/moat, blend into a shallow water ford mixing road + water colors!
   float fordMask = smoothstep(0.14, 0.56, road);
   float shore = smoothstep(0.06, 0.28, water);
-  vec3 bankColor = nearFortress ? vec3(0.62, 0.59, 0.52) : vec3(0.45, 0.40, 0.29);
+  vec3 bankColor = nearFortress
+    ? vec3(0.62, 0.59, 0.52)
+    : mix(vec3(0.70, 0.61, 0.44), vec3(0.62, 0.45, 0.35), uMarsTheme);
   ground = mix(ground, bankColor, shore * (1.0 - smoothstep(0.26, 0.48, water)) * (1.0 - fordMask * 0.75));
 
   if (water > 0.20) {
-    float ripple = sin(vWorldPos.x * 0.22 + uTime * 2.2) * cos(vWorldPos.y * 0.18 - uTime * 1.7);
-    vec3 deepWater = mix(vec3(0.16, 0.39, 0.44), vec3(0.12, 0.28, 0.38), uMarsTheme);
-    vec3 shallowWater = mix(vec3(0.27, 0.53, 0.56), vec3(0.22, 0.48, 0.58), uMarsTheme);
-    vec3 waterCol = mix(shallowWater, deepWater, smoothstep(0.3, 0.82, water));
-    waterCol += vec3(0.05, 0.07, 0.08) * ripple;
+    // Fortress moat (moatZone): calm, still, darker deep water; open river: flowing current & bright shallow edge
+    float flowSpd = mix(1.0, 0.08, moatZone);
+    vec2 flowUv = vWorldPos * 0.34 + vec2(uTime * 0.38, uTime * 0.28) * flowSpd;
+    float rWarp = noise(flowUv * 0.65);
+    float rFine1 = noise(vWorldPos * 0.92 + vec2(uTime * 0.65 * flowSpd + rWarp * 1.4, -uTime * 0.42 * flowSpd));
+    float rFine2 = noise(vWorldPos * 1.65 - vec2(uTime * 0.52 * flowSpd, uTime * 0.74 * flowSpd + rWarp));
+    float ripple = (rFine1 * 0.6 + rFine2 * 0.4) - 0.5;
+    float glint = smoothstep(0.24, 0.36, ripple) * (1.0 - moatZone);
 
-    // Shallow crossing ford: wet road gravel/stone mixed smoothly with translucent turquoise water & foam ripples
+    vec3 riverDeep = mix(vec3(0.11, 0.34, 0.48), vec3(0.14, 0.28, 0.38), uMarsTheme);
+    vec3 riverShallow = mix(vec3(0.26, 0.62, 0.74), vec3(0.28, 0.50, 0.58), uMarsTheme);
+    vec3 moatDeep = mix(vec3(0.13, 0.30, 0.39), vec3(0.14, 0.27, 0.35), uMarsTheme);
+    vec3 moatShallow = mix(vec3(0.19, 0.41, 0.49), vec3(0.20, 0.36, 0.44), uMarsTheme);
+
+    vec3 deepWater = mix(riverDeep, moatDeep, moatZone);
+    vec3 shallowWater = mix(riverShallow, moatShallow, moatZone);
+    vec3 waterCol = mix(shallowWater, deepWater, smoothstep(0.24, 0.92, water));
+    // Subtle bright edge highlight / foam along shallow river bank (fades smoothly around moat)
+    float edgeFoam = smoothstep(0.21, 0.30, water) * (1.0 - smoothstep(0.32, 0.46, water)) * smoothstep(0.42, 0.72, rFine1) * (1.0 - moatZone);
+    waterCol += vec3(0.18, 0.24, 0.26) * edgeFoam;
+    waterCol += vec3(0.06, 0.10, 0.12) * ripple * mix(1.0, 0.28, moatZone) + vec3(0.12, 0.16, 0.18) * glint;
+
+    // Shallow crossing ford: wet road gravel/stone mixed smoothly with translucent turquoise water & fine ripples
     vec3 wetRoad = mix(roadColor * 0.82, vec3(0.54, 0.57, 0.49), 0.28);
-    vec3 fordCol = mix(wetRoad, shallowWater + vec3(0.06, 0.09, 0.08), 0.44);
+    vec3 fordCol = mix(wetRoad, shallowWater + vec3(0.04, 0.08, 0.08), 0.44);
     fordCol += vec3(0.08, 0.10, 0.10) * abs(ripple) * (0.5 + 0.5 * n2);
 
     vec3 finalWater = mix(waterCol, fordCol, fordMask);
-    float waterAlpha = smoothstep(0.22, 0.48, water) * mix(1.0, 0.82, fordMask);
+    float waterAlpha = smoothstep(0.22, 0.46, water) * mix(1.0, 0.82, fordMask);
     ground = mix(ground, finalWater, waterAlpha);
   }
 
@@ -260,8 +284,9 @@ void main() {
     ground *= (1.0 - uRainFactor * 0.14);
   }
 
-  // 2.5D Directional sun/moon heightmap lighting
-  float diff = max(0.0, dot(normalize(vNormal), normalize(uSunDir)));
+  // 2.5D Directional sun/moon heightmap lighting (water surface stays flat-upward, not sloped like riverbed!)
+  vec3 surfNormal = normalize(mix(normalize(vNormal), vec3(0.0, 0.0, 1.0), smoothstep(0.22, 0.45, water)));
+  float diff = max(0.0, dot(surfNormal, normalize(uSunDir)));
   vec3 lit = ground * (uAmbientColor + uSunColor * diff * 0.82);
 
   // Warm flickering torch point lights at Dusk/Night
@@ -660,6 +685,15 @@ export class WebGL25DRenderer {
     gl.bindBuffer(gl.ARRAY_BUFFER, null);
   }
 
+  public setBilinearFiltering(enabled: boolean) {
+    const gl = this.gl;
+    const filter = enabled ? gl.LINEAR : gl.NEAREST;
+    gl.bindTexture(gl.TEXTURE_2D, this.atlasTex);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, filter);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, filter);
+    gl.bindTexture(gl.TEXTURE_2D, null);
+  }
+
   public renderFrame(params: {
     viewportW: number;
     viewportH: number;
@@ -670,10 +704,12 @@ export class WebGL25DRenderer {
     weather: WeatherType;
     timeOfDay: TimeOfDay;
     marsTheme?: boolean;
+    projectileBlend?: ProjectileBlendMode;
     torchesWorld: { x: number; y: number }[];
     sprites: SpriteDrawItem[];
     rects: { x: number; y: number; w: number; h: number; r: number; g: number; b: number; a: number }[];
     lines?: LineDrawItem[];
+    projLines?: LineDrawItem[];
   }) {
     const gl = this.gl;
     const {
@@ -686,10 +722,12 @@ export class WebGL25DRenderer {
       weather,
       timeOfDay,
       marsTheme = false,
+      projectileBlend = 'additive',
       torchesWorld,
       sprites,
       rects,
       lines = [],
+      projLines = [],
     } = params;
 
     if (viewportW <= 0 || viewportH <= 0) return;
@@ -825,6 +863,46 @@ export class WebGL25DRenderer {
       gl.bindBuffer(gl.ARRAY_BUFFER, this.lineBuf);
       gl.bufferSubData(gl.ARRAY_BUFFER, 0, this.lineData.subarray(0, lineCount * 12));
       gl.drawArrays(gl.LINES, 0, lineCount * 2);
+    }
+
+    // 2c. Draw Projectile Laser Beams with configurable blend mode (additive / normal / subtract)
+    const projLineCount = Math.min(MAX_LINES, projLines.length);
+    if (projLineCount > 0) {
+      for (let i = 0; i < projLineCount; i++) {
+        const ln = projLines[i];
+        const base = i * 12;
+        this.lineData[base + 0] = ln.x0;
+        this.lineData[base + 1] = ln.y0;
+        this.lineData[base + 2] = ln.r;
+        this.lineData[base + 3] = ln.g;
+        this.lineData[base + 4] = ln.b;
+        this.lineData[base + 5] = ln.a;
+        this.lineData[base + 6] = ln.x1;
+        this.lineData[base + 7] = ln.y1;
+        this.lineData[base + 8] = ln.r;
+        this.lineData[base + 9] = ln.g;
+        this.lineData[base + 10] = ln.b;
+        this.lineData[base + 11] = ln.a;
+      }
+      if (projectileBlend === 'additive') {
+        gl.blendEquation(gl.FUNC_ADD);
+        gl.blendFunc(gl.SRC_ALPHA, gl.ONE);
+      } else if (projectileBlend === 'subtract') {
+        gl.blendEquation(gl.FUNC_REVERSE_SUBTRACT);
+        gl.blendFunc(gl.SRC_ALPHA, gl.ONE);
+      } else {
+        gl.blendEquation(gl.FUNC_ADD);
+        gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+      }
+      gl.useProgram(this.lineProg);
+      gl.bindVertexArray(this.lineVao);
+      gl.uniform2f(gl.getUniformLocation(this.lineProg, 'uViewport'), viewportW, viewportH);
+      gl.bindBuffer(gl.ARRAY_BUFFER, this.lineBuf);
+      gl.bufferSubData(gl.ARRAY_BUFFER, 0, this.lineData.subarray(0, projLineCount * 12));
+      gl.drawArrays(gl.LINES, 0, projLineCount * 2);
+      // Restore standard alpha blending
+      gl.blendEquation(gl.FUNC_ADD);
+      gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
     }
 
     // 3. Draw Projectiles, Fire/Smoke Particles, Selection Brackets & Weather Streaks

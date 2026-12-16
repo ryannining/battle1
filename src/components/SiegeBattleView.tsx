@@ -18,6 +18,7 @@ import {
   Play,
   RotateCcw,
   Route,
+  Settings,
   Shield,
   Sun,
   Sunrise,
@@ -44,10 +45,12 @@ import {
   getRecruitCatalog,
   getSquadConditionSnapshot,
   getWeatherModifiers,
+  launchRallyWave,
   MAX_SOLDIERS_PER_SIDE,
   promoteSquadToAttack,
   recruitSkirmishSquad,
   selectSquadAtWorld,
+  setPlayerRallyPoint,
   setSquadCommandMode,
   stepSiegeSimulation,
   triggerRepairAllSafe,
@@ -70,6 +73,8 @@ import type {
   FortressMapData,
   LanguageMode,
   Officer,
+  ProjectileBlendMode,
+  RenderResolutionScale,
   SkirmishDifficulty,
   TimeOfDay,
   UnitTypeId,
@@ -89,6 +94,7 @@ interface SiegeBattleViewProps {
   initialTime?: TimeOfDay;
   voxelThemeId?: string;
   battleTheme?: BattleThemeId;
+  initialProjectileBlend?: ProjectileBlendMode;
   lang: LanguageMode;
   onExitBattle: (winner: FactionSide | null) => void;
 }
@@ -174,6 +180,35 @@ function getMoraleStateLabel(morale: number, lang: LanguageMode) {
   };
 }
 
+const RENDER_SETTINGS_STORAGE_KEY = 'tk_render_settings_v1';
+
+interface SavedRenderSettings {
+  resScale?: RenderResolutionScale;
+  bilinearFilter?: boolean;
+  projectileBlend?: ProjectileBlendMode;
+}
+
+function loadSavedRenderSettings(): SavedRenderSettings {
+  try {
+    const raw = window.localStorage.getItem(RENDER_SETTINGS_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as SavedRenderSettings;
+    const out: SavedRenderSettings = {};
+    if (parsed.resScale === 1 || parsed.resScale === 0.5) out.resScale = parsed.resScale;
+    if (typeof parsed.bilinearFilter === 'boolean') out.bilinearFilter = parsed.bilinearFilter;
+    if (
+      parsed.projectileBlend === 'additive' ||
+      parsed.projectileBlend === 'normal' ||
+      parsed.projectileBlend === 'subtract'
+    ) {
+      out.projectileBlend = parsed.projectileBlend;
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
 export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
   map,
   playerColor,
@@ -186,6 +221,7 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
   initialTime = 'noon',
   voxelThemeId,
   battleTheme = 'three_kingdoms',
+  initialProjectileBlend = 'additive',
   lang,
   onExitBattle,
 }) => {
@@ -224,6 +260,9 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
   const keysRef = useRef<Set<string>>(new Set());
 
   const [recruitRole, setRecruitRole] = useState<SquadRole>('attack');
+  const [placingRallyFlag, setPlacingRallyFlag] = useState(false);
+  const placingRallyFlagRef = useRef(false);
+  placingRallyFlagRef.current = placingRallyFlag;
   const [buffCooldowns, setBuffCooldowns] = useState<Record<BuffKind, number>>({
     fire: 0,
     speed: 0,
@@ -276,6 +315,30 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
   const showTrajectoriesRef = useRef(true);
   showTrajectoriesRef.current = showTrajectories;
   const [showAtlasModal, setShowAtlasModal] = useState(false);
+  const [showSettingsModal, setShowSettingsModal] = useState(false);
+  const [savedRenderSettings] = useState<SavedRenderSettings>(() => loadSavedRenderSettings());
+  const [resScale, setResScale] = useState<RenderResolutionScale>(savedRenderSettings.resScale ?? 1);
+  const resScaleRef = useRef<RenderResolutionScale>(resScale);
+  resScaleRef.current = resScale;
+  const [bilinearFilter, setBilinearFilter] = useState<boolean>(savedRenderSettings.bilinearFilter ?? false);
+  const bilinearFilterRef = useRef<boolean>(bilinearFilter);
+  bilinearFilterRef.current = bilinearFilter;
+  const [projectileBlend, setProjectileBlend] = useState<ProjectileBlendMode>(
+    savedRenderSettings.projectileBlend ?? initialProjectileBlend,
+  );
+  const projBlendRef = useRef<ProjectileBlendMode>(projectileBlend);
+  projBlendRef.current = projectileBlend;
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(
+        RENDER_SETTINGS_STORAGE_KEY,
+        JSON.stringify({ resScale, bilinearFilter, projectileBlend }),
+      );
+    } catch {
+      // ignore storage quota/privacy errors
+    }
+  }, [resScale, bilinearFilter, projectileBlend]);
   const [commandDrawerOpen, setCommandDrawerOpen] = useState(true);
   const [actionNotice, setActionNotice] = useState<string | null>(null);
   const selectedSquadIdRef = useRef<string | null>(null);
@@ -351,6 +414,7 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
           atlasRef.current,
           sim.landscape,
         );
+        rendererRef.current.setBilinearFiltering(bilinearFilterRef.current);
       } else {
         rendererRef.current.uploadLandscape(sim.landscape);
       }
@@ -358,6 +422,7 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
         const curAtlas = atlasRef.current;
         curAtlas.loadNanoBananaSheets(() => {
           rendererRef.current?.refreshAtlas(curAtlas);
+          rendererRef.current?.setBilinearFiltering(bilinearFilterRef.current);
           loadedThemeRef.current = targetTheme;
           atlasReadyRef.current = true;
           setAtlasReady(true);
@@ -365,6 +430,7 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
         }, voxelThemeId, (p) => setAtlasProgress(p), battleTheme);
       } else {
         rendererRef.current.refreshAtlas(atlasRef.current);
+        rendererRef.current.setBilinearFiltering(bilinearFilterRef.current);
         soundFX.playHorn();
       }
     }
@@ -409,6 +475,22 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
       if (e.code === 'Space') {
         e.preventDefault();
         focusCameraWorld(sim.playerTown.centerX, sim.playerTown.centerY);
+      } else if (lower === 'y') {
+        e.preventDefault();
+        setPlacingRallyFlag((prev) => {
+          const next = !prev;
+          if (next) {
+            setRecruitRole('rally');
+            showNotice(
+              lang === 'en'
+                ? 'Click on map to place Rally Flag (Y/Esc cancel)'
+                : 'Klik di peta untuk memasang Bendera Kumpul (Y/Esc batal)',
+            );
+          }
+          return next;
+        });
+      } else if (e.key === 'Escape') {
+        setPlacingRallyFlag(false);
       }
     };
     const onUp = (e: KeyboardEvent) => keysRef.current.delete(e.key.toLowerCase());
@@ -448,10 +530,13 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
 
         const w = Math.floor(canvas.clientWidth);
         const h = Math.floor(canvas.clientHeight);
+        const rScale = resScaleRef.current;
+        const cw = Math.max(1, Math.floor(w * rScale));
+        const ch = Math.max(1, Math.floor(h * rScale));
         if (w > 0 && h > 0) {
-          if (canvas.width !== w || canvas.height !== h) {
-            canvas.width = w;
-            canvas.height = h;
+          if (canvas.width !== cw || canvas.height !== ch) {
+            canvas.width = cw;
+            canvas.height = ch;
           }
 
           if (sim.trailDirty) {
@@ -459,31 +544,34 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
             sim.trailDirty = false;
           }
 
-          const { sprites, rects, lines, torchesWorld } = buildWebGLFrameData(
+          const renderZoom = zoom * rScale;
+          const { sprites, rects, lines, projLines, torchesWorld } = buildWebGLFrameData(
             sim,
             atlas,
             camRef.current.x,
             camRef.current.y,
-            w,
-            h,
+            cw,
+            ch,
             showTrajectoriesRef.current,
-            zoom,
+            renderZoom,
           );
 
           renderer.renderFrame({
-            viewportW: w,
-            viewportH: h,
+            viewportW: cw,
+            viewportH: ch,
             camX: camRef.current.x,
             camY: camRef.current.y,
-            zoom,
+            zoom: renderZoom,
             timeSec: sim.timeAccumulator,
             weather: sim.weather,
             timeOfDay: sim.timeOfDay,
             marsTheme: sim.battleTheme === 'wars_on_mars',
+            projectileBlend: projBlendRef.current,
             torchesWorld,
             sprites,
             rects,
             lines,
+            projLines,
           });
         }
 
@@ -678,6 +766,18 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
     const iy = camRef.current.y + (e.clientY - rect.top) / zoomRef.current;
     const { wx, wy } = screenIsoToWorld(sim.landscape, ix, iy);
 
+    if (placingRallyFlagRef.current) {
+      setPlayerRallyPoint(sim, wx, wy);
+      setPlacingRallyFlag(false);
+      setRecruitRole('rally');
+      showNotice(
+        lang === 'en'
+          ? 'Rally Flag placed! Double-click flag to launch ready troops.'
+          : 'Bendera Kumpul dipasang! Dobel-klik bendera untuk menyerbu.',
+      );
+      return;
+    }
+
     // 1. Check if player clicked on a squad (reveals Squad Condition Inspector)
     const hitSq = selectSquadAtWorld(sim, wx, wy, 20);
     if (hitSq) {
@@ -731,6 +831,26 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
     const ix = camRef.current.x + (e.clientX - rect.left) / zoomRef.current;
     const iy = camRef.current.y + (e.clientY - rect.top) / zoomRef.current;
     const { wx, wy } = screenIsoToWorld(sim.landscape, ix, iy);
+
+    // Check if player double-clicked on the Rally Flag -> launch ready squads near flag (OTW squads keep gathering)
+    const distToFlag = Math.hypot(wx - sim.playerRallyPoint.x, wy - sim.playerRallyPoint.y);
+    if (distToFlag <= 34) {
+      const launched = launchRallyWave(sim);
+      if (launched > 0) {
+        showNotice(
+          lang === 'en'
+            ? `${launched} ready squads launched from Rally Flag! (OTW troops keep gathering)`
+            : `${launched} skuadron siap di Bendera Kumpul maju menyerang! (Pasukan OTW tetap berkumpul)`,
+        );
+      } else {
+        showNotice(
+          lang === 'en'
+            ? 'No squads are ready at the Rally Flag yet.'
+            : 'Belum ada pasukan yang siap di posisi Bendera Kumpul.',
+        );
+      }
+      return;
+    }
 
     const hitSq = selectSquadAtWorld(sim, wx, wy, 22);
     if (!hitSq) return;
@@ -801,8 +921,110 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
         onDoubleClick={handleCanvasDoubleClick}
         onWheel={handleCanvasWheel}
         onContextMenu={handleCanvasContextMenu}
-        className="w-full h-full block pixel-canvas cursor-grab active:cursor-grabbing"
+        style={{ imageRendering: bilinearFilter ? 'auto' : 'pixelated' }}
+        className={`w-full h-full block cursor-grab active:cursor-grabbing ${bilinearFilter ? '' : 'pixel-canvas'}`}
       />
+
+      {/* Settings Tab / Panel (Internal Resolution, Bilinear Filter, Projectile Blend) */}
+      {showSettingsModal && (
+        <div className="absolute top-[52px] right-2 z-40 w-72 imperial-panel p-3.5 rounded-sm shadow-2xl space-y-3">
+          <div className="flex items-center justify-between border-b border-[#594126] pb-2">
+            <div className="flex items-center gap-1.5 font-display text-xs font-bold text-[#F5DFAD]">
+              <Settings className="w-3.5 h-3.5 text-[#D4A13E]" />
+              <span>{lang === 'id' ? 'Pengaturan Grafis & Efek' : 'Graphics & Effects Settings'}</span>
+            </div>
+            <button
+              onClick={() => setShowSettingsModal(false)}
+              className="imperial-btn px-2 py-0.5 text-[10px] rounded-sm"
+            >
+              ✕
+            </button>
+          </div>
+
+          <div className="space-y-1.5">
+            <div className="text-[11px] font-bold text-[#D6C5AA]">
+              {lang === 'id' ? 'Resolusi Internal' : 'Internal Resolution'}
+            </div>
+            <div className="grid grid-cols-2 gap-1.5">
+              {([
+                [1, '1× (Native)'],
+                [0.5, '0.5× (Pixelated)'],
+              ] as const).map(([val, label]) => (
+                <button
+                  key={val}
+                  onClick={() => {
+                    setResScale(val);
+                    soundFX.playClick();
+                  }}
+                  className={`px-2 py-1.5 text-[11px] rounded-sm font-mono-num ${
+                    resScale === val ? 'imperial-btn-primary' : 'imperial-btn'
+                  }`}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div className="space-y-1.5">
+            <div className="text-[11px] font-bold text-[#D6C5AA]">
+              {lang === 'id' ? 'Filter Render (Texture)' : 'Texture Filtering'}
+            </div>
+            <div className="grid grid-cols-2 gap-1.5">
+              <button
+                onClick={() => {
+                  setBilinearFilter(false);
+                  rendererRef.current?.setBilinearFiltering(false);
+                  soundFX.playClick();
+                }}
+                className={`px-2 py-1.5 text-[11px] rounded-sm ${
+                  !bilinearFilter ? 'imperial-btn-primary' : 'imperial-btn'
+                }`}
+              >
+                {lang === 'id' ? 'Pixel (Nearest)' : 'Crisp (Nearest)'}
+              </button>
+              <button
+                onClick={() => {
+                  setBilinearFilter(true);
+                  rendererRef.current?.setBilinearFiltering(true);
+                  soundFX.playClick();
+                }}
+                className={`px-2 py-1.5 text-[11px] rounded-sm ${
+                  bilinearFilter ? 'imperial-btn-primary' : 'imperial-btn'
+                }`}
+              >
+                Bilinear
+              </button>
+            </div>
+          </div>
+
+          <div className="space-y-1.5">
+            <div className="text-[11px] font-bold text-[#D6C5AA]">
+              {lang === 'id' ? 'Blend Proyektil Laser' : 'Projectile Blend Mode'}
+            </div>
+            <div className="grid grid-cols-3 gap-1">
+              {([
+                ['additive', 'Additive'],
+                ['normal', 'Normal'],
+                ['subtract', 'Subtract'],
+              ] as const).map(([mode, label]) => (
+                <button
+                  key={mode}
+                  onClick={() => {
+                    setProjectileBlend(mode);
+                    soundFX.playClick();
+                  }}
+                  className={`px-1.5 py-1.5 text-[10px] rounded-sm ${
+                    projectileBlend === mode ? 'imperial-btn-primary' : 'imperial-btn'
+                  }`}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Unified Voxel Pack Loading Barrier — zero mid-game asset swapping */}
       {!atlasReady && (
@@ -1109,6 +1331,13 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
           </div>
 
           <button
+            onClick={() => setShowSettingsModal((v) => !v)}
+            className={`imperial-btn p-1.5 rounded-sm ${showSettingsModal ? 'imperial-btn-primary' : ''}`}
+            title={lang === 'id' ? 'Pengaturan Grafis & Proyektil' : 'Graphics & Projectile Settings'}
+          >
+            <Settings className="w-3.5 h-3.5 text-[#D4A13E]" />
+          </button>
+          <button
             onClick={() => setShowAtlasModal(true)}
             className="imperial-btn p-1.5 rounded-sm"
             title="Inspect Voxel Spritesheet Atlas (4096×4096)"
@@ -1299,13 +1528,13 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
                       : ''}
                   </span>
                 </div>
-                <div className="grid grid-cols-2 gap-1 p-0.5 bg-[#150F0A] border border-[#594126] rounded-sm">
+                <div className="grid grid-cols-3 gap-1 p-0.5 bg-[#150F0A] border border-[#594126] rounded-sm">
                   <button
                     onClick={() => {
                       setRecruitRole('attack');
                       soundFX.playClick();
                     }}
-                    className={`px-2 py-1 text-[11px] font-semibold rounded-sm flex items-center justify-center gap-1 transition-colors ${
+                    className={`px-1.5 py-1 text-[10px] font-semibold rounded-sm flex items-center justify-center gap-1 transition-colors ${
                       recruitRole === 'attack'
                         ? 'bg-[#6B2118] text-[#FFE8B6] border border-[#E06853]'
                         : 'text-[#B6A489] hover:text-[#F3E2C1]'
@@ -1319,7 +1548,7 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
                       setRecruitRole('defend');
                       soundFX.playClick();
                     }}
-                    className={`px-2 py-1 text-[11px] font-semibold rounded-sm flex items-center justify-center gap-1 transition-colors ${
+                    className={`px-1.5 py-1 text-[10px] font-semibold rounded-sm flex items-center justify-center gap-1 transition-colors ${
                       recruitRole === 'defend'
                         ? 'bg-[#1D4B30] text-[#D7F7E0] border border-[#54C77B]'
                         : 'text-[#B6A489] hover:text-[#F3E2C1]'
@@ -1328,7 +1557,45 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
                     <Shield className="w-3 h-3" />
                     <span>{lang === 'en' ? 'Defend' : 'Bertahan'}</span>
                   </button>
+                  <button
+                    onClick={() => {
+                      setRecruitRole('rally');
+                      soundFX.playClick();
+                    }}
+                    className={`px-1.5 py-1 text-[10px] font-semibold rounded-sm flex items-center justify-center gap-1 transition-colors ${
+                      recruitRole === 'rally'
+                        ? 'bg-[#5B4116] text-[#FDE68A] border border-[#E6BA64]'
+                        : 'text-[#B6A489] hover:text-[#F3E2C1]'
+                    }`}
+                  >
+                    <Flag className="w-3 h-3" />
+                    <span>{lang === 'en' ? 'Rally' : 'Kumpul'}</span>
+                  </button>
                 </div>
+                <button
+                  onClick={() => {
+                    setPlacingRallyFlag((p) => !p);
+                    setRecruitRole('rally');
+                    soundFX.playClick();
+                  }}
+                  className={`w-full px-2 py-1 text-[10px] rounded-sm flex items-center justify-center gap-1.5 transition-colors ${
+                    placingRallyFlag
+                      ? 'bg-[#8A5A12] text-[#FFF3C4] border border-[#FBBF24] animate-pulse'
+                      : 'imperial-btn text-[#E6BA64]'
+                  }`}
+                  title={lang === 'en' ? 'Press Y then click map to place Rally Flag. Double-click flag to attack!' : 'Tekan Y lalu klik peta untuk pasang Bendera Kumpul. Dobel-klik bendera untuk menyerang!'}
+                >
+                  <Flag className="w-3 h-3" />
+                  <span>
+                    {placingRallyFlag
+                      ? lang === 'en'
+                        ? 'Click Map for Rally Flag (Y)...'
+                        : 'Klik Peta untuk Bendera Kumpul (Y)...'
+                      : lang === 'en'
+                        ? '[Y] Place Rally Flag (2×Click = Attack)'
+                        : '[Y] Pasang Bendera Kumpul (2×Klik = Serang)'}
+                  </span>
+                </button>
               </div>
 
               {/* Unit Recruit Buttons (with Gold, Grain & Civilian Pop cost) */}

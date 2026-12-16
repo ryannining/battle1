@@ -536,7 +536,7 @@ export function buildSampleCharacter(variant: SampleVariant = 'spearman'): Voxel
     halberdier: { '1': '#3E5875', '2': '#22344A', '3': '#E2BC96', '4': '#241C15', '5': '#A8B0BA', '6': '#E6BA64', '7': '#744D29', '8': '#3A3F46' },
     crossbowman: { '1': '#6B5A34', '2': '#42371F', '3': '#E2BC96', '4': '#241C15', '5': '#A8B0BA', '6': '#E6BA64', '7': '#744D29', '8': '#8F969E' },
     fire_archer: { '1': '#C2541E', '2': '#7A2E12', '3': '#E2BC96', '4': '#241C15', '5': '#A8B0BA', '6': '#FFB547', '7': '#8A4A22', '8': '#3A3F46', '9': '#FF7A29' },
-    laser_rifle: { '1': '#B8332A', '2': '#5B1F1B', '3': '#38BDF8', '4': '#18202C', '5': '#CBD5E1', '6': '#F59E0B', '7': '#334155', '8': '#64748B', '9': '#22D3EE' },
+    laser_rifle: { '1': '#8F3D38', '2': '#4E2421', '3': '#6997AD', '4': '#262C36', '5': '#B8B5AD', '6': '#B88642', '7': '#3B424D', '8': '#666E7A', '9': '#7FAEC2' },
   };
   const limbFill = (x: number, y: number, z: number) => (y < 2 ? '4' : y < 5 ? '8' : '2');
   void limbFill;
@@ -698,6 +698,7 @@ export function buildSampleCharacter(variant: SampleVariant = 'spearman'): Voxel
   return {
     name: ({ spearman: 'Shu Spearman (Sample)', archer: 'Wei Archer (Sample)', shieldman: 'Wu Shieldman (Sample)', halberdier: 'Wei Halberdier (Sample)', crossbowman: 'Shu Crossbowman (Sample)', fire_archer: 'Wu Fire Archer (Sample)', laser_rifle: 'Mars Laser Trooper (Sample)' } as Record<string, string>)[variant] ?? 'Infantry (Sample)',
     palette: palettes[variant],
+    ...(variant === 'laser_rifle' ? { lights: { '9': { glow: 1.45 } } } : {}),
     parts,
     animations,
   };
@@ -2155,33 +2156,82 @@ export function buildStructureSample(variant: StructureSampleVariant): VoxelChar
 
   // ---- Terraced Flooded Rice Paddy (17.2m x 1.2m x 17.2m at 10cm voxels) ----
   if (variant === 'rice_paddy') {
-    const pal = { '1': '#4F7B43', '2': '#74A947', '3': '#634C30', '4': '#387A7C', '5': '#9AC45A', '6': '#D9BA5B', '7': '#8A6F4D' };
-    const g = createVoxelGrid(172, 12, 172, -86, 0, -86);
-    for (let z = 0; z < 172; z++) {
-      for (let x = 0; x < 172; x++) {
-        const outerDike = x <= 4 || x >= 167 || z <= 4 || z >= 167;
-        const innerDike = Math.abs(x - 85.5) <= 2 || Math.abs(z - 85.5) <= 2;
-        if (outerDike || innerDike) {
-          const dikeH = (x + z) % 11 === 0 ? 4 : 3;
-          for (let y = 0; y <= dikeH; y++) g.set(x, y, z, '3');
-          if ((x + z) % 13 === 0) g.set(x, dikeH + 1, z, '1');
+    // Organic, non-boxy farmstead: curved wet rice terrace + tall golden cornfield + winding mud bund
+    const pal = {
+      '1': '#4F7B43', // deep paddy green
+      '2': '#74A947', // lush rice/corn leaf
+      '3': '#634C30', // mud bund & tilled soil
+      '4': '#3D7878', // shallow paddy water
+      '5': '#9AC45A', // bright young shoots
+      '6': '#E0B94C', // golden corn cob / ripe rice
+      '7': '#8A6F4D', // bamboo / timber
+      '8': '#C99E4E', // corn tassel
+    };
+    const S = 172;
+    const g = createVoxelGrid(S, 14, S, -86, 0, -86);
+    const cx = 86;
+    const cz = 86;
+
+    for (let z = 0; z < S; z++) {
+      for (let x = 0; x < S; x++) {
+        const dx = x - cx;
+        const dz = z - cz;
+        const ang = Math.atan2(dz, dx);
+        const dist = Math.hypot(dx, dz);
+        const edgeR = 72 + Math.sin(ang * 3 + 0.5) * 9 + Math.cos(ang * 5 - 0.4) * 5;
+        if (dist > edgeR) continue;
+
+        const isOuterBund = dist > edgeR - 3.6;
+        // Winding curved dike dividing wet rice paddy (left/west) and cornfield (right/east)
+        const curveX = cx + Math.sin(z * 0.055) * 14 - 4;
+        const isInnerBund = Math.abs(x - curveX) <= 2.2;
+
+        if (isOuterBund || isInnerBund) {
+          const h = (x * 7 + z * 13) % 9 === 0 ? 3 : 2;
+          for (let y = 0; y <= h; y++) g.set(x, y, z, '3');
+          if ((x + z) % 11 === 0) g.set(x, h + 1, z, '1');
           continue;
         }
-        g.set(x, 0, z, '4');
-        if (x % 6 === 0 && z % 5 < 3) {
-          const nw = x < 84 && z < 84;
-          const se = x >= 84 && z >= 84;
-          const ne = x >= 84 && z < 84;
-          const stalkKey = nw ? '2' : se ? '5' : ne ? '6' : '1';
-          const h = 3 + ((x + z) % 3);
-          for (let y = 1; y <= h; y++) g.set(x, y, z, y === 1 ? '1' : stalkKey);
+
+        const isCornSide = x > curveX;
+        if (isCornSide) {
+          // Tilled earth + tall corn stalks with golden cobs & tassels
+          g.set(x, 0, z, '3');
+          const rowZ = z + Math.round(Math.sin(x * 0.08) * 2);
+          if (x % 7 === 0 && rowZ % 6 === 0) {
+            const h = 7 + ((x * 3 + z * 5) % 4);
+            for (let y = 1; y <= h; y++) {
+              if (y === h) g.set(x, y, z, '8'); // corn tassel
+              else if (y === h - 2 || y === h - 3) g.set(x, y, z, '6'); // golden corn cob
+              else g.set(x, y, z, y % 2 === 0 ? '2' : '5');
+            }
+            // Broad corn leaves
+            if (x + 1 < S) g.set(x + 1, 4, z, '2');
+            if (x - 1 >= 0) g.set(x - 1, 5, z, '5');
+          }
+        } else {
+          // Wet rice paddy terrace with wavy rows
+          g.set(x, 0, z, '4');
+          const waveX = x + Math.round(Math.cos(z * 0.09) * 1.5);
+          if (waveX % 5 === 0 && z % 4 < 2) {
+            const ripe = (x + z) % 7 === 0;
+            const h = 3 + ((x + z) % 3);
+            for (let y = 1; y <= h; y++) {
+              g.set(x, y, z, y === 1 ? '1' : y === h && ripe ? '6' : '2');
+            }
+          }
         }
       }
     }
-    g.box(82, 0, 82, 89, 7, 89, '7');
-    g.box(83, 0, 83, 88, 3, 88, '4');
+
+    // Rustic bamboo water-gate / scarecrow post on the winding bund
+    const wx = Math.round(cx + Math.sin(cz * 0.055) * 14 - 4);
+    g.box(wx - 2, 0, cz - 2, wx + 2, 6, cz + 2, '7');
+    g.box(wx - 3, 5, cz, wx + 3, 5, cz, '7');
+    g.box(wx - 1, 7, cz - 1, wx + 1, 8, cz + 1, '6');
+
     return {
-      name: 'Rice Paddy (10cm)',
+      name: 'Rice Paddy & Cornfield (10cm)',
       palette: pal,
       parts: { field: g.toPart([0, 0, 0]) },
       animations: {
@@ -2380,6 +2430,143 @@ export function buildAssetById(registryId: string): VoxelCharacter | null {
     case 'wall.stone.v': return buildPropSample('wallV');
     case 'wall.stone.corner': return buildPropSample('wallCorner');
     case 'wall.palisade': return buildPropSample('palisade');
+    case 'fauna.mars_crawler': {
+      const g = createVoxelGrid(10, 7, 12, -5, 0, -6);
+      g.box(2, 2, 2, 7, 5, 9, '1'); // armored shell
+      g.box(3, 5, 3, 6, 6, 8, '3'); // dorsal ridge
+      g.box(3, 2, 9, 6, 4, 11, '2'); // head & mandibles
+      // 6 legs
+      for (const lz of [2, 5, 8]) {
+        g.box(0, 0, lz, 2, 2, lz, '4');
+        g.box(7, 0, lz, 9, 2, lz, '4');
+      }
+      return {
+        name: 'Mars Sand-Crawler',
+        palette: { '1': '#7D4D3A', '2': '#543225', '3': '#A36D52', '4': '#382018' },
+        parts: { crawler: g.toPart([0, 0, 0]) },
+        animations: { idle: { duration: 1, loop: true, tracks: { crawler: [[0, [0, 0, 0]]] } } },
+      };
+    }
+    case 'fauna.mars_drone': {
+      const g = createVoxelGrid(10, 12, 10, -5, 0, -5);
+      g.box(3, 6, 3, 6, 9, 6, '1'); // sphere hull
+      g.box(1, 7, 4, 2, 8, 5, '2'); // left wing pod
+      g.box(7, 7, 4, 8, 8, 5, '2'); // right wing pod
+      g.box(4, 7, 6, 5, 8, 7, '6'); // optic sensor
+      g.box(4, 10, 4, 5, 11, 5, '5'); // top antenna
+      return {
+        name: 'Colony Recon Drone',
+        palette: { '1': '#C8C5BE', '2': '#5C6470', '5': '#969CA6', '6': '#6997AD' },
+        parts: { drone: g.toPart([0, 0, 0]) },
+        animations: { idle: { duration: 1, loop: true, tracks: { drone: [[0, [0, 0, 0]]] } } },
+      };
+    }
+    case 'fauna.lizard': {
+      // Nimble green-olive lizard with splayed legs and curving tail
+      const g = createVoxelGrid(8, 5, 14, -4, 0, -7);
+      g.box(3, 1, 5, 4, 2, 10, '1'); // body
+      g.box(3, 2, 6, 4, 3, 9, '2'); // dorsal ridge
+      g.box(3, 1, 10, 4, 2, 12, '1'); // head
+      g.set(3, 2, 11, '4'); // eye
+      g.set(4, 2, 11, '4');
+      // 4 splayed legs
+      g.box(1, 0, 6, 2, 1, 6, '3');
+      g.box(5, 0, 6, 6, 1, 6, '3');
+      g.box(1, 0, 9, 2, 1, 9, '3');
+      g.box(5, 0, 9, 6, 1, 9, '3');
+      // curving tail
+      g.box(3, 1, 2, 3, 1, 4, '3');
+      g.box(4, 1, 0, 4, 1, 2, '2');
+      return {
+        name: 'Lizard (Kadal)',
+        palette: { '1': '#5C8A47', '2': '#7BA85D', '3': '#3E5E30', '4': '#1E2418' },
+        parts: { lizard: g.toPart([0, 0, 0]) },
+        animations: { idle: { duration: 1, loop: true, tracks: { lizard: [[0, [0, 0, 0]]] } } },
+      };
+    }
+    case 'fauna.deer': {
+      // Graceful chestnut deer (Kijang) with slender legs & small antlers
+      const g = createVoxelGrid(8, 15, 14, -4, 0, -7);
+      // 4 slender legs
+      g.box(2, 0, 2, 2, 4, 3, '3');
+      g.box(5, 0, 2, 5, 4, 3, '3');
+      g.box(2, 0, 8, 2, 4, 9, '3');
+      g.box(5, 0, 8, 5, 4, 9, '3');
+      // body + white tail
+      g.box(2, 5, 2, 5, 8, 9, '1');
+      g.box(3, 5, 3, 4, 5, 8, '4');
+      g.box(3, 7, 1, 4, 8, 1, '4');
+      // neck & head
+      g.box(3, 8, 8, 4, 11, 10, '1');
+      g.box(3, 10, 9, 4, 12, 12, '2');
+      // small antlers
+      g.box(2, 13, 9, 2, 14, 10, '3');
+      g.box(5, 13, 9, 5, 14, 10, '3');
+      return {
+        name: 'Deer (Kijang)',
+        palette: { '1': '#9C663B', '2': '#B88052', '3': '#54351E', '4': '#EDE6D8' },
+        parts: { deer: g.toPart([0, 0, 0]) },
+        animations: { idle: { duration: 1, loop: true, tracks: { deer: [[0, [0, 0, 0]]] } } },
+      };
+    }
+    case 'fauna.junglefowl': {
+      // Colorful wild jungle fowl (Ayam Hutan)
+      const g = createVoxelGrid(6, 9, 9, -3, 0, -4);
+      g.box(2, 0, 4, 2, 2, 4, '5'); // left leg
+      g.box(3, 0, 4, 3, 2, 4, '5'); // right leg
+      g.box(1, 3, 2, 4, 5, 6, '1'); // red-brown body
+      g.box(2, 5, 5, 3, 7, 6, '3'); // golden neck hackles
+      g.box(2, 6, 6, 3, 7, 7, '4'); // red comb
+      g.set(2, 6, 8, '5'); // beak
+      // dark iridescent tail arch
+      g.box(2, 5, 0, 3, 7, 2, '2');
+      return {
+        name: 'Jungle Fowl (Ayam Hutan)',
+        palette: { '1': '#B84A27', '2': '#263342', '3': '#E6B85C', '4': '#D93426', '5': '#C49A45' },
+        parts: { fowl: g.toPart([0, 0, 0]) },
+        animations: { idle: { duration: 1, loop: true, tracks: { fowl: [[0, [0, 0, 0]]] } } },
+      };
+    }
+    case 'fx.fire': {
+      // 3D Voxel Flame Cluster (self-illuminated, zero ground shadow)
+      const g = createVoxelGrid(8, 12, 8, -4, 0, -4);
+      g.box(2, 0, 2, 5, 3, 5, '2');
+      g.box(3, 1, 3, 4, 4, 4, '1'); // bright hot core
+      g.box(2, 4, 2, 4, 7, 4, '2');
+      g.box(4, 3, 4, 5, 8, 5, '3');
+      g.box(3, 7, 3, 4, 10, 4, '2');
+      g.set(3, 11, 3, '3');
+      g.set(5, 6, 2, '3');
+      g.set(1, 3, 4, '3');
+      return {
+        name: 'Voxel Fire',
+        palette: { '1': '#FFF2A6', '2': '#FF8C24', '3': '#D93D1A' },
+        lights: { '1': { glow: 1.5 }, '2': { glow: 1.45 }, '3': { glow: 1.32 } },
+        parts: { fire: g.toPart([0, 0, 0]) },
+        animations: { idle: { duration: 1, loop: true, tracks: { fire: [[0, [0, 0, 0]]] } } },
+      };
+    }
+    case 'fx.smoke': {
+      // 3D Voxel Smoke Puff (soft ash-grey cloudlet, zero ground shadow)
+      const g = createVoxelGrid(10, 9, 10, -5, 0, -5);
+      for (let y = 0; y < 9; y++) {
+        for (let z = 0; z < 10; z++) {
+          for (let x = 0; x < 10; x++) {
+            const d1 = Math.hypot(x - 4.5, y - 4, z - 4.5);
+            const d2 = Math.hypot(x - 6, y - 5.5, z - 3.5);
+            if (d1 <= 3.6 || d2 <= 2.6) {
+              g.set(x, y, z, y >= 6 ? '3' : y <= 2 ? '2' : '1');
+            }
+          }
+        }
+      }
+      return {
+        name: 'Voxel Smoke',
+        palette: { '1': '#635E59', '2': '#45413D', '3': '#7D7770' },
+        parts: { smoke: g.toPart([0, 0, 0]) },
+        animations: { idle: { duration: 1, loop: true, tracks: { smoke: [[0, [0, 0, 0]]] } } },
+      };
+    }
     default: return null;
   }
 }
@@ -2417,20 +2604,67 @@ export function buildMarsAssetById(registryId: string): VoxelCharacter | null {
 
   if (registryId.startsWith('char.')) {
     if (registryId === 'char.heavy_cavalry' || registryId === 'char.horse_archer') {
-      // Cyber-Rover Steed + Space Armored Rider
-      cloned.palette = {
-        ...cloned.palette,
-        '1': '#B8332A', // armor primary
-        '2': '#334155', // dark alloy
-        '3': '#38BDF8', // visor/energy
-        '4': '#0F172A', // chassis dark
-        '5': '#CBD5E1', // titanium plate
-        '6': '#F59E0B', // amber trim
-        '7': '#475569', // rover frame
-        '8': '#64748B', // rover armor
-        '9': '#22D3EE', // plasma emitter
+      // Mars Mini EV Buggy + Space Armored Rider
+      const isRangedEv = registryId === 'char.horse_archer';
+      const evChassis = createVoxelGrid(10, 8, 16, -5, 0, -8);
+      // 4 dark alloy wheels
+      for (const wx of [0, 8]) {
+        for (const wz of [1, 11]) {
+          evChassis.box(wx, 0, wz, wx + 1, 3, wz + 3, '4');
+        }
+      }
+      // Aerodynamic Mini EV body + glowing cyan headlights/thrusters
+      evChassis.box(1, 2, 1, 8, 5, 14, '1');
+      evChassis.box(2, 5, 3, 7, 7, 11, '5'); // roll-cage / canopy frame
+      evChassis.box(3, 6, 10, 6, 7, 13, '9'); // glowing windshield
+      evChassis.box(2, 3, 14, 3, 4, 15, '9'); // left headlight
+      evChassis.box(6, 3, 14, 7, 4, 15, '9'); // right headlight
+      evChassis.box(2, 3, 0, 7, 4, 1, '6'); // rear thruster bar
+
+      const riderTorso = createVoxelGrid(6, 6, 4, -3, 7, -2);
+      riderTorso.box(0, 0, 0, 5, 5, 3, '1');
+      riderTorso.box(0, 4, 0, 5, 5, 3, '5');
+      const riderHead = createVoxelGrid(5, 4, 4, -2, 13, -2);
+      riderHead.box(0, 0, 0, 4, 3, 3, '5');
+      riderHead.box(1, 2, 3, 3, 2, 3, '9');
+      const riderWeapon = isRangedEv
+        ? createVoxelGrid(2, 3, 7, -6, 10, 0)
+        : createVoxelGrid(1, 14, 2, -5, 7, 0);
+      if (isRangedEv) {
+        riderWeapon.box(0, 1, 1, 1, 2, 5, '7');
+        riderWeapon.box(0, 1, 5, 0, 1, 6, '9');
+      } else {
+        riderWeapon.box(0, 0, 0, 0, 10, 0, '7');
+        riderWeapon.box(0, 11, 0, 0, 13, 1, '9');
+      }
+
+      return {
+        name: isRangedEv ? 'Mars Scout EV (Laser)' : 'Mars Heavy EV Lancer',
+        palette: {
+          '1': isRangedEv ? '#45638A' : '#8F3D38',
+          '4': '#232830',
+          '5': '#B8B5AD',
+          '6': '#D99B38',
+          '7': '#47505C',
+          '9': '#78C2D9',
+        },
+        lights: {
+          '9': { glow: 1.45 },
+          '6': { glow: 1.5, blink: [1, 1] },
+        },
+        parts: {
+          ev: evChassis.toPart([0, 0, 0]),
+          torso: riderTorso.toPart([0, 7, 0]),
+          head: riderHead.toPart([0, 13, 0]),
+          weaponR: riderWeapon.toPart([-5, 10, 1]),
+        },
+        animations: {
+          idle: { duration: 1.2, loop: true, tracks: { ev: [[0, [0, 0, 0]]], torso: [[0, [0, 0, 0]]], head: [[0, [0, 0, 0]]], weaponR: [[0, [0, 0, 0]]] } },
+          walk: { duration: 0.5, loop: true, tracks: { ev: [[0, [0, 0, 0], [0, 0, 0]], [0.5, [0, 0, 0], [0, 0.5, 0]], [1, [0, 0, 0], [0, 0, 0]]], torso: [[0, [0, 0, 0]]], head: [[0, [0, 0, 0]]], weaponR: [[0, [0, 0, 0]]] } },
+          attack: { duration: 0.5, loop: false, tracks: { ev: [[0, [0, 0, 0]]], torso: [[0, [0, 0, 0]]], head: [[0, [0, 0, 0]]], weaponR: [[0, [0, 0, 0]], [0.5, [-25, 0, 0]], [1, [0, 0, 0]]] } },
+          death: { duration: 0.6, loop: false, tracks: { ev: [[0, [0, 0, 0]], [1, [0, 0, 12], [0, -2, 0]]], torso: [[0, [0, 0, 0]], [1, [20, 0, 20]]], head: [[0, [0, 0, 0]]], weaponR: [[0, [0, 0, 0]]] } },
+        },
       };
-      return cloned;
     }
 
     applySpaceHelmet();
@@ -2439,15 +2673,20 @@ export function buildMarsAssetById(registryId: string): VoxelCharacter | null {
     const isSpear = registryId === 'char.spearman' || registryId === 'char.halberdier';
 
     cloned.palette = {
-      '1': isShield ? '#475569' : isPyro ? '#EA580C' : isSpear ? '#B8332A' : '#3B82F6',
-      '2': '#1E293B',
-      '3': '#38BDF8',
-      '4': '#0F172A',
-      '5': '#CBD5E1',
-      '6': isPyro ? '#F97316' : '#F59E0B',
-      '7': '#334155',
-      '8': '#64748B',
-      '9': isPyro ? '#FB923C' : '#22D3EE',
+      '1': isShield ? '#5A626E' : isPyro ? '#995838' : isSpear ? '#8F3D38' : '#45638A',
+      '2': '#2B313B',
+      '3': '#6997AD',
+      '4': '#1E232B',
+      '5': '#B8B5AD',
+      '6': isPyro ? '#B87842' : '#B58E4C',
+      '7': '#414854',
+      '8': '#6D7582',
+      '9': isPyro ? '#C98A55' : '#7FAEC2',
+    };
+
+    cloned.lights = {
+      '9': { glow: 1.45 },
+      '6': { glow: 1.35 },
     };
 
     if (isShield) {
@@ -2480,30 +2719,134 @@ export function buildMarsAssetById(registryId: string): VoxelCharacter | null {
     return cloned;
   }
 
+  if (registryId === 'siege.trebuchet') {
+    // Plasma Mortar Artillery Tank
+    const g = createVoxelGrid(34, 34, 44, -17, 0, -22);
+    g.box(2, 0, 4, 8, 7, 39, '4'); // left tread
+    g.box(25, 0, 4, 31, 7, 39, '4'); // right tread
+    g.box(7, 3, 6, 26, 13, 37, '1'); // armored hull
+    g.box(9, 14, 10, 24, 21, 28, '2'); // turret housing
+    // Angled Plasma Mortar Barrel
+    for (let i = 0; i < 20; i++) {
+      const y = 16 + Math.floor(i * 0.75);
+      const z = 18 + i;
+      g.box(14, y, z, 19, y + 4, z + 2, i > 15 ? '6' : i % 4 === 0 ? '5' : '3');
+    }
+    return {
+      name: 'Plasma Mortar Tank',
+      palette: { '1': '#5C6470', '2': '#6C7582', '3': '#414854', '4': '#232830', '5': '#B8B5AD', '6': '#6997AD' },
+      parts: { tank: g.toPart([0, 0, 0]) },
+      animations: {
+        idle: { duration: 1, loop: true, tracks: { tank: [[0, [0, 0, 0]]] } },
+        attack: { duration: 0.7, loop: false, tracks: { tank: [[0, [0, 0, 0]], [0.25, [-4, 0, 0], [0, 0, -2]], [1, [0, 0, 0]]] } },
+      },
+    };
+  }
+
+  if (registryId === 'siege.battering_ram') {
+    // Laser Drill Siege Dozer
+    const g = createVoxelGrid(30, 24, 44, -15, 0, -22);
+    g.box(2, 0, 4, 7, 6, 36, '4');
+    g.box(22, 0, 4, 27, 6, 36, '4');
+    g.box(6, 3, 6, 23, 17, 34, '1');
+    g.box(8, 17, 10, 21, 20, 26, '5');
+    // Glowing plasma drill cone at front
+    g.box(9, 6, 34, 20, 14, 38, '2');
+    g.box(11, 8, 38, 18, 12, 41, '7');
+    g.box(13, 9, 41, 16, 11, 43, '6');
+    return {
+      name: 'Laser Drill Dozer',
+      palette: { '1': '#5C6470', '2': '#6C7582', '4': '#232830', '5': '#B8B5AD', '6': '#6997AD', '7': '#B88642' },
+      parts: { dozer: g.toPart([0, 0, 0]) },
+      animations: {
+        idle: { duration: 1, loop: true, tracks: { dozer: [[0, [0, 0, 0]]] } },
+        attack: { duration: 0.6, loop: false, tracks: { dozer: [[0, [0, 0, 0]], [0.5, [0, 0, 0], [0, 0, 4]], [1, [0, 0, 0]]] } },
+      },
+    };
+  }
+
+  if (registryId === 'siege.siege_tower') {
+    // Orbital Assault Pod Tower
+    const g = createVoxelGrid(34, 76, 34, -17, 0, -17);
+    g.box(2, 0, 2, 31, 6, 31, '4');
+    g.box(5, 7, 5, 28, 66, 28, '1');
+    g.box(7, 14, 7, 26, 58, 26, '2');
+    g.box(12, 18, 27, 21, 52, 29, '6'); // glowing drop-door seam
+    g.box(8, 67, 8, 25, 74, 25, '5');
+    return {
+      name: 'Orbital Assault Pod',
+      palette: { '1': '#5C6470', '2': '#414854', '4': '#232830', '5': '#B8B5AD', '6': '#6997AD' },
+      parts: { pod: g.toPart([0, 0, 0]) },
+      animations: {
+        idle: { duration: 1, loop: true, tracks: { pod: [[0, [0, 0, 0]]] } },
+        attack: { duration: 0.8, loop: false, tracks: { pod: [[0, [0, 0, 0]], [0.5, [6, 0, 0]], [1, [0, 0, 0]]] } },
+      },
+    };
+  }
+
   if (registryId.startsWith('siege.')) {
     cloned.palette = {
       ...cloned.palette,
-      '1': '#475569',
-      '2': '#334155',
-      '3': '#94A3B8',
-      '4': '#1E293B',
-      '5': '#CBD5E1',
-      '6': '#22D3EE',
-      '7': '#F97316',
+      '1': '#5C6470',
+      '2': '#414854',
+      '3': '#8B929C',
+      '4': '#262C36',
+      '5': '#B8B5AD',
+      '6': '#6997AD',
+      '7': '#B88642',
     };
     return cloned;
   }
 
-  if (registryId.startsWith('wall.')) {
-    cloned.palette = {
-      '1': '#475569', // titanium plating
-      '2': '#334155', // reinforced steel
-      '3': '#1E293B', // dark seam
-      '4': '#0F172A', // slit / shadow
-      '5': '#94A3B8', // bright alloy rim
-      '6': '#F59E0B', // hazard trim
+  if (registryId === 'wall.stone' || registryId === 'wall.stone.v' || registryId === 'wall.palisade') {
+    // Sleek Thin Futuristic Titanium Alloy Wall (tighter span L=196, thin T=12) + glowing strip & blinking beacons
+    const horiz = registryId === 'wall.stone';
+    const isPalisade = registryId === 'wall.palisade';
+    const L = isPalisade ? 128 : 196;
+    const H = isPalisade ? 38 : 54;
+    const T = isPalisade ? 8 : 12;
+    const sx = horiz || isPalisade ? L : T;
+    const sz = horiz || isPalisade ? T : L;
+    const g = createVoxelGrid(sx, H, sz, -Math.floor(sx / 2), 0, -Math.floor(sz / 2));
+    g.boxFn(0, 0, 0, sx - 1, H - 1, sz - 1, (x, y, z) => {
+      const along = horiz || isPalisade ? x : z;
+      const across = horiz || isPalisade ? z : x;
+      const inset = Math.floor((y / H) * 2);
+      if (across < inset || across >= T - inset) return '';
+      if (y === H - 1) {
+        if (along % 48 >= 22 && along % 48 <= 25 && across >= 3 && across <= T - 4) return '7'; // blinking beacon
+        return across <= inset + 1 || across >= T - inset - 2 ? '5' : '2';
+      }
+      if (y === Math.floor(H * 0.76)) return '6'; // glowing energy conduit
+      if (along % 32 === 0) return '3';
+      return y < 6 ? '3' : '1';
+    });
+    return {
+      name: 'Titanium Alloy Wall',
+      palette: { '1': '#5C6470', '2': '#414854', '3': '#2B313B', '5': '#B8B5AD', '6': '#69B8CF', '7': '#E89B3C' },
+      lights: { '6': { glow: 1.42 }, '7': { glow: 1.55, blink: [2, 2] } },
+      parts: { wall: g.toPart([0, 0, 0]) },
+      animations: { idle: { duration: 1, loop: true, tracks: { wall: [[0, [0, 0, 0]]] } } },
     };
-    return cloned;
+  }
+
+  if (registryId === 'wall.stone.corner') {
+    const g = createVoxelGrid(104, 60, 104, -24, 0, -24);
+    g.box(6, 0, 6, 30, 58, 30, '2');
+    g.box(8, 59, 8, 28, 59, 28, '5');
+    g.box(15, 58, 15, 21, 59, 21, '7'); // corner blinking beacon
+    g.box(6, 42, 6, 30, 44, 30, '6');
+    g.box(24, 0, 12, 103, 53, 23, '1');
+    g.box(24, 40, 12, 103, 42, 23, '6');
+    g.box(12, 0, 24, 23, 53, 103, '1');
+    g.box(12, 40, 24, 23, 42, 103, '6');
+    return {
+      name: 'Titanium Alloy Corner',
+      palette: { '1': '#5C6470', '2': '#414854', '5': '#B8B5AD', '6': '#69B8CF', '7': '#E89B3C' },
+      lights: { '6': { glow: 1.42 }, '7': { glow: 1.55, blink: [2, 2] } },
+      parts: { corner: g.toPart([0, 0, 0]) },
+      animations: { idle: { duration: 1, loop: true, tracks: { corner: [[0, [0, 0, 0]]] } } },
+    };
   }
 
   if (registryId === 'structure.palace') {
@@ -2538,7 +2881,8 @@ export function buildMarsAssetById(registryId: string): VoxelCharacter | null {
     g.box(46, 119, 46, 49, 127, 49, '6');
     return {
       name: 'Mars Command Dome',
-      palette: { '1': '#E2E8F0', '2': '#475569', '3': '#334155', '4': '#0F172A', '5': '#94A3B8', '6': '#22D3EE', '7': '#F59E0B' },
+      palette: { '1': '#C8C5BE', '2': '#5C6470', '3': '#414854', '4': '#232830', '5': '#969CA6', '6': '#69B8CF', '7': '#E89B3C' },
+      lights: { '6': { glow: 1.45 }, '7': { glow: 1.55, blink: [2, 2] } },
       parts: { dome: g.toPart([0, 0, 0]) },
       animations: { idle: { duration: 1, loop: true, tracks: { dome: [[0, [0, 0, 0]]] } } },
     };
@@ -2557,7 +2901,8 @@ export function buildMarsAssetById(registryId: string): VoxelCharacter | null {
     g.box(18, 103, 35, 21, 105, 39, '6');
     return {
       name: 'Laser Defense Turret',
-      palette: { '1': '#E2E8F0', '2': '#475569', '3': '#1E293B', '5': '#94A3B8', '6': '#22D3EE' },
+      palette: { '1': '#C8C5BE', '2': '#5C6470', '3': '#2B313B', '5': '#969CA6', '6': '#69B8CF', '7': '#E89B3C' },
+      lights: { '6': { glow: 1.5 }, '7': { glow: 1.55, blink: [2, 2] } },
       parts: { turret: g.toPart([0, 0, 0]) },
       animations: { idle: { duration: 1, loop: true, tracks: { turret: [[0, [0, 0, 0]]] } } },
     };
@@ -2580,88 +2925,349 @@ export function buildMarsAssetById(registryId: string): VoxelCharacter | null {
     }
     return {
       name: 'Solar Array Grid',
-      palette: { '1': '#1E3A8A', '2': '#2563EB', '4': '#64748B', '5': '#CBD5E1', '6': '#334155' },
+      palette: { '1': '#324B6E', '2': '#3E5C82', '4': '#6C7582', '5': '#B8B5AD', '6': '#414854' },
       parts: { solar: g.toPart([0, 0, 0]) },
       animations: { idle: { duration: 1, loop: true, tracks: { solar: [[0, [0, 0, 0]]] } } },
     };
   }
 
-  if (registryId.startsWith('structure.')) {
-    cloned.palette = {
-      ...cloned.palette,
-      '1': '#E2E8F0', // white colony composite
-      '2': '#64748B', // slate titanium
-      '3': '#334155', // dark steel
-      '4': '#1E293B', // airlock shadow
-      '5': '#94A3B8', // silver trim
-      '6': '#22D3EE', // cyan energy glow
-      '7': '#F59E0B', // amber beacon
-      '8': '#475569', // alloy panel
-      '9': '#38BDF8', // reactor light
+  if (registryId === 'structure.gate.stone') {
+    // Reinforced Airlock Blast Gate
+    const g = createVoxelGrid(120, 96, 48, -60, 0, -24);
+    g.box(4, 0, 4, 38, 92, 43, '1'); // left pylon
+    g.box(81, 0, 4, 115, 92, 43, '1'); // right pylon
+    g.box(4, 62, 4, 115, 84, 43, '2'); // overhead command bridge
+    g.box(39, 0, 18, 80, 61, 29, '4'); // blast door
+    g.box(39, 58, 16, 80, 61, 31, '7'); // hazard amber light
+    g.box(8, 72, 2, 111, 75, 45, '6'); // cyan sensor strip
+    return {
+      name: 'Airlock Blast Gate',
+      palette: { '1': '#5C6470', '2': '#414854', '4': '#232830', '6': '#69B8CF', '7': '#E89B3C' },
+      lights: { '6': { glow: 1.45 }, '7': { glow: 1.55, blink: [2, 2] } },
+      parts: { gate: g.toPart([0, 0, 0]) },
+      animations: { idle: { duration: 1, loop: true, tracks: { gate: [[0, [0, 0, 0]]] } } },
     };
-    return cloned;
   }
 
-  if (registryId.startsWith('prop.tree.')) {
-    // Martian Basalt & Crystal Spires
-    const isCrystal = registryId === 'prop.tree.sakura' || registryId === 'prop.tree.pine';
-    const g = createVoxelGrid(34, 64, 34, -17, 0, -17);
-    const spires = [
-      { cx: 17, cz: 17, h: 56, r: 6, col: isCrystal ? '4' : '1' },
-      { cx: 9, cz: 14, h: 36, r: 4, col: isCrystal ? '3' : '2' },
-      { cx: 24, cz: 21, h: 42, r: 4, col: isCrystal ? '5' : '6' },
-      { cx: 15, cz: 25, h: 28, r: 3, col: '2' },
-    ];
-    for (const sp of spires) {
-      for (let y = 0; y < sp.h; y++) {
-        const rad = Math.max(0.8, sp.r * (1 - y / sp.h));
-        for (let z = Math.floor(sp.cz - rad); z <= Math.ceil(sp.cz + rad); z++) {
-          for (let x = Math.floor(sp.cx - rad); x <= Math.ceil(sp.cx + rad); x++) {
-            if (Math.hypot(x - sp.cx, z - sp.cz) <= rad) {
-              g.set(x, y, z, y < 12 ? '1' : y > sp.h - 8 && isCrystal ? '5' : sp.col);
-            }
+  if (registryId === 'structure.barracks' || registryId === 'structure.house.wood' || registryId === 'structure.camp.tent') {
+    // Sci-Fi Marine Hab / Colony Pod / Outpost Pod
+    const isPod = registryId === 'structure.house.wood' || registryId === 'structure.camp.tent';
+    const w = isPod ? 52 : 76;
+    const h = isPod ? 38 : 54;
+    const d = isPod ? 52 : 68;
+    const g = createVoxelGrid(w, h, d, -Math.floor(w / 2), 0, -Math.floor(d / 2));
+    g.box(2, 0, 2, w - 3, 6, d - 3, '3');
+    g.box(5, 7, 5, w - 6, h - 10, d - 6, '1');
+    g.box(8, h - 9, 8, w - 9, h - 2, d - 9, '2');
+    g.box(10, Math.floor(h * 0.45), 4, w - 11, Math.floor(h * 0.56), d - 5, '6'); // glowing viewport strip
+    if (!isPod) g.box(w - 14, h - 2, 10, w - 12, h + 16, 12, '5'); // comms antenna
+    return {
+      name: isPod ? 'Colony Hab Pod' : 'Marine Hab Bunker',
+      palette: { '1': '#C8C5BE', '2': '#5C6470', '3': '#2B313B', '5': '#969CA6', '6': '#69B8CF' },
+      lights: { '6': { glow: 1.42 }, ...(!isPod ? { '5': { glow: 1.45, blink: [2, 2] } } : {}) },
+      parts: { hab: g.toPart([0, 0, 0]) },
+      animations: { idle: { duration: 1, loop: true, tracks: { hab: [[0, [0, 0, 0]]] } } },
+    };
+  }
+
+  if (registryId === 'structure.forge') {
+    // Plasma Foundry / Reactor
+    const g = createVoxelGrid(72, 68, 64, -36, 0, -32);
+    g.box(2, 0, 2, 69, 8, 61, '3');
+    g.box(6, 9, 6, 65, 42, 57, '2');
+    g.box(24, 14, 20, 47, 46, 43, '7'); // glowing plasma reactor core
+    g.box(10, 42, 12, 22, 67, 24, '1'); // cooling stack 1
+    g.box(48, 42, 38, 60, 67, 50, '1'); // cooling stack 2
+    return {
+      name: 'Plasma Foundry',
+      palette: { '1': '#6C7582', '2': '#414854', '3': '#2B313B', '7': '#E89B3C' },
+      lights: { '7': { glow: 1.5, blink: [2, 2] } },
+      parts: { forge: g.toPart([0, 0, 0]) },
+      animations: { idle: { duration: 1, loop: true, tracks: { forge: [[0, [0, 0, 0]]] } } },
+    };
+  }
+
+  if (registryId === 'structure.granary') {
+    // Hydroponics Bio-Dome
+    const g = createVoxelGrid(68, 46, 68, -34, 0, -34);
+    g.box(4, 0, 4, 63, 8, 63, '2');
+    for (let y = 9; y <= 44; y++) {
+      const r = Math.sqrt(Math.max(0, 28 * 28 - (y - 9) * (y - 9) * 0.75));
+      for (let z = 6; z < 62; z++) {
+        for (let x = 6; x < 62; x++) {
+          if (Math.hypot(x - 33.5, z - 33.5) <= r) {
+            g.set(x, y, z, y < 18 ? '8' : (x + z) % 8 === 0 ? '1' : '6');
           }
         }
       }
     }
     return {
-      name: 'Martian Crystal Spire',
-      palette: {
-        '1': '#5C2418',
-        '2': '#3E170F',
-        '3': isCrystal ? '#0891B2' : '#9A3412',
-        '4': isCrystal ? '#22D3EE' : '#C2410C',
-        '5': isCrystal ? '#A5F3FC' : '#F97316',
-        '6': '#7C2D12',
-      },
-      parts: { spire: g.toPart([0, 0, 0]) },
-      animations: { idle: { duration: 1, loop: true, tracks: { spire: [[0, [0, 0, 0]]] } } },
+      name: 'Hydroponics Bio-Dome',
+      palette: { '1': '#C8C5BE', '2': '#5C6470', '6': '#6997AD', '8': '#557A5E' },
+      parts: { bio: g.toPart([0, 0, 0]) },
+      animations: { idle: { duration: 1, loop: true, tracks: { bio: [[0, [0, 0, 0]]] } } },
+    };
+  }
+
+  if (registryId === 'structure.market') {
+    // Cargo & Supply Landing Pad
+    const g = createVoxelGrid(72, 36, 72, -36, 0, -36);
+    g.box(2, 0, 2, 69, 4, 69, '3');
+    g.box(8, 5, 10, 32, 22, 28, '7'); // orange cargo container
+    g.box(38, 5, 14, 62, 26, 34, '1'); // white cargo container
+    g.box(14, 5, 40, 46, 18, 60, '6'); // cyan supply pod
+    return {
+      name: 'Supply Landing Pad',
+      palette: { '1': '#C8C5BE', '3': '#414854', '6': '#69B8CF', '7': '#E89B3C' },
+      lights: { '6': { glow: 1.38 }, '7': { glow: 1.5, blink: [2, 2] } },
+      parts: { pad: g.toPart([0, 0, 0]) },
+      animations: { idle: { duration: 1, loop: true, tracks: { pad: [[0, [0, 0, 0]]] } } },
+    };
+  }
+
+  if (registryId === 'structure.bridge.stone') {
+    // Full-Span Titanium Truss Bridge (220x34x104 at 10cm/voxel)
+    const L = 220, H = 34, W = 104;
+    const g = createVoxelGrid(L, H, W, -110, 0, -52);
+    const deckY = 14;
+    for (let x = 0; x < L; x++) {
+      const inAbutment = x <= 20 || x >= L - 21;
+      const inPier1 = x >= 52 && x <= 68;
+      const inPier2 = x >= L - 69 && x <= L - 53;
+      const hasSupport = inAbutment || inPier1 || inPier2;
+      const isPylon = x % 32 <= 4 || x >= L - 5;
+      for (let z = 0; z < W; z++) {
+        const rail = z <= 4 || z >= W - 5;
+        const topY = rail ? (isPylon ? deckY + 15 : deckY + 9) : deckY;
+        const minY = hasSupport ? 0 : deckY - 5;
+        for (let y = minY; y <= topY; y++) {
+          if (rail) {
+            if (y === deckY + 6 && !isPylon) g.set(x, y, z, '6');
+            else if (y === topY && isPylon) g.set(x, y, z, '7');
+            else g.set(x, y, z, y === topY ? '5' : '2');
+          } else if (y === deckY) {
+            const curb = z <= 9 || z >= W - 10;
+            const centerStripe = Math.abs(z - (W - 1) * 0.5) <= 1.2 && x % 12 < 7;
+            g.set(x, y, z, curb ? '5' : centerStripe ? '7' : '1');
+          } else if (y >= deckY - 5) {
+            g.set(x, y, z, x % 16 === 0 ? '3' : '2');
+          } else if (hasSupport && (z <= 9 || z >= W - 10 || x === 20 || x === L - 21 || x === 52 || x === 68 || x === L - 69 || x === L - 53 || y <= 3)) {
+            g.set(x, y, z, y <= 4 ? '3' : '2');
+          }
+        }
+      }
+    }
+    return {
+      name: 'Titanium Truss Bridge',
+      palette: { '1': '#414854', '2': '#5C6470', '3': '#2B313B', '5': '#B8B5AD', '6': '#69B8CF', '7': '#E89B3C' },
+      lights: { '6': { glow: 1.4 }, '7': { glow: 1.5, blink: [2, 2] } },
+      parts: { bridge: g.toPart([0, 0, 0]) },
+      animations: { idle: { duration: 1, loop: true, tracks: { bridge: [[0, [0, 0, 0]]] } } },
+    };
+  }
+
+  if (registryId.startsWith('prop.tree.')) {
+    // Large Natural Martian Rock Formations (Mesas, Buttes, Basalt Monoliths, Crater Outcrops)
+    const pal = {
+      '1': '#7A4A38', // sandstone strata mid
+      '2': '#5E3628', // dark weathered rock
+      '3': '#8F5A45', // warm ochre highlight
+      '4': '#47281D', // deep shadow crevice
+      '5': '#9E6E56', // dusty mesa cap
+    };
+
+    if (registryId === 'prop.tree.pine') {
+      // Large Layered Mars Mesa (wide stepped flat-top rock)
+      const g = createVoxelGrid(64, 46, 64, -32, 0, -32);
+      for (let y = 0; y < 44; y++) {
+        const step = y < 14 ? 28 : y < 28 ? 22 : y < 38 ? 16 : 11;
+        const strata = y % 7 === 0 ? '2' : y >= 39 ? '5' : y % 5 === 0 ? '3' : '1';
+        for (let z = 0; z < 64; z++) {
+          for (let x = 0; x < 64; x++) {
+            const dx = (x - 31.5) * 0.92;
+            const dz = (z - 31.5) * 1.08;
+            const wobble = Math.sin(x * 0.25 + y * 0.12) * 2.2 + Math.cos(z * 0.22) * 2.0;
+            if (Math.hypot(dx, dz) <= step + wobble) {
+              g.set(x, y, z, strata);
+            }
+          }
+        }
+      }
+      return {
+        name: 'Mars Layered Mesa',
+        palette: pal,
+        parts: { rock: g.toPart([0, 0, 0]) },
+        animations: { idle: { duration: 1, loop: true, tracks: { rock: [[0, [0, 0, 0]]] } } },
+      };
+    }
+
+    if (registryId === 'prop.tree.sakura') {
+      // Weathered Canyon Butte & Talus Outcrop
+      const g = createVoxelGrid(60, 42, 60, -30, 0, -30);
+      const mounds = [
+        { cx: 28, cz: 30, h: 40, r: 17 },
+        { cx: 42, cz: 26, h: 26, r: 13 },
+        { cx: 18, cz: 38, h: 18, r: 11 },
+      ];
+      for (const m of mounds) {
+        for (let y = 0; y < m.h; y++) {
+          const rad = m.r * (1 - (y / m.h) * 0.52);
+          for (let z = 0; z < 60; z++) {
+            for (let x = 0; x < 60; x++) {
+              const wobble = Math.sin(x * 0.3 + z * 0.25) * 1.8;
+              if (Math.hypot(x - m.cx, z - m.cz) <= rad + wobble) {
+                g.set(x, y, z, y > m.h - 4 ? '5' : y % 6 === 0 ? '2' : y < 8 ? '4' : '1');
+              }
+            }
+          }
+        }
+      }
+      return {
+        name: 'Mars Canyon Butte',
+        palette: pal,
+        parts: { rock: g.toPart([0, 0, 0]) },
+        animations: { idle: { duration: 1, loop: true, tracks: { rock: [[0, [0, 0, 0]]] } } },
+      };
+    }
+
+    if (registryId === 'prop.tree.broadleaf') {
+      // Twin Basalt Monoliths (chunky rounded domes)
+      const g = createVoxelGrid(58, 52, 58, -29, 0, -29);
+      const domes = [
+        { cx: 24, cz: 26, h: 50, r: 13 },
+        { cx: 39, cz: 34, h: 36, r: 11 },
+        { cx: 17, cz: 37, h: 16, r: 8 },
+      ];
+      for (const d of domes) {
+        for (let y = 0; y < d.h; y++) {
+          const t = y / d.h;
+          const rad = d.r * Math.sqrt(Math.max(0.08, 1 - t * t * 0.88));
+          for (let z = 0; z < 58; z++) {
+            for (let x = 0; x < 58; x++) {
+              if (Math.hypot(x - d.cx, z - d.cz) <= rad + Math.cos(x * 0.35) * 1.2) {
+                g.set(x, y, z, y > d.h - 6 ? '3' : y % 5 === 0 ? '2' : '1');
+              }
+            }
+          }
+        }
+      }
+      return {
+        name: 'Mars Basalt Monoliths',
+        palette: pal,
+        parts: { rock: g.toPart([0, 0, 0]) },
+        animations: { idle: { duration: 1, loop: true, tracks: { rock: [[0, [0, 0, 0]]] } } },
+      };
+    }
+
+    // prop.tree.dead -> Shattered Crater Shelf & Boulders
+    const g = createVoxelGrid(60, 36, 60, -30, 0, -30);
+    for (let y = 0; y < 32; y++) {
+      const rad = 22 * (1 - y / 44);
+      for (let z = 0; z < 60; z++) {
+        for (let x = 0; x < 60; x++) {
+          const d = Math.hypot(x - 30, z - 30);
+          if (d <= rad + Math.sin(x * 0.28 - z * 0.22) * 2.5 && (x + z < 78 || y < 14)) {
+            g.set(x, y, z, y > 26 ? '5' : y % 4 === 0 ? '2' : '1');
+          }
+        }
+      }
+    }
+    return {
+      name: 'Mars Crater Outcrop',
+      palette: pal,
+      parts: { rock: g.toPart([0, 0, 0]) },
+      animations: { idle: { duration: 1, loop: true, tracks: { rock: [[0, [0, 0, 0]]] } } },
     };
   }
 
   if (registryId.startsWith('prop.grass.')) {
-    cloned.palette = {
-      ...cloned.palette,
-      '1': '#7C2D12',
-      '2': '#9A3412',
-      '3': '#C2410C',
-      '4': '#5C2418',
+    // Martian Desert Succulents & Spore-Pod Flora
+    const isTall = registryId === 'prop.grass.tall';
+    const g = createVoxelGrid(12, isTall ? 14 : 8, 12, -6, 0, -6);
+    if (isTall) {
+      for (const [sx, sz, sh] of [[3, 4, 11], [7, 3, 13], [5, 8, 9], [8, 7, 10]] as const) {
+        g.box(sx, 0, sz, sx, sh - 2, sz, '1');
+        g.box(sx - 1, sh - 2, sz - 1, sx + 1, sh, sz + 1, '3'); // spore bulb
+      }
+    } else {
+      g.box(2, 0, 2, 9, 2, 9, '4');
+      g.box(3, 2, 3, 8, 4, 8, '1');
+      g.box(4, 4, 4, 7, 5, 7, '2');
+    }
+    return {
+      name: isTall ? 'Martian Spore-Pods' : 'Martian Desert Succulent',
+      palette: {
+        '1': '#5E6B4D', // hardy sage-olive
+        '2': '#758260', // succulent highlight
+        '3': '#9E7347', // amber spore bulb
+        '4': '#6B4837', // rust base
+      },
+      parts: { flora: g.toPart([0, 0, 0]) },
+      animations: { idle: { duration: 1, loop: true, tracks: { flora: [[0, [0, 0, 0]]] } } },
     };
-    return cloned;
   }
 
   if (registryId.startsWith('prop.rock.')) {
     cloned.palette = {
       ...cloned.palette,
-      '1': '#7C3324',
-      '2': '#572318',
-      '3': '#9A4532',
-      '4': '#3D170F',
+      '1': '#73483B',
+      '2': '#57342A',
+      '3': '#8A5A4B',
+      '4': '#40241C',
     };
     return cloned;
   }
 
   return cloned;
+}
+
+/** Build a 3D Voxel Regimental Standard Banner (4-frame animated waving cloth, tintable per faction). */
+export function buildVoxelBanner(isMars = false): VoxelCharacter {
+  const pole = createVoxelGrid(3, 30, 3, -1, 0, -1);
+  pole.box(1, 0, 1, 1, 27, 1, '7');
+  pole.box(0, 27, 1, 2, 29, 1, '6'); // spearhead / beacon finial
+
+  const flag = createVoxelGrid(12, 12, 3, 0, 16, -1);
+  for (let y = 0; y < 12; y++) {
+    for (let x = 0; x < 12; x++) {
+      const taper = x > 8 && (y < 2 || y > 9);
+      if (taper) continue;
+      const zWave = x >= 4 && x <= 7 ? 2 : x >= 8 ? 1 : 1;
+      const isTrim = y === 0 || y === 11 || x === 11;
+      flag.set(x, y, zWave, isTrim ? '6' : x % 3 === 0 ? '2' : '1');
+    }
+  }
+
+  return {
+    name: isMars ? 'Mars Colony Standard' : 'Regimental Voxel Banner',
+    palette: {
+      '1': '#F2EFE9', // tintable bright cloth
+      '2': '#D4CFC5', // cloth fold shade
+      '6': isMars ? '#69B8CF' : '#E6BA64', // trim / finial
+      '7': isMars ? '#47505C' : '#6E4C2E', // pole
+    },
+    ...(isMars ? { lights: { '6': { glow: 1.4 } } } : {}),
+    parts: {
+      pole: pole.toPart([0, 0, 0]),
+      flag: flag.toPart([0, 22, 0]),
+    },
+    animations: {
+      idle: {
+        duration: 1.0,
+        loop: true,
+        tracks: {
+          pole: [[0, [0, 0, 0]]],
+          flag: [
+            [0, [0, -12, 0]],
+            [0.25, [4, 10, 2]],
+            [0.5, [0, -14, -2]],
+            [0.75, [-4, 12, 1]],
+            [1, [0, -12, 0]],
+          ],
+        },
+      },
+    },
+  };
 }
 
 // ---------------------------------------------------------------- pose + iso render
@@ -2778,8 +3384,8 @@ const DOME_LIGHTS: V3[] = Array.from({ length: 5 }, (_, i) => {
   return [r * Math.cos(phi), y, r * Math.sin(phi)] as V3;
 });
 
-const RAY_STEPS = [1.3, 2.7, 4.5, 6.8, 10.0];
-const DOME_STEPS = [1.8, 3.8, 6.5];
+const RAY_STEPS = [1.1, 2.3, 3.9, 6.0, 9.0, 13.0];
+const DOME_STEPS = [1.0, 2.2, 4.5, 7.5];
 const dot3 = (a: V3, b: V3) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
 const IS_LE = typeof Uint32Array !== 'undefined' && new Uint8Array(new Uint32Array([0x01020304]).buffer)[0] === 4;
 
@@ -2887,7 +3493,7 @@ export interface VoxelRenderOpts {
  * cast sun shadow darkens ~27%, tight contact AO darkens up to ~44%, so
  * ground shadows harmonize with voxel self-shadowing instead of crushing to black.
  */
-const GROUND_SHADOW_MAX_ALPHA = 0.44;
+const GROUND_SHADOW_MAX_ALPHA = 0.56;
 
 export interface GroundShadowMap {
   baseX: number;
@@ -2914,8 +3520,10 @@ export function collectVoxelFaces(
   yawDeg: number,
   anim: string,
   timeSec: number,
-  collectOpts?: { collectGroundShadow?: boolean },
+  collectOpts?: { collectGroundShadow?: boolean; frameIdx?: number },
 ): VoxelBounds {
+  const frameIdx = collectOpts?.frameIdx ?? 0;
+  const lightDefs = char.lights;
   const pose = samplePose(char, anim, timeSec);
   const yawMat = rotMatXYZ([0, yawDeg, 0]);
   const faces: VoxelFace[] = [];
@@ -2996,7 +3604,7 @@ export function collectVoxelFaces(
   };
 
   const wantGroundShadow = Boolean(collectOpts?.collectGroundShadow);
-  const gmPad = Math.min(64, Math.max(16, Math.ceil(Math.max(0, wMaxY) * 0.62) + 8));
+  const gmPad = Math.min(72, Math.max(20, Math.ceil(Math.max(0, wMaxY) * 0.65) + 14));
   const gBaseX = Math.floor(wMinX) - gmPad;
   const gBaseZ = Math.floor(wMinZ) - gmPad;
   const gmW = Math.max(8, Math.ceil(wMaxX) - gBaseX + gmPad + 2);
@@ -3094,15 +3702,15 @@ export function collectVoxelFaces(
             const sGx = Math.floor(cx + reach * SUN_STEP_X) - gBaseX;
             const sGz = Math.floor(cz + reach * SUN_STEP_Z) - gBaseZ;
             if (sGx >= 0 && sGx < gmW && sGz >= 0 && sGz < gmD) {
-              const sunW = cy <= 18 ? 0.62 : Math.max(0.30, 0.62 - (cy - 18) * 0.006);
+              const sunW = cy <= 8 ? 0.78 : Math.max(0.28, 0.78 - (cy - 8) * 0.008);
               const si = sGz * gmW + sGx;
               if (sunW > groundBuf[si]) groundBuf[si] = sunW;
             }
-            if (cy <= 28) {
+            if (cy <= 24) {
               const dGx = Math.floor(cx) - gBaseX;
               const dGz = Math.floor(cz) - gBaseZ;
               if (dGx >= 0 && dGx < gmW && dGz >= 0 && dGz < gmD) {
-                const contactW = cy <= 3 ? 0.94 : Math.max(0.22, 0.64 - cy * 0.015);
+                const contactW = cy <= 3 ? 0.95 : Math.max(0.22, 0.66 - cy * 0.018);
                 const di = dGz * gmW + dGx;
                 if (contactW > groundBuf[di]) groundBuf[di] = contactW;
               }
@@ -3169,14 +3777,23 @@ export function collectVoxelFaces(
               }
             }
 
-            const baseGroundBounce = vf.wn[1] <= 0.45 && cy <= 2.5 ? ((2.5 - Math.max(0, cy)) / 2.5) * 0.11 : 0;
-            // Light model: 5 sky-dome rays (0.15 each → 0.75 when all clear) + 1 key sun
-            // (0.25 top / 0.50 side, weighted by facing & visibility). Total ≤ 1.0, floor 0.25.
-            const rawShade = vf.wn[1] > 0.45
-              ? 0.75 * skyVis + 0.25 * vf.nDotSun * sunVis
-              : (0.75 * skyVis) * (1 - baseGroundBounce) + (vf.nDotSun > 0 ? 0.5 * vf.nDotSun * sunVis : 0);
-            const finalShade = Math.max(0.25, Math.min(1.06, rawShade));
-            const tone: 'w' | 'n' | 'c' = sunVis < 0.5 || skyVis < 0.72 || vf.nDotSun < -0.1 ? 'c' : vf.nDotSun > 0.28 ? 'w' : 'n';
+            const light = lightDefs?.[ch];
+            let faceColor: string;
+            if (light) {
+              const isOn = !light.blink || (frameIdx % (light.blink[0] + light.blink[1])) < light.blink[0];
+              faceColor = isOn
+                ? shadeColor(validHex[ch], light.glow ?? 1.45, 'w')
+                : shadeColor(validHex[ch], 0.22, 'c');
+            } else {
+              const baseGroundBounce = vf.wn[1] <= 0.45 && cy <= 2.5 ? ((2.5 - Math.max(0, cy)) / 2.5) * 0.06 : 0;
+              // MagicaVoxel-style lighting: cool sky-dome ambient (0.12..0.56) + warm directional key sun.
+              const ambient = 0.12 + 0.44 * skyVis;
+              const sunAdd = vf.nDotSun > 0 ? (vf.wn[1] > 0.45 ? 0.44 : 0.50) * vf.nDotSun * sunVis : 0;
+              const rawShade = ambient * (1 - baseGroundBounce) + sunAdd;
+              const finalShade = Math.max(0.12, Math.min(1.06, rawShade));
+              const tone: 'w' | 'n' | 'c' = sunVis < 0.5 || vf.nDotSun <= 0.02 || skyVis < 0.68 ? 'c' : vf.nDotSun > 0.18 ? 'w' : 'n';
+              faceColor = shadeColor(validHex[ch], finalShade, tone);
+            }
 
             const co = vf.cOff;
             const p0x = px + co[0][0], p0y = py + co[0][1];
@@ -3194,7 +3811,7 @@ export function collectVoxelFaces(
             faces.push({
               pts: [[p0x, p0y], [p1x, p1y], [p2x, p2y], [p3x, p3y]],
               depth: baseDepth + vf.depthBias,
-              color: shadeColor(validHex[ch], finalShade, tone),
+              color: faceColor,
             });
           }
         }
@@ -3239,7 +3856,8 @@ export function collectVoxelFaces(
     }
 
     const span = Math.max(wMaxX - wMinX, wMaxZ - wMinZ);
-    const blurR = span <= 48 ? 2 : span <= 95 ? 4 : 5;
+    const blurR = span <= 48 ? 2 : span <= 95 ? 3 : 4;
+    boxBlur1DPass(groundBuf, shadowBufs.tmp, gmW, gmD, blurR);
     boxBlur1DPass(groundBuf, shadowBufs.tmp, gmW, gmD, blurR);
     boxBlur1DPass(groundBuf, shadowBufs.tmp, gmW, gmD, blurR);
 
@@ -3490,7 +4108,7 @@ function measureFastBakeBounds(
 
   if (wantGroundShadow && Number.isFinite(shMinX)) {
     const span = Math.max(wMaxX - wMinX, wMaxZ - wMinZ);
-    const blurPad = span <= 48 ? 3 : span <= 95 ? 5 : 6;
+    const blurPad = (span <= 48 ? 2 : span <= 95 ? 3 : 4) * 3 + 3;
     const x0 = Math.floor(shMinX) - blurPad;
     const x1 = Math.ceil(shMaxX) + blurPad;
     const z0 = Math.floor(shMinZ) - blurPad;
@@ -3522,7 +4140,9 @@ function rasterizeVoxelBakeToCanvas(
   originX: number,
   groundY: number,
   shadowMaskCanvas?: HTMLCanvasElement,
+  frameIdx = 0,
 ): void {
+  const lightDefs = char.lights;
   ctx.clearRect(0, 0, W, H);
   const pose = samplePose(char, anim, timeSec);
 
@@ -3579,7 +4199,7 @@ function rasterizeVoxelBakeToCanvas(
   const gLayerStride = gSx * gSz;
 
   const wantGroundShadow = Boolean(shadowMaskCanvas);
-  const gmPad = Math.min(64, Math.max(16, Math.ceil(Math.max(0, wMaxY) * 0.62) + 8));
+  const gmPad = Math.min(72, Math.max(20, Math.ceil(Math.max(0, wMaxY) * 0.65) + 14));
   const gBaseX = Math.floor(wMinX) - gmPad;
   const gBaseZ = Math.floor(wMinZ) - gmPad;
   const gmW = Math.max(8, Math.ceil(wMaxX) - gBaseX + gmPad + 2);
@@ -3698,15 +4318,15 @@ function rasterizeVoxelBakeToCanvas(
             const sGx = Math.floor(cx + reach * SUN_STEP_X) - gBaseX;
             const sGz = Math.floor(cz + reach * SUN_STEP_Z) - gBaseZ;
             if (sGx >= 0 && sGx < gmW && sGz >= 0 && sGz < gmD) {
-              const sunW = cy <= 18 ? 0.62 : Math.max(0.30, 0.62 - (cy - 18) * 0.006);
+              const sunW = cy <= 8 ? 0.78 : Math.max(0.28, 0.78 - (cy - 8) * 0.008);
               const si = sGz * gmW + sGx;
               if (sunW > groundBuf[si]) groundBuf[si] = sunW;
             }
-            if (cy <= 28) {
+            if (cy <= 24) {
               const dGx = Math.floor(cx) - gBaseX;
               const dGz = Math.floor(cz) - gBaseZ;
               if (dGx >= 0 && dGx < gmW && dGz >= 0 && dGz < gmD) {
-                const contactW = cy <= 3 ? 0.94 : Math.max(0.22, 0.64 - cy * 0.015);
+                const contactW = cy <= 3 ? 0.95 : Math.max(0.22, 0.66 - cy * 0.018);
                 const di = dGz * gmW + dGx;
                 if (contactW > groundBuf[di]) groundBuf[di] = contactW;
               }
@@ -3765,20 +4385,29 @@ function rasterizeVoxelBakeToCanvas(
               }
             }
 
-            const baseGroundBounce = vf.wn[1] <= 0.45 && cy <= 2.5 ? ((2.5 - Math.max(0, cy)) / 2.5) * 0.11 : 0;
-            // Light model: 5 sky-dome rays (0.15 each → 0.75 when all clear) + 1 key sun
-            // (0.25 top / 0.50 side, weighted by facing & visibility). Total ≤ 1.0, floor 0.25.
-            const rawShade = vf.wn[1] > 0.45
-              ? 0.75 * skyVis + 0.25 * vf.nDotSun * sunVis
-              : (0.75 * skyVis) * (1 - baseGroundBounce) + (vf.nDotSun > 0 ? 0.5 * vf.nDotSun * sunVis : 0);
-            const q = Math.round(Math.max(0.25, Math.min(1.06, rawShade)) * 36) / 36;
-            const warm = !(sunVis < 0.5 || skyVis < 0.72 || vf.nDotSun < -0.1);
-            const tr = !warm ? 0.94 : vf.nDotSun > 0.28 ? 1.03 : 1.0;
-            const tg = !warm ? 0.97 : vf.nDotSun > 0.28 ? 1.01 : 1.0;
-            const tb = !warm ? 1.05 : vf.nDotSun > 0.28 ? 0.96 : 1.0;
-            const r = Math.min(255, Math.max(0, Math.round(baseR * q * tr)));
-            const g = Math.min(255, Math.max(0, Math.round(baseG * q * tg)));
-            const b = Math.min(255, Math.max(0, Math.round(baseB * q * tb)));
+            const light = lightDefs?.[ch];
+            let r: number, g: number, b: number;
+            if (light) {
+              const isOn = !light.blink || (frameIdx % (light.blink[0] + light.blink[1])) < light.blink[0];
+              const mult = isOn ? (light.glow ?? 1.45) : 0.22;
+              r = Math.min(255, Math.max(0, Math.round(baseR * mult)));
+              g = Math.min(255, Math.max(0, Math.round(baseG * mult)));
+              b = Math.min(255, Math.max(0, Math.round(baseB * mult)));
+            } else {
+              const baseGroundBounce = vf.wn[1] <= 0.45 && cy <= 2.5 ? ((2.5 - Math.max(0, cy)) / 2.5) * 0.06 : 0;
+              // MagicaVoxel-style lighting: cool sky-dome ambient (0.12..0.56) + warm directional key sun.
+              const ambient = 0.12 + 0.44 * skyVis;
+              const sunAdd = vf.nDotSun > 0 ? (vf.wn[1] > 0.45 ? 0.44 : 0.50) * vf.nDotSun * sunVis : 0;
+              const rawShade = ambient * (1 - baseGroundBounce) + sunAdd;
+              const q = Math.round(Math.max(0.12, Math.min(1.06, rawShade)) * 40) / 40;
+              const warm = !(sunVis < 0.5 || vf.nDotSun <= 0.02 || skyVis < 0.68);
+              const tr = !warm ? 0.90 : vf.nDotSun > 0.18 ? 1.04 : 1.0;
+              const tg = !warm ? 0.95 : vf.nDotSun > 0.18 ? 1.01 : 1.0;
+              const tb = !warm ? 1.07 : vf.nDotSun > 0.18 ? 0.95 : 1.0;
+              r = Math.min(255, Math.max(0, Math.round(baseR * q * tr)));
+              g = Math.min(255, Math.max(0, Math.round(baseG * q * tg)));
+              b = Math.min(255, Math.max(0, Math.round(baseB * q * tb)));
+            }
             const abgr = IS_LE ? ((255 << 24) | (b << 16) | (g << 8) | r) : ((r << 24) | (g << 16) | (b << 8) | 255);
 
             const depth = baseDepth + vf.depthBias;
@@ -3847,7 +4476,8 @@ function rasterizeVoxelBakeToCanvas(
       }
     }
     const span = Math.max(wMaxX - wMinX, wMaxZ - wMinZ);
-    const blurR = span <= 48 ? 2 : span <= 95 ? 4 : 5;
+    const blurR = span <= 48 ? 2 : span <= 95 ? 3 : 4;
+    boxBlur1DPass(groundBuf, shadowBufs.tmp, gmW, gmD, blurR);
     boxBlur1DPass(groundBuf, shadowBufs.tmp, gmW, gmD, blurR);
     boxBlur1DPass(groundBuf, shadowBufs.tmp, gmW, gmD, blurR);
 
@@ -4038,6 +4668,7 @@ export function bakeSpritesheetNative(
       originX * SS,
       originY * SS,
       shadowMaskCanvas,
+      job.f,
     );
     const dx = job.f * cellW, dy = job.row * cellH;
     sctx.drawImage(cell, 0, 0, cell.width, cell.height, dx, dy, cellW, cellH);
@@ -4097,33 +4728,89 @@ export function collapseVoxelCharacter(char: VoxelCharacter): VoxelCharacter {
 
   const baseY = Number.isFinite(minY) ? minY : 0;
   const maxH = Math.max(1, maxY - baseY);
-  // Keep the lower ~30% of the building standing as broken stub walls so ruins
-  // still read as a building — only the upper mass collapses and spreads.
-  const keepHeight = Math.max(4, Math.round(maxH * 0.3));
+  // Keep roughly half the building height (+ jagged random breaks); anything above collapses into chunky clumps.
+  const keepHeight = Math.max(4, Math.round(maxH * 0.5));
   const spanX = Math.max(6, maxX - minX);
   const spanZ = Math.max(6, maxZ - minZ);
-  const radius = Math.max(5, Math.round(Math.hypot(spanX, spanZ) * 0.2));
+  const radius = Math.max(4, Math.round(Math.hypot(spanX, spanZ) * 0.14));
 
-  const gMinX = Math.floor(minX) - radius - 2;
-  const gMinZ = Math.floor(minZ) - radius - 2;
-  const gW = Math.max(4, Math.ceil(maxX) - gMinX + radius + 4);
-  const gD = Math.max(4, Math.ceil(maxZ) - gMinZ + radius + 4);
+  const gMinX = Math.floor(minX) - radius - 4;
+  const gMinZ = Math.floor(minZ) - radius - 4;
+  const gW = Math.max(6, Math.ceil(maxX) - gMinX + radius + 6);
+  const gD = Math.max(6, Math.ceil(maxZ) - gMinZ + radius + 6);
   const top = new Int32Array(gW * gD);
 
-  // Standing fragment: voxels at/under keepHeight stay exactly where they were.
-  const standing: Vox[] = [];
+  // Pick a few scorch-patch centers for realistic random burn marks
+  const scorchChar = (x: number, y: number, z: number, origCh: string, nearBreak: boolean): string => {
+    const qx = Math.floor(x / 3);
+    const qz = Math.floor(z / 3);
+    const qy = Math.floor((y - baseY) / 3);
+    const burnRoll = h(qx * 97 + qy * 37 + qz * 151 + 19);
+    if (nearBreak && burnRoll < 0.55) return burnRoll < 0.24 ? 'X' : 'Y';
+    if (burnRoll < 0.30) return burnRoll < 0.12 ? 'X' : burnRoll < 0.22 ? 'Y' : 'Z';
+    return origCh;
+  };
+
+  // Standing fragment: jagged broken height per 3x3 column (~34%–60% of original height)
+  const rawStanding: Vox[] = [];
   const falling: Vox[] = [];
   for (let i = 0; i < voxels.length; i++) {
     const v = voxels[i];
-    if (v.y - baseY <= keepHeight) standing.push(v);
-    else falling.push(v);
+    const colX = Math.floor(v.x / 3);
+    const colZ = Math.floor(v.z / 3);
+    const localBreakH = keepHeight * (0.68 + 0.52 * h(colX * 73 + colZ * 199 + 11));
+    const relY = v.y - baseY;
+    if (relY <= localBreakH) {
+      rawStanding.push(v);
+    } else {
+      falling.push(v);
+    }
   }
 
-  // Pile output = standing fragments + collapsed upper mass.
+  // Structural ground-connectivity check (6-neighbor BFS from ground y == baseY):
+  // Any standing voxel not connected to the ground falls into the rubble pile so nothing floats.
+  const standing: Vox[] = [];
+  if (rawStanding.length > 0) {
+    const posToIdx = new Map<string, number>();
+    for (let i = 0; i < rawStanding.length; i++) {
+      const v = rawStanding[i];
+      posToIdx.set(`${Math.round(v.x)},${Math.round(v.y)},${Math.round(v.z)}`, i);
+    }
+    const visited = new Uint8Array(rawStanding.length);
+    const queue: number[] = [];
+    for (let i = 0; i < rawStanding.length; i++) {
+      if (Math.round(rawStanding[i].y - baseY) <= 0) {
+        visited[i] = 1;
+        queue.push(i);
+      }
+    }
+    const dirs = [
+      [1, 0, 0], [-1, 0, 0],
+      [0, 1, 0], [0, -1, 0],
+      [0, 0, 1], [0, 0, -1],
+    ];
+    for (let qi = 0; qi < queue.length; qi++) {
+      const cur = rawStanding[queue[qi]];
+      const rx = Math.round(cur.x), ry = Math.round(cur.y), rz = Math.round(cur.z);
+      for (let d = 0; d < 6; d++) {
+        const nIdx = posToIdx.get(`${rx + dirs[d][0]},${ry + dirs[d][1]},${rz + dirs[d][2]}`);
+        if (nIdx !== undefined && !visited[nIdx]) {
+          visited[nIdx] = 1;
+          queue.push(nIdx);
+        }
+      }
+    }
+    for (let i = 0; i < rawStanding.length; i++) {
+      if (visited[i]) standing.push(rawStanding[i]);
+      else falling.push(rawStanding[i]);
+    }
+  }
+
+  // Pile output = grounded jagged scorched walls + large chunky collapsed masonry blocks.
   const out: Vox[] = [];
   for (let i = 0; i < standing.length; i++) {
     const v = standing[i];
-    out.push({ x: v.x, y: v.y, z: v.z, ch: v.ch });
+    out.push(v);
     let cx = Math.floor(v.x) - gMinX;
     let cz = Math.floor(v.z) - gMinZ;
     if (cx < 0) cx = 0; else if (cx >= gW) cx = gW - 1;
@@ -4133,33 +4820,54 @@ export function collapseVoxelCharacter(char: VoxelCharacter): VoxelCharacter {
     if (ly > top[ci]) top[ci] = ly;
   }
 
-  // Debris: only ~1/4 of the collapsed upper mass becomes visible rubble, grouped
-  // into coarse "clumps" (shared scatter direction per coarse cell) so ruins look
-  // blocky and chunky instead of a smooth sand pile.
-  const CLUMP = 2;
+  // Scatter larger 3x3x2 / 4x3x2 masonry & charred timber chunks (no 1x1x1 sand grains, no floating overhangs).
+  const CLUMP = 3;
   const order = falling.map((_, i) => i);
   for (let i = order.length - 1; i > 0; i--) {
     const v = falling[i];
     const j = Math.floor(h(v.x * 131 + v.y * 17 + v.z * 7 + i) * (i + 1));
     const t = order[i]; order[i] = order[j]; order[j] = t;
   }
-  for (let k = 0; k < order.length; k++) {
-    if (k % 4 !== 0) continue; // keep 1/4 of the rubble voxels
+  const stride = Math.max(18, Math.min(42, Math.floor(order.length / 24) || 18));
+  for (let k = 0; k < order.length; k += stride) {
     const v = falling[order[k]];
-    // Coarse cell drives a shared scatter direction -> neighboring voxels clump
     const qx = Math.floor(v.x / CLUMP);
     const qy = Math.floor((v.y - baseY) / CLUMP);
     const qz = Math.floor(v.z / CLUMP);
     const ang = h(qx * 131 + qy * 17 + qz * 5 + 7) * Math.PI * 2;
     const rr = Math.sqrt(h(qx * 29 + qy * 11 + qz * 3 + 61)) * radius;
-    let cx = Math.floor((v.x + Math.cos(ang) * rr) / CLUMP) * CLUMP - gMinX;
-    let cz = Math.floor((v.z + Math.sin(ang) * rr) / CLUMP) * CLUMP - gMinZ;
-    if (cx < 0) cx = 0; else if (cx >= gW) cx = gW - 1;
-    if (cz < 0) cz = 0; else if (cz >= gD) cz = gD - 1;
-    const ci = cz * gW + cx;
-    const yh = top[ci];
-    out.push({ x: cx + gMinX, y: baseY + yh, z: cz + gMinZ, ch: v.ch });
-    top[ci] = yh + 1;
+    const cx = Math.max(0, Math.min(gW - 5, Math.floor(v.x + Math.cos(ang) * rr) - gMinX));
+    const cz = Math.max(0, Math.min(gD - 5, Math.floor(v.z + Math.sin(ang) * rr) - gMinZ));
+
+    const shapeRoll = h(k * 53 + qx * 17 + qz * 31);
+    const bw = shapeRoll > 0.65 ? 4 : 3;
+    const bd = shapeRoll < 0.35 ? 4 : 3;
+    const bh = shapeRoll > 0.72 ? 3 : 2;
+
+    let minTh = Infinity;
+    let maxTh = 0;
+    for (let dz = 0; dz < bd; dz++) {
+      for (let dx = 0; dx < bw; dx++) {
+        const th = top[(cz + dz) * gW + (cx + dx)];
+        if (th < minTh) minTh = th;
+        if (th > maxTh) maxTh = th;
+      }
+    }
+    const flatChunk = maxTh - minTh <= 2;
+    const targetTop = maxTh + bh;
+    const chunkCh = scorchChar(cx + gMinX, baseY + maxTh, cz + gMinZ, v.ch, shapeRoll < 0.45);
+    for (let dz = 0; dz < bd; dz++) {
+      for (let dx = 0; dx < bw; dx++) {
+        const px = cx + dx;
+        const pz = cz + dz;
+        const colBase = top[pz * gW + px];
+        const colTop = flatChunk ? targetTop : colBase + bh;
+        for (let py = colBase; py < colTop; py++) {
+          out.push({ x: px + gMinX, y: baseY + py, z: pz + gMinZ, ch: chunkCh });
+        }
+        if (colTop > top[pz * gW + px]) top[pz * gW + px] = colTop;
+      }
+    }
   }
 
   let oMinX = Infinity, oMaxX = -Infinity;
@@ -4199,7 +4907,12 @@ export function collapseVoxelCharacter(char: VoxelCharacter): VoxelCharacter {
 
   return {
     name: `${char.name ?? 'Bangunan'} (reruntuhan)`,
-    palette: { ...char.palette },
+    palette: {
+      ...char.palette,
+      X: '#1F1B18', // deep soot / charred black
+      Y: '#38322E', // burnt ash grey
+      Z: '#4F392A', // scorched timber/brick
+    },
     parts: {
       ruin: {
         size: [sx2, sy2, sz2],
@@ -4256,9 +4969,7 @@ export async function bakeDefaultThemeAtlas(
     onProgress?.(i, VOXEL_ASSET_REGISTRY.length, def.id);
     const char = overrideMap.get(def.id) ?? buildAssetById(def.id);
     if (!char) continue;
-    const wantGroundShadow =
-      def.id !== 'structure.rice_paddy' &&
-      !def.id.startsWith('prop.grass.');
+    const wantGroundShadow = !def.id.startsWith('fx.');
     const baked = bakeSpritesheetNative(char, {
       angles: def.defaultDir8,
       anims: Object.keys(char.animations ?? {}),

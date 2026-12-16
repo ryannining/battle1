@@ -61,7 +61,9 @@ export type StructureType =
   | 'rice_paddy'
   | 'camp';
 
-export type BattleThemeId = 'three_kingdoms' | 'wars_on_mars';
+export type BattleThemeId = 'three_kingdoms' | 'wars_on_mars' | 'grand_kingdom';
+export type ProjectileBlendMode = 'additive' | 'normal' | 'subtract';
+export type RenderResolutionScale = 1 | 0.5;
 
 export type UnitTypeId =
   | 'spearman'
@@ -100,12 +102,14 @@ export interface BilingualText {
 export interface SplinePoint {
   x: number; // world coordinate 0..1000
   y: number; // world coordinate 0..1000
+  width?: number; // optional per-node width for organic river widening/narrowing
 }
 
 export interface LandscapeSpline {
   id: string;
-  kind: 'river' | 'road' | 'trench' | 'moat' | 'paddy_zone';
+  kind: 'river' | 'road' | 'trench' | 'moat' | 'paddy_zone' | 'forest_zone';
   width: number;
+  closed?: boolean;
   points: SplinePoint[];
 }
 

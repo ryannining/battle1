@@ -64,6 +64,13 @@ export const VOXEL_ASSET_REGISTRY: VoxelAssetDef[] = [
   { id: 'prop.rock.small', kind: 'rock', label: { en: 'Small Rock', id: 'Batu Kecil' }, gameSlot: { kind: 'scatter', id: 'rock_small' }, requiredAnims: [], maxHeight: 8, defaultDir8: [0] },
   { id: 'prop.rock.cluster', kind: 'rock', label: { en: 'Rock Cluster', id: 'Gugusan Batu' }, gameSlot: { kind: 'scatter', id: 'rock_cluster' }, requiredAnims: [], maxHeight: 12, defaultDir8: [0] },
   { id: 'prop.rock.boulder', kind: 'rock', label: { en: 'Boulder', id: 'Batu Besar' }, gameSlot: { kind: 'scatter', id: 'rock_boulder' }, requiredAnims: [], maxHeight: 18, defaultDir8: [0] },
+  { id: 'fauna.mars_crawler', kind: 'rock', label: { en: 'Mars Sand-Crawler', id: 'Kumbang Pasir Mars' }, gameSlot: { kind: 'scatter', id: 'fauna_crawler' }, requiredAnims: [], maxHeight: 12, defaultDir8: [0] },
+  { id: 'fauna.mars_drone', kind: 'rock', label: { en: 'Colony Recon Drone', id: 'Drone Pengintai' }, gameSlot: { kind: 'scatter', id: 'fauna_drone' }, requiredAnims: [], maxHeight: 16, defaultDir8: [0] },
+  { id: 'fauna.lizard', kind: 'rock', label: { en: 'Lizard', id: 'Kadal' }, gameSlot: { kind: 'scatter', id: 'fauna_lizard' }, requiredAnims: [], maxHeight: 8, defaultDir8: [0] },
+  { id: 'fauna.deer', kind: 'rock', label: { en: 'Deer', id: 'Kijang' }, gameSlot: { kind: 'scatter', id: 'fauna_deer' }, requiredAnims: [], maxHeight: 16, defaultDir8: [0] },
+  { id: 'fauna.junglefowl', kind: 'rock', label: { en: 'Jungle Fowl', id: 'Ayam Hutan' }, gameSlot: { kind: 'scatter', id: 'fauna_junglefowl' }, requiredAnims: [], maxHeight: 10, defaultDir8: [0] },
+  { id: 'fx.fire', kind: 'rock', label: { en: 'Voxel Fire', id: 'Api Voxel' }, gameSlot: { kind: 'scatter', id: 'fx_fire' }, requiredAnims: [], maxHeight: 12, defaultDir8: [0] },
+  { id: 'fx.smoke', kind: 'rock', label: { en: 'Voxel Smoke', id: 'Asap Voxel' }, gameSlot: { kind: 'scatter', id: 'fx_smoke' }, requiredAnims: [], maxHeight: 10, defaultDir8: [0] },
 
   // ---- Structures -> structure sprites ----
   { id: 'structure.house.wood', kind: 'structure', label: { en: 'Wooden House', id: 'Rumah Kayu' }, gameSlot: { kind: 'structure', id: 'house' }, requiredAnims: ['idle'], maxHeight: 100, defaultDir8: EVEN4 },
