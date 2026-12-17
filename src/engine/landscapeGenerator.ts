@@ -298,6 +298,22 @@ export function buildContinuousLandscape(map: FortressMapData): ContinuousLandsc
 
   // Lush dense forests (hutan) + riverbank sakura/willow belts + city courtyard gardens
   const trees: { x: number; y: number; variant: number; flip: boolean; sizeTier: 0 | 1; tint: number }[] = [];
+  if (map.noAutoNature) {
+    return {
+      worldSize,
+      heightSize,
+      heightmap,
+      terrainMasks,
+      sampledRivers,
+      sampledRoads,
+      sampledTrenches,
+      sampledMoats,
+      forestZones,
+      trees,
+      scatters: [],
+      townBounds,
+    };
+  }
   const margin = 48;
   const span = Math.max(200, worldSize - margin * 2);
 
@@ -343,7 +359,7 @@ export function buildContinuousLandscape(map: FortressMapData): ContinuousLandsc
 
   // 1) Real dense woodland forests — several nuclei, each a thick patch of trees
   //    (tighter spacing + more trees per nucleus so hutan reads as a solid green mass)
-  const forestCount = worldSize >= 1400 ? 14 : 6;
+  const forestCount = worldSize >= 1800 ? 18 : worldSize >= 1400 ? 14 : 6;
   for (let g = 0; g < forestCount; g++) {
     const gx = hash2d(g * 13 + 5, 71) * span + margin;
     const gy = hash2d(g * 13 + 5, 97) * span + margin;
@@ -413,9 +429,9 @@ export function buildContinuousLandscape(map: FortressMapData): ContinuousLandsc
       if (p.x > maxX) maxX = p.x;
       if (p.y > maxY) maxY = p.y;
     }
-    const step = 16;
-    for (let fy = Math.max(16, minY); fy <= Math.min(worldSize - 16, maxY); fy += step) {
-      for (let fx = Math.max(16, minX); fx <= Math.min(worldSize - 16, maxX); fx += step) {
+    const step = 15;
+    for (let fy = Math.max(8, minY); fy <= Math.min(worldSize - 8, maxY); fy += step) {
+      for (let fx = Math.max(8, minX); fx <= Math.min(worldSize - 8, maxX); fx += step) {
         const jx = fx + (hash2d(fx, fy + 17) - 0.5) * 11;
         const jy = fy + (hash2d(fx + 31, fy) - 0.5) * 11;
         if (!pointInPolygon(jx, jy, poly)) continue;
@@ -432,6 +448,41 @@ export function buildContinuousLandscape(map: FortressMapData): ContinuousLandsc
           flip: hash2d(jy, jx) > 0.5,
           sizeTier: hash2d(jx * 2, jy * 2) > 0.4 ? 1 : 0,
           tint: 0.86 + hash2d(jx, jy) * 0.16,
+        });
+      }
+    }
+  }
+
+  // 4) Dense natural riverside trees framing river headwaters & mouths all the way to map borders
+  for (let ri = 0; ri < sampledRivers.length; ri++) {
+    const rv = sampledRivers[ri];
+    if (rv.pts.length < 2) continue;
+    const endPts = [rv.pts[0], rv.pts[rv.pts.length - 1]];
+    for (let ei = 0; ei < endPts.length; ei++) {
+      const ep = endPts[ei];
+      const cx = Math.max(12, Math.min(worldSize - 12, ep.x));
+      const cy = Math.max(12, Math.min(worldSize - 12, ep.y));
+      for (let k = 0; k < 56; k++) {
+        const ang = hash2d(ri * 101 + ei * 53 + k, 29) * Math.PI * 2;
+        const rad = 16 + Math.sqrt(hash2d(ri * 101 + ei * 53 + k, 73)) * 118;
+        const tx = cx + Math.cos(ang) * rad;
+        const ty = cy + Math.sin(ang) * rad;
+        if (tx < 8 || tx > worldSize - 8 || ty < 8 || ty > worldSize - 8) continue;
+        const ix = Math.max(0, Math.min(heightSize - 1, Math.floor((tx / worldSize) * (heightSize - 1))));
+        const iy = Math.max(0, Math.min(heightSize - 1, Math.floor((ty / worldSize) * (heightSize - 1))));
+        const mIdx = (iy * heightSize + ix) * 4;
+        if (terrainMasks[mIdx] > 24 || terrainMasks[mIdx + 1] > 28) continue;
+        if (townBounds.some((tb) => tx > tb.minX - 28 && tx < tb.maxX + 28 && ty > tb.minY - 28 && ty < tb.maxY + 28)) {
+          continue;
+        }
+        if (trees.some((tr) => Math.hypot(tr.x - tx, tr.y - ty) < 11)) continue;
+        trees.push({
+          x: tx,
+          y: ty,
+          variant: k % 4 === 0 ? 1 : k % 3 === 0 ? 2 : 0,
+          flip: hash2d(tx, ty) > 0.5,
+          sizeTier: hash2d(ty, tx) > 0.35 ? 1 : 0,
+          tint: 0.87 + hash2d(tx + k, ty) * 0.15,
         });
       }
     }

@@ -5,8 +5,10 @@ export type VoxelVec3 = [number, number, number];
 
 export interface VoxelPart {
   size: VoxelVec3; // [sx, sy, sz] integer local bounding box
-  pivot: VoxelVec3; // joint origin, world voxel coords
-  offset: VoxelVec3; // local (0,0,0) corner in world voxel coords
+  pivot: VoxelVec3; // joint origin, world voxel coords (rest pose)
+  offset: VoxelVec3; // local (0,0,0) corner in world voxel coords (rest pose)
+  /** Optional parent part name for hierarchical forward kinematics ("" / "none" = root). */
+  parent?: string;
   // sy strings, bottom (y=0) to top; each flattened sz*sx, row z=0..sz-1, x=0..sx-1
   layers: string[];
 }
@@ -29,6 +31,8 @@ export interface VoxelLightDef {
 
 export interface VoxelCharacter {
   name?: string;
+  /** 'fk' = child tracks are strictly local offsets relative to parent; omitted = legacy auto-compat. */
+  rig?: 'fk' | 'flat';
   palette: Record<string, string>; // single-char key -> #RRGGBB, "0" = empty
   lights?: Record<string, VoxelLightDef>;
   parts: Record<string, VoxelPart>;
@@ -91,6 +95,96 @@ export interface VoxelLibraryEntry {
   gameSlot?: VoxelGameSlot;
   manifest?: BakeManifestLike;
   sheetDataUrl?: string; // baked spritesheet PNG data URL (optional)
+}
+
+/** Global lighting, downsampling & post-process settings stored per voxel theme and used for all bakes. */
+export interface VoxelBakeSettings {
+  /** Directional key sun intensity multiplier (0..2.0, default 1.0). */
+  sunIntensity: number;
+  /** Sky-dome & bounce ambient intensity multiplier (0..2.0, default 1.0). */
+  ambientIntensity: number;
+  /** Number of sky-dome AO hemisphere rays per surface face (0..16, default 5). */
+  aoRays: number;
+  /** Max supersampling factor before downsample (1 = 1:1 game resolution / fastest, 2..4 = AA, default 3). */
+  maxSupersample: number;
+  /** Apply alpha-safe 3x3 unsharp sharpen kernel before downsampling (when supersample > 1). */
+  sharpen: boolean;
+  /** Display gamma correction applied to shaded colors (0.5..2.2, default 1.0). */
+  gamma: number;
+  /** Sun horizontal azimuth angle in degrees (0..360, default 151). */
+  sunAzimuth: number;
+  /** Sun elevation angle above horizon in degrees (15..85, default 58). */
+  sunElevation: number;
+  /** Kept building height fraction when breached/collapsed (0.12..0.75, default 0.34). */
+  ruinHeightRatio: number;
+  /** Kept wall/gate height fraction when breached/collapsed (0.08..0.60, default 0.22). */
+  wallRuinHeightRatio: number;
+  /** Rubble scatter radius multiplier relative to footprint span (0.05..0.40, default 0.16). */
+  ruinSpread: number;
+  /** Soot/char scorch mark intensity on collapsed edges & rubble (0..1, default 0.35). */
+  ruinScorch: number;
+}
+
+export const DEFAULT_VOXEL_BAKE_SETTINGS: VoxelBakeSettings = {
+  sunIntensity: 1.0,
+  ambientIntensity: 1.0,
+  aoRays: 5,
+  maxSupersample: 3,
+  sharpen: false,
+  gamma: 1.0,
+  sunAzimuth: 151,
+  sunElevation: 58,
+  ruinHeightRatio: 0.34,
+  wallRuinHeightRatio: 0.22,
+  ruinSpread: 0.16,
+  ruinScorch: 0.35,
+};
+
+export function normalizeVoxelBakeSettings(raw?: Partial<VoxelBakeSettings> | null): VoxelBakeSettings {
+  const clamp = (v: unknown, def: number, min: number, max: number) => {
+    const n = typeof v === 'number' && Number.isFinite(v) ? v : def;
+    return Math.max(min, Math.min(max, n));
+  };
+  return {
+    sunIntensity: Math.round(clamp(raw?.sunIntensity, DEFAULT_VOXEL_BAKE_SETTINGS.sunIntensity, 0, 2) * 100) / 100,
+    ambientIntensity: Math.round(clamp(raw?.ambientIntensity, DEFAULT_VOXEL_BAKE_SETTINGS.ambientIntensity, 0, 2) * 100) / 100,
+    aoRays: Math.round(clamp(raw?.aoRays, DEFAULT_VOXEL_BAKE_SETTINGS.aoRays, 0, 16)),
+    maxSupersample: Math.round(clamp(raw?.maxSupersample, DEFAULT_VOXEL_BAKE_SETTINGS.maxSupersample, 1, 4)),
+    sharpen: typeof raw?.sharpen === 'boolean' ? raw.sharpen : DEFAULT_VOXEL_BAKE_SETTINGS.sharpen,
+    gamma: Math.round(clamp(raw?.gamma, DEFAULT_VOXEL_BAKE_SETTINGS.gamma, 0.5, 2.2) * 100) / 100,
+    sunAzimuth: Math.round(clamp(raw?.sunAzimuth, DEFAULT_VOXEL_BAKE_SETTINGS.sunAzimuth, 0, 360)),
+    sunElevation: Math.round(clamp(raw?.sunElevation, DEFAULT_VOXEL_BAKE_SETTINGS.sunElevation, 15, 85)),
+    ruinHeightRatio: Math.round(clamp(raw?.ruinHeightRatio, DEFAULT_VOXEL_BAKE_SETTINGS.ruinHeightRatio, 0.12, 0.75) * 100) / 100,
+    wallRuinHeightRatio: Math.round(clamp(raw?.wallRuinHeightRatio, DEFAULT_VOXEL_BAKE_SETTINGS.wallRuinHeightRatio, 0.08, 0.6) * 100) / 100,
+    ruinSpread: Math.round(clamp(raw?.ruinSpread, DEFAULT_VOXEL_BAKE_SETTINGS.ruinSpread, 0.05, 0.4) * 100) / 100,
+    ruinScorch: Math.round(clamp(raw?.ruinScorch, DEFAULT_VOXEL_BAKE_SETTINGS.ruinScorch, 0, 1) * 100) / 100,
+  };
+}
+
+export function getSunVectorFromBake(bs: Pick<VoxelBakeSettings, 'sunAzimuth' | 'sunElevation'>): [number, number, number] {
+  const azRad = (bs.sunAzimuth * Math.PI) / 180;
+  const elRad = (bs.sunElevation * Math.PI) / 180;
+  const cosEl = Math.cos(elRad);
+  return [cosEl * Math.cos(azRad), Math.sin(elRad), cosEl * Math.sin(azRad)];
+}
+
+export function bakeSettingsEqual(a?: Partial<VoxelBakeSettings> | null, b?: Partial<VoxelBakeSettings> | null): boolean {
+  const na = normalizeVoxelBakeSettings(a);
+  const nb = normalizeVoxelBakeSettings(b);
+  return (
+    na.sunIntensity === nb.sunIntensity &&
+    na.ambientIntensity === nb.ambientIntensity &&
+    na.aoRays === nb.aoRays &&
+    na.maxSupersample === nb.maxSupersample &&
+    na.sharpen === nb.sharpen &&
+    na.gamma === nb.gamma &&
+    na.sunAzimuth === nb.sunAzimuth &&
+    na.sunElevation === nb.sunElevation &&
+    na.ruinHeightRatio === nb.ruinHeightRatio &&
+    na.wallRuinHeightRatio === nb.wallRuinHeightRatio &&
+    na.ruinSpread === nb.ruinSpread &&
+    na.ruinScorch === nb.ruinScorch
+  );
 }
 
 /** Structural copy of bake manifest (avoid circular import in types). */

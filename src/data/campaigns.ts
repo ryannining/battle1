@@ -12,8 +12,8 @@ import type {
 export const UNIT_DEFINITIONS: Record<UnitTypeId, UnitDefinition> = {
   spearman: {
     id: 'spearman',
-    name: { en: 'Spearmen', id: 'Tombak' },
-    role: { en: 'Anti-Cavalry Line Infantry', id: 'Infanteri Anti-Kavaleri' },
+    name: { en: 'Melee Attacker', id: 'Penyerang Dekat' },
+    role: { en: 'Frontline Anti-Assault Unit', id: 'Infanteri Jarak Dekat' },
     category: 'infantry',
     cost: { gold: 1200, grain: 700, iron: 300, timber: 150, horses: 0 },
     stats: {
@@ -29,8 +29,8 @@ export const UNIT_DEFINITIONS: Record<UnitTypeId, UnitDefinition> = {
   },
   shieldman: {
     id: 'shieldman',
-    name: { en: 'Shield Infantry', id: 'Pasukan Perisai' },
-    role: { en: 'Arrow-Resistant Assault', id: 'Penyerbu Tahan Panah' },
+    name: { en: 'Frontline Guard', id: 'Garda Depan' },
+    role: { en: 'Heavy Defensive Vanguard', id: 'Pertahanan Lapis Berat' },
     category: 'infantry',
     cost: { gold: 1350, grain: 750, iron: 450, timber: 200, horses: 0 },
     stats: {
@@ -46,8 +46,8 @@ export const UNIT_DEFINITIONS: Record<UnitTypeId, UnitDefinition> = {
   },
   halberdier: {
     id: 'halberdier',
-    name: { en: 'Imperial Halberdiers', id: 'Garda Tombak Panjang' },
-    role: { en: 'Elite Heavy Phalanx', id: 'Falanks Elit Berat' },
+    name: { en: 'Heavy Melee', id: 'Serbu Jarak Dekat' },
+    role: { en: 'Elite Anti-Armor Melee', id: 'Pasukan Elit Jarak Dekat' },
     category: 'infantry',
     cost: { gold: 1800, grain: 900, iron: 650, timber: 250, horses: 0 },
     stats: {
@@ -64,8 +64,8 @@ export const UNIT_DEFINITIONS: Record<UnitTypeId, UnitDefinition> = {
   },
   archer: {
     id: 'archer',
-    name: { en: 'Archers', id: 'Pemanah' },
-    role: { en: 'Long-Range Volley', id: 'Tembakan Jarak Jauh' },
+    name: { en: 'Ranged Attacker', id: 'Penyerang Jauh' },
+    role: { en: 'Standard Long-Range Fire', id: 'Tembakan Jarak Jauh' },
     category: 'ranged',
     cost: { gold: 850, grain: 500, iron: 150, timber: 400, horses: 0 },
     stats: {
@@ -79,11 +79,21 @@ export const UNIT_DEFINITIONS: Record<UnitTypeId, UnitDefinition> = {
       spriteSize: 4,
       ammo: 30,
     },
+    projectile: {
+      shape: 'line',
+      speed: 38,
+      length: 4,
+      weight: 0.05,
+      areaRadius: 0,
+      color: [0.94, 0.89, 0.78, 0.95],
+      blendMode: 'normal',
+      size: 2,
+    },
   },
   crossbowman: {
     id: 'crossbowman',
-    name: { en: 'Repeating Crossbow', id: 'Busur Silang Zhuge' },
-    role: { en: 'Armor-Piercing Rapid Fire', id: 'Penembak Cepat Penembus Zirah' },
+    name: { en: 'Precision Ranged', id: 'Penembak Jitu' },
+    role: { en: 'Armor-Piercing Rapid Fire', id: 'Penembak Penembus Zirah' },
     category: 'ranged',
     cost: { gold: 1400, grain: 650, iron: 420, timber: 500, horses: 0 },
     stats: {
@@ -97,12 +107,22 @@ export const UNIT_DEFINITIONS: Record<UnitTypeId, UnitDefinition> = {
       spriteSize: 4,
       ammo: 30,
     },
+    projectile: {
+      shape: 'line',
+      speed: 75,
+      length: 6,
+      weight: 0.08,
+      areaRadius: 0,
+      color: [0.92, 0.94, 1.0, 0.95],
+      blendMode: 'normal',
+      size: 2,
+    },
     requiredTech: 'mil_3',
   },
   fire_archer: {
     id: 'fire_archer',
-    name: { en: 'Fire Arrow Corps', id: 'Pemanah Panah Api' },
-    role: { en: 'Incendiary Siege Volley', id: 'Bakar Benteng & Menara' },
+    name: { en: 'Siege Ranged', id: 'Penyerang Ledak/Api' },
+    role: { en: 'Anti-Structure Incendiary Fire', id: 'Penyerang Pembakar Struktur' },
     category: 'ranged',
     cost: { gold: 1250, grain: 600, iron: 250, timber: 550, horses: 0 },
     stats: {
@@ -116,12 +136,23 @@ export const UNIT_DEFINITIONS: Record<UnitTypeId, UnitDefinition> = {
       spriteSize: 4,
       ammo: 30,
     },
+    projectile: {
+      shape: 'box',
+      speed: 36,
+      length: 5,
+      weight: 0.12,
+      areaRadius: 8,
+      color: [1.0, 0.62, 0.18, 0.98],
+      blendMode: 'additive',
+      trail: true,
+      size: 3,
+    },
     requiredTech: 'siege_2',
   },
   laser_rifle: {
     id: 'laser_rifle',
-    name: { en: 'Laser Riflemen', id: 'Pasukan Senapan Laser' },
-    role: { en: 'High-Velocity Energy Infantry', id: 'Infanteri Energi Presisi' },
+    name: { en: 'Specialist Ranged', id: 'Penyerang Jauh Khusus' },
+    role: { en: 'High-Velocity Long-Range Fire', id: 'Tembakan Presisi Jarak Jauh' },
     category: 'ranged',
     cost: { gold: 1350, grain: 600, iron: 480, timber: 200, horses: 0 },
     stats: {
@@ -135,11 +166,20 @@ export const UNIT_DEFINITIONS: Record<UnitTypeId, UnitDefinition> = {
       spriteSize: 4,
       ammo: 36,
     },
+    projectile: {
+      shape: 'line',
+      speed: 2200,
+      length: 14,
+      weight: 0,
+      areaRadius: 0,
+      color: [0.25, 0.92, 1.0, 0.85],
+      blendMode: 'additive',
+    },
   },
   heavy_cavalry: {
     id: 'heavy_cavalry',
-    name: { en: 'Heavy Cavalry', id: 'Kuda Besi' },
-    role: { en: 'Shock Flank Charge', id: 'Serbuan Kavaleri Berat' },
+    name: { en: 'Fast Assault', id: 'Unit Serbu Cepat' },
+    role: { en: 'High-Speed Shock Flank Unit', id: 'Penyerbu Sayap Kecepatan Tinggi' },
     category: 'cavalry',
     cost: { gold: 1900, grain: 1100, iron: 750, timber: 150, horses: 90 },
     stats: {
@@ -155,8 +195,8 @@ export const UNIT_DEFINITIONS: Record<UnitTypeId, UnitDefinition> = {
   },
   horse_archer: {
     id: 'horse_archer',
-    name: { en: 'Horse Archers', id: 'Kavaleri Panah' },
-    role: { en: 'Mobile Skirmisher', id: 'Pengganggu Cepat' },
+    name: { en: 'Mobile Skirmisher', id: 'Skirmisher Cepat' },
+    role: { en: 'Fast Mobile Ranged Unit', id: 'Penembak Bergerak Cepat' },
     category: 'cavalry',
     cost: { gold: 1550, grain: 900, iron: 300, timber: 350, horses: 80 },
     stats: {
@@ -170,12 +210,22 @@ export const UNIT_DEFINITIONS: Record<UnitTypeId, UnitDefinition> = {
       spriteSize: 5,
       ammo: 24,
     },
+    projectile: {
+      shape: 'line',
+      speed: 38,
+      length: 4,
+      weight: 0.05,
+      areaRadius: 0,
+      color: [0.94, 0.89, 0.78, 0.95],
+      blendMode: 'normal',
+      size: 2,
+    },
     requiredTech: 'mil_1',
   },
-  trebuchet: {
-    id: 'trebuchet',
-    name: { en: 'Trebuchet Battery', id: 'Baterai Manjanik' },
-    role: { en: 'Wall-Breaching Artillery', id: 'Artileri Penghancur Tembok' },
+  heavy_artillery: {
+    id: 'heavy_artillery',
+    name: { en: 'Heavy Artillery', id: 'Artileri Berat' },
+    role: { en: 'Long-Range Indirect Bombardment', id: 'Artileri Hantam Jarak Jauh' },
     category: 'siege',
     cost: { gold: 2200, grain: 600, iron: 450, timber: 1400, horses: 0 },
     stats: {
@@ -188,11 +238,22 @@ export const UNIT_DEFINITIONS: Record<UnitTypeId, UnitDefinition> = {
       soldiersPerSquad: 6,
       spriteSize: 5,
     },
+    projectile: {
+      shape: 'ball',
+      speed: 34,
+      length: 0,
+      weight: 28,
+      areaRadius: 13,
+      color: [1.0, 0.55, 0.16, 1.0],
+      blendMode: 'normal',
+      trail: true,
+      size: 5,
+    },
   },
-  siege_tower: {
-    id: 'siege_tower',
-    name: { en: 'Field Medic', id: 'Tabib Medan' },
-    role: { en: 'Backline Healer', id: 'Penyembuh Garis Belakang' },
+  field_medic: {
+    id: 'field_medic',
+    name: { en: 'Field Medic', id: 'Unit Medis' },
+    role: { en: 'Backline Support Healer', id: 'Penyembuh Garis Belakang' },
     category: 'ranged',
     cost: { gold: 1450, grain: 750, iron: 120, timber: 250, horses: 0 },
     stats: {
@@ -207,10 +268,10 @@ export const UNIT_DEFINITIONS: Record<UnitTypeId, UnitDefinition> = {
       spriteSize: 4,
     },
   },
-  battering_ram: {
-    id: 'battering_ram',
-    name: { en: 'Heavy Ballista', id: 'Balista Berat' },
-    role: { en: 'Piercing Siege Crossbow', id: 'Pelontar Tombak Berat' },
+  direct_artillery: {
+    id: 'direct_artillery',
+    name: { en: 'Direct Artillery', id: 'Artileri Tembak Lurus' },
+    role: { en: 'Piercing Direct-Fire Siege Weapon', id: 'Penembak Lurus Anti-Benteng' },
     category: 'siege',
     cost: { gold: 1600, grain: 450, iron: 480, timber: 1100, horses: 0 },
     stats: {
@@ -223,22 +284,15 @@ export const UNIT_DEFINITIONS: Record<UnitTypeId, UnitDefinition> = {
       soldiersPerSquad: 6,
       spriteSize: 5,
     },
-  },
-  ladder_crew: {
-    id: 'ladder_crew',
-    name: { en: 'Scaling Ladders', id: 'Pasukan Tangga Serbu' },
-    role: { en: 'Fast Wall Escalade', id: 'Panjat Tembok Cepat' },
-    category: 'siege',
-    cost: { gold: 900, grain: 500, iron: 120, timber: 650, horses: 0 },
-    stats: {
-      hp: 110,
-      attack: 12,
-      defense: 10,
-      speed: 21,
-      range: 14,
-      siegeDamage: 24,
-      soldiersPerSquad: 45,
-      spriteSize: 4,
+    projectile: {
+      shape: 'line',
+      speed: 135,
+      length: 7,
+      weight: 2.5,
+      areaRadius: 0,
+      color: [0.95, 0.88, 0.72, 0.96],
+      blendMode: 'normal',
+      size: 3,
     },
   },
 };
@@ -320,8 +374,8 @@ export const SHARED_TECH_TREE: TechNode[] = [
     id: 'siege_4',
     branch: 'siege',
     tier: 4,
-    name: { en: 'Counterweight Whirlwind Trebuchet', id: 'Manjanik Angin Puyuh Raksasa' },
-    effect: { en: '+30% Siege Artillery Power & +10% Range', id: '+30% Kekuatan Manjanik & +10% Jarak' },
+    name: { en: 'Heavy Siege Engineering', id: 'Rekayasa Artileri Berat' },
+    effect: { en: '+30% Heavy Artillery Power & +10% Range', id: '+30% Kekuatan Artileri Berat & +10% Jarak' },
     cost: { gold: 4500, grain: 1000, iron: 1200, timber: 2000 },
     prereqIds: ['siege_3'],
     modifiers: { siegeDamagePct: 30, rangedRangePct: 10 },
@@ -833,7 +887,7 @@ export const THREE_KINGDOMS_PACK: CampaignPack = {
       specialSkill: {
         id: 'red_cliffs_inferno',
         name: { en: 'Red Cliffs Inferno', id: 'Kobaran Api Tebing Merah' },
-        description: { en: 'Supercharges fire archers & trebuchets with blazing siege rounds.', id: 'Memperkuat panah api & proyektil bakar manjanik.' },
+        description: { en: 'Supercharges incendiary units & heavy artillery with blazing siege rounds.', id: 'Memperkuat unit pembakar & proyektil bakar artileri berat.' },
         cooldownSec: 26,
       },
       portraitPalette: { skin: '#efd0b4', robe: '#9c2d2d', armor: '#c7b8a3', trim: '#f2cb6b', headgear: 'plume', beard: 'none' },
@@ -1037,7 +1091,7 @@ export const QIN_UNIFICATION_PACK: CampaignPack = {
       specialSkill: {
         id: 'grand_encirclement',
         name: { en: 'Grand Siege Encirclement', id: 'Pengepungan Sempurna' },
-        description: { en: 'Trebuchets and rams deal +40% wall damage.', id: 'Manjanik dan pendobrak mendapat +40% daya hancur.' },
+        description: { en: 'Heavy and direct artillery deal +40% wall damage.', id: 'Artileri berat dan tembak lurus mendapat +40% daya hancur.' },
         cooldownSec: 24,
       },
       portraitPalette: { skin: '#dfc0a0', robe: '#2e2e3b', armor: '#6e6e7a', trim: '#d9b552', headgear: 'helmet', beard: 'long' },
@@ -1421,9 +1475,6 @@ export const GRAND_KINGDOM_PACK: CampaignPack = {
 
 export const CAMPAIGN_PACKS: CampaignPack[] = [
   THREE_KINGDOMS_PACK,
-  QIN_UNIFICATION_PACK,
-  MARS_WARS_PACK,
-  GRAND_KINGDOM_PACK,
 ];
 
 // --- Isometric Fortress Preset Generator (strictly calibrated to <5x5px soldier scale) ---

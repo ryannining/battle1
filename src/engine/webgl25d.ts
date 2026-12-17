@@ -1,6 +1,18 @@
 import type { ProjectileBlendMode, TimeOfDay, WeatherType } from '../types/game';
+import { getSunVectorFromBake, normalizeVoxelBakeSettings, type VoxelBakeSettings } from '../types/voxel';
+import type { ThemeTerrainPalette } from '../lib/voxelThemes';
 import type { ContinuousLandscape } from './landscapeGenerator';
 import type { PixelSpriteAtlas } from './spriteAtlas';
+
+function hexToRgb01(hex: string | undefined, fallback: [number, number, number]): [number, number, number] {
+  if (!hex) return fallback;
+  const clean = hex.trim().replace(/^#/, '');
+  if (!/^[0-9a-fA-F]{6}$/.test(clean)) return fallback;
+  const r = parseInt(clean.slice(0, 2), 16) / 255;
+  const g = parseInt(clean.slice(2, 4), 16) / 255;
+  const b = parseInt(clean.slice(4, 6), 16) / 255;
+  return [r, g, b];
+}
 
 export function worldToIso25D(wx: number, wy: number, h = 0): { x: number; y: number } {
   return {
@@ -101,6 +113,7 @@ export interface LineDrawItem {
   g: number;
   b: number;
   a: number;
+  blendMode?: ProjectileBlendMode;
 }
 
 const TERRAIN_VS = `#version 300 es
@@ -149,6 +162,11 @@ in vec3 vNormal;
 uniform sampler2D uMaskTex;
 uniform sampler2D uTrailTex;
 uniform sampler2D uFogExploreTex;
+uniform sampler2D uHeightTex;
+uniform float uWorldSize;
+uniform float uHeightSize;
+uniform float uZoom;
+uniform float uVoxelTerrain;
 uniform float uTime;
 uniform vec3 uSunDir;
 uniform vec3 uSunColor;
@@ -160,10 +178,20 @@ uniform float uFogFactor;
 uniform float uGaleFactor;
 uniform float uMarsTheme;
 uniform float uTerrainDetail;
+uniform vec3 uColSoilDry;
+uniform vec3 uColSoilRich;
+uniform vec3 uColGrass1;
+uniform vec3 uColGrass2;
+uniform vec3 uColRoad;
+uniform vec3 uColStone;
+uniform vec3 uColCliff;
+uniform vec3 uColWaterShallow;
+uniform vec3 uColWaterDeep;
 uniform vec2 uTorches[16];
 uniform int uTorchCount;
-uniform vec4 uTownBounds[2];
+uniform vec4 uTownBounds[4];
 uniform int uTownCount;
+uniform float uWhiteStudio;
 
 out vec4 outColor;
 
@@ -184,8 +212,123 @@ float noise(vec2 p) {
   );
 }
 
+float sampleHeightWorld(vec2 wp) {
+  vec2 uv = clamp(wp / max(1.0, uWorldSize), 0.0, 1.0) * max(1.0, uHeightSize - 1.0);
+  ivec2 p0 = ivec2(floor(uv));
+  int maxIdx = max(0, int(uHeightSize) - 1);
+  ivec2 p1 = min(ivec2(maxIdx), p0 + ivec2(1));
+  vec2 f = fract(uv);
+  float h00 = texelFetch(uHeightTex, ivec2(p0.x, p0.y), 0).r;
+  float h10 = texelFetch(uHeightTex, ivec2(p1.x, p0.y), 0).r;
+  float h01 = texelFetch(uHeightTex, ivec2(p0.x, p1.y), 0).r;
+  float h11 = texelFetch(uHeightTex, ivec2(p1.x, p1.y), 0).r;
+  return mix(mix(h00, h10, f.x), mix(h01, h11, f.x), f.y);
+}
+
+float quantizeTerrainHeight(vec2 wp, float voxH) {
+  float h = sampleHeightWorld(wp);
+  vec4 m = texture(uMaskTex, clamp(wp / max(1.0, uWorldSize), 0.0, 1.0));
+  // Recessed riverbank step where river/moat meets dry land
+  float riverDrop = smoothstep(0.24, 0.56, m.r) * 0.85;
+  float q = floor((h - riverDrop) / voxH + 0.5) * voxH;
+  // Keep water surface flat inside deep channel while preserving stepped banks
+  if (m.r > 0.36) {
+    q = min(q, floor((h - 0.85) / voxH + 0.5) * voxH);
+  }
+  return q;
+}
+
 void main() {
-  vec4 mask = texture(uMaskTex, vUv);
+  vec2 hitPos = vWorldPos;
+  float hitZ = vHeight;
+  vec3 hitNormal = vNormal;
+  int hitFace = 0; // 0 = top/smooth, 1 = +X riser wall, 2 = +Y riser wall
+  float hitColH = vHeight;
+  float stepDrop = 0.0;
+  float riserFrac = 0.0;
+  float topContactAO = 1.0;
+  const float VOX_W = 1.8;
+  const float VOX_H = 1.5;
+
+  if (uVoxelTerrain > 0.5) {
+    const float RAY_XY_PER_Z = 1.25 / 1.12;
+    float leadZ = 3.2 * VOX_H;
+    float zStart = vHeight + leadZ;
+    vec2 posStart = vWorldPos + vec2(RAY_XY_PER_Z * leadZ);
+    vec2 colF = posStart / VOX_W;
+    ivec2 col = ivec2(floor(colF));
+    float invRate = VOX_W / RAY_XY_PER_Z;
+    float sMaxX = max(1e-4, colF.x - float(col.x)) * invRate;
+    float sMaxY = max(1e-4, colF.y - float(col.y)) * invRate;
+    float sPrev = 0.0;
+    float sLimit = 6.4 * VOX_H;
+    int hitAxis = -1;
+    bool foundHit = false;
+
+    for (int stepIdx = 0; stepIdx < 16; stepIdx++) {
+      float zEntry = zStart - sPrev;
+      vec2 colCenter = (vec2(col) + 0.5) * VOX_W;
+      float colH = quantizeTerrainHeight(colCenter, VOX_H);
+
+      if (stepIdx > 0 && zEntry < colH) {
+        hitFace = (hitAxis == 0) ? 1 : 2;
+        hitNormal = (hitAxis == 0) ? vec3(1.0, 0.0, 0.0) : vec3(0.0, 1.0, 0.0);
+        hitPos = posStart - vec2(RAY_XY_PER_Z) * sPrev;
+        hitZ = zEntry;
+        hitColH = colH;
+        riserFrac = clamp((colH - zEntry) / VOX_H, 0.0, 4.0);
+        ivec2 prevCol = (hitAxis == 0) ? (col + ivec2(1, 0)) : (col + ivec2(0, 1));
+        float prevH = quantizeTerrainHeight((vec2(prevCol) + 0.5) * VOX_W, VOX_H);
+        stepDrop = max(0.0, colH - prevH);
+        foundHit = true;
+        break;
+      }
+
+      float sNext = min(sMaxX, sMaxY);
+      float zExit = zStart - sNext;
+      if (zExit <= colH || sNext > sLimit) {
+        float sHit = clamp(zStart - colH, 0.0, sLimit);
+        hitFace = 0;
+        hitNormal = vec3(0.0, 0.0, 1.0);
+        hitPos = posStart - vec2(RAY_XY_PER_Z) * sHit;
+        hitZ = colH;
+        hitColH = colH;
+        // Inner contour Contact AO from taller uphill neighbors (-X / -Y)
+        float hUpX = quantizeTerrainHeight(colCenter - vec2(VOX_W, 0.0), VOX_H);
+        float hUpY = quantizeTerrainHeight(colCenter - vec2(0.0, VOX_W), VOX_H);
+        vec2 localUv = fract(hitPos / VOX_W);
+        if (hUpX > colH + 0.1) {
+          topContactAO *= mix(0.90, 1.0, smoothstep(0.0, 0.45, localUv.x));
+        }
+        if (hUpY > colH + 0.1) {
+          topContactAO *= mix(0.88, 1.0, smoothstep(0.0, 0.45, localUv.y));
+        }
+        foundHit = true;
+        break;
+      }
+
+      if (sMaxX < sMaxY) {
+        sPrev = sMaxX;
+        sMaxX += invRate;
+        col.x -= 1;
+        hitAxis = 0;
+      } else {
+        sPrev = sMaxY;
+        sMaxY += invRate;
+        col.y -= 1;
+        hitAxis = 1;
+      }
+    }
+
+    if (!foundHit) {
+      hitPos = vWorldPos;
+      hitZ = vHeight;
+      hitNormal = vNormal;
+    }
+  }
+
+  vec2 sampleUv = clamp(hitPos / max(1.0, uWorldSize), 0.0, 1.0);
+  vec4 mask = texture(uMaskTex, sampleUv);
   float water = mask.r;
   float road = mask.g;
   float trench = mask.b;
@@ -196,16 +339,38 @@ void main() {
   float n2 = 0.5;
   float n3 = 0.5;
   float n4 = 0.5;
-  vec2 voxPos = vWorldPos;
+  vec2 voxPos = hitPos;
   float clod = 0.0;
   float fineGrain = 0.0;
   float detail = 0.5;
   float grassBlend = smoothstep(0.32, 0.68, grassVar);
   float pebble = 0.0;
   float tuft = 0.5;
+  float subVoxHash = 0.5;
 
-  if (uTerrainDetail > 0.5) {
-    vec2 isoGrid = floor(vec2((vWorldPos.x - vWorldPos.y) * 1.12, (vWorldPos.x + vWorldPos.y) * 0.56) * 2.0) / 2.0;
+  if (uVoxelTerrain > 0.5) {
+    float subVox = VOX_W * 0.5;
+    vec2 subId = floor(hitPos / subVox);
+    voxPos = (subId + 0.5) * subVox;
+    if (uTerrainDetail > 0.5) {
+      subVoxHash = hash(subId);
+      // Crisp micro-voxel FBM aligned to world-space sub-voxel grid
+      float zoomFade = smoothstep(0.22, 0.58, uZoom);
+      mat2 rot2 = mat2(0.80, -0.60, 0.60, 0.80);
+      n1 = noise(voxPos * 0.06);
+      n2 = noise((rot2 * voxPos) * 0.24);
+      n3 = noise(voxPos * 0.55);
+      n4 = mix(0.5, subVoxHash, zoomFade);
+      clod = (n4 - 0.5) * 0.055;
+      fineGrain = (n4 - 0.5) * 0.04;
+      detail = n1 * 0.45 + n2 * 0.30 + n3 * 0.15 + n4 * 0.10;
+      float grassRaw = grassVar * 0.58 + (n1 * 0.45 + n2 * 0.35 + n3 * 0.20) * 0.42;
+      grassBlend = smoothstep(0.32, 0.58, grassRaw + (n4 - 0.5) * 0.12);
+      pebble = step(0.88, n3 * 0.45 + subVoxHash * 0.55) * zoomFade;
+      tuft = smoothstep(0.30, 0.70, n3 * 0.55 + n4 * 0.45);
+    }
+  } else if (uTerrainDetail > 0.5) {
+    vec2 isoGrid = floor(vec2((hitPos.x - hitPos.y) * 1.12, (hitPos.x + hitPos.y) * 0.56) * 2.0) / 2.0;
     voxPos = vec2((isoGrid.x / 1.12 + isoGrid.y / 0.56) * 0.5, (isoGrid.y / 0.56 - isoGrid.x / 1.12) * 0.5);
     mat2 rot2 = mat2(0.80, -0.60, 0.60, 0.80);
     mat2 rot3 = mat2(0.45, 0.89, -0.89, 0.45);
@@ -223,10 +388,10 @@ void main() {
     tuft = smoothstep(0.35, 0.70, n3 * 0.55 + n4 * 0.45);
   }
 
-  vec3 dryLoam = mix(vec3(0.61, 0.50, 0.34), vec3(0.56, 0.39, 0.29), uMarsTheme);
-  vec3 richEarth = mix(vec3(0.49, 0.39, 0.25), vec3(0.46, 0.31, 0.23), uMarsTheme);
-  vec3 grassOlive = mix(vec3(0.36, 0.45, 0.21), vec3(0.49, 0.35, 0.27), uMarsTheme);
-  vec3 grassLush = mix(vec3(0.46, 0.55, 0.27), vec3(0.42, 0.30, 0.24), uMarsTheme);
+  vec3 dryLoam = uColSoilDry;
+  vec3 richEarth = uColSoilRich;
+  vec3 grassOlive = uColGrass1;
+  vec3 grassLush = uColGrass2;
 
   vec3 soil = mix(richEarth, dryLoam, smoothstep(0.25, 0.75, n1 * 0.55 + n3 * 0.45));
   soil += (n4 - 0.5) * 0.07 + clod;
@@ -241,42 +406,41 @@ void main() {
   bool insideFortress = false;
   bool nearFortress = false;
   float moatZone = 0.0;
-  for (int i = 0; i < 2; i++) {
+  for (int i = 0; i < 4; i++) {
     if (i >= uTownCount) break;
     vec4 tb = uTownBounds[i];
-    if (vWorldPos.x > tb.x - 10.0 && vWorldPos.x < tb.z + 10.0 && vWorldPos.y > tb.y - 10.0 && vWorldPos.y < tb.w + 10.0) {
+    if (hitPos.x > tb.x - 10.0 && hitPos.x < tb.z + 10.0 && hitPos.y > tb.y - 10.0 && hitPos.y < tb.w + 10.0) {
       insideFortress = true;
     }
-    if (vWorldPos.x > tb.x - 64.0 && vWorldPos.x < tb.z + 64.0 && vWorldPos.y > tb.y - 64.0 && vWorldPos.y < tb.w + 64.0) {
+    if (hitPos.x > tb.x - 64.0 && hitPos.x < tb.z + 64.0 && hitPos.y > tb.y - 64.0 && hitPos.y < tb.w + 64.0) {
       nearFortress = true;
     }
     float distBox = max(
-      max(tb.x - vWorldPos.x, vWorldPos.x - tb.z),
-      max(tb.y - vWorldPos.y, vWorldPos.y - tb.w)
+      max(tb.x - hitPos.x, hitPos.x - tb.z),
+      max(tb.y - hitPos.y, hitPos.y - tb.w)
     );
     moatZone = max(moatZone, 1.0 - smoothstep(48.0, 68.0, distBox));
   }
-  vec3 dirtTrack = mix(
-    mix(vec3(0.66, 0.56, 0.41), vec3(0.53, 0.44, 0.31), n2 * 0.6 + n3 * 0.4),
-    mix(vec3(0.44, 0.37, 0.33), vec3(0.37, 0.31, 0.28), n2 * 0.6 + n3 * 0.4),
-    uMarsTheme
-  );
-  dirtTrack += (n4 - 0.5) * 0.07 + clod * 0.65;
+  vec3 dirtTrack = mix(uColRoad * 1.10, uColRoad * 0.88, n2 * 0.6 + n3 * 0.4);
+  dirtTrack += (n4 - 0.5) * 0.08 + clod * 0.65;
   dirtTrack = mix(dirtTrack, dirtTrack * 0.84 + vec3(0.06, 0.05, 0.04), pebble * 0.45);
 
   vec2 tileId = floor(voxPos * 0.45);
   vec2 tileUv = fract(voxPos * 0.45);
   float seam = min(min(tileUv.x, 1.0 - tileUv.x), min(tileUv.y, 1.0 - tileUv.y));
   float mortar = 1.0 - smoothstep(0.03, 0.10, seam);
-  float tileVar = (hash(tileId) - 0.5) * 0.12;
-  vec3 stonePaver = mix(
-    mix(vec3(0.71, 0.69, 0.63), vec3(0.60, 0.58, 0.53), n2 * 0.5 + n3 * 0.5),
-    mix(vec3(0.50, 0.49, 0.47), vec3(0.42, 0.41, 0.39), n2 * 0.5 + n3 * 0.5),
-    uMarsTheme
-  ) + tileVar + fineGrain * 0.6;
+  float tileVar = uTerrainDetail > 0.5 ? (hash(tileId) - 0.5) * 0.12 : 0.0;
+  vec3 stonePaver = mix(uColStone * 1.08, uColStone * 0.91, n2 * 0.5 + n3 * 0.5) + tileVar + fineGrain * 0.6;
   stonePaver = mix(stonePaver, stonePaver * 0.68, mortar * 0.55);
   vec3 roadColor = insideFortress ? stonePaver : dirtTrack;
-  ground = mix(ground, roadColor, smoothstep(0.16, 0.58, road));
+  float roadDither = (uVoxelTerrain > 0.5 && uTerrainDetail > 0.5) ? (subVoxHash - 0.5) * 0.22 : 0.0;
+  float roadMaskAmt = smoothstep(0.18, 0.52, road + roadDither);
+  if (uVoxelTerrain > 0.5 && !insideFortress) {
+    // Subtle twin-rut shading inside braided dirt tracks
+    float centerRut = 1.0 - smoothstep(0.0, 0.16, abs(road - 0.68));
+    roadColor *= (1.0 - centerRut * 0.10);
+  }
+  ground = mix(ground, roadColor, roadMaskAmt);
   if (insideFortress) {
     // Subtle warm packed stone courtyard tint inside town walls
     ground = mix(ground, stonePaver * 0.96, 0.24);
@@ -288,17 +452,17 @@ void main() {
 
   // Snow dusting on hills & high ground
   if (uSnowFactor > 0.01) {
-    float snowMask = smoothstep(0.35, 0.85, detail + (vHeight * 0.02)) * uSnowFactor * (1.0 - smoothstep(0.2, 0.6, water));
+    float snowMask = smoothstep(0.35, 0.85, detail + (hitZ * 0.02)) * uSnowFactor * (1.0 - smoothstep(0.2, 0.6, water));
     ground = mix(ground, vec3(0.84, 0.88, 0.92), snowMask * 0.72);
   }
 
   // Dynamic troop footprint & wheel-rut trails that gradually recover according to weather
-  float rawTrail = texture(uTrailTex, vUv).r;
+  float rawTrail = texture(uTrailTex, sampleUv).r;
   float landTrail = smoothstep(0.03, 0.88, rawTrail) * (1.0 - smoothstep(0.24, 0.56, water));
   if (landTrail > 0.005) {
     float surfaceScale = insideFortress ? 0.34 : 1.0;
     float tAmt = landTrail * surfaceScale;
-    float trackGrain = 0.84 + 0.32 * noise(vWorldPos * 0.45);
+    float trackGrain = 0.84 + 0.32 * noise(voxPos * 0.45);
     vec3 clearTrack = vec3(0.41, 0.33, 0.22) * trackGrain;
     vec3 mudTrack = vec3(0.23, 0.18, 0.13) * trackGrain;
     vec3 snowTrack = vec3(0.38, 0.39, 0.40) * trackGrain;
@@ -312,13 +476,27 @@ void main() {
     ground = mix(ground, trailColor, clamp(tAmt * trailOpacity, 0.0, 0.82));
   }
 
+  // Fake-voxel terrace edges keep the same surface albedo as top voxels; 3D lighting (uSunDir) creates natural depth
+  if (uVoxelTerrain > 0.5 && hitFace > 0) {
+    float isCliff = smoothstep(2.0 * VOX_H, 3.2 * VOX_H, stepDrop);
+    if (isCliff > 0.01) {
+      float strata = uTerrainDetail > 0.5 ? hash(vec2(floor(hitPos.x / VOX_W) + floor(hitPos.y / VOX_W), floor(hitZ / VOX_H))) : 0.5;
+      vec3 cliffStone = mix(uColCliff * 1.10, uColCliff * 0.88, strata);
+      ground = mix(ground, cliffStone, isCliff * 0.55);
+    }
+    float baseShadow = 1.0 - smoothstep(0.60, 0.96, fract(riserFrac));
+    ground *= mix(0.92, 1.0, baseShadow);
+  } else if (uVoxelTerrain > 0.5) {
+    ground *= topContactAO;
+  }
+
   // Water spline: natural river banks outside, crisp stone-lined moat embankment near fortresses
   // Wherever a road crosses water/moat, blend into a shallow water ford mixing road + water colors!
   float fordMask = smoothstep(0.14, 0.56, road);
   float shore = smoothstep(0.06, 0.28, water);
   vec3 bankColor = nearFortress
-    ? vec3(0.62, 0.59, 0.52)
-    : mix(vec3(0.70, 0.61, 0.44), vec3(0.62, 0.45, 0.35), uMarsTheme);
+    ? uColStone * 0.94
+    : mix(uColSoilDry, uColRoad, 0.35);
   ground = mix(ground, bankColor, shore * (1.0 - smoothstep(0.26, 0.48, water)) * (1.0 - fordMask * 0.75));
 
   float waterReflect = 0.0;
@@ -330,10 +508,10 @@ void main() {
     float ripple = (rFine1 * 0.6 + rFine2 * 0.4) - 0.5;
     float glint = smoothstep(0.22, 0.34, ripple) * (1.0 - moatZone);
 
-    vec3 riverDeep = mix(vec3(0.11, 0.34, 0.48), vec3(0.14, 0.28, 0.38), uMarsTheme);
-    vec3 riverShallow = mix(vec3(0.26, 0.62, 0.74), vec3(0.28, 0.50, 0.58), uMarsTheme);
-    vec3 moatDeep = mix(vec3(0.13, 0.30, 0.39), vec3(0.14, 0.27, 0.35), uMarsTheme);
-    vec3 moatShallow = mix(vec3(0.19, 0.41, 0.49), vec3(0.20, 0.36, 0.44), uMarsTheme);
+    vec3 riverDeep = uColWaterDeep;
+    vec3 riverShallow = uColWaterShallow;
+    vec3 moatDeep = mix(uColWaterDeep, vec3(0.13, 0.26, 0.33), 0.35);
+    vec3 moatShallow = mix(uColWaterShallow, uColWaterDeep * 1.25, 0.45);
 
     vec3 deepWater = mix(riverDeep, moatDeep, moatZone);
     vec3 shallowWater = mix(riverShallow, moatShallow, moatZone);
@@ -354,25 +532,54 @@ void main() {
     ground = mix(ground, finalWater, waterAlpha);
   }
 
+  // Flat off-white studio mode for Isometric Fortress Template Editor
+  if (uWhiteStudio > 0.5) {
+    vec3 stCol = vec3(0.955, 0.96, 0.968);
+    if (insideFortress) stCol = vec3(0.915, 0.93, 0.955);
+    vec2 gUv = abs(fract(hitPos / 32.0 - 0.5) - 0.5) * 32.0;
+    float gLine = 1.0 - smoothstep(0.45, 0.95, min(gUv.x, gUv.y));
+    stCol = mix(stCol, vec3(0.82, 0.85, 0.90), gLine * 0.55);
+    if (uTownCount > 0) {
+      vec4 tb = uTownBounds[0];
+      float edgeDist = abs(max(max(tb.x - hitPos.x, hitPos.x - tb.z), max(tb.y - hitPos.y, hitPos.y - tb.w)));
+      float ringBorder = 1.0 - smoothstep(1.2, 2.4, edgeDist);
+      stCol = mix(stCol, vec3(0.32, 0.54, 0.84), ringBorder * 0.65);
+    }
+    if (water > 0.20) {
+      float flowSpd = 0.25;
+      float rFine = noise(voxPos * 0.85 + vec2(uTime * 0.5 * flowSpd, -uTime * 0.3 * flowSpd));
+      vec3 moatCol = mix(vec3(0.32, 0.72, 0.84), vec3(0.18, 0.48, 0.66), smoothstep(0.24, 0.85, water));
+      moatCol += vec3(0.06, 0.08, 0.09) * (rFine - 0.5);
+      stCol = mix(stCol, moatCol, smoothstep(0.20, 0.42, water));
+    }
+    outColor = vec4(stCol, 1.0);
+    return;
+  }
+
   // Wet rain darkening
   if (uRainFactor > 0.01) {
     ground *= (1.0 - uRainFactor * 0.14);
   }
 
-  // 2.5D Directional sun/moon heightmap lighting with hardware-derivative micro-bump (0 extra noise calls!)
-  float hC = n3 * 0.60 + n4 * 0.40;
-  float dryLand = uTerrainDetail > 0.5 ? (1.0 - smoothstep(0.18, 0.42, water)) : 0.0;
-  vec3 microBump = vec3(-dFdx(hC), dFdy(hC), 0.0) * (1.8 * dryLand);
-  vec3 surfNormal = normalize(mix(normalize(vNormal + microBump), vec3(0.0, 0.0, 1.0), smoothstep(0.22, 0.45, water)));
+  // 2.5D Directional sun/moon lighting (crisp analytical facet normal in Fake Voxel mode; micro-bump in Smooth mode)
+  vec3 surfNormal;
+  if (uVoxelTerrain > 0.5) {
+    surfNormal = mix(hitNormal, vec3(0.0, 0.0, 1.0), smoothstep(0.22, 0.45, water));
+  } else {
+    float hC = n3 * 0.60 + n4 * 0.40;
+    float dryLand = uTerrainDetail > 0.5 ? (1.0 - smoothstep(0.18, 0.42, water)) : 0.0;
+    vec3 microBump = vec3(-dFdx(hC), dFdy(hC), 0.0) * (1.8 * dryLand);
+    surfNormal = normalize(mix(normalize(vNormal + microBump), vec3(0.0, 0.0, 1.0), smoothstep(0.22, 0.45, water)));
+  }
   float diff = max(0.0, dot(surfNormal, normalize(uSunDir)));
   vec3 lit = ground * (uAmbientColor + uSunColor * diff * 0.82);
 
   // Warm flickering torch point lights at Dusk/Night
   if (uNightFactor > 0.05) {
-    float flicker = 0.92 + 0.08 * sin(uTime * 11.0 + vWorldPos.x * 0.1);
+    float flicker = 0.92 + 0.08 * sin(uTime * 11.0 + hitPos.x * 0.1);
     for (int i = 0; i < 16; i++) {
       if (i >= uTorchCount) break;
-      float d = distance(vWorldPos, uTorches[i]);
+      float d = distance(hitPos, uTorches[i]);
       float atten = max(0.0, 1.0 - d / 95.0);
       atten = atten * atten;
       lit += ground * vec3(1.15, 0.62, 0.22) * atten * uNightFactor * 1.45 * flicker;
@@ -381,14 +588,14 @@ void main() {
 
   // Volumetric drifting fog wash
   if (uFogFactor > 0.01) {
-    float fogNoise = noise(vWorldPos * 0.014 + vec2(uTime * 0.12, uTime * 0.06));
+    float fogNoise = noise(hitPos * 0.014 + vec2(uTime * 0.12, uTime * 0.06));
     float fogAmt = smoothstep(0.25, 0.85, fogNoise) * uFogFactor * 0.55;
     vec3 fogColor = mix(vec3(0.76, 0.79, 0.77), vec3(0.16, 0.20, 0.28), uNightFactor);
     lit = mix(lit, fogColor, fogAmt);
   }
 
   // Scouting Fog of War: unscouted (0.0) is dark, previously scouted (0.55) is softly dimmed, active vision (1.0) is bright
-  float explore = texture(uFogExploreTex, vUv).r;
+  float explore = texture(uFogExploreTex, sampleUv).r;
   float visBright = mix(0.22, 0.72, smoothstep(0.05, 0.50, explore));
   visBright = mix(visBright, 1.0, smoothstep(0.60, 0.95, explore));
   lit *= visBright;
@@ -544,16 +751,21 @@ uniform float uDepthMax;
 out vec4 vColor;
 out float vApproxDepth;
 out float vIsSoft;
+out float vIsCircle;
+out vec2 vLocalUv;
 
 void main() {
-  vec2 pxPos = aRect.xy + aCorner * aRect.zw;
+  vec2 absSize = abs(aRect.zw);
+  vec2 pxPos = aRect.xy + aCorner * absSize;
   float ndcX = (pxPos.x / uViewport.x) * 2.0 - 1.0;
   float ndcY = 1.0 - (pxPos.y / uViewport.y) * 2.0;
   gl_Position = vec4(ndcX, ndcY, 0.0, 1.0);
   vColor = aColor;
+  vLocalUv = aCorner;
+  vIsCircle = aRect.z < 0.0 ? 1.0 : 0.0;
   float approxWorld = uCamY + pxPos.y / max(0.25, uZoom);
   vApproxDepth = 1.0 - clamp(approxWorld / max(1.0, uDepthMax), 0.001, 0.999);
-  vIsSoft = (aRect.z >= 3.0 && aRect.w >= 3.0) ? 1.0 : 0.0;
+  vIsSoft = (absSize.x >= 3.0 && absSize.y >= 3.0) ? 1.0 : 0.0;
 }
 `;
 
@@ -562,6 +774,8 @@ precision highp float;
 in vec4 vColor;
 in float vApproxDepth;
 in float vIsSoft;
+in float vIsCircle;
+in vec2 vLocalUv;
 
 uniform sampler2D uDepthTex;
 uniform vec2 uViewport;
@@ -571,6 +785,12 @@ out vec4 outColor;
 
 void main() {
   float a = vColor.a;
+  if (vIsCircle > 0.5) {
+    float d = length(vLocalUv - vec2(0.5)) * 2.0;
+    float mask = 1.0 - smoothstep(0.76, 1.0, d);
+    if (mask <= 0.01) discard;
+    a *= mask;
+  }
   if (uSoftParticles > 0.5 && vIsSoft > 0.5) {
     float sceneD = texture(uDepthTex, gl_FragCoord.xy / uViewport).r;
     float diff = abs(sceneD - vApproxDepth);
@@ -606,6 +826,7 @@ uniform float uDebugZ;
 uniform float uTime;
 uniform float uNightFactor;
 uniform float uMarsTheme;
+uniform vec3 uColHazeDay;
 uniform vec3 uGlowPos[12]; // uv.x, uv.y, radiusUv
 uniform vec3 uGlowCol[12];
 uniform int uGlowCount;
@@ -624,29 +845,29 @@ void main() {
   }
   vec3 col = base.rgb;
 
-  // 7. Screen-Space Reflections (SSR) on rivers & moats (8 fast steps)
+  // 7. Screen-Space Reflections (SSR) on rivers & moats (3 short crisp steps)
   if (uSsr > 0.5 && base.a < 0.88) {
     float waterMask = clamp((0.90 - base.a) * 1.35, 0.0, 1.0);
     float w1 = sin(vUv.y * 190.0 + vUv.x * 85.0 + uTime * 3.2);
     float w2 = cos(vUv.y * 115.0 - vUv.x * 130.0 - uTime * 2.4);
-    float waveX = (w1 * w2) * 0.0032;
-    float waveY = (w1 + w2) * 0.0011;
+    float waveX = (w1 * w2) * 0.0026;
+    float waveY = (w1 + w2) * 0.0009;
     int dryCount = 0;
-    for (int k = 1; k <= 8; k++) {
-      float stepFrac = float(k) / 8.0;
-      vec2 rUv = vUv + vec2(waveX * stepFrac, float(k) * 0.0095 + waveY);
+    for (int k = 1; k <= 3; k++) {
+      float stepFrac = float(k) / 3.0;
+      vec2 rUv = vUv + vec2(waveX * stepFrac, float(k) * 0.0075 + waveY);
       if (rUv.y > 0.995) break;
       vec4 hitSample = texture(uSceneTex, rUv);
       if (hitSample.a > 0.90 && hitSample.a < 0.975) {
-        vec2 mirrorUv = min(vec2(0.995), vUv + vec2(waveX * 1.35, float(k) * 0.015 + waveY));
+        vec2 mirrorUv = min(vec2(0.995), vUv + vec2(waveX * 1.2, float(k) * 0.0105 + waveY));
         vec4 mirSample = texture(uSceneTex, mirrorUv);
         vec3 reflCol = (mirSample.a > 0.90 && mirSample.a < 0.975) ? mirSample.rgb : hitSample.rgb;
-        float fade = (1.0 - stepFrac * 0.78) * waterMask;
-        col = mix(col, reflCol * vec3(0.84, 0.92, 0.98), fade * 0.38);
+        float fade = (1.0 - stepFrac * 0.65) * waterMask;
+        col = mix(col, reflCol * vec3(0.84, 0.92, 0.98), fade * 0.42);
         break;
       } else if (hitSample.a >= 0.975) {
         dryCount++;
-        if (dryCount > 2) break;
+        if (dryCount > 1) break;
       }
     }
   }
@@ -671,20 +892,31 @@ void main() {
     col *= (1.0 - (occ * 0.5) * 0.42);
   }
 
-  // 6. Depth of Field (Tilt-Shift Diorama) - skip blur in focused center band
+  // 6. Depth of Field (Tilt-Shift Diorama) - crisp center focus, pronounced miniature bokeh top/bottom
   if (uDof > 0.5) {
     float focusD = texture(uDepthTex, vec2(0.5, 0.5)).r;
-    float coc = smoothstep(0.16, 0.48, abs(vUv.y - 0.5) * 0.85 + abs(dCenter - focusD) * 2.2);
-    if (coc > 0.08) {
-      vec2 off = (1.0 / uViewport) * (1.15 * coc);
-      vec3 blur = base.rgb * 0.36 + (
-        texture(uSceneTex, vUv + vec2(off.x, 0.0)).rgb +
-        texture(uSceneTex, vUv - vec2(off.x, 0.0)).rgb +
-        texture(uSceneTex, vUv + vec2(0.0, off.y)).rgb +
-        texture(uSceneTex, vUv - vec2(0.0, off.y)).rgb
-      ) * 0.16;
-      col = mix(col, blur, coc * 0.58);
+    float edgeDist = abs(vUv.y - 0.50);
+    float depthDiff = (dCenter < 0.998 && focusD < 0.998) ? abs(dCenter - focusD) * 0.95 : 0.0;
+    float coc = smoothstep(0.13, 0.44, edgeDist + depthDiff);
+    if (coc > 0.03) {
+      vec2 aspectPx = vec2(1.0 / max(1.0, uViewport.x), 1.0 / max(1.0, uViewport.y));
+      float blurPx = max(2.8, uViewport.y * 0.0058) * coc;
+      vec2 rad = aspectPx * blurPx;
+      vec2 radIn = rad * 0.46;
+      vec3 accum = col * 0.12;
+      accum += texture(uSceneTex, clamp(vUv + vec2(radIn.x, 0.0), 0.002, 0.998)).rgb * 0.11;
+      accum += texture(uSceneTex, clamp(vUv - vec2(radIn.x, 0.0), 0.002, 0.998)).rgb * 0.11;
+      accum += texture(uSceneTex, clamp(vUv + vec2(0.0, radIn.y), 0.002, 0.998)).rgb * 0.11;
+      accum += texture(uSceneTex, clamp(vUv - vec2(0.0, radIn.y), 0.002, 0.998)).rgb * 0.11;
+      accum += texture(uSceneTex, clamp(vUv + vec2(rad.x * 0.707, rad.y * 0.707), 0.002, 0.998)).rgb * 0.11;
+      accum += texture(uSceneTex, clamp(vUv + vec2(-rad.x * 0.707, rad.y * 0.707), 0.002, 0.998)).rgb * 0.11;
+      accum += texture(uSceneTex, clamp(vUv + vec2(rad.x * 0.707, -rad.y * 0.707), 0.002, 0.998)).rgb * 0.11;
+      accum += texture(uSceneTex, clamp(vUv + vec2(-rad.x * 0.707, -rad.y * 0.707), 0.002, 0.998)).rgb * 0.11;
+      col = mix(col, accum, clamp(coc * 0.94, 0.0, 0.94));
     }
+    // Subtle tilt-shift miniature saturation & contrast pop
+    float lum = dot(col, vec3(0.299, 0.587, 0.114));
+    col = clamp(mix(vec3(lum), col, 1.12), 0.0, 1.0);
   }
 
   // 3. Dynamic Glow / Point Lights (lasers, fire, explosions)
@@ -706,8 +938,7 @@ void main() {
   // 5. Atmospheric Depth Haze
   if (uDepthHaze > 0.5) {
     float hazeAmt = smoothstep(0.22, 0.82, dCenter) * 0.24;
-    vec3 dayHaze = mix(vec3(0.76, 0.82, 0.88), vec3(0.82, 0.58, 0.44), uMarsTheme);
-    vec3 hazeCol = mix(dayHaze, vec3(0.14, 0.18, 0.28), uNightFactor);
+    vec3 hazeCol = mix(uColHazeDay, vec3(0.14, 0.18, 0.28), uNightFactor);
     col = mix(col, hazeCol, hazeAmt);
   }
 
@@ -778,6 +1009,8 @@ export class WebGL25DRenderer {
   private terrainVbo: WebGLBuffer;
   private terrainVertexCount = 0;
   private maskTex: WebGLTexture;
+  private heightTex: WebGLTexture;
+  private heightSize = 128;
   private trailTex: WebGLTexture;
   private trailTexSize = 256;
   private fogTex: WebGLTexture;
@@ -806,7 +1039,7 @@ export class WebGL25DRenderer {
   private fboH = 0;
 
   private worldSize = 1000;
-  private townBounds = new Float32Array(8);
+  private townBounds = new Float32Array(16);
   private townCount = 0;
 
   constructor(canvas: HTMLCanvasElement, atlas: PixelSpriteAtlas, landscape: ContinuousLandscape) {
@@ -844,6 +1077,7 @@ export class WebGL25DRenderer {
     this.refreshAtlas(atlas);
 
     this.maskTex = gl.createTexture()!;
+    this.heightTex = gl.createTexture()!;
     this.trailTex = gl.createTexture()!;
     gl.bindTexture(gl.TEXTURE_2D, this.trailTex);
     gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
@@ -1057,7 +1291,7 @@ export class WebGL25DRenderer {
   public uploadLandscape(landscape: ContinuousLandscape) {
     const gl = this.gl;
     this.worldSize = landscape.worldSize;
-    this.townCount = Math.min(2, landscape.townBounds.length);
+    this.townCount = Math.min(4, landscape.townBounds.length);
     for (let i = 0; i < this.townCount; i++) {
       const tb = landscape.townBounds[i];
       this.townBounds[i * 4 + 0] = tb.minX;
@@ -1066,8 +1300,18 @@ export class WebGL25DRenderer {
       this.townBounds[i * 4 + 3] = tb.maxY;
     }
     const hs = landscape.heightSize;
+    this.heightSize = hs;
     const cells = hs - 1;
     const step = landscape.worldSize / cells;
+
+    // Upload raw heightmap (R32F, NEAREST + GLSL bilinear) for GPU fake-voxel DDA terrain
+    gl.bindTexture(gl.TEXTURE_2D, this.heightTex);
+    gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.R32F, hs, hs, 0, gl.RED, gl.FLOAT, landscape.heightmap);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
 
     // Upload smooth terrain mask texture
     gl.bindTexture(gl.TEXTURE_2D, this.maskTex);
@@ -1157,12 +1401,16 @@ export class WebGL25DRenderer {
     weather: WeatherType;
     timeOfDay: TimeOfDay;
     marsTheme?: boolean;
+    terrainPalette?: ThemeTerrainPalette;
     terrainDetail?: boolean;
+    voxelTerrain?: boolean;
+    whiteStudio?: boolean;
+    bakeSettings?: Partial<VoxelBakeSettings>;
     projectileBlend?: ProjectileBlendMode;
     zEffects?: ZBufferEffects;
     torchesWorld: { x: number; y: number }[];
     sprites: SpriteDrawItem[];
-    rects: { x: number; y: number; w: number; h: number; r: number; g: number; b: number; a: number; isProj?: boolean }[];
+    rects: { x: number; y: number; w: number; h: number; r: number; g: number; b: number; a: number; isProj?: boolean; blendMode?: ProjectileBlendMode; circle?: boolean }[];
     lines?: LineDrawItem[];
     projLines?: LineDrawItem[];
   }) {
@@ -1177,7 +1425,11 @@ export class WebGL25DRenderer {
       weather,
       timeOfDay,
       marsTheme = false,
+      terrainPalette,
       terrainDetail = true,
+      voxelTerrain = true,
+      whiteStudio = false,
+      bakeSettings,
       projectileBlend = 'additive',
       zEffects = DEFAULT_ZBUFFER_EFFECTS,
       torchesWorld,
@@ -1212,23 +1464,29 @@ export class WebGL25DRenderer {
       gl.depthMask(false);
     }
 
-    // Day/Night & Weather lighting constants
-    let sunDir = [-0.55, -0.35, 0.75];
-    let sunColor = [0.78, 0.74, 0.66];
-    let ambientColor = [0.58, 0.56, 0.52];
+    // Day/Night & Weather lighting constants (synced to theme Global Lighting sun direction & intensities)
+    const bs = normalizeVoxelBakeSettings(bakeSettings);
+    const [svx, svy, svz] = getSunVectorFromBake(bs);
+    let sunDir: [number, number, number] = [svx, svz, svy];
+    let sunColor = [0.78 * bs.sunIntensity, 0.74 * bs.sunIntensity, 0.66 * bs.sunIntensity];
+    let ambientColor = [0.58 * bs.ambientIntensity, 0.56 * bs.ambientIntensity, 0.52 * bs.ambientIntensity];
     let spriteLight = [1.0, 0.98, 0.94];
     let nightFactor = 0.0;
 
     if (timeOfDay === 'dawn') {
-      sunDir = [0.75, -0.35, 0.48];
-      sunColor = [0.85, 0.56, 0.34];
-      ambientColor = [0.52, 0.42, 0.40];
+      const sunMul = Math.max(0.35, bs.sunIntensity);
+      const ambMul = Math.max(0.4, bs.ambientIntensity);
+      sunDir = [Math.abs(svx) + 0.35, svz * 0.6, Math.min(svy, 0.46)];
+      sunColor = [0.85 * sunMul, 0.56 * sunMul, 0.34 * sunMul];
+      ambientColor = [0.52 * ambMul, 0.42 * ambMul, 0.40 * ambMul];
       spriteLight = [1.0, 0.85, 0.72];
       nightFactor = 0.25;
     } else if (timeOfDay === 'dusk') {
-      sunDir = [-0.75, 0.3, 0.42];
-      sunColor = [0.86, 0.44, 0.28];
-      ambientColor = [0.46, 0.34, 0.36];
+      const sunMul = Math.max(0.35, bs.sunIntensity);
+      const ambMul = Math.max(0.4, bs.ambientIntensity);
+      sunDir = [-(Math.abs(svx) + 0.35), svz * 0.6, Math.min(svy, 0.42)];
+      sunColor = [0.86 * sunMul, 0.44 * sunMul, 0.28 * sunMul];
+      ambientColor = [0.46 * ambMul, 0.34 * ambMul, 0.36 * ambMul];
       spriteLight = [0.95, 0.72, 0.62];
       nightFactor = 0.58;
     } else if (timeOfDay === 'night') {
@@ -1257,9 +1515,13 @@ export class WebGL25DRenderer {
     gl.activeTexture(gl.TEXTURE2);
     gl.bindTexture(gl.TEXTURE_2D, this.fogTex);
     gl.uniform1i(this.uLoc(this.terrainProg, 'uFogExploreTex'), 2);
+    gl.activeTexture(gl.TEXTURE3);
+    gl.bindTexture(gl.TEXTURE_2D, this.heightTex);
+    gl.uniform1i(this.uLoc(this.terrainProg, 'uHeightTex'), 3);
     gl.uniform2f(this.uLoc(this.terrainProg, 'uCam'), camX, camY);
     gl.uniform2f(this.uLoc(this.terrainProg, 'uViewport'), viewportW, viewportH);
     gl.uniform1f(this.uLoc(this.terrainProg, 'uWorldSize'), this.worldSize);
+    gl.uniform1f(this.uLoc(this.terrainProg, 'uHeightSize'), this.heightSize);
     gl.uniform1f(this.uLoc(this.terrainProg, 'uZoom'), zoom);
     gl.uniform1f(this.uLoc(this.terrainProg, 'uDepthMax'), depthMax);
     gl.uniform1f(this.uLoc(this.terrainProg, 'uTime'), timeSec);
@@ -1273,6 +1535,28 @@ export class WebGL25DRenderer {
     gl.uniform1f(this.uLoc(this.terrainProg, 'uGaleFactor'), galeFactor);
     gl.uniform1f(this.uLoc(this.terrainProg, 'uMarsTheme'), marsTheme ? 1.0 : 0.0);
     gl.uniform1f(this.uLoc(this.terrainProg, 'uTerrainDetail'), terrainDetail ? 1.0 : 0.0);
+    gl.uniform1f(this.uLoc(this.terrainProg, 'uVoxelTerrain'), voxelTerrain ? 1.0 : 0.0);
+
+    const defSoilDry: [number, number, number] = marsTheme ? [0.56, 0.39, 0.29] : [0.61, 0.50, 0.34];
+    const defSoilRich: [number, number, number] = marsTheme ? [0.46, 0.31, 0.23] : [0.49, 0.39, 0.25];
+    const defGrass1: [number, number, number] = marsTheme ? [0.49, 0.35, 0.27] : (voxelTerrain ? [0.43, 0.53, 0.21] : [0.36, 0.45, 0.21]);
+    const defGrass2: [number, number, number] = marsTheme ? [0.42, 0.30, 0.24] : (voxelTerrain ? [0.58, 0.67, 0.27] : [0.46, 0.55, 0.27]);
+    const defRoad: [number, number, number] = marsTheme ? [0.41, 0.34, 0.31] : [0.62, 0.50, 0.35];
+    const defStone: [number, number, number] = marsTheme ? [0.46, 0.45, 0.43] : [0.65, 0.63, 0.58];
+    const defCliff: [number, number, number] = marsTheme ? [0.43, 0.34, 0.30] : [0.51, 0.51, 0.47];
+    const defWaterS: [number, number, number] = marsTheme ? [0.28, 0.50, 0.58] : [0.26, 0.62, 0.74];
+    const defWaterD: [number, number, number] = marsTheme ? [0.14, 0.28, 0.38] : [0.11, 0.34, 0.48];
+    const defHazeDay: [number, number, number] = marsTheme ? [0.82, 0.58, 0.44] : [0.76, 0.82, 0.88];
+
+    gl.uniform3fv(this.uLoc(this.terrainProg, 'uColSoilDry'), hexToRgb01(terrainPalette?.soilDry, defSoilDry));
+    gl.uniform3fv(this.uLoc(this.terrainProg, 'uColSoilRich'), hexToRgb01(terrainPalette?.soilRich, defSoilRich));
+    gl.uniform3fv(this.uLoc(this.terrainProg, 'uColGrass1'), hexToRgb01(terrainPalette?.grassPrimary, defGrass1));
+    gl.uniform3fv(this.uLoc(this.terrainProg, 'uColGrass2'), hexToRgb01(terrainPalette?.grassSecondary, defGrass2));
+    gl.uniform3fv(this.uLoc(this.terrainProg, 'uColRoad'), hexToRgb01(terrainPalette?.roadDirt, defRoad));
+    gl.uniform3fv(this.uLoc(this.terrainProg, 'uColStone'), hexToRgb01(terrainPalette?.stonePaver, defStone));
+    gl.uniform3fv(this.uLoc(this.terrainProg, 'uColCliff'), hexToRgb01(terrainPalette?.cliffStone, defCliff));
+    gl.uniform3fv(this.uLoc(this.terrainProg, 'uColWaterShallow'), hexToRgb01(terrainPalette?.waterShallow, defWaterS));
+    gl.uniform3fv(this.uLoc(this.terrainProg, 'uColWaterDeep'), hexToRgb01(terrainPalette?.waterDeep, defWaterD));
 
     const torchArr = this.torchArr;
     torchArr.fill(0);
@@ -1285,6 +1569,7 @@ export class WebGL25DRenderer {
     gl.uniform1i(this.uLoc(this.terrainProg, 'uTorchCount'), count);
     gl.uniform4fv(this.uLoc(this.terrainProg, 'uTownBounds[0]'), this.townBounds);
     gl.uniform1i(this.uLoc(this.terrainProg, 'uTownCount'), this.townCount);
+    gl.uniform1f(this.uLoc(this.terrainProg, 'uWhiteStudio'), whiteStudio ? 1.0 : 0.0);
     gl.drawArrays(gl.TRIANGLES, 0, this.terrainVertexCount);
     gl.enable(gl.BLEND);
 
@@ -1381,59 +1666,74 @@ export class WebGL25DRenderer {
       }
     }
 
-    const drawProjLinesPass = () => {
-      const projLineCount = Math.min(MAX_LINES, projLines.length);
-      if (projLineCount <= 0) return;
-      for (let i = 0; i < projLineCount; i++) {
-        const ln = projLines[i];
-        const base = i * 12;
-        this.lineData[base + 0] = ln.x0;
-        this.lineData[base + 1] = ln.y0;
-        this.lineData[base + 2] = ln.r;
-        this.lineData[base + 3] = ln.g;
-        this.lineData[base + 4] = ln.b;
-        this.lineData[base + 5] = ln.a;
-        this.lineData[base + 6] = ln.x1;
-        this.lineData[base + 7] = ln.y1;
-        this.lineData[base + 8] = ln.r;
-        this.lineData[base + 9] = ln.g;
-        this.lineData[base + 10] = ln.b;
-        this.lineData[base + 11] = ln.a;
-      }
-      if (projectileBlend === 'additive') {
+    const applyBlendMode = (mode: ProjectileBlendMode) => {
+      if (mode === 'additive') {
         gl.blendEquation(gl.FUNC_ADD);
         gl.blendFunc(gl.SRC_ALPHA, gl.ONE);
-      } else if (projectileBlend === 'subtract') {
+      } else if (mode === 'subtract') {
         gl.blendEquation(gl.FUNC_REVERSE_SUBTRACT);
         gl.blendFunc(gl.SRC_ALPHA, gl.ONE);
       } else {
         gl.blendEquation(gl.FUNC_ADD);
         gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
       }
+    };
+
+    const drawProjLinesPass = () => {
+      const projLineCount = Math.min(MAX_LINES, projLines.length);
+      if (projLineCount <= 0) return;
+      const groups: Record<ProjectileBlendMode, LineDrawItem[]> = {
+        normal: [],
+        additive: [],
+        subtract: [],
+      };
+      for (let i = 0; i < projLineCount; i++) {
+        const ln = projLines[i];
+        const mode = ln.blendMode ?? projectileBlend;
+        groups[mode].push(ln);
+      }
       gl.useProgram(this.lineProg);
       gl.bindVertexArray(this.lineVao);
       gl.uniform2f(this.uLoc(this.lineProg, 'uViewport'), viewportW, viewportH);
       gl.bindBuffer(gl.ARRAY_BUFFER, this.lineBuf);
-      gl.bufferSubData(gl.ARRAY_BUFFER, 0, this.lineData.subarray(0, projLineCount * 12));
-      gl.drawArrays(gl.LINES, 0, projLineCount * 2);
-      gl.blendEquation(gl.FUNC_ADD);
-      gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+      for (const mode of ['normal', 'additive', 'subtract'] as const) {
+        const list = groups[mode];
+        if (list.length === 0) continue;
+        for (let i = 0; i < list.length; i++) {
+          const ln = list[i];
+          const base = i * 12;
+          this.lineData[base + 0] = ln.x0;
+          this.lineData[base + 1] = ln.y0;
+          this.lineData[base + 2] = ln.r;
+          this.lineData[base + 3] = ln.g;
+          this.lineData[base + 4] = ln.b;
+          this.lineData[base + 5] = ln.a;
+          this.lineData[base + 6] = ln.x1;
+          this.lineData[base + 7] = ln.y1;
+          this.lineData[base + 8] = ln.r;
+          this.lineData[base + 9] = ln.g;
+          this.lineData[base + 10] = ln.b;
+          this.lineData[base + 11] = ln.a;
+        }
+        applyBlendMode(mode);
+        gl.bufferSubData(gl.ARRAY_BUFFER, 0, this.lineData.subarray(0, list.length * 12));
+        gl.drawArrays(gl.LINES, 0, list.length * 2);
+      }
+      applyBlendMode('normal');
     };
 
     const drawRectsPass = (list: typeof rects, soft: boolean) => {
       const rectCount = Math.min(MAX_PARTICLES, list.length);
       if (rectCount <= 0) return;
+      const groups: Record<ProjectileBlendMode, typeof rects> = {
+        normal: [],
+        additive: [],
+        subtract: [],
+      };
       for (let i = 0; i < rectCount; i++) {
         const r = list[i];
-        const base = i * 8;
-        this.particleData[base + 0] = Math.round(r.x);
-        this.particleData[base + 1] = Math.round(r.y);
-        this.particleData[base + 2] = r.w;
-        this.particleData[base + 3] = r.h;
-        this.particleData[base + 4] = r.r;
-        this.particleData[base + 5] = r.g;
-        this.particleData[base + 6] = r.b;
-        this.particleData[base + 7] = r.a;
+        const mode = r.blendMode ?? 'normal';
+        groups[mode].push(r);
       }
       gl.useProgram(this.particleProg);
       gl.bindVertexArray(this.particleVao);
@@ -1446,8 +1746,26 @@ export class WebGL25DRenderer {
       gl.uniform1f(this.uLoc(this.particleProg, 'uDepthMax'), depthMax);
       gl.uniform1f(this.uLoc(this.particleProg, 'uSoftParticles'), soft ? 1.0 : 0.0);
       gl.bindBuffer(gl.ARRAY_BUFFER, this.particleInstanceBuf);
-      gl.bufferSubData(gl.ARRAY_BUFFER, 0, this.particleData.subarray(0, rectCount * 8));
-      gl.drawArraysInstanced(gl.TRIANGLES, 0, 6, rectCount);
+      for (const mode of ['normal', 'additive', 'subtract'] as const) {
+        const batch = groups[mode];
+        if (batch.length === 0) continue;
+        for (let i = 0; i < batch.length; i++) {
+          const r = batch[i];
+          const base = i * 8;
+          this.particleData[base + 0] = Math.round(r.x);
+          this.particleData[base + 1] = Math.round(r.y);
+          this.particleData[base + 2] = r.circle ? -Math.abs(r.w) : Math.abs(r.w);
+          this.particleData[base + 3] = Math.abs(r.h);
+          this.particleData[base + 4] = r.r;
+          this.particleData[base + 5] = r.g;
+          this.particleData[base + 6] = r.b;
+          this.particleData[base + 7] = r.a;
+        }
+        applyBlendMode(mode);
+        gl.bufferSubData(gl.ARRAY_BUFFER, 0, this.particleData.subarray(0, batch.length * 8));
+        gl.drawArraysInstanced(gl.TRIANGLES, 0, 6, batch.length);
+      }
+      applyBlendMode('normal');
     };
 
     const projInScene = useZBuf && zEffects.depthOfField;
@@ -1475,6 +1793,7 @@ export class WebGL25DRenderer {
       if (zEffects.dynamicGlow) {
         for (let i = 0; i < projLines.length && glowCount < 12; i++) {
           const ln = projLines[i];
+          if ((ln.blendMode ?? projectileBlend) !== 'additive') continue;
           const gx = (ln.x0 + ln.x1) * 0.5 / viewportW;
           const gy = 1.0 - ((ln.y0 + ln.y1) * 0.5 / viewportH);
           if (gx < -0.1 || gx > 1.1 || gy < -0.1 || gy > 1.1) continue;
@@ -1520,6 +1839,7 @@ export class WebGL25DRenderer {
       gl.uniform1f(this.uLoc(this.postProg, 'uTime'), timeSec);
       gl.uniform1f(this.uLoc(this.postProg, 'uNightFactor'), nightFactor);
       gl.uniform1f(this.uLoc(this.postProg, 'uMarsTheme'), marsTheme ? 1.0 : 0.0);
+      gl.uniform3fv(this.uLoc(this.postProg, 'uColHazeDay'), hexToRgb01(terrainPalette?.hazeDay, defHazeDay));
       gl.uniform3fv(this.uLoc(this.postProg, 'uGlowPos[0]'), glowPos);
       gl.uniform3fv(this.uLoc(this.postProg, 'uGlowCol[0]'), glowCol);
       gl.uniform1i(this.uLoc(this.postProg, 'uGlowCount'), glowCount);

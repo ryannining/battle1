@@ -14,6 +14,7 @@ import {
   Layers,
   Moon,
   Music,
+  Package,
   Pause,
   Play,
   RotateCcw,
@@ -24,16 +25,27 @@ import {
   Sunrise,
   Sunset,
   Swords,
+  Type,
   Users,
   Volume2,
   VolumeX,
-  Wheat,
   Wind,
   Wrench,
   Zap,
   ZoomIn,
   ZoomOut,
 } from 'lucide-react';
+import {
+  fetchServerVoxelTheme,
+  readLocalThemeBakeSettings,
+  readLocalThemeTextConfig,
+  resolveThemeTerrainPalette,
+  saveServerVoxelThemeTextConfig,
+  type ThemeTerrainPalette,
+  type VoxelThemeTextConfig,
+} from '../lib/voxelThemes';
+import { normalizeVoxelBakeSettings, type VoxelBakeSettings } from '../types/voxel';
+import ThemeTextEditorModal from './ThemeTextEditorModal';
 import { UNIT_DEFINITIONS } from '../data/campaigns';
 import {
   activateTacticalBuff,
@@ -42,9 +54,11 @@ import {
   clearSquadSelection,
   clickRepairStructure,
   createInitialSiegeSimulation,
+  getFaction,
   getRecruitCatalog,
   getSquadConditionSnapshot,
   getWeatherModifiers,
+  isPlayerTeam,
   launchRallyWave,
   MAX_SOLDIERS_PER_SIDE,
   promoteSquadToAttack,
@@ -70,13 +84,13 @@ import {
   type ZBufferEffects,
 } from '../engine/webgl25d';
 import { soundFX } from '../lib/audio';
+import { resolveThemeActorVoxel } from '../lib/voxelPortrait';
 import type {
   BattleThemeId,
   FactionSide,
   FortressMapData,
   LanguageMode,
   Officer,
-  ProjectileBlendMode,
   RenderResolutionScale,
   SkirmishDifficulty,
   TimeOfDay,
@@ -97,25 +111,23 @@ interface SiegeBattleViewProps {
   initialTime?: TimeOfDay;
   voxelThemeId?: string;
   battleTheme?: BattleThemeId;
-  initialProjectileBlend?: ProjectileBlendMode;
   lang: LanguageMode;
   onExitBattle: (winner: FactionSide | null) => void;
 }
 
 const COMPACT_UNIT_LABEL: Record<UnitTypeId, { en: string; id: string }> = {
-  spearman: { en: 'Spear', id: 'Tombak' },
-  shieldman: { en: 'Shield', id: 'Perisai' },
-  halberdier: { en: 'Halb', id: 'Halberd' },
-  archer: { en: 'Archer', id: 'Pemanah' },
-  crossbowman: { en: 'Xbow', id: 'Busur' },
-  fire_archer: { en: 'Fire', id: 'P.Api' },
-  laser_rifle: { en: 'Laser', id: 'Laser' },
-  heavy_cavalry: { en: 'Cav', id: 'Kavaleri' },
-  horse_archer: { en: 'H.Arc', id: 'K.Panah' },
-  trebuchet: { en: 'Treb', id: 'Treb' },
-  siege_tower: { en: 'Tower', id: 'Menara' },
-  battering_ram: { en: 'Ram', id: 'Ram' },
-  ladder_crew: { en: 'Ladder', id: 'Tangga' },
+  spearman: { en: 'Melee', id: 'Dekat' },
+  shieldman: { en: 'Guard', id: 'Garda' },
+  halberdier: { en: 'Heavy', id: 'Serbu' },
+  archer: { en: 'Ranged', id: 'J.Jauh' },
+  crossbowman: { en: 'Precision', id: 'Penembak' },
+  fire_archer: { en: 'Splash', id: 'Ledak/Api' },
+  laser_rifle: { en: 'Spec.Rng', id: 'Presisi' },
+  heavy_cavalry: { en: 'Fast', id: 'S.Cepat' },
+  horse_archer: { en: 'Skirm.', id: 'Skirmish' },
+  heavy_artillery: { en: 'Artillery', id: 'Art.Brt' },
+  field_medic: { en: 'Medic', id: 'Medis' },
+  direct_artillery: { en: 'Direct', id: 'Art.Lrs' },
 };
 
 type BuffKind = 'fire' | 'speed' | 'defense';
@@ -130,24 +142,24 @@ const TACTICAL_BUFFS: {
 }[] = [
   {
     id: 'fire',
-    nameId: 'Panah Api',
-    nameEn: 'Fire Volley',
-    effectId: '+45% Serbuan Api (12d)',
-    effectEn: '+45% Fire Damage (12s)',
+    nameId: 'Serbu Kuat',
+    nameEn: 'Power Surge',
+    effectId: '+45% Daya Serang (12d)',
+    effectEn: '+45% Attack Power (12s)',
     cooldownSec: 32,
   },
   {
     id: 'speed',
-    nameId: 'Genderang',
-    nameEn: 'War Drums',
+    nameId: 'Gerak Cepat',
+    nameEn: 'Rapid Pace',
     effectId: '+35% Serang & Gerak (12d)',
     effectEn: '+35% Atk & Speed (12s)',
     cooldownSec: 30,
   },
   {
     id: 'defense',
-    nameId: 'Perisai',
-    nameEn: 'Shield Wall',
+    nameId: 'Pertahanan',
+    nameEn: 'Fortify',
     effectId: '-30% Kerusakan Masuk (12d)',
     effectEn: '-30% Damage Taken (12s)',
     cooldownSec: 34,
@@ -189,7 +201,7 @@ interface SavedRenderSettings {
   resScale?: RenderResolutionScale;
   bilinearFilter?: boolean;
   terrainDetail?: boolean;
-  projectileBlend?: ProjectileBlendMode;
+  voxelTerrain?: boolean;
   zEffects?: Partial<ZBufferEffects>;
 }
 
@@ -202,13 +214,7 @@ function loadSavedRenderSettings(): SavedRenderSettings {
     if (parsed.resScale === 1 || parsed.resScale === 0.5) out.resScale = parsed.resScale;
     if (typeof parsed.bilinearFilter === 'boolean') out.bilinearFilter = parsed.bilinearFilter;
     if (typeof parsed.terrainDetail === 'boolean') out.terrainDetail = parsed.terrainDetail;
-    if (
-      parsed.projectileBlend === 'additive' ||
-      parsed.projectileBlend === 'normal' ||
-      parsed.projectileBlend === 'subtract'
-    ) {
-      out.projectileBlend = parsed.projectileBlend;
-    }
+    if (typeof parsed.voxelTerrain === 'boolean') out.voxelTerrain = parsed.voxelTerrain;
     if (parsed.zEffects && typeof parsed.zEffects === 'object') {
       out.zEffects = {
         enabled: typeof parsed.zEffects.enabled === 'boolean' ? parsed.zEffects.enabled : DEFAULT_ZBUFFER_EFFECTS.enabled,
@@ -240,7 +246,6 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
   initialTime = 'noon',
   voxelThemeId,
   battleTheme = 'three_kingdoms',
-  initialProjectileBlend = 'additive',
   lang,
   onExitBattle,
 }) => {
@@ -255,6 +260,7 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
   const atlasReadyRef = useRef<boolean>(false);
   const [atlasReady, setAtlasReady] = useState<boolean>(false);
   const [atlasProgress, setAtlasProgress] = useState<number>(0);
+  const [atlasLoadLabel, setAtlasLoadLabel] = useState<string>('');
   const rendererRef = useRef<WebGL25DRenderer | null>(null);
   const camRef = useRef<{ x: number; y: number }>({ x: 0, y: 0 });
   const zoomRef = useRef<number>(1);
@@ -325,6 +331,17 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
     winner: null as FactionSide | null,
     logs: [] as SiegeSimulation['logs'],
     productionQueue: [] as ProductionQueueItem[],
+    factionSnapshots: [] as {
+      side: FactionSide;
+      teamId: number;
+      name: string;
+      tag: string;
+      color: string;
+      palacePct: number;
+      alive: number;
+      eliminated: boolean;
+      isPlayer: boolean;
+    }[],
   });
 
   const [muted, setMuted] = useState(soundFX.muted);
@@ -337,6 +354,12 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
   const [atlasViewerTab, setAtlasViewerTab] = useState<'assets' | 'sheet'>('assets');
   const [assetFilter, setAssetFilter] = useState<'all' | 'struct' | 'nature' | 'unit' | 'ruin'>('all');
   const [showSettingsModal, setShowSettingsModal] = useState(false);
+  const [showTextEditor, setShowTextEditor] = useState(false);
+  const [themeTextConfig, setThemeTextConfig] = useState<VoxelThemeTextConfig>(() =>
+    readLocalThemeTextConfig(voxelThemeId ?? 'default') ?? {},
+  );
+  const [themeActorVoxel, setThemeActorVoxel] = useState<import('../types/voxel').VoxelCharacter | undefined>(undefined);
+  const [themeDisplayName, setThemeDisplayName] = useState<string>(voxelThemeId ?? 'default');
   const showSettingsModalRef = useRef(false);
   showSettingsModalRef.current = showSettingsModal;
   const [perfStats, setPerfStats] = useState<{
@@ -357,11 +380,13 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
   const [terrainDetail, setTerrainDetail] = useState<boolean>(savedRenderSettings.terrainDetail ?? false);
   const terrainDetailRef = useRef<boolean>(terrainDetail);
   terrainDetailRef.current = terrainDetail;
-  const [projectileBlend, setProjectileBlend] = useState<ProjectileBlendMode>(
-    savedRenderSettings.projectileBlend ?? initialProjectileBlend,
+  const [voxelTerrain, setVoxelTerrain] = useState<boolean>(savedRenderSettings.voxelTerrain ?? true);
+  const voxelTerrainRef = useRef<boolean>(voxelTerrain);
+  voxelTerrainRef.current = voxelTerrain;
+  const themeBakeSettingsRef = useRef<VoxelBakeSettings>(
+    normalizeVoxelBakeSettings(readLocalThemeBakeSettings(voxelThemeId ?? 'default')),
   );
-  const projBlendRef = useRef<ProjectileBlendMode>(projectileBlend);
-  projBlendRef.current = projectileBlend;
+  const themeTerrainPaletteRef = useRef<ThemeTerrainPalette | undefined>(undefined);
   const [zEffects, setZEffects] = useState<ZBufferEffects>(() => ({
     ...DEFAULT_ZBUFFER_EFFECTS,
     ...(savedRenderSettings.zEffects ?? {}),
@@ -373,12 +398,12 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
     try {
       window.localStorage.setItem(
         RENDER_SETTINGS_STORAGE_KEY,
-        JSON.stringify({ resScale, bilinearFilter, terrainDetail, projectileBlend, zEffects }),
+        JSON.stringify({ resScale, bilinearFilter, terrainDetail, voxelTerrain, zEffects }),
       );
     } catch {
       // ignore storage quota/privacy errors
     }
-  }, [resScale, bilinearFilter, terrainDetail, projectileBlend, zEffects]);
+  }, [resScale, bilinearFilter, terrainDetail, voxelTerrain, zEffects]);
   const [commandDrawerOpen, setCommandDrawerOpen] = useState(true);
   const [actionNotice, setActionNotice] = useState<string | null>(null);
   const selectedSquadIdRef = useRef<string | null>(null);
@@ -445,6 +470,64 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
     setBuffCooldowns({ fire: 0, speed: 0, defense: 0 });
 
     const targetTheme = `${voxelThemeId ?? 'default'}:${battleTheme}`;
+    const activeThemeKey = voxelThemeId ?? 'default';
+    const localInitial = readLocalThemeTextConfig(activeThemeKey);
+    if (localInitial) {
+      sim.themeTextConfig = localInitial;
+      if (localInitial.projectiles) sim.unitProjectiles = localInitial.projectiles;
+    }
+    setThemeTextConfig(localInitial ?? {});
+    setThemeDisplayName(activeThemeKey);
+    themeBakeSettingsRef.current = normalizeVoxelBakeSettings(
+      localInitial?.bakeSettings ?? readLocalThemeBakeSettings(activeThemeKey),
+    );
+    soundFX.setThemeAudio(null, null, activeThemeKey);
+    themeTerrainPaletteRef.current = undefined;
+    setThemeActorVoxel(undefined);
+    void fetchServerVoxelTheme(activeThemeKey)
+      .then((data) => {
+        themeBakeSettingsRef.current = normalizeVoxelBakeSettings(
+          data?.bakeSettings ?? data?.textConfig?.bakeSettings ?? readLocalThemeBakeSettings(activeThemeKey),
+        );
+        themeTerrainPaletteRef.current = resolveThemeTerrainPalette(data);
+        soundFX.setThemeAudio(data?.music ?? null, data?.sfx ?? null, activeThemeKey);
+        if (data?.music?.battle && !soundFX.musicMuted && !soundFX.muted) {
+          soundFX.playMusic(
+            battleTheme === 'wars_on_mars'
+              ? 'battle_mars'
+              : battleTheme === 'grand_kingdom'
+                ? 'battle_grand_kingdom'
+                : 'battle_three_kingdoms',
+          );
+        }
+        if (data?.entries?.length) {
+          const lead = officers[0];
+          setThemeActorVoxel(
+            resolveThemeActorVoxel(data.entries, [lead?.voxelSlot ?? 'char.fast_assault', 'char.heavy_melee', 'char.melee'], false),
+          );
+        }
+        if (activeThemeKey === 'default') return;
+        if (data?.name) setThemeDisplayName(data.name);
+        const local = readLocalThemeTextConfig(activeThemeKey);
+        const mergedProjectiles = {
+          ...(data?.projectiles ?? {}),
+          ...(data?.textConfig?.projectiles ?? {}),
+          ...(local?.projectiles ?? {}),
+        };
+        const merged: VoxelThemeTextConfig = {
+          ...(data?.textConfig ?? {}),
+          ...(local ?? {}),
+          buffs: { ...(data?.textConfig?.buffs ?? {}), ...(local?.buffs ?? {}) },
+          units: { ...(data?.textConfig?.units ?? {}), ...(local?.units ?? {}) },
+          ...(Object.keys(mergedProjectiles).length > 0 ? { projectiles: mergedProjectiles } : {}),
+        };
+        setThemeTextConfig(merged);
+        if (simRef.current) {
+          simRef.current.themeTextConfig = merged;
+          simRef.current.unitProjectiles = merged.projectiles;
+        }
+      })
+      .catch(() => {});
     const needAtlasLoad = !atlasRef.current || loadedThemeRef.current !== targetTheme || !atlasReadyRef.current;
     if (needAtlasLoad) {
       atlasReadyRef.current = false;
@@ -473,7 +556,10 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
           atlasReadyRef.current = true;
           setAtlasReady(true);
           soundFX.playHorn();
-        }, voxelThemeId, (p) => setAtlasProgress(p), battleTheme);
+        }, voxelThemeId, (p, label) => {
+          setAtlasProgress(p);
+          if (label) setAtlasLoadLabel(label);
+        }, battleTheme);
       } else {
         rendererRef.current.refreshAtlas(atlasRef.current);
         rendererRef.current.setBilinearFiltering(bilinearFilterRef.current);
@@ -481,7 +567,8 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
       }
     }
 
-    const startX = sim.playerTown.maxX + 45;
+    const playerIsWest = sim.playerTown.centerX <= sim.enemyTown.centerX;
+    const startX = playerIsWest ? sim.playerTown.maxX + 45 : sim.playerTown.minX - 45;
     const startY = sim.playerTown.centerY - 45;
     focusCameraWorld(startX, startY);
   };
@@ -619,8 +706,10 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
             weather: sim.weather,
             timeOfDay: sim.timeOfDay,
             marsTheme: sim.battleTheme === 'wars_on_mars',
+            terrainPalette: themeTerrainPaletteRef.current,
             terrainDetail: terrainDetailRef.current,
-            projectileBlend: projBlendRef.current,
+            voxelTerrain: voxelTerrainRef.current,
+            bakeSettings: themeBakeSettingsRef.current,
             zEffects: zEffectsRef.current,
             torchesWorld,
             sprites,
@@ -651,7 +740,8 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
           if (mctx) {
             const mw = mini.width;
             const mh = mini.height;
-            mctx.fillStyle = '#2E271C';
+            const tPal = themeTerrainPaletteRef.current;
+            mctx.fillStyle = tPal?.soilRich ?? '#2E271C';
             mctx.fillRect(0, 0, mw, mh);
 
             const hs = sim.landscape.heightSize;
@@ -661,31 +751,26 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
               for (let x = 0; x < hs; x += 2) {
                 const mIdx = (y * hs + x) * 4;
                 if (sim.landscape.terrainMasks[mIdx] > 55) {
-                  mctx.fillStyle = '#3A748A';
+                  mctx.fillStyle = tPal?.waterDeep ?? '#3A748A';
                   mctx.fillRect(x * sx, y * sy, Math.ceil(sx * 2), Math.ceil(sy * 2));
                 } else if (sim.landscape.terrainMasks[mIdx + 1] > 75) {
-                  mctx.fillStyle = '#8F8064';
+                  mctx.fillStyle = tPal?.roadDirt ?? '#8F8064';
                   mctx.fillRect(x * sx, y * sy, Math.ceil(sx * 2), Math.ceil(sy * 2));
                 }
               }
             }
 
             const ws = sim.landscape.worldSize;
-            mctx.strokeStyle = '#E6BA64';
             mctx.lineWidth = 1.5;
-            mctx.strokeRect(
-              (sim.playerTown.minX / ws) * mw,
-              (sim.playerTown.minY / ws) * mh,
-              ((sim.playerTown.maxX - sim.playerTown.minX) / ws) * mw,
-              ((sim.playerTown.maxY - sim.playerTown.minY) / ws) * mh,
-            );
-            mctx.strokeStyle = '#5894E3';
-            mctx.strokeRect(
-              (sim.enemyTown.minX / ws) * mw,
-              (sim.enemyTown.minY / ws) * mh,
-              ((sim.enemyTown.maxX - sim.enemyTown.minX) / ws) * mw,
-              ((sim.enemyTown.maxY - sim.enemyTown.minY) / ws) * mh,
-            );
+            for (const f of sim.factions) {
+              mctx.strokeStyle = f.eliminated ? '#555' : f.color;
+              mctx.strokeRect(
+                (f.town.minX / ws) * mw,
+                (f.town.minY / ws) * mh,
+                ((f.town.maxX - f.town.minX) / ws) * mw,
+                ((f.town.maxY - f.town.minY) / ws) * mh,
+              );
+            }
 
             for (const st of sim.structures) {
               if (st.type === 'none' || st.type === 'moat') continue;
@@ -696,7 +781,7 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
               } else if (st.type === 'rice_paddy') {
                 mctx.fillStyle = '#6BD472';
               } else {
-                mctx.fillStyle = st.ownerSide === 'attacker' ? '#D69F4E' : '#85A6CE';
+                mctx.fillStyle = st.ownerSide ? getFaction(sim, st.ownerSide).color : '#85A6CE';
               }
               mctx.fillRect((st.x / ws) * mw - 1, (st.y / ws) * mh - 1, 2.4, 2.4);
             }
@@ -705,8 +790,8 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
               const s = sim.soldiers[i];
               if (!s.alive) continue;
               if (!s.isScout && i % 2 !== 0) continue;
-              if (s.side === 'defender' && sampleFogAt(sim, s.wx, s.wy) < 165) continue;
-              mctx.fillStyle = s.isScout ? '#6EE7B7' : s.side === 'attacker' ? '#E84A3A' : '#4E94F0';
+              if (!isPlayerTeam(sim, s.side) && sampleFogAt(sim, s.wx, s.wy) < 165) continue;
+              mctx.fillStyle = s.isScout ? '#6EE7B7' : getFaction(sim, s.side).color;
               const sz = s.isScout ? 2.4 : 1.8;
               mctx.fillRect((s.wx / ws) * mw, (s.wy / ws) * mh, sz, sz);
             }
@@ -780,6 +865,17 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
             productionQueue: sim.productionQueue
               .filter((q) => q.side === playerSide)
               .map((q) => ({ ...q })),
+            factionSnapshots: sim.factions.map((f) => ({
+              side: f.side,
+              teamId: f.teamId,
+              name: f.name,
+              tag: f.tag,
+              color: f.color,
+              palacePct: Math.round((f.palaceHp / Math.max(1, f.palaceMaxHp)) * 100),
+              alive: f.aliveCount,
+              eliminated: f.eliminated,
+              isPlayer: f.isPlayer,
+            })),
           });
           setBuffCooldowns((prev) => ({
             fire: Math.max(0, prev.fire - 0.2),
@@ -992,6 +1088,29 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
     (hudState.enemyPalaceHp / Math.max(1, hudState.enemyPalaceMaxHp)) * 100,
   );
   const moraleInfo = getMoraleStateLabel(hudState.playerMorale, lang);
+  const isCustomVoxelTheme = Boolean(voxelThemeId && voxelThemeId !== 'default' && voxelThemeId !== 'three_kingdoms');
+  const hasExplicitThemeActor = Boolean(
+    leadOfficer?.id.startsWith('theme_actor_') &&
+      !['theme_vanguard', 'theme_bastion', 'theme_legion'].includes(leadOfficer.factionId),
+  );
+  const displayPlayerTag = hasExplicitThemeActor
+    ? playerHanzi || themeTextConfig.playerFactionTag?.trim() || 'P1'
+    : themeTextConfig.playerFactionTag?.trim() || (isCustomVoxelTheme ? playerHanzi || 'P1' : playerHanzi);
+  const displayEnemyTag = hasExplicitThemeActor
+    ? enemyHanzi || themeTextConfig.enemyFactionTag?.trim() || 'AI'
+    : themeTextConfig.enemyFactionTag?.trim() || (isCustomVoxelTheme ? enemyHanzi || 'AI' : enemyHanzi);
+  const displayCommanderName = hasExplicitThemeActor
+    ? leadOfficer?.name || themeTextConfig.commanderName?.trim() || (lang === 'en' ? 'Field Commander' : 'Komandan Medan')
+    : themeTextConfig.commanderName?.trim() ||
+      leadOfficer?.name ||
+      (lang === 'en' ? 'Field Commander' : 'Komandan Medan');
+  const leadTitle = lang === 'en' ? leadOfficer?.title.en : leadOfficer?.title.id;
+  const displayCommanderSubtitle = hasExplicitThemeActor
+    ? leadTitle || themeTextConfig.commanderSubtitle?.trim() || (lang === 'en' ? 'Tactical Buffs' : 'Buff Taktis')
+    : themeTextConfig.commanderSubtitle?.trim() ||
+      (leadOfficer?.id.startsWith('theme_actor_') ? leadTitle : undefined) ||
+      (lang === 'en' ? 'Tactical Buffs' : 'Buff Taktis');
+  const recruitCatalog = getRecruitCatalog(battleTheme, lang, themeTextConfig);
 
   return (
     <div className="relative w-full h-full overflow-hidden select-none bg-[#18130E]">
@@ -1083,6 +1202,23 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
 
           <div className="flex items-center justify-between">
             <span className="text-[11px] font-bold text-[#D6C5AA]">
+              {lang === 'id' ? 'Terrain Fake Voxel (Teras 3D)' : 'Fake Voxel Terrain (Terraces)'}
+            </span>
+            <button
+              onClick={() => {
+                setVoxelTerrain((v) => !v);
+                soundFX.playClick();
+              }}
+              className={`px-2 py-0.5 text-[10px] rounded-sm ${
+                voxelTerrain ? 'imperial-btn-primary' : 'imperial-btn'
+              }`}
+            >
+              {voxelTerrain ? 'ON' : 'OFF'}
+            </button>
+          </div>
+
+          <div className="flex items-center justify-between">
+            <span className="text-[11px] font-bold text-[#D6C5AA]">
               {lang === 'id' ? 'Detail Noise Tanah' : 'Terrain Noise Detail'}
             </span>
             <button
@@ -1096,32 +1232,6 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
             >
               {terrainDetail ? 'ON' : 'OFF'}
             </button>
-          </div>
-
-          <div className="space-y-1.5">
-            <div className="text-[11px] font-bold text-[#D6C5AA]">
-              {lang === 'id' ? 'Blend Proyektil Laser' : 'Projectile Blend Mode'}
-            </div>
-            <div className="grid grid-cols-3 gap-1">
-              {([
-                ['additive', 'Additive'],
-                ['normal', 'Normal'],
-                ['subtract', 'Subtract'],
-              ] as const).map(([mode, label]) => (
-                <button
-                  key={mode}
-                  onClick={() => {
-                    setProjectileBlend(mode);
-                    soundFX.playClick();
-                  }}
-                  className={`px-1.5 py-1.5 text-[10px] rounded-sm ${
-                    projectileBlend === mode ? 'imperial-btn-primary' : 'imperial-btn'
-                  }`}
-                >
-                  {label}
-                </button>
-              ))}
-            </div>
           </div>
 
           <div className="space-y-1.5 border-t border-[#4B3923] pt-2">
@@ -1231,6 +1341,13 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
                 ? 'Loading the complete 4096×4096 voxel atlas (100%–400% native zoom ready).'
                 : 'Memuat 1 atlas voxel utuh 4096×4096 sebelum pertempuran dimulai.'}
             </p>
+            {atlasLoadLabel === 'bake' && (
+              <p className="text-[11px] px-2.5 py-1.5 rounded-sm border border-[#966824] bg-[#26190B] text-[#F5C56B]">
+                {lang === 'en'
+                  ? 'Warning: Pre-baked server atlas missing/outdated — auto-baking in browser.'
+                  : 'Peringatan: Atlas server belum dibake / ada perubahan — sedang auto-bake di browser.'}
+              </p>
+            )}
             <div className="space-y-1">
               <div className="h-1.5 w-48 mx-auto rounded-full bg-[#3c2f1e] overflow-hidden">
                 <div
@@ -1265,50 +1382,79 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
             {lang === 'en' ? 'Setup' : 'Menu'}
           </button>
 
-          {/* Fortress Palace HP & Troops */}
-          <div className="flex items-center gap-1.5 shrink-0">
-            <div className="flex items-center gap-1.5 px-2 py-0.5 bg-[#4F1A15] border border-[#C94B3E] rounded-sm">
-              <span className="font-display text-xs font-bold text-[#F5DFAD]">{playerHanzi}</span>
-              <div className="w-14">
-                <div className="flex justify-between text-[10px] font-mono-num tabular-nums text-[#F3E2C1] leading-none">
-                  <span>{hudState.attackerAlive}</span>
-                  <span>{playerPalacePct}%</span>
+          {/* Fortress Palace HP & Troops (supports 2..4 factions!) */}
+          {hudState.factionSnapshots.length > 2 ? (
+            <div className="flex items-center gap-1 shrink-0">
+              {hudState.factionSnapshots.map((fs) => (
+                <div
+                  key={fs.side}
+                  className={`flex items-center gap-1 px-1.5 py-0.5 rounded-sm border ${
+                    fs.eliminated ? 'opacity-40 grayscale' : ''
+                  }`}
+                  style={{
+                    borderColor: fs.color,
+                    backgroundColor: fs.isPlayer ? '#3D1E17' : fs.teamId === 0 ? '#183322' : '#16253A',
+                  }}
+                  title={`${fs.name} (${fs.teamId === 0 ? 'Tim Anda' : `Tim ${fs.teamId}`})`}
+                >
+                  <span className="font-display text-[11px] font-bold text-[#F5DFAD]">{fs.tag}</span>
+                  <div className="w-10">
+                    <div className="flex justify-between text-[9px] font-mono-num text-[#F3E2C1] leading-none">
+                      <span>{fs.alive}</span>
+                      <span>{fs.palacePct}%</span>
+                    </div>
+                    <div className="w-full h-1 bg-[#140E0A] mt-0.5">
+                      <div className="h-full transition-all" style={{ width: `${fs.palacePct}%`, backgroundColor: fs.color }} />
+                    </div>
+                  </div>
                 </div>
-                <div className="w-full h-1.5 bg-[#230E0B] mt-0.5">
-                  <div
-                    className="h-full bg-[#E05242] transition-all"
-                    style={{ width: `${playerPalacePct}%` }}
-                  />
+              ))}
+            </div>
+          ) : (
+            <div className="flex items-center gap-1.5 shrink-0">
+              <div className="flex items-center gap-1.5 px-2 py-0.5 bg-[#4F1A15] border border-[#C94B3E] rounded-sm">
+                <span className="font-display text-xs font-bold text-[#F5DFAD]">{displayPlayerTag}</span>
+                <div className="w-14">
+                  <div className="flex justify-between text-[10px] font-mono-num tabular-nums text-[#F3E2C1] leading-none">
+                    <span>{hudState.attackerAlive}</span>
+                    <span>{playerPalacePct}%</span>
+                  </div>
+                  <div className="w-full h-1.5 bg-[#230E0B] mt-0.5">
+                    <div
+                      className="h-full bg-[#E05242] transition-all"
+                      style={{ width: `${playerPalacePct}%` }}
+                    />
+                  </div>
+                </div>
+              </div>
+
+              <span className="text-[10px] text-[#9E8B6E] font-display">VS</span>
+
+              <div className="flex items-center gap-1.5 px-2 py-0.5 bg-[#1B3152] border border-[#4E7EC2] rounded-sm">
+                <span className="font-display text-xs font-bold text-[#DCEBFF]">{displayEnemyTag}</span>
+                <div className="w-14">
+                  <div className="flex justify-between text-[10px] font-mono-num tabular-nums text-[#DCEBFF] leading-none">
+                    <span>{hudState.defenderAlive}</span>
+                    <span>{enemyPalacePct}%</span>
+                  </div>
+                  <div className="w-full h-1.5 bg-[#0D1A2E] mt-0.5">
+                    <div
+                      className="h-full bg-[#5290E6] transition-all"
+                      style={{ width: `${enemyPalacePct}%` }}
+                    />
+                  </div>
                 </div>
               </div>
             </div>
-
-            <span className="text-[10px] text-[#9E8B6E] font-display">VS</span>
-
-            <div className="flex items-center gap-1.5 px-2 py-0.5 bg-[#1B3152] border border-[#4E7EC2] rounded-sm">
-              <span className="font-display text-xs font-bold text-[#DCEBFF]">{enemyHanzi}</span>
-              <div className="w-14">
-                <div className="flex justify-between text-[10px] font-mono-num tabular-nums text-[#DCEBFF] leading-none">
-                  <span>{hudState.defenderAlive}</span>
-                  <span>{enemyPalacePct}%</span>
-                </div>
-                <div className="w-full h-1.5 bg-[#0D1A2E] mt-0.5">
-                  <div
-                    className="h-full bg-[#5290E6] transition-all"
-                    style={{ width: `${enemyPalacePct}%` }}
-                  />
-                </div>
-              </div>
-            </div>
-          </div>
+          )}
 
           {/* Population Readout (Civilians · Military / Cap + Growth) */}
           <div
             className="hidden md:flex items-center gap-1.5 pl-2.5 border-l border-[#4F3B24] text-xs font-mono-num tabular-nums shrink-0"
             title={
               lang === 'en'
-                ? 'Civilians (generate Gold & Grain) · Soldiers / Population Cap (from Palace & Houses, grows from Rice Paddies & Granaries)'
-                : 'Warga Sipil (penghasil Emas & Pangan) · Tentara / Kapasitas Penduduk (dari Istana & Rumah, tumbuh dari Sawah & Lumbung)'
+                ? 'Civilians (generate Gold & Supply) · Soldiers / Population Cap (from Citadel & Quarters, grows from Resource Fields & Supply Depots)'
+                : 'Warga Sipil (penghasil Emas & Pangan) · Tentara / Kapasitas Penduduk (dari Markas & Permukiman, tumbuh dari Lahan & Gudang)'
             }
           >
             <Users className="w-3.5 h-3.5 text-[#E8C57B]" />
@@ -1325,15 +1471,16 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
             )}
           </div>
 
-          {/* Civilian-Driven Gold & Grain Economy */}
+          {/* Civilian-Driven Money & Goods Economy */}
           <div className="hidden lg:flex items-center gap-2.5 pl-2.5 border-l border-[#4F3B24] text-xs font-mono-num tabular-nums shrink-0">
             <div
               className="flex items-center gap-1 text-[#F0C665]"
-              title={
-                lang === 'en'
-                  ? 'Gold (scales with non-soldier civilians & intact Markets)'
-                  : 'Emas (bergantung pada jumlah warga sipil & Pasar)'
-              }
+              title={(() => {
+                const mName = themeTextConfig.moneyLabel?.trim() || themeTextConfig.goldLabel?.trim() || (lang === 'en' ? 'Money' : 'Uang');
+                return lang === 'en'
+                  ? `${mName} (scales with non-soldier civilians & intact Trade Posts)`
+                  : `${mName} (bergantung pada warga sipil & Pos Perdagangan)`;
+              })()}
             >
               <Coins className="w-3.5 h-3.5" />
               <span className="font-bold">{hudState.gold}</span>
@@ -1341,13 +1488,14 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
             </div>
             <div
               className="flex items-center gap-1 text-[#99D17B]"
-              title={
-                lang === 'en'
-                  ? 'Grain (scales with non-soldier civilians, Rice Paddies & Granaries)'
-                  : 'Pangan (bergantung pada warga sipil, Sawah & Lumbung)'
-              }
+              title={(() => {
+                const gName = themeTextConfig.goodsLabel?.trim() || themeTextConfig.grainLabel?.trim() || 'Goods';
+                return lang === 'en'
+                  ? `${gName} (produced by Resource Fields, Goods Depots & civilians)`
+                  : `${gName} (dihasilkan oleh Penghasil Goods, Gudang Logistik & warga sipil)`;
+              })()}
             >
-              <Wheat className="w-3.5 h-3.5" />
+              <Package className="w-3.5 h-3.5" />
               <span className="font-bold">{hudState.grain}</span>
               <span className="text-[10px] text-[#B6A489]">+{hudState.incomeGrain}/s</span>
             </div>
@@ -1395,7 +1543,7 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
             title="Jump to Your Fortress (Space)"
           >
             <Castle className="w-3 h-3 text-[#E6BA64]" />
-            <span>{lang === 'en' ? 'Base' : 'Benteng'}</span>
+            <span>{themeTextConfig.camBase?.trim() || (lang === 'en' ? 'Base' : 'Markas')}</span>
           </button>
           <button
             onClick={() => {
@@ -1403,9 +1551,9 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
               focusCameraWorld(ws * 0.5, ws * 0.5);
             }}
             className="imperial-btn px-2 py-1 rounded-sm whitespace-nowrap hidden 2xl:inline-flex"
-            title="Jump to Central Valley"
+            title="Jump to Midfield"
           >
-            {lang === 'en' ? 'Valley' : 'Lembah'}
+            {themeTextConfig.camMid?.trim() || (lang === 'en' ? 'Center' : 'Tengah')}
           </button>
           <button
             onClick={() =>
@@ -1413,59 +1561,45 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
               focusCameraWorld(simRef.current.enemyTown.centerX, simRef.current.enemyTown.centerY)
             }
             className="imperial-btn px-2 py-1 rounded-sm whitespace-nowrap hidden 2xl:inline-flex items-center gap-1"
-            title="Jump to Enemy Fortress"
+            title="Jump to Enemy Base"
           >
             <Swords className="w-3 h-3 text-[#6FA5F2]" />
-            <span>{lang === 'en' ? 'Enemy' : 'Musuh'}</span>
+            <span>{themeTextConfig.camEnemy?.trim() || (lang === 'en' ? 'Enemy' : 'Musuh')}</span>
           </button>
 
           <span className="mx-0.5 text-[#594126] hidden 2xl:inline">|</span>
 
-          {(
-            [
-              ['clear', Sun, 'Clear'],
-              ['rain', CloudRain, 'Rain'],
-              ['fog', Wind, 'Fog'],
-              ['snow', CloudSnow, 'Snow'],
-            ] as const
-          ).map(([wId, Icon, label]) => (
-            <button
-              key={wId}
-              onClick={() => {
-                if (simRef.current) simRef.current.weather = wId;
-              }}
-              className={`p-1.5 rounded-sm ${
-                hudState.weather === wId ? 'imperial-btn-primary' : 'imperial-btn'
-              }`}
-              title={`Weather: ${label} (Rng ${Math.round(envMods.rangeMult * 100)}%)`}
-            >
-              <Icon className="w-3.5 h-3.5" />
-            </button>
-          ))}
-
-          <span className="mx-0.5 text-[#594126]">|</span>
-
-          {(
-            [
-              ['dawn', Sunrise, 'Dawn'],
-              ['noon', Sun, 'Noon'],
-              ['dusk', Sunset, 'Dusk'],
-              ['night', Moon, 'Night'],
-            ] as const
-          ).map(([tId, Icon, label]) => (
-            <button
-              key={tId}
-              onClick={() => {
-                if (simRef.current) simRef.current.timeOfDay = tId;
-              }}
-              className={`p-1.5 rounded-sm ${
-                hudState.timeOfDay === tId ? 'imperial-btn-primary' : 'imperial-btn'
-              }`}
-              title={`Time: ${label}`}
-            >
-              <Icon className="w-3.5 h-3.5" />
-            </button>
-          ))}
+          {/* Locked Weather & Time-of-Day indicator (configured pre-battle) */}
+          <span
+            className="imperial-inset px-2 py-1 rounded-sm flex items-center gap-1.5 text-[11px] text-[#E6BA64]"
+            title={
+              lang === 'id'
+                ? `Cuaca & Waktu terkunci dari Menu (Jarak tembak ${Math.round(envMods.rangeMult * 100)}%)`
+                : `Locked Weather & Time (Range ${Math.round(envMods.rangeMult * 100)}%)`
+            }
+          >
+            {hudState.weather === 'rain' ? (
+              <CloudRain className="w-3.5 h-3.5 text-[#7FB2F5]" />
+            ) : hudState.weather === 'fog' ? (
+              <Wind className="w-3.5 h-3.5 text-[#B6A489]" />
+            ) : hudState.weather === 'snow' ? (
+              <CloudSnow className="w-3.5 h-3.5 text-[#D8EEFF]" />
+            ) : (
+              <Sun className="w-3.5 h-3.5 text-[#E6BA64]" />
+            )}
+            <span className="capitalize hidden lg:inline">{hudState.weather}</span>
+            <span className="text-[#594126]">·</span>
+            {hudState.timeOfDay === 'dawn' ? (
+              <Sunrise className="w-3.5 h-3.5 text-[#F4B974]" />
+            ) : hudState.timeOfDay === 'dusk' ? (
+              <Sunset className="w-3.5 h-3.5 text-[#E58D67]" />
+            ) : hudState.timeOfDay === 'night' ? (
+              <Moon className="w-3.5 h-3.5 text-[#9BB4D6]" />
+            ) : (
+              <Sun className="w-3.5 h-3.5 text-[#F5DFAD]" />
+            )}
+            <span className="capitalize hidden lg:inline">{hudState.timeOfDay}</span>
+          </span>
 
           <span className="mx-0.5 text-[#594126]">|</span>
 
@@ -1522,6 +1656,14 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
             </button>
           </div>
 
+          <button
+            onClick={() => setShowTextEditor(true)}
+            className={`imperial-btn px-2 py-1 text-[11px] rounded-sm flex items-center gap-1 ${showTextEditor ? 'imperial-btn-primary' : ''}`}
+            title={lang === 'id' ? 'Customisasi Teks Tema & Unit UI' : 'Customize Theme & Unit UI Texts'}
+          >
+            <Type className="w-3.5 h-3.5 text-[#E6BA64]" />
+            <span className="hidden xl:inline">{lang === 'id' ? 'Teks Tema' : 'Texts'}</span>
+          </button>
           <button
             onClick={() => setShowSettingsModal((v) => !v)}
             className={`imperial-btn p-1.5 rounded-sm ${showSettingsModal ? 'imperial-btn-primary' : ''}`}
@@ -1600,10 +1742,10 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
               </div>
               <div className="flex items-center justify-between">
                 <span className="text-[#F0C665]">
-                  {hudState.gold}G (+{hudState.incomeGold}/s)
+                  {hudState.gold}$ (+{hudState.incomeGold}/s)
                 </span>
                 <span className="text-[#99D17B]">
-                  {hudState.grain}F (+{hudState.incomeGrain}/s)
+                  {hudState.grain} Gd (+{hudState.incomeGrain}/s)
                 </span>
               </div>
             </div>
@@ -1613,7 +1755,7 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
               <div className="flex items-center justify-between">
                 <span className="font-display text-[11px] font-bold text-[#F5DFAD] flex items-center gap-1">
                   <Hammer className="w-3.5 h-3.5 text-[#E6BA64]" />
-                  <span>{lang === 'en' ? 'Fortress Repair' : 'Perbaikan Benteng'}</span>
+                  <span>{themeTextConfig.repairTitle?.trim() || (lang === 'en' ? 'Base Repair' : 'Perbaikan Markas')}</span>
                 </span>
                 <button
                   onClick={() => {
@@ -1684,7 +1826,7 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
             <div className="space-y-2 border-t border-[#47331F] pt-2">
               <div className="flex items-center justify-between text-[11px]">
                 <span className="font-display font-bold text-[#F5DFAD]">
-                  {lang === 'en' ? 'Recruit Troops' : 'Rekrut Pasukan'}
+                  {themeTextConfig.recruitTitle?.trim() || (lang === 'en' ? 'Recruit Units' : 'Rekrut Unit')}
                 </span>
                 <span
                   className={`text-[10px] font-semibold ${
@@ -1792,17 +1934,16 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
 
               {/* Unit Recruit Buttons (with Gold, Grain & Civilian Pop cost) */}
               <div className="grid grid-cols-2 gap-1">
-                {getRecruitCatalog(battleTheme).map((opt) => {
+                {recruitCatalog.map((opt) => {
                   const hasBld = opt.requires === 'barracks' ? hudState.hasBarracks : hudState.hasForge;
                   const enoughRes =
                     hudState.gold >= opt.goldCost &&
                     hudState.grain >= opt.grainCost &&
                     hudState.civilianPop >= opt.popCost;
-                  const catalog = getRecruitCatalog(battleTheme);
                   const queuedSideCount = hudState.productionQueue.reduce(
                     (acc, q) =>
                       acc +
-                      (catalog.find((o) => o.unitType === q.unitType)?.count ?? 0),
+                      (recruitCatalog.find((o) => o.unitType === q.unitType)?.count ?? 0),
                     0,
                   );
                   const atTotalCap =
@@ -1824,10 +1965,10 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
                         !hasBld
                           ? opt.requires === 'barracks'
                             ? 'Barak rusak! Perbaiki Barak agar produksi aktif lagi.'
-                            : 'Siege Forge rusak! Perbaiki Forge agar produksi aktif lagi.'
+                            : 'Bengkel Senjata rusak! Perbaiki agar produksi unit berat aktif lagi.'
                           : lackPop
                             ? `Warga sipil kurang (butuh ${opt.popCost} warga).`
-                            : `${opt.label} (${opt.count} unit · ${opt.trainTime}d) · ${opt.goldCost}G / ${opt.grainCost}F / ${opt.popCost} Sipil`
+                            : `${opt.label} (${opt.count} unit · ${opt.trainTime}d) · ${opt.goldCost} ${themeTextConfig.moneyLabel?.trim() || themeTextConfig.goldLabel?.trim() || (lang === 'en' ? 'Money' : 'Uang')} / ${opt.grainCost} ${themeTextConfig.goodsLabel?.trim() || themeTextConfig.grainLabel?.trim() || 'Goods'} / ${opt.popCost} Sipil`
                       }
                     >
                       <div className="flex items-center justify-between text-[11px] font-semibold text-[#F3E2C1]">
@@ -1845,8 +1986,8 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
                         )}
                       </div>
                       <div className="flex items-center justify-between text-[9px] font-mono-num tabular-nums mt-0.5 gap-0.5">
-                        <span className="text-[#F0C665]">{opt.goldCost}G</span>
-                        <span className="text-[#99D17B]">{opt.grainCost}F</span>
+                        <span className="text-[#F0C665]">{opt.goldCost}$</span>
+                        <span className="text-[#99D17B]">{opt.grainCost}Gd</span>
                         <span className={lackPop ? 'text-[#FF8A7A] font-bold' : 'text-[#D6C5AA]'}>
                           {opt.popCost}P
                         </span>
@@ -1868,10 +2009,13 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
                   <div className="space-y-1 max-h-28 overflow-y-auto pr-0.5">
                     {hudState.productionQueue.map((item) => {
                       const def = UNIT_DEFINITIONS[item.unitType];
-                      const shortUnit = COMPACT_UNIT_LABEL[item.unitType] ?? {
-                        en: def.name.en.slice(0, 7),
-                        id: def.name.id.slice(0, 7),
-                      };
+                      const customUnit = themeTextConfig.units?.[item.unitType];
+                      const shortUnit = customUnit?.shortLabel?.trim()
+                        ? { en: customUnit.shortLabel.trim(), id: customUnit.shortLabel.trim() }
+                        : COMPACT_UNIT_LABEL[item.unitType] ?? {
+                            en: def.name.en.slice(0, 7),
+                            id: def.name.id.slice(0, 7),
+                          };
                       const isFirstForFacility =
                         hudState.productionQueue.find((q) => q.requires === item.requires)?.id === item.id;
                       const pct = Math.max(
@@ -1987,13 +2131,19 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
           <div className="imperial-panel p-2 rounded-sm pointer-events-auto flex items-center gap-2.5">
             {leadOfficer && (
               <div className="hidden sm:flex items-center gap-2 pr-2 border-r border-[#594126] shrink-0">
-                <OfficerPortrait officer={leadOfficer} size={44} />
+                <OfficerPortrait
+                  officer={leadOfficer}
+                  size={44}
+                  voxelCharacter={leadOfficer.voxelCharacter ?? themeActorVoxel}
+                  bakeSettings={themeBakeSettingsRef.current}
+                  accentColor={playerColor}
+                />
                 <div className="leading-tight">
                   <div className="font-display text-xs font-bold text-[#F5DFAD]">
-                    {leadOfficer.name}
+                    {displayCommanderName}
                   </div>
                   <div className="text-[10px] text-[#B6A489]">
-                    {lang === 'en' ? 'Tactical Buffs' : 'Buff Taktis'}
+                    {displayCommanderSubtitle}
                   </div>
                 </div>
               </div>
@@ -2002,6 +2152,9 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
             <div className="grid grid-cols-3 gap-1.5">
               {TACTICAL_BUFFS.map((buff) => {
                 const cd = Math.ceil(buffCooldowns[buff.id]);
+                const customBuff = themeTextConfig.buffs?.[buff.id];
+                const buffLabel = customBuff?.name?.trim() || (lang === 'en' ? buff.nameEn : buff.nameId);
+                const buffDesc = customBuff?.effect?.trim() || (lang === 'en' ? buff.effectEn : buff.effectId);
                 const activeRem =
                   buff.id === 'fire'
                     ? hudState.fireBuffRem
@@ -2015,7 +2168,7 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
                     key={buff.id}
                     disabled={cd > 0}
                     onClick={() => handleTriggerBuff(buff.id)}
-                    title={lang === 'en' ? buff.effectEn : buff.effectId}
+                    title={buffDesc}
                     className={`px-2.5 py-1.5 rounded-sm text-left min-w-[92px] transition-colors disabled:opacity-55 ${
                       isActive
                         ? 'imperial-btn-primary border-[#FFE484]'
@@ -2033,7 +2186,7 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
                                 : 'text-[#7EE092]'
                           }`}
                         />
-                        <span>{lang === 'en' ? buff.nameEn : buff.nameId}</span>
+                        <span>{buffLabel}</span>
                       </span>
                     </div>
                     <div className="text-[10px] font-mono-num tabular-nums mt-0.5 text-[#B6A489]">
@@ -2268,7 +2421,7 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
                 if (assetFilter === 'unit') {
                   return (
                     r.key.includes('_attacker_0_idle_0') ||
-                    r.key.startsWith('siege_') && r.key.endsWith('_0_idle_0') ||
+                    ((r.key.startsWith('heavy_artillery_') || r.key.startsWith('direct_artillery_') || r.key.startsWith('field_medic_')) && r.key.endsWith('_0_idle_0')) ||
                     r.key.startsWith('banner_')
                   );
                 }
@@ -2277,7 +2430,7 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
                   r.key.startsWith('tree_') && r.key.endsWith('_0') ||
                   r.key.startsWith('scatter_') ||
                   r.key.includes('_attacker_0_idle_0') ||
-                  (r.key.startsWith('siege_') && r.key.endsWith('_0_idle_0'))
+                  ((r.key.startsWith('heavy_artillery_') || r.key.startsWith('direct_artillery_') || r.key.startsWith('field_medic_')) && r.key.endsWith('_0_idle_0'))
                 );
               });
               return (
@@ -2399,6 +2552,25 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
             })()}
           </div>
         </div>
+      )}
+
+      {showTextEditor && (
+        <ThemeTextEditorModal
+          themeId={voxelThemeId ?? 'default'}
+          themeName={themeDisplayName}
+          initialConfig={themeTextConfig}
+          lang={lang}
+          onSave={async (nextConfig) => {
+            setThemeTextConfig(nextConfig);
+            if (simRef.current) {
+              simRef.current.themeTextConfig = nextConfig;
+              simRef.current.unitProjectiles = nextConfig.projectiles;
+            }
+            await saveServerVoxelThemeTextConfig(voxelThemeId ?? 'default', nextConfig).catch(() => {});
+            showNotice(lang === 'en' ? 'Theme texts & projectiles updated.' : 'Teks & proyektil tema diperbarui.');
+          }}
+          onClose={() => setShowTextEditor(false)}
+        />
       )}
 
       {/* Victory / Defeat Modal */}

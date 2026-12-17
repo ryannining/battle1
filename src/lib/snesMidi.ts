@@ -20,7 +20,11 @@ export type SnesInstrument =
   | 'bass'
   | 'kick'
   | 'snare'
-  | 'hat';
+  | 'hat'
+  | 'plucked'
+  | 'flute'
+  | 'taiko'
+  | 'synth_lead';
 
 // [step16th, midiNote (0..127, or 36/38/42 for drums), dur16th, velocity (0..127)]
 export type MidiStepNote = [number, number, number, number];
@@ -33,12 +37,60 @@ export interface SnesChannelTrack {
 }
 
 export interface SnesMidiSong {
-  id: SnesTrackId;
+  id: SnesTrackId | string;
   bpm: number;
   totalSteps: number; // in 16th notes
   loop: boolean;
   echoWet: number;
   channels: SnesChannelTrack[];
+}
+
+export type ThemeMusicSlot = 'menu' | 'battle' | 'victory' | 'defeat';
+export type ThemeMusicSongInput = Partial<SnesMidiSong> & { channels: SnesChannelTrack[] };
+export type ThemeMusicPack = Partial<Record<ThemeMusicSlot, ThemeMusicSongInput>>;
+
+const VALID_INSTRUMENTS = new Set<string>([
+  'brass', 'strings', 'lead', 'arp', 'pad', 'bass', 'kick', 'snare', 'hat',
+  'plucked', 'flute', 'taiko', 'synth_lead',
+]);
+
+export function normalizeCustomMidiSong(
+  raw: ThemeMusicSongInput | undefined | null,
+  fallbackId: string,
+  defaultLoop = true,
+): SnesMidiSong | null {
+  if (!raw || !Array.isArray(raw.channels) || raw.channels.length === 0) return null;
+  const bpm = typeof raw.bpm === 'number' && Number.isFinite(raw.bpm) ? Math.max(40, Math.min(240, raw.bpm)) : 120;
+  const totalSteps =
+    typeof raw.totalSteps === 'number' && Number.isFinite(raw.totalSteps)
+      ? Math.max(16, Math.min(1024, Math.round(raw.totalSteps)))
+      : 64;
+  const channels: SnesChannelTrack[] = [];
+  for (const ch of raw.channels) {
+    if (!ch || !Array.isArray(ch.notes) || ch.notes.length === 0) continue;
+    const inst = VALID_INSTRUMENTS.has(String(ch.instrument)) ? (ch.instrument as SnesInstrument) : 'lead';
+    const pan = typeof ch.pan === 'number' && Number.isFinite(ch.pan) ? Math.max(-1, Math.min(1, ch.pan)) : 0;
+    const gain = typeof ch.gain === 'number' && Number.isFinite(ch.gain) ? Math.max(0.02, Math.min(0.6, ch.gain)) : 0.2;
+    const notes: MidiStepNote[] = [];
+    for (const n of ch.notes) {
+      if (!Array.isArray(n) || n.length < 3) continue;
+      const step = Math.max(0, Math.min(totalSteps - 1, Math.round(Number(n[0]) || 0)));
+      const midi = Math.max(12, Math.min(120, Math.round(Number(n[1]) || 60)));
+      const dur = Math.max(1, Math.min(64, Math.round(Number(n[2]) || 2)));
+      const vel = Math.max(10, Math.min(127, Math.round(n[3] !== undefined ? Number(n[3]) : 95)));
+      notes.push([step, midi, dur, vel]);
+    }
+    if (notes.length > 0) channels.push({ instrument: inst, pan, gain, notes });
+  }
+  if (channels.length === 0) return null;
+  return {
+    id: typeof raw.id === 'string' && raw.id.trim() ? raw.id.trim() : fallbackId,
+    bpm,
+    totalSteps,
+    loop: typeof raw.loop === 'boolean' ? raw.loop : defaultLoop,
+    echoWet: typeof raw.echoWet === 'number' && Number.isFinite(raw.echoWet) ? Math.max(0, Math.min(0.8, raw.echoWet)) : 0.3,
+    channels,
+  };
 }
 
 function midiToFreq(note: number): number {
@@ -616,7 +668,7 @@ export class SnesMidiEngine {
 
   private timerId: number | null = null;
   private currentSong: SnesMidiSong | null = null;
-  private currentTrackId: SnesTrackId | null = null;
+  private currentTrackId: string | null = null;
   private nextStepTime = 0;
   private currentStep = 0;
   private playing = false;
@@ -670,17 +722,28 @@ export class SnesMidiEngine {
     return this.playing;
   }
 
-  public getCurrentTrack(): SnesTrackId | null {
+  public getCurrentTrack(): string | null {
     return this.currentTrackId;
   }
 
   public play(trackId: SnesTrackId) {
     if (!this.ctx) return;
     if (this.playing && this.currentTrackId === trackId && SONGS[trackId].loop) return;
+    this.playSongObject(SONGS[trackId], trackId);
+  }
+
+  public playCustomSong(song: SnesMidiSong, cacheKey?: string) {
+    if (!this.ctx) return;
+    const key = cacheKey ?? String(song.id);
+    if (this.playing && this.currentTrackId === key && song.loop) return;
+    this.playSongObject(song, key);
+  }
+
+  private playSongObject(song: SnesMidiSong, trackKey: string) {
+    if (!this.ctx) return;
     this.stop();
-    const song = SONGS[trackId];
     this.currentSong = song;
-    this.currentTrackId = trackId;
+    this.currentTrackId = trackKey;
     this.currentStep = 0;
     this.nextStepTime = this.ctx.currentTime + 0.06;
     this.playing = true;
@@ -828,10 +891,84 @@ export class SnesMidiEngine {
       return;
     }
 
+    if (inst === 'taiko') {
+      const osc = ctx.createOscillator();
+      const g = ctx.createGain();
+      osc.type = 'triangle';
+      const baseF = midiNote > 48 ? 145 : 102;
+      osc.frequency.setValueAtTime(baseF, time);
+      osc.frequency.exponentialRampToValueAtTime(34, time + 0.24);
+      g.gain.setValueAtTime(gainAmt * 1.25, time);
+      g.gain.exponentialRampToValueAtTime(0.001, time + 0.28);
+      osc.connect(g);
+      this.routeOut(g, pan, true);
+      osc.start(time);
+      osc.stop(time + 0.3);
+      return;
+    }
+
     const freq = midiToFreq(midiNote);
     const osc = ctx.createOscillator();
     const filter = ctx.createBiquadFilter();
     const env = ctx.createGain();
+
+    if (inst === 'plucked') {
+      osc.type = 'triangle';
+      filter.type = 'lowpass';
+      filter.frequency.setValueAtTime(Math.min(5200, freq * 6), time);
+      filter.frequency.exponentialRampToValueAtTime(Math.max(400, freq * 1.4), time + Math.min(dur, 0.25));
+      env.gain.setValueAtTime(0.001, time);
+      env.gain.linearRampToValueAtTime(gainAmt * 1.15, time + 0.004);
+      env.gain.exponentialRampToValueAtTime(0.001, time + Math.min(0.65, Math.max(0.14, dur)));
+      osc.connect(filter);
+      filter.connect(env);
+      this.routeOut(env, pan, true);
+      osc.start(time);
+      osc.stop(time + Math.min(0.7, Math.max(0.16, dur)) + 0.02);
+      return;
+    }
+
+    if (inst === 'flute') {
+      osc.type = 'sine';
+      filter.type = 'lowpass';
+      filter.frequency.value = 2600;
+      const lfo = ctx.createOscillator();
+      const lfoG = ctx.createGain();
+      lfo.frequency.value = 5.2;
+      lfoG.gain.value = freq * 0.012;
+      lfo.connect(lfoG);
+      lfoG.connect(osc.frequency);
+      lfo.start(time + 0.06);
+      lfo.stop(time + dur + 0.03);
+
+      env.gain.setValueAtTime(0.001, time);
+      env.gain.linearRampToValueAtTime(gainAmt * 0.9, time + 0.055);
+      env.gain.setValueAtTime(gainAmt * 0.78, time + Math.max(0.06, dur * 0.8));
+      env.gain.exponentialRampToValueAtTime(0.001, time + dur + 0.04);
+      osc.connect(filter);
+      filter.connect(env);
+      this.routeOut(env, pan, true);
+      osc.start(time);
+      osc.stop(time + dur + 0.05);
+      return;
+    }
+
+    if (inst === 'synth_lead') {
+      osc.type = 'square';
+      filter.type = 'lowpass';
+      filter.Q.value = 3.2;
+      filter.frequency.setValueAtTime(3600, time);
+      filter.frequency.exponentialRampToValueAtTime(1100, time + Math.min(dur, 0.28));
+      env.gain.setValueAtTime(0.001, time);
+      env.gain.linearRampToValueAtTime(gainAmt * 0.85, time + 0.008);
+      env.gain.exponentialRampToValueAtTime(0.001, time + dur + 0.02);
+      osc.connect(filter);
+      filter.connect(env);
+      this.routeOut(env, pan, true);
+      osc.start(time);
+      osc.stop(time + dur + 0.03);
+      return;
+    }
 
     if (inst === 'bass') {
       osc.type = 'sawtooth';

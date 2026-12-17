@@ -1,7 +1,43 @@
 // Synthesized Web Audio FX + SNES-style MIDI Music Engine
-import { SnesMidiEngine, type SnesTrackId } from './snesMidi';
+import {
+  SnesMidiEngine,
+  normalizeCustomMidiSong,
+  type SnesMidiSong,
+  type SnesTrackId,
+  type ThemeMusicPack,
+  type ThemeMusicSlot,
+} from './snesMidi';
 
-export type { SnesTrackId };
+export type { SnesTrackId, ThemeMusicPack, ThemeMusicSlot };
+
+export type ThemeSfxSlot =
+  | 'ranged'
+  | 'melee'
+  | 'heavyArtillery'
+  | 'directArtillery'
+  | 'horn'
+  | 'drum'
+  | 'collapse'
+  | 'click';
+
+export interface ThemeSfxLayer {
+  kind: 'tone' | 'noise';
+  wave?: OscillatorType;
+  filter?: BiquadFilterType;
+  fStart: number;
+  fEnd?: number;
+  q?: number;
+  dur: number;
+  delay?: number;
+  gain?: number;
+}
+
+export interface ThemeSfxPatch {
+  label?: string;
+  layers: ThemeSfxLayer[];
+}
+
+export type ThemeSfxPack = Partial<Record<ThemeSfxSlot, ThemeSfxPatch>>;
 
 class SoundEngine {
   private ctx: AudioContext | null = null;
@@ -17,6 +53,130 @@ class SoundEngine {
   private lastSiegeDestroyMs = 0;
   private _muted = false;
   private _musicMuted = false;
+  private themeMusic: Partial<Record<ThemeMusicSlot, SnesMidiSong>> = {};
+  private themeSfx: ThemeSfxPack = {};
+  private themeAudioTag = 'default';
+
+  public setThemeAudio(
+    music?: ThemeMusicPack | null,
+    sfx?: ThemeSfxPack | null,
+    themeTag = 'custom',
+  ) {
+    this.themeAudioTag = themeTag;
+    const nextMusic: Partial<Record<ThemeMusicSlot, SnesMidiSong>> = {};
+    if (music) {
+      for (const slot of ['menu', 'battle', 'victory', 'defeat'] as const) {
+        const song = normalizeCustomMidiSong(
+          music[slot],
+          `${themeTag}_${slot}`,
+          slot === 'menu' || slot === 'battle',
+        );
+        if (song) nextMusic[slot] = song;
+      }
+    }
+    this.themeMusic = nextMusic;
+    this.themeSfx = sfx && typeof sfx === 'object' ? sfx : {};
+  }
+
+  public hasThemeMusic(slot: ThemeMusicSlot): boolean {
+    return Boolean(this.themeMusic[slot]);
+  }
+
+  public hasThemeSfx(slot: ThemeSfxSlot): boolean {
+    return Boolean(this.themeSfx[slot]?.layers?.length);
+  }
+
+  public getCurrentMusicKey(): string | null {
+    return this.midi.getCurrentTrack();
+  }
+
+  private resolveThemeMusicSlot(trackId: SnesTrackId): ThemeMusicSlot {
+    if (trackId === 'victory') return 'victory';
+    if (trackId === 'defeat') return 'defeat';
+    if (trackId.startsWith('battle_')) return 'battle';
+    return 'menu';
+  }
+
+  private playThemeSfxPatch(slot: ThemeSfxSlot, vol = 1.0, pan = 0): boolean {
+    const patch = this.themeSfx[slot];
+    if (!patch || !Array.isArray(patch.layers) || patch.layers.length === 0) return false;
+    const ctx = this.ensureContext();
+    if (!ctx) return true;
+    const now = ctx.currentTime;
+    const scale = Math.max(0.25, Math.min(1.4, vol));
+
+    for (const layer of patch.layers.slice(0, 6)) {
+      const start = now + Math.max(0, Math.min(0.6, layer.delay ?? 0));
+      const dur = Math.max(0.02, Math.min(1.2, layer.dur || 0.14));
+      const peak = Math.max(0.005, Math.min(0.45, layer.gain ?? 0.12)) * scale;
+      const f0 = Math.max(20, Math.min(16000, layer.fStart || 440));
+      const f1 = Math.max(20, Math.min(16000, layer.fEnd ?? f0));
+
+      const env = ctx.createGain();
+      env.gain.setValueAtTime(0.001, start);
+      env.gain.linearRampToValueAtTime(peak, start + Math.min(0.015, dur * 0.25));
+      env.gain.exponentialRampToValueAtTime(0.001, start + dur);
+
+      if (layer.kind === 'noise') {
+        const src = ctx.createBufferSource();
+        src.buffer = this.getNoiseBuffer(ctx);
+        const filt = ctx.createBiquadFilter();
+        filt.type = layer.filter ?? 'bandpass';
+        filt.frequency.setValueAtTime(f0, start);
+        if (f1 !== f0) filt.frequency.exponentialRampToValueAtTime(f1, start + dur);
+        filt.Q.value = Math.max(0.4, Math.min(12, layer.q ?? 2.0));
+        src.connect(filt);
+        filt.connect(env);
+        this.connectWithPan(ctx, env, pan);
+        src.start(start, Math.random() * 0.25, dur + 0.03);
+      } else {
+        const osc = ctx.createOscillator();
+        osc.type = layer.wave ?? 'triangle';
+        osc.frequency.setValueAtTime(f0, start);
+        if (f1 !== f0) osc.frequency.exponentialRampToValueAtTime(f1, start + dur);
+        if (layer.filter) {
+          const filt = ctx.createBiquadFilter();
+          filt.type = layer.filter;
+          filt.frequency.setValueAtTime(Math.max(80, f0 * 1.8), start);
+          filt.Q.value = Math.max(0.4, Math.min(10, layer.q ?? 1.5));
+          osc.connect(filt);
+          filt.connect(env);
+        } else {
+          osc.connect(env);
+        }
+        this.connectWithPan(ctx, env, pan);
+        osc.start(start);
+        osc.stop(start + dur + 0.03);
+      }
+    }
+    return true;
+  }
+
+  public previewThemeMusic(slot: ThemeMusicSlot, fallbackTrack: SnesTrackId) {
+    const ctx = this.ensureContext(true);
+    if (!ctx) return;
+    this.midi.setMuted(this._muted || this._musicMuted);
+    const custom = this.themeMusic[slot];
+    if (custom) {
+      this.midi.playCustomSong(custom, `custom:${this.themeAudioTag}:${slot}`);
+    } else {
+      this.midi.play(fallbackTrack);
+    }
+  }
+
+  public previewSfx(slot: ThemeSfxSlot) {
+    if (this.playThemeSfxPatch(slot, 1.0, 0)) return;
+    switch (slot) {
+      case 'ranged': this.playVolley(); break;
+      case 'melee': this.playSwordClash(1.0); break;
+      case 'heavyArtillery': this.playSiegeImpact(); break;
+      case 'directArtillery': this.playVolley(); break;
+      case 'horn': this.playHorn(); break;
+      case 'drum': this.playDrum(); break;
+      case 'collapse': this.playSiegeCollapse(); break;
+      case 'click': this.playClick(); break;
+    }
+  }
 
   public get muted(): boolean {
     return this._muted;
@@ -57,6 +217,12 @@ class SoundEngine {
     const ctx = this.ensureContext(true);
     if (!ctx) return;
     this.midi.setMuted(this._muted || this._musicMuted);
+    const slot = this.resolveThemeMusicSlot(trackId);
+    const custom = this.themeMusic[slot];
+    if (custom) {
+      this.midi.playCustomSong(custom, `custom:${this.themeAudioTag}:${slot}`);
+      return;
+    }
     this.midi.play(trackId);
   }
 
@@ -94,6 +260,7 @@ class SoundEngine {
   }
 
   public playDrum() {
+    if (this.playThemeSfxPatch('drum', 1.0, 0)) return;
     const ctx = this.ensureContext();
     if (!ctx) return;
     const now = ctx.currentTime;
@@ -128,6 +295,7 @@ class SoundEngine {
   }
 
   public playHorn() {
+    if (this.playThemeSfxPatch('horn', 1.0, 0)) return;
     const ctx = this.ensureContext();
     if (!ctx) return;
     const now = ctx.currentTime;
@@ -161,6 +329,7 @@ class SoundEngine {
   }
 
   public playSiegeImpact() {
+    if (this.playThemeSfxPatch('heavyArtillery', 1.0, 0)) return;
     const ctx = this.ensureContext();
     if (!ctx) return;
     const now = ctx.currentTime;
@@ -194,7 +363,13 @@ class SoundEngine {
     crunch.start(now, Math.random() * 0.2, 0.38);
   }
 
+  public playDirectArtillery() {
+    if (this.playThemeSfxPatch('directArtillery', 1.0, (Math.random() - 0.5) * 0.8)) return;
+    this.playVolley();
+  }
+
   public playVolley() {
+    if (this.playThemeSfxPatch('ranged', 0.9, (Math.random() - 0.5) * 1.1)) return;
     const ctx = this.ensureContext();
     if (!ctx) return;
     const now = ctx.currentTime;
@@ -222,11 +397,13 @@ class SoundEngine {
   }
 
   public playLaserRifle(intensity = 1.0) {
-    const ctx = this.ensureContext();
-    if (!ctx) return;
     const ms = performance.now();
     if (ms - this.lastLaserMs < 48 + Math.random() * 28) return;
     this.lastLaserMs = ms;
+    if (this.playThemeSfxPatch('ranged', intensity, (Math.random() - 0.5) * 1.2)) return;
+
+    const ctx = this.ensureContext();
+    if (!ctx) return;
 
     const now = ctx.currentTime;
     const vol = Math.min(1.2, Math.max(0.4, intensity));
@@ -298,6 +475,7 @@ class SoundEngine {
   }
 
   public playPlasmaBlast() {
+    if (this.playThemeSfxPatch('heavyArtillery', 1.0, 0)) return;
     const ctx = this.ensureContext();
     if (!ctx) return;
     const now = ctx.currentTime;
@@ -323,12 +501,13 @@ class SoundEngine {
   }
 
   public playSwordClash(intensity = 1.0) {
-    const ctx = this.ensureContext();
-    if (!ctx) return;
     const ms = performance.now();
     const minGap = 65 + Math.random() * 45;
     if (ms - this.lastClashMs < minGap) return;
     this.lastClashMs = ms;
+    if (this.playThemeSfxPatch('melee', intensity, (Math.random() - 0.5) * 1.3)) return;
+    const ctx = this.ensureContext();
+    if (!ctx) return;
 
     const now = ctx.currentTime;
     const vol = Math.min(1.25, Math.max(0.35, intensity));
@@ -574,11 +753,12 @@ class SoundEngine {
   }
 
   public playSiegeCollapse() {
-    const ctx = this.ensureContext();
-    if (!ctx) return;
     const ms = performance.now();
     if (ms - this.lastSiegeDestroyMs < 240) return;
     this.lastSiegeDestroyMs = ms;
+    if (this.playThemeSfxPatch('collapse', 1.0, 0)) return;
+    const ctx = this.ensureContext();
+    if (!ctx) return;
 
     const now = ctx.currentTime;
     const boom = ctx.createOscillator();
@@ -610,6 +790,7 @@ class SoundEngine {
   }
 
   public playClick() {
+    if (this.playThemeSfxPatch('click', 1.0, 0)) return;
     const ctx = this.ensureContext();
     if (!ctx) return;
     const now = ctx.currentTime;

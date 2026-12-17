@@ -1,16 +1,23 @@
+import {
+  getFortressTemplateById,
+  getRotationTowardTarget,
+  rotateLocalOffset,
+  rotateTemplateStructures,
+} from '../lib/fortressTemplates';
 import type {
+  BattleSlotSpec,
   BattleThemeId,
   FacingAngle,
   FactionSide,
   FortressBounds,
   FortressMapData,
+  FortressTemplate,
   LandscapeSpline,
   PlacedStructure,
   SkirmishBiome,
   SplinePoint,
   StructureType,
 } from '../types/game';
-import { sampleSpline } from './landscapeGenerator';
 
 function hashSeed(seedStr: string): number {
   let h = 2166136261 >>> 0;
@@ -58,414 +65,211 @@ export function randomSeedCode(): string {
   return `${p}-${n}`;
 }
 
+export interface SkirmishGenerateOptions {
+  playerSidePos?: 'left' | 'right' | 'random';
+  battleSlots?: BattleSlotSpec[];
+  templatesById?: Record<string, FortressTemplate>;
+}
+
+const DEFAULT_SLOTS: BattleSlotSpec[] = [
+  {
+    side: 'attacker',
+    teamId: 0,
+    factionId: 'player',
+    name: 'Benteng Anda',
+    tag: 'P1',
+    color: '#B83A2A',
+    actorName: 'Komandan',
+    isPlayer: true,
+  },
+  {
+    side: 'defender',
+    teamId: 1,
+    factionId: 'enemy_1',
+    name: 'Benteng Musuh',
+    tag: 'AI',
+    color: '#2B4C7E',
+    actorName: 'Komandan Musuh',
+    isPlayer: false,
+  },
+];
+
+function structureMaxHp(type: StructureType): number {
+  return type === 'palace'
+    ? 2600
+    : type === 'gatehouse'
+      ? 1450
+      : type === 'watchtower'
+        ? 1100
+        : type === 'barracks' || type === 'forge'
+          ? 1050
+          : type === 'rice_paddy'
+            ? 650
+            : 900;
+}
+
+/**
+ * Push any point cleanly outside all fortress perimeter pads so rivers/roads/hubs
+ * never smash through walls or buildings of uninvolved fortresses.
+ */
+function pushOutsideFortresses(
+  x: number,
+  y: number,
+  centers: { x: number; y: number; clearRadius: number }[],
+  worldSize: number,
+  margin = 80,
+): { x: number; y: number } {
+  let px = x;
+  let py = y;
+  for (let pass = 0; pass < 3; pass++) {
+    for (const c of centers) {
+      const dx = px - c.x;
+      const dy = py - c.y;
+      const d = Math.hypot(dx, dy);
+      if (d < c.clearRadius) {
+        const nx = d > 0.01 ? dx / d : 1;
+        const ny = d > 0.01 ? dy / d : 0;
+        px = c.x + nx * (c.clearRadius + 6);
+        py = c.y + ny * (c.clearRadius + 6);
+      }
+    }
+    px = Math.max(margin, Math.min(worldSize - margin, px));
+    py = Math.max(margin, Math.min(worldSize - margin, py));
+  }
+  return { x: px, y: py };
+}
+
 export function generateSkirmishMap(
   seed: string,
   biome: SkirmishBiome = 'river_valley',
   battleTheme: BattleThemeId = 'three_kingdoms',
+  playerSidePosOrOpts: 'left' | 'right' | 'random' | SkirmishGenerateOptions = 'left',
 ): FortressMapData {
+  const opts: SkirmishGenerateOptions =
+    typeof playerSidePosOrOpts === 'string'
+      ? { playerSidePos: playerSidePosOrOpts }
+      : playerSidePosOrOpts ?? {};
+
+  const playerSidePos = opts.playerSidePos ?? 'left';
+  const slots: BattleSlotSpec[] =
+    opts.battleSlots && opts.battleSlots.length >= 2 ? opts.battleSlots.slice(0, 4) : DEFAULT_SLOTS;
+
   const cleanSeed = seed.trim() || 'GUAN-208';
-  const isGrandKingdom = battleTheme === 'grand_kingdom';
-  const rng = createRng(`${cleanSeed}_${biome}_${battleTheme}`);
+  const rng = createRng(`${cleanSeed}_${biome}_${battleTheme}_${slots.length}_${playerSidePos}`);
   const seedOffset = rng() * 500;
 
-  // Grand 1600 x 1600 battlefield with 320 x 320 high-res heightmap/mask (5u per texel for smooth moats & rivers)
-  const worldSize = 1600;
-  const heightSize = 320;
+  // Larger battlefield automatically scales when > 2 factions are fighting so forts have room & varied spacing!
+  const worldSize = slots.length > 2 ? 1920 : 1600;
+  const heightSize = slots.length > 2 ? 384 : 320;
+  const halfWorld = worldSize * 0.5;
 
-  // Twin Fortress Bounds snapped to 32-unit isometric wall steps!
-  // Player Fortress (West/Left on isometric screen: low X, high Y -> isoX ≈ -1180)
-  // Enemy Fortress (East/Right on isometric screen: high X, low Y -> isoX ≈ +1180)
-  const shiftP = isGrandKingdom ? 0 : (Math.floor(rng() * 3) - 1) * 32;
-  const shiftE = isGrandKingdom ? 0 : (Math.floor(rng() * 3) - 1) * 32;
-  const townSpan = isGrandKingdom ? 288 : 224;
-  const pMinX = (isGrandKingdom ? 128 : 160) + Math.max(0, shiftP);
-  const pMinY = (isGrandKingdom ? 1184 : 1216) + Math.min(0, shiftP);
-  const pMaxX = pMinX + townSpan;
-  const pMaxY = pMinY + townSpan;
-
-  const eMinX = (isGrandKingdom ? 1184 : 1216) + Math.min(0, shiftE);
-  const eMinY = (isGrandKingdom ? 128 : 160) + Math.max(0, shiftE);
-  const eMaxX = eMinX + townSpan;
-  const eMaxY = eMinY + townSpan;
-
-  const playerTown: FortressBounds = {
-    minX: pMinX,
-    minY: pMinY,
-    maxX: pMaxX,
-    maxY: pMaxY,
-    centerX: (pMinX + pMaxX) / 2,
-    centerY: (pMinY + pMaxY) / 2,
-  };
-  const enemyTown: FortressBounds = {
-    minX: eMinX,
-    minY: eMinY,
-    maxX: eMaxX,
-    maxY: eMaxY,
-    centerX: (eMinX + eMaxX) / 2,
-    centerY: (eMinY + eMaxY) / 2,
-  };
-
-  // Grand Central Meandering River (8 winding S-curve nodes with per-node randomized width)
-  const baseW = biome === 'river_valley' ? 29 : 23;
-  const randW = (mult = 1) => Math.round(baseW * mult * (0.72 + rng() * 0.62));
-  const c1 = (rng() - 0.5) * 190;
-  const c2 = (rng() - 0.5) * 210;
-  const c3 = (rng() - 0.5) * 200;
-  const c4 = (rng() - 0.5) * 210;
-  const c5 = (rng() - 0.5) * 185;
-  const hasRiver = biome !== 'twin_plains' || rng() > 0.3;
-
-  const riverPoints: SplinePoint[] = isGrandKingdom
-    ? (() => {
-        const pts: SplinePoint[] = [{ x: -40, y: -90, width: randW(1.0) }];
-        const bendCount = 16;
-        for (let i = 0; i <= bendCount; i++) {
-          const t = i / bendCount;
-          const baseX = 70 + t * 1460;
-          const baseY = 60 + t * 1480;
-          const sign = i % 2 === 0 ? 1 : -1;
-          const amp = (115 + rng() * 105) * Math.sin(t * Math.PI);
-          pts.push({
-            x: baseX + sign * amp * 0.72,
-            y: baseY - sign * amp * 0.72,
-            width: randW(i % 3 === 0 ? 1.24 : 0.88),
-          });
-        }
-        pts.push({ x: 1640, y: 1690, width: randW(1.0) });
-        return pts;
-      })()
-    : [
-        { x: 40 + c1 * 0.25, y: -80, width: randW(1.0) },
-        { x: 145 + c1 * 0.35, y: 80, width: randW(0.95) },
-        { x: 340 + c1, y: 260 - c1 * 0.35, width: randW(1.15) },
-        { x: 520 - c2 * 0.85, y: 470 + c2 * 0.32, width: randW(0.85) },
-        { x: 705 + c3 * 0.9, y: 690 - c3 * 0.38, width: randW(1.22) },
-        { x: 895 - c4 * 0.85, y: 905 + c4 * 0.35, width: randW(0.9) },
-        { x: 1090 + c5 * 0.9, y: 1125 - c5 * 0.35, width: randW(1.18) },
-        { x: 1275 - c1 * 0.6, y: 1330 + c1 * 0.28, width: randW(0.92) },
-        { x: 1455 + c5 * 0.35, y: 1520, width: randW(1.0) },
-        { x: 1560 + c5 * 0.25, y: 1680, width: randW(1.0) },
-      ];
-
-  // Sample actual Catmull-Rom river centerline so EVERY arched bridge sits dead-center on the water!
-  const sampledRiver = sampleSpline(riverPoints, 20);
-  const pickRiverBridge = (frac: number) => {
-    const idx = Math.max(2, Math.min(sampledRiver.length - 3, Math.round((sampledRiver.length - 1) * frac)));
-    const pt = sampledRiver[idx];
-    const prev = sampledRiver[idx - 2];
-    const next = sampledRiver[idx + 2];
-    const dWx = next.x - prev.x;
-    const dWy = next.y - prev.y;
-    const isoTx = (dWx - dWy) * 1.12;
-    const isoTy = (dWx + dWy) * 0.56;
-    let crossIsoX = isoTy;
-    let crossIsoY = -isoTx;
-    if (crossIsoX < 0) {
-      crossIsoX = -crossIsoX;
-      crossIsoY = -crossIsoY;
+  // Resolve Fortress Templates for every faction slot
+  const slotTemplates: FortressTemplate[] = slots.map((sl) => {
+    if (sl.templateId && opts.templatesById?.[sl.templateId]) {
+      return opts.templatesById[sl.templateId];
     }
-    const deg = (Math.atan2(crossIsoY, crossIsoX) * 180) / Math.PI;
-    let angle: FacingAngle = 2;
-    if (deg > 20) angle = 0;
-    else if (deg < -20) angle = 1;
-
-    const approach =
-      angle === 0
-        ? { dx: 34, dy: 0 }
-        : angle === 1
-          ? { dx: 0, dy: -34 }
-          : { dx: 26, dy: -26 };
-
-    return {
-      pt: { x: pt.x, y: pt.y },
-      leftApproach: { x: pt.x - approach.dx, y: pt.y - approach.dy },
-      rightApproach: { x: pt.x + approach.dx, y: pt.y + approach.dy },
-      angle,
-    };
-  };
-
-  const northBridge = pickRiverBridge(0.28);
-  const centerBridge = pickRiverBridge(0.5);
-  const southBridge = pickRiverBridge(0.72);
-  const bridgeCount = biome === 'highland_pass' ? 2 : 3;
-
-  const splines: LandscapeSpline[] = [];
-  if (hasRiver) {
-    splines.push({
-      id: 'skirmish_river',
-      kind: 'river',
-      width: biome === 'river_valley' ? 27 : 22,
-      points: riverPoints,
-    });
-  }
-
-  // Main Central War Road spanning cleanly across Player West->East Plaza -> Central Bridge -> Enemy West->East Plaza
-  splines.push({
-    id: 'road_main',
-    kind: 'road',
-    width: 20,
-    points: [
-      { x: playerTown.minX + 24, y: playerTown.centerY },
-      { x: playerTown.centerX, y: playerTown.centerY },
-      { x: playerTown.maxX + 30, y: playerTown.centerY },
-      { x: playerTown.maxX + 64, y: playerTown.centerY },
-      { x: (playerTown.maxX + centerBridge.leftApproach.x) * 0.5, y: (playerTown.centerY + centerBridge.leftApproach.y) * 0.52 },
-      centerBridge.leftApproach,
-      centerBridge.pt,
-      centerBridge.rightApproach,
-      { x: (enemyTown.minX + centerBridge.rightApproach.x) * 0.5, y: (enemyTown.centerY + centerBridge.rightApproach.y) * 0.48 },
-      { x: enemyTown.minX - 64, y: enemyTown.centerY },
-      { x: enemyTown.minX - 30, y: enemyTown.centerY },
-      { x: enemyTown.centerX, y: enemyTown.centerY },
-      { x: enemyTown.maxX - 24, y: enemyTown.centerY },
-    ],
+    return getFortressTemplateById(sl.templateId);
   });
 
-  // Northern Flank Road running continuously through Player North->South Avenue & North Bridge
-  splines.push({
-    id: 'road_north',
-    kind: 'road',
-    width: 18,
-    points: [
-      { x: playerTown.centerX, y: playerTown.maxY - 24 },
-      { x: playerTown.centerX, y: playerTown.centerY },
-      { x: playerTown.centerX, y: playerTown.minY - 30 },
-      { x: playerTown.centerX, y: playerTown.minY - 64 },
-      { x: (playerTown.centerX + northBridge.leftApproach.x) * 0.5, y: (playerTown.minY + northBridge.leftApproach.y) * 0.5 },
-      northBridge.leftApproach,
-      northBridge.pt,
-      northBridge.rightApproach,
-      { x: enemyTown.minX - 64, y: enemyTown.centerY },
-      { x: enemyTown.minX - 30, y: enemyTown.centerY },
-    ],
-  });
+  // 1) Varied Procedural Fortress Placement with Minimum Pairwise Distance
+  const borderPad = 240;
+  const minPairDist = slots.length === 2 ? 840 : slots.length === 3 ? 720 : 680;
+  const baseAngle =
+    playerSidePos === 'left'
+      ? Math.PI * (0.75 + (rng() - 0.5) * 0.55) // SW..NW hemisphere -> West/Left side
+      : playerSidePos === 'right'
+        ? (rng() - 0.5) * Math.PI * 0.55 // NE..SE hemisphere -> East/Right side
+        : rng() * Math.PI * 2;
 
-  // Southern Flank Road connecting Player East flank -> South Bridge -> Enemy South->North Avenue
-  if (bridgeCount === 3) {
-    splines.push({
-      id: 'road_south',
-      kind: 'road',
-      width: 18,
-      points: [
-        { x: playerTown.maxX + 30, y: playerTown.centerY },
-        { x: playerTown.maxX + 64, y: playerTown.centerY },
-        { x: (playerTown.maxX + southBridge.leftApproach.x) * 0.5, y: (playerTown.centerY + southBridge.leftApproach.y) * 0.5 },
-        southBridge.leftApproach,
-        southBridge.pt,
-        southBridge.rightApproach,
-        { x: enemyTown.centerX, y: enemyTown.maxY + 64 },
-        { x: enemyTown.centerX, y: enemyTown.maxY + 30 },
-        { x: enemyTown.centerX, y: enemyTown.centerY },
-        { x: enemyTown.centerX, y: enemyTown.minY + 24 },
-      ],
-    });
-  }
+  const snap16 = (v: number) => Math.round(v / 16) * 16;
+  const placedCenters: { x: number; y: number; radius: number; rot: 0 | 1 | 2 | 3 }[] = [];
 
-  // Forward field earthwork trenches flanking the central battleground
-  splines.push({
-    id: 'trench_player',
-    kind: 'trench',
-    width: 11,
-    points: [
-      { x: playerTown.maxX + 115, y: playerTown.minY - 10 },
-      { x: playerTown.maxX + 135, y: playerTown.centerY - 75 },
-    ],
-  });
-  splines.push({
-    id: 'trench_enemy',
-    kind: 'trench',
-    width: 11,
-    points: [
-      { x: enemyTown.minX - 115, y: enemyTown.maxY + 10 },
-      { x: enemyTown.minX - 135, y: enemyTown.centerY + 75 },
-    ],
-  });
+  for (let i = 0; i < slots.length; i++) {
+    const radius = Math.max(96, Math.min(136, slotTemplates[i].radius || 112));
+    const sectorAng = baseAngle + (i / slots.length) * Math.PI * 2;
+    let bestPt = { x: snap16(halfWorld + Math.cos(sectorAng) * 460), y: snap16(halfWorld + Math.sin(sectorAng) * 460) };
+    let bestMinD = -1;
 
-  // Fortress Moats in River Valley biome (intermediate points along every side eliminate Catmull-Rom bowing!)
-  const moatPad = 30;
-  const buildSquareMoatPoints = (
-    minX: number,
-    minY: number,
-    maxX: number,
-    maxY: number,
-    pad: number,
-  ): SplinePoint[] => {
-    const x0 = minX - pad;
-    const x1 = maxX + pad;
-    const y0 = minY - pad;
-    const y1 = maxY + pad;
-    const pts: SplinePoint[] = [];
-    const steps = 4;
-    for (let i = 0; i < steps; i++) pts.push({ x: x0 + ((x1 - x0) * i) / steps, y: y0 });
-    for (let i = 0; i < steps; i++) pts.push({ x: x1, y: y0 + ((y1 - y0) * i) / steps });
-    for (let i = 0; i < steps; i++) pts.push({ x: x1 - ((x1 - x0) * i) / steps, y: y1 });
-    for (let i = 0; i < steps; i++) pts.push({ x: x0, y: y1 - ((y1 - y0) * i) / steps });
-    pts.push({ x: x0, y: y0 });
-    pts.push({ x: x0 + (x1 - x0) / steps, y: y0 });
-    return pts;
-  };
+    for (let attempt = 0; attempt < 96; attempt++) {
+      const angJitter = attempt < 48 ? (rng() - 0.5) * (slots.length === 2 ? 1.05 : 0.72) : (rng() - 0.5) * 0.35;
+      const ang = sectorAng + angJitter;
+      const ringMin = worldSize * (slots.length === 2 ? 0.28 : 0.31);
+      const ringMax = worldSize * 0.43;
+      const rad = ringMin + rng() * (ringMax - ringMin);
+      let cx = snap16(Math.max(borderPad, Math.min(worldSize - borderPad, halfWorld + Math.cos(ang) * rad)));
+      let cy = snap16(Math.max(borderPad, Math.min(worldSize - borderPad, halfWorld + Math.sin(ang) * rad)));
 
-  if (biome === 'river_valley') {
-    splines.push({
-      id: 'moat_player',
-      kind: 'moat',
-      width: 14,
-      points: buildSquareMoatPoints(pMinX, pMinY, pMaxX, pMaxY, moatPad),
-    });
-    splines.push({
-      id: 'moat_enemy',
-      kind: 'moat',
-      width: 14,
-      points: buildSquareMoatPoints(eMinX, eMinY, eMaxX, eMaxY, moatPad),
-    });
-    if (isGrandKingdom) {
-      splines.push({
-        id: 'moat_player_inner',
-        kind: 'moat',
-        width: 9,
-        points: buildSquareMoatPoints(pMinX + 26, pMaxY - 114, pMinX + 114, pMaxY - 26, 12),
-      });
-      splines.push({
-        id: 'moat_enemy_inner',
-        kind: 'moat',
-        width: 9,
-        points: buildSquareMoatPoints(eMaxX - 114, eMinY + 26, eMaxX - 26, eMinY + 114, 12),
-      });
+      // Respect Left/Right preference for Slot 0 (Player) when requested
+      if (i === 0 && playerSidePos === 'left' && cx > halfWorld - 140) {
+        cx = snap16(Math.max(borderPad, halfWorld - 240 - rng() * 260));
+      } else if (i === 0 && playerSidePos === 'right' && cx < halfWorld + 140) {
+        cx = snap16(Math.min(worldSize - borderPad, halfWorld + 240 + rng() * 260));
+      }
+
+      let minD = Infinity;
+      for (const prev of placedCenters) {
+        minD = Math.min(minD, Math.hypot(cx - prev.x, cy - prev.y));
+      }
+      if (minD >= minPairDist) {
+        bestPt = { x: cx, y: cy };
+        bestMinD = minD;
+        break;
+      }
+      if (minD > bestMinD) {
+        bestMinD = minD;
+        bestPt = { x: cx, y: cy };
+      }
     }
+
+    const rot = getRotationTowardTarget(bestPt.x, bestPt.y, halfWorld, halfWorld);
+    placedCenters.push({ x: bestPt.x, y: bestPt.y, radius, rot });
   }
 
-  // Impassable dense forest zones along the top edge (closed splines)
-  splines.push({
-    id: 'forest_top_west',
-    kind: 'forest_zone',
-    width: 20,
-    closed: true,
-    points: [
-      { x: 24, y: 210 },
-      { x: 185, y: 240 },
-      { x: 250, y: 385 },
-      { x: 215, y: 555 },
-      { x: 95, y: 620 },
-      { x: 24, y: 490 },
-    ],
-  });
-  splines.push({
-    id: 'forest_top_east',
-    kind: 'forest_zone',
-    width: 20,
-    closed: true,
-    points: [
-      { x: 245, y: 24 },
-      { x: 520, y: 24 },
-      { x: 650, y: 110 },
-      { x: 560, y: 215 },
-      { x: 375, y: 245 },
-      { x: 255, y: 155 },
-    ],
-  });
-  if (isGrandKingdom) {
-    splines.push({
-      id: 'forest_flank_sw',
-      kind: 'forest_zone',
-      width: 22,
-      closed: true,
-      points: [
-        { x: 36, y: 690 },
-        { x: 195, y: 675 },
-        { x: 285, y: 805 },
-        { x: 240, y: 955 },
-        { x: 115, y: 1015 },
-        { x: 32, y: 890 },
-      ],
-    });
-    splines.push({
-      id: 'forest_flank_ne',
-      kind: 'forest_zone',
-      width: 22,
-      closed: true,
-      points: [
-        { x: 740, y: 28 },
-        { x: 1030, y: 28 },
-        { x: 1095, y: 145 },
-        { x: 965, y: 235 },
-        { x: 790, y: 205 },
-        { x: 710, y: 105 },
-      ],
-    });
-    splines.push({
-      id: 'forest_flank_se',
-      kind: 'forest_zone',
-      width: 22,
-      closed: true,
-      points: [
-        { x: 1320, y: 980 },
-        { x: 1530, y: 940 },
-        { x: 1575, y: 1180 },
-        { x: 1455, y: 1320 },
-        { x: 1295, y: 1220 },
-        { x: 1265, y: 1080 },
-      ],
-    });
-    splines.push({
-      id: 'trench_grand_west',
-      kind: 'trench',
-      width: 10,
-      points: [
-        { x: playerTown.maxX + 180, y: playerTown.minY + 120 },
-        { x: playerTown.maxX + 210, y: playerTown.centerY + 20 },
-        { x: playerTown.maxX + 175, y: playerTown.maxY - 90 },
-      ],
-    });
-    splines.push({
-      id: 'trench_grand_east',
-      kind: 'trench',
-      width: 10,
-      points: [
-        { x: enemyTown.minX - 180, y: enemyTown.maxY - 120 },
-        { x: enemyTown.minX - 210, y: enemyTown.centerY - 20 },
-        { x: enemyTown.minX - 175, y: enemyTown.minY + 90 },
-      ],
-    });
-  }
-
-  // Generate 160x160 Heightmap with flat elevated plateaus under BOTH fortresses + open central battle plains
+  // 2) Continuous Heightmap Generation + Flat Plateaus Under Every Fortress
   const heightmap: number[] = new Array(heightSize * heightSize);
-  const hillAmp = biome === 'highland_pass' ? 28 : biome === 'twin_plains' ? 9 : 15;
+  const hillScale = biome === 'highland_pass' ? 17.5 : biome === 'river_valley' ? 12.0 : 9.5;
+  const targetFortHeight = 9.0;
+
   for (let iy = 0; iy < heightSize; iy++) {
     for (let ix = 0; ix < heightSize; ix++) {
       const wx = (ix / (heightSize - 1)) * worldSize;
       const wy = (iy / (heightSize - 1)) * worldSize;
-      let h =
-        smoothNoiseSeeded(wx * 0.004, wy * 0.004, seedOffset) * hillAmp +
-        smoothNoiseSeeded(wx * 0.013, wy * 0.013, seedOffset + 77) * (hillAmp * 0.28);
 
+      let h =
+        smoothNoiseSeeded(wx * 0.005, wy * 0.005, seedOffset) * hillScale +
+        smoothNoiseSeeded(wx * 0.015, wy * 0.015, seedOffset + 7) * 4.5 +
+        3.2;
+
+      // Extra perimeter ridges in Highland Pass (keeps outer edges tactical)
       if (biome === 'highland_pass') {
-        const ridgeDist = Math.abs((wx + wy) - worldSize);
-        if (ridgeDist > 380) {
-          h += Math.min(24, (ridgeDist - 380) * 0.065);
-        }
+        const edgeDist = Math.min(wx, worldSize - wx, wy, worldSize - wy);
+        if (edgeDist < 220) h += (1 - edgeDist / 220) * 10;
       }
 
-      const blendTown = (tb: FortressBounds) => {
-        const dx = Math.max(tb.minX - 32 - wx, 0, wx - (tb.maxX + 32));
-        const dy = Math.max(tb.minY - 32 - wy, 0, wy - (tb.maxY + 32));
-        const d = Math.hypot(dx, dy);
-        if (d < 68) {
-          const t = Math.max(0, Math.min(1, 1 - d / 68));
-          const smooth = t * t * (3 - 2 * t);
-          h = h * (1 - smooth) + 9.5 * smooth;
+      // Flatten ground smoothly around EVERY placed fortress so structures & gates sit completely level!
+      for (const fc of placedCenters) {
+        const dist = Math.hypot(wx - fc.x, wy - fc.y);
+        const flatR = fc.radius + 46;
+        const fadeR = fc.radius + 118;
+        if (dist <= flatR) {
+          h = targetFortHeight;
+        } else if (dist < fadeR) {
+          const t = (dist - flatR) / (fadeR - flatR);
+          const smoothT = t * t * (3 - 2 * t);
+          h = targetFortHeight * (1 - smoothT) + h * smoothT;
         }
-      };
-      blendTown(playerTown);
-      blendTown(enemyTown);
+      }
 
       heightmap[iy * heightSize + ix] = Number(h.toFixed(2));
     }
   }
 
-  // Place Auto-Generated Twin Fortresses, Interior Towns & Grain-Producing Rice Paddies!
+  // 3) Build Rotated Fortress Structures, Perimeter Bounds, Optional Moat Splines & Gate Road Anchors
   const placedStructures: PlacedStructure[] = [];
+  const townBounds: FortressBounds[] = [];
+  const splines: LandscapeSpline[] = [];
   let sid = 1;
+
   const addStruct = (
     type: StructureType,
     x: number,
@@ -473,23 +277,12 @@ export function generateSkirmishMap(
     angle: FacingAngle,
     ownerSide: FactionSide,
   ) => {
-    const maxHp =
-      type === 'palace'
-        ? 2600
-        : type === 'gatehouse'
-          ? 1450
-          : type === 'watchtower'
-            ? 1100
-            : type === 'barracks' || type === 'forge'
-              ? 1050
-              : type === 'rice_paddy'
-                ? 650
-                : 900;
+    const maxHp = structureMaxHp(type);
     placedStructures.push({
       id: `sk_${sid++}`,
       type,
-      x,
-      y,
+      x: Math.round(x),
+      y: Math.round(y),
       angle,
       hp: maxHp,
       maxHp,
@@ -498,206 +291,281 @@ export function generateSkirmishMap(
     });
   };
 
-  const buildFortifiedTown = (tb: FortressBounds, side: FactionSide) => {
-    const isPlayer = side === 'attacker';
-    const { minX, minY, maxX, maxY } = tb;
+  interface GateAnchor {
+    slotIdx: number;
+    side: FactionSide;
+    gx: number;
+    gy: number;
+    outX: number;
+    outY: number;
+  }
+  const fortGateAnchors: GateAnchor[][] = [];
 
-    // 4 Corner Watchtowers (96x96 stone bastions locking flush with walls!)
-    addStruct('watchtower', minX, minY, 0, side);
-    addStruct('watchtower', maxX, minY, 1, side);
-    addStruct('watchtower', minX, maxY, 0, side);
-    addStruct('watchtower', maxX, maxY, 1, side);
+  for (let i = 0; i < slots.length; i++) {
+    const sl = slots[i];
+    const fc = placedCenters[i];
+    const tpl = slotTemplates[i];
+    const { x: cx, y: cy, radius, rot } = fc;
 
-    // Gated wall segments (+28, +64, [gatehouse +112], +160, +196) & solid wall (+28, +62, +96, +128, +162, +196)
-    // overlap cleanly by 3-11 voxels with corners & gatehouses so there are ZERO perimeter gaps!
-    const mid = Math.round(townSpan / 2);
-    const gatedOffsets = isGrandKingdom ? [28, 62, 96, 192, 226, 260] : [28, 64, 160, 196];
-    const solidOffsets = isGrandKingdom ? [28, 62, 96, 128, 160, 192, 226, 260] : [28, 62, 96, 128, 162, 196];
-
-    // North Wall (always open on Player side for N flank road; optional on Enemy side)
-    const northGate = isPlayer;
-    if (northGate) {
-      for (const ox of gatedOffsets) addStruct('wall_h', minX + ox, minY, 0, side);
-      addStruct('gatehouse', minX + mid, minY, 2, side);
-      if (biome === 'river_valley') addStruct('bridge', minX + mid, minY - moatPad, 1, side);
-    } else {
-      for (const ox of solidOffsets) addStruct('wall_h', minX + ox, minY, 0, side);
-    }
-
-    // South Wall (always open on Enemy side when 3rd bridge exists; solid on Player side for clean sheltered rear)
-    const southGate = !isPlayer && bridgeCount === 3;
-    if (southGate) {
-      for (const ox of gatedOffsets) addStruct('wall_h', minX + ox, maxY, 0, side);
-      addStruct('gatehouse', minX + mid, maxY, 0, side);
-      if (biome === 'river_valley') addStruct('bridge', minX + mid, maxY + moatPad, 1, side);
-    } else {
-      for (const ox of solidOffsets) addStruct('wall_h', minX + ox, maxY, 0, side);
-    }
-
-    // West Wall (Enemy front gate)
-    const westGate = !isPlayer;
-    if (westGate) {
-      for (const oy of gatedOffsets) addStruct('wall_v', minX, minY + oy, 1, side);
-      addStruct('gatehouse', minX, minY + mid, 3, side);
-      if (biome === 'river_valley') addStruct('bridge', minX - moatPad, minY + mid, 0, side);
-    } else {
-      for (const oy of solidOffsets) addStruct('wall_v', minX, minY + oy, 1, side);
-    }
-
-    // East Wall (Player front gate)
-    const eastGate = isPlayer;
-    if (eastGate) {
-      for (const oy of gatedOffsets) addStruct('wall_v', maxX, minY + oy, 1, side);
-      addStruct('gatehouse', maxX, minY + mid, 1, side);
-      if (biome === 'river_valley') addStruct('bridge', maxX + moatPad, minY + mid, 0, side);
-    } else {
-      for (const oy of solidOffsets) addStruct('wall_v', maxX, minY + oy, 1, side);
-    }
-
-    // Grand Kingdom Inner Citadel Keep around the Palace (double-ringed imperial stronghold!)
-    if (isGrandKingdom) {
-      const kMinX = isPlayer ? minX + 26 : maxX - 114;
-      const kMinY = isPlayer ? maxY - 114 : minY + 26;
-      const kMaxX = kMinX + 88;
-      const kMaxY = kMinY + 88;
-      addStruct('watchtower', kMinX, kMinY, 0, side);
-      addStruct('watchtower', kMaxX, kMinY, 1, side);
-      addStruct('watchtower', kMinX, kMaxY, 0, side);
-      addStruct('watchtower', kMaxX, kMaxY, 1, side);
-      addStruct('wall_h', kMinX + 28, kMinY, 0, side);
-      addStruct('wall_h', kMinX + 60, kMinY, 0, side);
-      addStruct('wall_h', kMinX + 28, kMaxY, 0, side);
-      addStruct('wall_h', kMinX + 60, kMaxY, 0, side);
-      addStruct('wall_v', kMinX, kMinY + 28, 1, side);
-      addStruct('wall_v', kMinX, kMinY + 60, 1, side);
-      if (isPlayer) {
-        addStruct('gatehouse', kMaxX, kMinY + 44, 1, side);
-        addStruct('bridge', kMaxX + 12, kMinY + 44, 0, side);
-      } else {
-        addStruct('gatehouse', kMinX, kMinY + 44, 3, side);
-        addStruct('bridge', kMinX - 12, kMinY + 44, 0, side);
-      }
-      // Extra dense outer quarters filling the 288x288 Grand Dynasty city
-      const extraQuarter: { type: StructureType; x: number; y: number; ang: FacingAngle }[] = isPlayer
-        ? [
-            { type: 'house', x: minX + 228, y: minY + 42, ang: 0 },
-            { type: 'barracks', x: minX + 228, y: minY + 82, ang: 1 },
-            { type: 'house', x: minX + 228, y: minY + 190, ang: 0 },
-            { type: 'forge', x: minX + 228, y: minY + 232, ang: 1 },
-            { type: 'granary', x: minX + 178, y: minY + 232, ang: 0 },
-            { type: 'market', x: minX + 136, y: minY + 232, ang: 1 },
-          ]
-        : [
-            { type: 'house', x: minX + 60, y: minY + 246, ang: 1 },
-            { type: 'barracks', x: minX + 60, y: minY + 206, ang: 0 },
-            { type: 'house', x: minX + 60, y: minY + 98, ang: 1 },
-            { type: 'forge', x: minX + 60, y: minY + 56, ang: 0 },
-            { type: 'granary', x: minX + 110, y: minY + 56, ang: 1 },
-            { type: 'market', x: minX + 152, y: minY + 56, ang: 0 },
-          ];
-      extraQuarter.forEach((it) => addStruct(it.type, it.x, it.y, it.ang, side));
-    }
-
-    // Bustling Han Walled Capital: 4 densely built quarters + Imperial Palace Ward (15 interior buildings!)
-    const palacePos = isPlayer
-      ? { x: minX + (isGrandKingdom ? 70 : 60), y: isGrandKingdom ? maxY - 70 : minY + 174, ang: 1 as FacingAngle }
-      : { x: isGrandKingdom ? maxX - 70 : minX + 164, y: minY + (isGrandKingdom ? 70 : 50), ang: 0 as FacingAngle };
-    addStruct('palace', palacePos.x, palacePos.y, palacePos.ang, side);
-
-    const wardItems: { type: StructureType; x: number; y: number; ang: FacingAngle }[] = isPlayer
-      ? [
-          // Palace Ward companions (SW)
-          { type: 'house', x: minX + 40, y: minY + 138, ang: 1 },
-          { type: 'granary', x: minX + 78, y: minY + 139, ang: 0 },
-          // Grand Bazaar Quarter (NE near front & north gates)
-          { type: 'market', x: minX + 140, y: minY + 40, ang: 0 },
-          { type: 'market', x: minX + 178, y: minY + 40, ang: 1 },
-          { type: 'market', x: minX + 140, y: minY + 76, ang: 1 },
-          { type: 'market', x: minX + 178, y: minY + 76, ang: 0 },
-          // Garrison & Artisan Quarter (NW)
-          { type: 'barracks', x: minX + 44, y: minY + 42, ang: 0 },
-          { type: 'forge', x: minX + 82, y: minY + 42, ang: 0 },
-          { type: 'granary', x: minX + 42, y: minY + 78, ang: 1 },
-          { type: 'house', x: minX + 80, y: minY + 78, ang: 0 },
-          // Residential Courtyard Quarter (SE)
-          { type: 'house', x: minX + 142, y: minY + 144, ang: 1 },
-          { type: 'house', x: minX + 180, y: minY + 144, ang: 0 },
-          { type: 'granary', x: minX + 142, y: minY + 180, ang: 0 },
-          { type: 'house', x: minX + 180, y: minY + 180, ang: 1 },
-        ]
-      : [
-          // Palace Ward companions (NE)
-          { type: 'house', x: minX + 184, y: minY + 86, ang: 0 },
-          { type: 'granary', x: minX + 146, y: minY + 85, ang: 1 },
-          // Grand Bazaar Quarter (SW near front & south gates)
-          { type: 'market', x: minX + 46, y: minY + 148, ang: 1 },
-          { type: 'market', x: minX + 84, y: minY + 148, ang: 0 },
-          { type: 'market', x: minX + 46, y: minY + 184, ang: 0 },
-          { type: 'market', x: minX + 84, y: minY + 184, ang: 1 },
-          // Garrison & Artisan Quarter (SE)
-          { type: 'barracks', x: minX + 180, y: minY + 182, ang: 1 },
-          { type: 'forge', x: minX + 142, y: minY + 182, ang: 1 },
-          { type: 'granary', x: minX + 182, y: minY + 146, ang: 0 },
-          { type: 'house', x: minX + 144, y: minY + 146, ang: 1 },
-          // Residential Courtyard Quarter (NW)
-          { type: 'house', x: minX + 82, y: minY + 80, ang: 0 },
-          { type: 'house', x: minX + 44, y: minY + 80, ang: 1 },
-          { type: 'granary', x: minX + 82, y: minY + 44, ang: 1 },
-          { type: 'house', x: minX + 44, y: minY + 44, ang: 0 },
-        ];
-
-    wardItems.forEach((item) => {
-      addStruct(item.type, item.x, item.y, item.ang, side);
+    townBounds.push({
+      minX: cx - radius,
+      minY: cy - radius,
+      maxX: cx + radius,
+      maxY: cy + radius,
+      centerX: cx,
+      centerY: cy,
     });
 
-    // Forward Military Staging Outpost + Sheltered Rear Agricultural Terraced Paddies & Village
-    if (isPlayer) {
-      // Grouped Military Outpost on forward NE flank (clear of moat & roads)
-      addStruct('barracks', maxX + 86, minY + 30, 0, side);
-      addStruct('forge', maxX + 128, minY + 32, 0, side);
-      addStruct('camp', maxX + 106, minY + 74, 0, side);
+    const rotated = rotateTemplateStructures(tpl.structures, rot);
+    const localGates: GateAnchor[] = [];
+    const moatPad = radius + 34;
 
-      // Sheltered Rear-West & Rear-South Terraced Rice Belt + Hamlet (spaced for 43x43 10cm paddies!)
-      addStruct('rice_paddy', minX - 74, minY + 56, 0, side);
-      addStruct('rice_paddy', minX - 74, minY + 114, 0, side);
-      addStruct('rice_paddy', minX - 74, minY + 172, 0, side);
-      addStruct('rice_paddy', minX + 46, maxY + 74, 1, side);
-      addStruct('rice_paddy', minX + 112, maxY + 74, 1, side);
-      addStruct('granary', minX - 74, minY - 4, 0, side);
-      addStruct('house', minX + 178, maxY + 70, 0, side);
-      addStruct('house', minX - 74, maxY + 4, 1, side);
-    } else {
-      // Grouped Enemy Military Outpost on forward SW flank
-      addStruct('barracks', minX - 86, maxY - 30, 1, side);
-      addStruct('forge', minX - 128, maxY - 32, 1, side);
-      addStruct('camp', minX - 106, maxY - 74, 1, side);
+    if (tpl.hasMoat) {
+      const mMinX = cx - moatPad;
+      const mMaxX = cx + moatPad;
+      const mMinY = cy - moatPad;
+      const mMaxY = cy + moatPad;
+      splines.push({
+        id: `moat_${sl.side}`,
+        kind: 'moat',
+        width: 17,
+        points: [
+          { x: mMinX, y: mMinY },
+          { x: mMaxX, y: mMinY },
+          { x: mMaxX, y: mMaxY },
+          { x: mMinX, y: mMaxY },
+          { x: mMinX, y: mMinY },
+        ],
+      });
+    }
 
-      // Sheltered Rear-East & Rear-North Terraced Rice Belt + Hamlet
-      addStruct('rice_paddy', maxX + 74, maxY - 56, 0, side);
-      addStruct('rice_paddy', maxX + 74, maxY - 114, 0, side);
-      addStruct('rice_paddy', maxX + 74, maxY - 172, 0, side);
-      addStruct('rice_paddy', maxX - 46, minY - 74, 1, side);
-      addStruct('rice_paddy', maxX - 112, minY - 74, 1, side);
-      addStruct('granary', maxX + 74, maxY + 4, 1, side);
-      addStruct('house', maxX - 178, minY - 70, 1, side);
-      addStruct('house', maxX + 74, minY - 4, 0, side);
+    for (const st of rotated) {
+      const wx = cx + st.lx;
+      const wy = cy + st.ly;
+      addStruct(st.type, wx, wy, st.angle, sl.side);
+
+      if (st.type === 'gatehouse') {
+        // Outward normal by gate orientation: 0=+Y (South), 1=+X (East), 2=-Y (North), 3=-X (West)
+        const dir =
+          st.angle === 1
+            ? { ux: 1, uy: 0, bridgeAng: 0 as FacingAngle }
+            : st.angle === 0
+              ? { ux: 0, uy: 1, bridgeAng: 1 as FacingAngle }
+              : st.angle === 3
+                ? { ux: -1, uy: 0, bridgeAng: 0 as FacingAngle }
+                : { ux: 0, uy: -1, bridgeAng: 1 as FacingAngle };
+
+        const outDist = tpl.hasMoat ? moatPad - radius + 28 : 42;
+        const gx = wx + dir.ux * (moatPad - radius);
+        const gy = wy + dir.uy * (moatPad - radius);
+        const outX = wx + dir.ux * outDist;
+        const outY = wy + dir.uy * outDist;
+        const hasManualBridge =
+          !tpl.hasMoat ||
+          rotated.some((b) => b.type === 'bridge' && Math.hypot(cx + b.lx - gx, cy + b.ly - gy) < 42);
+
+        localGates.push({
+          slotIdx: i,
+          side: sl.side,
+          // Only connect the road straight into the gate if there is no moat or a bridge was manually placed there
+          gx: hasManualBridge ? wx : outX,
+          gy: hasManualBridge ? wy : outY,
+          outX,
+          outY,
+        });
+      }
+    }
+
+    // Fallback road anchor if template had no gatehouse
+    if (localGates.length === 0) {
+      const off = rotateLocalOffset(radius + (tpl.hasMoat ? 62 : 42), 0, rot);
+      localGates.push({
+        slotIdx: i,
+        side: sl.side,
+        gx: cx + off.lx * 0.6,
+        gy: cy + off.ly * 0.6,
+        outX: cx + off.lx,
+        outY: cy + off.ly,
+      });
+    }
+
+    fortGateAnchors.push(localGates);
+  }
+
+  // 4) Automatic Winding River(s) Passing Through the Open Battlefield All the Way to Map Edges
+  const fortClearList = placedCenters.map((fc) => ({ x: fc.x, y: fc.y, clearRadius: fc.radius + 88 }));
+  const riverWidth = biome === 'river_valley' ? 27 : biome === 'highland_pass' ? 21 : 16;
+
+  // Choose an axis roughly orthogonal to the vector from Slot 0 to Slot 1 (or map center angle)
+  const f0 = placedCenters[0];
+  const f1 = placedCenters[1];
+  const pairAng = Math.atan2(f1.y - f0.y, f1.x - f0.x);
+  const perpAng = pairAng + Math.PI * 0.5 + (rng() - 0.5) * 0.35;
+  const rDirX = Math.cos(perpAng);
+  const rDirY = Math.sin(perpAng);
+  // Compute exact ray length to reach cleanly beyond the world boundary box [0..worldSize]
+  const rEdgeScale = 1 / Math.max(Math.abs(rDirX), Math.abs(rDirY), 0.001);
+  const rSpan = halfWorld * rEdgeScale + 22;
+
+  const riverPoints: SplinePoint[] = [];
+  const riverNodes = 11;
+  for (let k = 0; k < riverNodes; k++) {
+    const t = k / (riverNodes - 1);
+    const along = (t - 0.5) * 2 * rSpan;
+    const isEndpoint = k === 0 || k === riverNodes - 1;
+    // Taper meander smoothly to 0 at endpoints so the river exits straight off the map edge
+    const edgeFade = Math.sin(t * Math.PI);
+    const meander = (Math.sin(t * Math.PI * 2 + seedOffset) * 95 + (rng() - 0.5) * 45) * edgeFade;
+    const rawX = halfWorld + rDirX * along - rDirY * meander;
+    const rawY = halfWorld + rDirY * along + rDirX * meander;
+    const safePt = isEndpoint
+      ? { x: rawX, y: rawY }
+      : pushOutsideFortresses(rawX, rawY, fortClearList, worldSize, 18);
+    const wVar = Math.round(riverWidth * (0.85 + 0.32 * Math.abs(Math.sin(t * Math.PI * 2.5 + rng()))));
+    riverPoints.push({ x: Math.round(safePt.x), y: Math.round(safePt.y), width: wVar });
+  }
+  splines.push({
+    id: 'skirmish_river_main',
+    kind: 'river',
+    width: riverWidth,
+    points: riverPoints,
+  });
+
+  // Helper to spawn lush forest_zone groves flanking river mouth/headwater banks at the map border
+  const addRiverEndForestGroves = (idPrefix: string, pt: { x: number; y: number }, flowDx: number, flowDy: number) => {
+    const len = Math.max(0.001, Math.hypot(flowDx, flowDy));
+    const ux = flowDx / len;
+    const uy = flowDy / len;
+    const nx = -uy;
+    const ny = ux;
+    const edgeX = Math.max(24, Math.min(worldSize - 24, pt.x));
+    const edgeY = Math.max(24, Math.min(worldSize - 24, pt.y));
+
+    for (const sideSign of [-1, 1]) {
+      const gx = Math.max(36, Math.min(worldSize - 36, edgeX - ux * 36 + nx * sideSign * (riverWidth + 52)));
+      const gy = Math.max(36, Math.min(worldSize - 36, edgeY - uy * 36 + ny * sideSign * (riverWidth + 52)));
+      // Keep groves well clear of fortresses & central approach roads
+      const nearFort = placedCenters.some((fc) => Math.hypot(gx - fc.x, gy - fc.y) < fc.radius + 135);
+      if (nearFort) continue;
+      const radX = 68 + rng() * 24;
+      const radY = 58 + rng() * 22;
+      const poly: SplinePoint[] = [];
+      for (let v = 0; v < 7; v++) {
+        const a = (v / 7) * Math.PI * 2;
+        const wob = 0.82 + rng() * 0.34;
+        poly.push({
+          x: Math.round(Math.max(4, Math.min(worldSize - 4, gx + Math.cos(a) * radX * wob))),
+          y: Math.round(Math.max(4, Math.min(worldSize - 4, gy + Math.sin(a) * radY * wob))),
+        });
+      }
+      splines.push({
+        id: `${idPrefix}_${sideSign > 0 ? 'a' : 'b'}`,
+        kind: 'forest_zone',
+        width: 24,
+        points: poly,
+      });
     }
   };
 
-  buildFortifiedTown(playerTown, 'attacker');
-  buildFortifiedTown(enemyTown, 'defender');
+  addRiverEndForestGroves('forest_river_head', riverPoints[0], -rDirX, -rDirY);
+  addRiverEndForestGroves('forest_river_tail', riverPoints[riverPoints.length - 1], rDirX, rDirY);
 
-  // Arched Stone Bridges across the Grand River + forward flanking palisades
-  if (hasRiver) {
-    addStruct('bridge', centerBridge.pt.x, centerBridge.pt.y, centerBridge.angle, 'defender');
-    addStruct('bridge', northBridge.pt.x, northBridge.pt.y, northBridge.angle, 'defender');
-    if (bridgeCount === 3) {
-      addStruct('bridge', southBridge.pt.x, southBridge.pt.y, southBridge.angle, 'defender');
+  // For 3+ factions in river_valley, add a secondary tributary arm extending cleanly to map border
+  if (slots.length >= 3 && biome === 'river_valley') {
+    const tribAng = perpAng + Math.PI * 0.5;
+    const tDirX = Math.cos(tribAng);
+    const tDirY = Math.sin(tribAng);
+    const tribMidIdx = Math.floor(riverPoints.length / 2);
+    const joinPt = riverPoints[tribMidIdx];
+    const txBound = tDirX > 0.001 ? (worldSize - joinPt.x) / tDirX : tDirX < -0.001 ? -joinPt.x / tDirX : Infinity;
+    const tyBound = tDirY > 0.001 ? (worldSize - joinPt.y) / tDirY : tDirY < -0.001 ? -joinPt.y / tDirY : Infinity;
+    const tribSpan = Math.min(worldSize * 0.85, Math.min(txBound, tyBound)) + 24;
+    const tribPts: SplinePoint[] = [];
+    for (let k = 0; k < 6; k++) {
+      const t = k / 5;
+      const dist = t * tribSpan;
+      const wiggle = Math.sin(k * 1.4 + seedOffset) * 55 * Math.sin(t * Math.PI);
+      const rx = joinPt.x + tDirX * dist - tDirY * wiggle;
+      const ry = joinPt.y + tDirY * dist + tDirX * wiggle;
+      const safe = k === 5 ? { x: rx, y: ry } : pushOutsideFortresses(rx, ry, fortClearList, worldSize, 18);
+      tribPts.push({ x: Math.round(safe.x), y: Math.round(safe.y), width: Math.round(riverWidth * 0.78) });
+    }
+    splines.push({
+      id: 'skirmish_river_branch',
+      kind: 'river',
+      width: Math.round(riverWidth * 0.8),
+      points: tribPts,
+    });
+    addRiverEndForestGroves('forest_river_branch', tribPts[tribPts.length - 1], tDirX, tDirY);
+  }
+
+  // 5) Guaranteed Road Network Connecting Every Fortress to Central Hub & Enemy Fortresses
+  const hubClearList = placedCenters.map((fc) => ({ x: fc.x, y: fc.y, clearRadius: fc.radius + 115 }));
+  const hubPos = pushOutsideFortresses(
+    halfWorld + (rng() - 0.5) * 90,
+    halfWorld + (rng() - 0.5) * 90,
+    hubClearList,
+    worldSize,
+    180,
+  );
+
+  const buildObstacleAwareRoad = (id: string, ax: number, ay: number, bx: number, by: number, width = 20) => {
+    const midX = (ax + bx) * 0.5 + (rng() - 0.5) * 70;
+    const midY = (ay + by) * 0.5 + (rng() - 0.5) * 70;
+    const safeMid = pushOutsideFortresses(midX, midY, fortClearList, worldSize, 65);
+    const q1 = pushOutsideFortresses((ax + safeMid.x) * 0.5, (ay + safeMid.y) * 0.5, fortClearList, worldSize, 65);
+    const q3 = pushOutsideFortresses((safeMid.x + bx) * 0.5, (safeMid.y + by) * 0.5, fortClearList, worldSize, 65);
+    splines.push({
+      id,
+      kind: 'road',
+      width,
+      points: [
+        { x: Math.round(ax), y: Math.round(ay) },
+        { x: Math.round(q1.x), y: Math.round(q1.y) },
+        { x: Math.round(safeMid.x), y: Math.round(safeMid.y) },
+        { x: Math.round(q3.x), y: Math.round(q3.y) },
+        { x: Math.round(bx), y: Math.round(by) },
+      ],
+    });
+  };
+
+  // Hub roads from every fortress gate to central plaza (guarantees path between ANY pair of fortresses!)
+  for (let i = 0; i < fortGateAnchors.length; i++) {
+    const gates = fortGateAnchors[i];
+    const mainGate = gates[0];
+    buildObstacleAwareRoad(`road_hub_${i}`, mainGate.gx, mainGate.gy, hubPos.x, hubPos.y, 22);
+    // Secondary gates connect to next neighbor or hub via flank road
+    for (let gi = 1; gi < gates.length; gi++) {
+      const g = gates[gi];
+      const nextGate = fortGateAnchors[(i + 1) % fortGateAnchors.length][0];
+      buildObstacleAwareRoad(`road_flank_${i}_${gi}`, g.gx, g.gy, nextGate.outX, nextGate.outY, 18);
     }
   }
-  if (rng() > 0.25) {
-    addStruct('palisade', centerBridge.pt.x - 86, centerBridge.pt.y + 42, 0, 'attacker');
-    addStruct('palisade', centerBridge.pt.x + 86, centerBridge.pt.y - 42, 1, 'defender');
+
+  // Ring/direct perimeter highways connecting each pair of fortresses directly
+  for (let i = 0; i < slots.length; i++) {
+    const j = (i + 1) % slots.length;
+    if (slots.length === 2 && i > 0) break;
+    const ga = fortGateAnchors[i][0];
+    const gb = fortGateAnchors[j][0];
+    buildObstacleAwareRoad(`road_direct_${i}_${j}`, ga.outX, ga.outY, gb.outX, gb.outY, 20);
+  }
+
+  // Forward defensive palisades near first hub approach for each faction
+  for (let i = 0; i < slots.length; i++) {
+    if (rng() > 0.35) {
+      const ga = fortGateAnchors[i][0];
+      const fc = placedCenters[i];
+      const vx = hubPos.x - fc.x;
+      const vy = hubPos.y - fc.y;
+      const dist = Math.max(1, Math.hypot(vx, vy));
+      const px = ga.outX + (vx / dist) * 65;
+      const py = ga.outY + (vy / dist) * 65;
+      const palAngle: FacingAngle = Math.abs(vx) >= Math.abs(vy) ? 1 : 0;
+      if (placedCenters.every((c) => Math.hypot(px - c.x, py - c.y) >= c.radius + 70)) {
+        addStruct('palisade', px, py, palAngle, slots[i].side);
+      }
+    }
   }
 
   const biomeLabel =
@@ -707,10 +575,13 @@ export function generateSkirmishMap(
         ? 'Twin Plains'
         : 'River Valley';
 
+  const g0 = fortGateAnchors[0][0];
+  const g1 = fortGateAnchors[1][0];
+
   return {
     id: `skirmish_${cleanSeed.toLowerCase().replace(/[^a-z0-9]/g, '_')}`,
-    title: `${biomeLabel} · Seed ${cleanSeed}`,
-    description: `Grand 1600×1600 Twin-Fortress Skirmish (${biomeLabel}) with irrigated rice paddies`,
+    title: `${biomeLabel} · Seed ${cleanSeed} (${slots.length} Kubu)`,
+    description: `${worldSize}×${worldSize} Procedural Skirmish (${slots.length} fortresses)`,
     gridSize: 32,
     terrain: [],
     structures: [],
@@ -719,10 +590,11 @@ export function generateSkirmishMap(
     heightmap,
     splines,
     placedStructures,
-    townBounds: [playerTown, enemyTown],
+    townBounds,
+    battleSlots: slots,
     skirmishSeed: cleanSeed,
     biome,
-    attackerSpawn: { x: playerTown.maxX + 60, y: playerTown.centerY },
-    defenderSpawn: { x: enemyTown.minX - 60, y: enemyTown.centerY },
+    attackerSpawn: { x: g0.outX, y: g0.outY },
+    defenderSpawn: { x: g1.outX, y: g1.outY },
   };
 }

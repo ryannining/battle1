@@ -1,25 +1,37 @@
-import type {
-  BattleThemeId,
-  FacingAngle,
-  FactionSide,
-  StructureType,
-  UnitAnimState,
-  UnitTypeId,
+import {
+  normalizeUnitTypeId,
+  type BattleThemeId,
+  type FacingAngle,
+  type FactionSide,
+  type StructureType,
+  type UnitAnimState,
+  type UnitTypeId,
 } from '../types/game';
-import type { VoxelLibraryEntry } from '../types/voxel';
+import {
+  bakeSettingsEqual,
+  normalizeVoxelBakeSettings,
+  type VoxelBakeSettings,
+  type VoxelLibraryEntry,
+} from '../types/voxel';
 import {
   bakeSpritesheetNative,
   buildAssetById,
   buildMarsAssetById,
   buildVoxelBanner,
   collapseVoxelCharacter,
+  getCollapseKindForRegistryId,
   mapFramesToGameKeys,
   type BakeManifestFrame,
   type BakeResult,
   type MappedGameFrame,
 } from './voxel';
-import { VOXEL_ASSET_REGISTRY, VOXEL_REGISTRY_BY_ID } from '../data/voxelAssetRegistry';
-import { saveServerVoxelThemeAtlas } from '../lib/voxelThemes';
+import {
+  VOXEL_ASSET_REGISTRY,
+  VOXEL_REGISTRY_BY_ID,
+  resolveGameSlot,
+  resolveRegistryId,
+} from '../data/voxelAssetRegistry';
+import { readLocalThemeBakeSettings, saveServerVoxelThemeAtlas } from '../lib/voxelThemes';
 
 // 1 voxel = 1 atlas texel so 400% zoom (1px -> 4px world) renders every 20-voxel soldier at native 20px!
 // At default 100% zoom, worldScale = 0.25 maps 20 texels -> 5px on screen.
@@ -35,11 +47,12 @@ const BAKE_PPV_DEFAULT = 0.5;
 
 // Session caches avoid redundant re-baking when starting another battle with the same theme.
 const voxBakeCache = new Map<string, BakeResult>();
-function voxCacheKey(entry: VoxelLibraryEntry): string {
+function voxCacheKey(entry: VoxelLibraryEntry, bs?: VoxelBakeSettings): string {
   const json = JSON.stringify(entry.character ?? {});
   let h = 5381;
   for (let i = 0; i < json.length; i++) h = ((h << 5) + h + json.charCodeAt(i)) >>> 0;
-  return `${entry.registryId ?? entry.name}|${json.length}|${h.toString(36)}`;
+  const bTag = bs ? `${bs.sunIntensity},${bs.ambientIntensity},${bs.aoRays},${bs.maxSupersample},${bs.sharpen ? 1 : 0},${bs.gamma},${bs.sunAzimuth},${bs.sunElevation},${bs.ruinHeightRatio},${bs.wallRuinHeightRatio},${bs.ruinSpread},${bs.ruinScorch}` : 'def';
+  return `${entry.registryId ?? entry.name}|${json.length}|${h.toString(36)}|${bTag}`;
 }
 
 export interface AtlasSpriteRect {
@@ -247,36 +260,51 @@ export function buildPixelSpriteAtlas(): PixelSpriteAtlas {
     height,
     version: 1,
     getUnitSprite(unitType, side, angle, anim, frame) {
-      if (
-        unitType === 'trebuchet' ||
-        unitType === 'siege_tower' ||
-        unitType === 'battering_ram' ||
-        unitType === 'ladder_crew'
-      ) {
-        if (anim === 'death' && (unitType === 'trebuchet' || unitType === 'battering_ram')) {
-          const wreck = rects.get(`${unitType}_${angle}_breached`) ?? rects.get(`${unitType}_0_breached`);
+      const canonical = normalizeUnitTypeId(unitType);
+      const legacySlot =
+        canonical === 'heavy_artillery'
+          ? 'trebuchet'
+          : canonical === 'direct_artillery'
+            ? 'battering_ram'
+            : canonical === 'field_medic'
+              ? 'siege_tower'
+              : null;
+      if (legacySlot) {
+        if (anim === 'death' && (canonical === 'heavy_artillery' || canonical === 'direct_artillery')) {
+          const wreck =
+            rects.get(`${canonical}_${angle}_breached`) ??
+            rects.get(`${canonical}_0_breached`) ??
+            rects.get(`${legacySlot}_${angle}_breached`) ??
+            rects.get(`${legacySlot}_0_breached`);
           if (wreck) return wreck;
         }
-        if (anim === 'death' && unitType === 'siege_tower') {
-          const deadMedic = rects.get(`siege_tower_${angle}_death_${frame % 2}`);
+        if (anim === 'death' && canonical === 'field_medic') {
+          const deadMedic =
+            rects.get(`field_medic_${angle}_death_${frame % 2}`) ??
+            rects.get(`siege_tower_${angle}_death_${frame % 2}`);
           if (deadMedic) return deadMedic;
         }
         const aKey: UnitAnimState = anim === 'attack' ? 'attack' : 'idle';
-        return rects.get(`${unitType}_${angle}_${aKey}_${frame % 2}`) ?? fallback;
+        return (
+          rects.get(`${canonical}_${angle}_${aKey}_${frame % 2}`) ??
+          rects.get(`${legacySlot}_${angle}_${aKey}_${frame % 2}`) ??
+          fallback
+        );
       }
       const mappedType: UnitTypeId =
-        unitType === 'spearman' ||
-        unitType === 'shieldman' ||
-        unitType === 'halberdier' ||
-        unitType === 'archer' ||
-        unitType === 'crossbowman' ||
-        unitType === 'fire_archer' ||
-        unitType === 'laser_rifle' ||
-        unitType === 'heavy_cavalry' ||
-        unitType === 'horse_archer'
-          ? unitType
+        canonical === 'spearman' ||
+        canonical === 'shieldman' ||
+        canonical === 'halberdier' ||
+        canonical === 'archer' ||
+        canonical === 'crossbowman' ||
+        canonical === 'fire_archer' ||
+        canonical === 'laser_rifle' ||
+        canonical === 'heavy_cavalry' ||
+        canonical === 'horse_archer'
+          ? canonical
           : 'spearman';
-      return rects.get(`${mappedType}_${side}_${angle}_${anim}_${frame % 2}`) ?? fallback;
+      const spriteSide = side === 'attacker' ? 'attacker' : 'defender';
+      return rects.get(`${mappedType}_${spriteSide}_${angle}_${anim}_${frame % 2}`) ?? fallback;
     },
     getStructureSprite(type, angle, breached, frame = 0) {
       if (breached) {
@@ -314,9 +342,10 @@ export function buildPixelSpriteAtlas(): PixelSpriteAtlas {
       return rects.get(`scatter_${id}`) ?? null;
     },
     getBannerSprite(side, frame) {
+      const spriteSide = side === 'attacker' ? 'attacker' : 'defender';
       return (
         rects.get(`banner_voxel_${frame % 4}`) ??
-        rects.get(`banner_${side}_${frame % 2}`) ??
+        rects.get(`banner_${spriteSide}_${frame % 2}`) ??
         fallback
       );
     },
@@ -377,6 +406,7 @@ export function buildPixelSpriteAtlas(): PixelSpriteAtlas {
         manUrl: string,
         pngUrl: string,
         expectedUpdatedAt?: number,
+        expectedBakeSettings?: VoxelBakeSettings,
       ): Promise<boolean> => {
         try {
           const res = await fetch(manUrl, { cache: 'no-store' });
@@ -386,10 +416,14 @@ export function buildPixelSpriteAtlas(): PixelSpriteAtlas {
             size?: number;
             ppv?: number;
             themeUpdatedAt?: number;
+            bakeSettings?: Partial<VoxelBakeSettings>;
             rects?: Record<string, { x: number; y: number; w: number; h: number; anchorX: number; anchorY: number }>;
           };
-          if (man?.schemaVersion !== 9 || !man.rects || (man.size ?? 0) > width) return false;
+          if (man?.schemaVersion !== 10 || !man.rects || (man.size ?? 0) > width) return false;
           if (expectedUpdatedAt !== undefined && expectedUpdatedAt > 0 && man.themeUpdatedAt !== expectedUpdatedAt) {
+            return false;
+          }
+          if (expectedBakeSettings && !bakeSettingsEqual(man.bakeSettings, expectedBakeSettings)) {
             return false;
           }
           const img = await new Promise<HTMLImageElement>((resolve, reject) => {
@@ -433,11 +467,14 @@ export function buildPixelSpriteAtlas(): PixelSpriteAtlas {
         extraFrames?: MappedGameFrame[],
         depthSource?: CanvasImageSource,
       ): void => {
-        if (!entry.gameSlot || !entry.manifest?.frames?.length) return;
-        const mapped = mapFramesToGameKeys(entry.manifest.frames as BakeManifestFrame[], entry.gameSlot);
+        const resolvedSlot = resolveGameSlot(entry.gameSlot, entry.registryId);
+        const mapped =
+          resolvedSlot && entry.manifest?.frames?.length
+            ? mapFramesToGameKeys(entry.manifest.frames as BakeManifestFrame[], resolvedSlot)
+            : [];
         const allMapped = extraFrames && extraFrames.length ? [...mapped, ...extraFrames] : mapped;
         if (!allMapped.length) return;
-        const srcPpv = entry.manifest.pxPerVoxel ?? 1;
+        const srcPpv = entry.manifest?.pxPerVoxel ?? 1;
         const texScale = VOXEL_ATLAS_PPV / srcPpv;
         const worldScale = WORLD_RENDER_PPV / VOXEL_ATLAS_PPV;
 
@@ -593,6 +630,7 @@ export function buildPixelSpriteAtlas(): PixelSpriteAtlas {
           let activeThemeId = themeId ?? 'default';
           let themeUpdatedAt = 0;
           let serverEntries: VoxelLibraryEntry[] = [];
+          let themeBakeSettings: VoxelBakeSettings = normalizeVoxelBakeSettings(readLocalThemeBakeSettings(activeThemeId));
           try {
             const url = themeId
               ? `/api/voxel-themes/${encodeURIComponent(themeId)}`
@@ -601,15 +639,26 @@ export function buildPixelSpriteAtlas(): PixelSpriteAtlas {
             if (res.ok) {
               const data = (await res.json()) as {
                 activeThemeId?: string;
-                theme?: { id?: string; updatedAt?: number; entries?: VoxelLibraryEntry[] };
+                theme?: {
+                  id?: string;
+                  updatedAt?: number;
+                  entries?: VoxelLibraryEntry[];
+                  bakeSettings?: Partial<VoxelBakeSettings>;
+                  textConfig?: { bakeSettings?: Partial<VoxelBakeSettings> };
+                };
                 id?: string;
                 updatedAt?: number;
                 entries?: VoxelLibraryEntry[];
+                bakeSettings?: Partial<VoxelBakeSettings>;
+                textConfig?: { bakeSettings?: Partial<VoxelBakeSettings> };
               };
               const payload = data.theme ?? data;
               activeThemeId = data.activeThemeId ?? payload.id ?? activeThemeId;
               themeUpdatedAt = typeof payload.updatedAt === 'number' ? payload.updatedAt : 0;
               if (Array.isArray(payload.entries)) serverEntries = payload.entries;
+              themeBakeSettings = normalizeVoxelBakeSettings(
+                payload.bakeSettings ?? payload.textConfig?.bakeSettings ?? readLocalThemeBakeSettings(activeThemeId),
+              );
             }
           } catch {
             // Static offline hosting fallback
@@ -626,6 +675,7 @@ export function buildPixelSpriteAtlas(): PixelSpriteAtlas {
               framesPerClip: 4,
               pxPerVoxel: BAKE_PPV_DEFAULT,
               groundShadow: false,
+              bakeSettings: themeBakeSettings,
             });
             const texScale = VOXEL_ATLAS_PPV / (baked.manifest.pxPerVoxel || 1);
             const worldScale = WORLD_RENDER_PPV / VOXEL_ATLAS_PPV;
@@ -656,16 +706,106 @@ export function buildPixelSpriteAtlas(): PixelSpriteAtlas {
             }
           };
 
+          const buildBreachedMappedFrames = (
+            character: NonNullable<VoxelLibraryEntry['character']>,
+            slot: NonNullable<VoxelLibraryEntry['gameSlot']>,
+            regId: string,
+            angles: number[],
+            ppv: number,
+            cacheKeyBase?: string,
+          ): { frames: MappedGameFrame[]; canvas: HTMLCanvasElement; manifest: BakeResult['manifest'] } => {
+            const isStruct = slot.kind === 'structure';
+            const slotId = 'id' in slot ? slot.id : regId;
+            const cacheId = cacheKeyBase ? `${cacheKeyBase}|breached|${ppv}` : null;
+            let baked = cacheId ? voxBakeCache.get(cacheId) : undefined;
+            if (!baked) {
+              const collapsed = collapseVoxelCharacter(character, {
+                kind: getCollapseKindForRegistryId(regId),
+                bakeSettings: themeBakeSettings,
+              });
+              baked = bakeSpritesheetNative(collapsed, {
+                angles: angles.length ? angles : [0, 2, 4, 6],
+                anims: ['idle'],
+                framesPerClip: 1,
+                pxPerVoxel: ppv,
+                groundShadow: true,
+                bakeSettings: themeBakeSettings,
+              });
+              if (cacheId) voxBakeCache.set(cacheId, baked);
+            }
+            const tagPrefix = isStruct ? 'ruin' : 'wreck';
+            const frames = mapFramesToGameKeys(baked.manifest.frames, slot).map((m) => {
+              const uniqueKey = `${tagPrefix}_${slotId}_${m.frame.angle8 ?? m.frame.angle}`;
+              return {
+                ...m,
+                srcKey: uniqueKey,
+                destKey: isStruct
+                  ? m.destKey.replace(/_0$/, '_breached')
+                  : m.destKey.replace(/_(idle|attack)_\d+$/, '_breached'),
+                frame: { ...m.frame, key: uniqueKey },
+                src: baked!.canvas,
+                depthSrc: baked!.depthCanvas,
+              } as MappedGameFrame & { depthSrc?: CanvasImageSource };
+            });
+            return { frames, canvas: baked.canvas, manifest: baked.manifest };
+          };
+
+          const backfillMissingBreachedSprites = (forceAll = false) => {
+            const entryByReg = new Map<string, VoxelLibraryEntry>();
+            for (const e of serverEntries) {
+              const cid = resolveRegistryId(e?.registryId);
+              if (cid && e.character && !entryByReg.has(cid)) entryByReg.set(cid, e);
+            }
+            for (const def of VOXEL_ASSET_REGISTRY) {
+              if (!('id' in def.gameSlot)) continue;
+              const isStruct = def.gameSlot.kind === 'structure';
+              const isArtillery = def.id === 'siege.heavy_artillery' || def.id === 'siege.direct_artillery';
+              if (!isStruct && !isArtillery) continue;
+              const probeKey = isStruct
+                ? `struct_${def.gameSlot.id}_0_breached`
+                : `${def.gameSlot.id}_0_breached`;
+              if (!forceAll && rects.has(probeKey)) continue;
+              const custom = !isMarsBattle ? entryByReg.get(def.id)?.character : undefined;
+              const ch = custom ?? (isMarsBattle ? buildMarsAssetById(def.id) : buildAssetById(def.id));
+              if (!ch) continue;
+              const { frames, canvas: rubbleCanvas, manifest: rubbleManifest } = buildBreachedMappedFrames(
+                ch,
+                def.gameSlot,
+                def.id,
+                def.defaultDir8,
+                BAKE_PPV_DEFAULT,
+              );
+              if (frames.length > 0) {
+                applyVoxelEntry(
+                  {
+                    id: `breached_${def.id}`,
+                    name: `${def.label.en} (Reruntuhan)`,
+                    at: 0,
+                    character: ch,
+                    registryId: def.id,
+                    gameSlot: def.gameSlot,
+                    assetKind: 'prop',
+                    manifest: { ...rubbleManifest, frames: [] },
+                  },
+                  rubbleCanvas,
+                  frames,
+                );
+              }
+            }
+          };
+
           // 1) Try pre-baked single-file atlas saved on server for this theme (skip if Mars builtin override)
           if (!isMarsBattle || (activeThemeId !== 'default' && activeThemeId !== 'gurun')) {
             const serverPrebaked = await applyPrebakedAtlas(
               `/api/voxel-themes/${encodeURIComponent(activeThemeId)}/atlas.json`,
               `/api/voxel-themes/${encodeURIComponent(activeThemeId)}/atlas.png`,
               themeUpdatedAt,
+              themeBakeSettings,
             );
             if (serverPrebaked) {
               loadInfo = { themeId: activeThemeId, serverEntries: serverEntries.length, source: 'server_prebaked' };
               bakeVoxelBannerFrames();
+              backfillMissingBreachedSprites(false);
               atlasObj.version += 1;
               report(1, 'prebaked');
               onReady();
@@ -678,66 +818,56 @@ export function buildPixelSpriteAtlas(): PixelSpriteAtlas {
             const staticPrebaked = await applyPrebakedAtlas(
               '/voxel-default-atlas.json',
               '/voxel-default-atlas.png',
+              undefined,
+              themeBakeSettings,
             );
             if (staticPrebaked) {
               loadInfo = { themeId: activeThemeId, serverEntries: 0, source: 'static_prebaked' };
               bakeVoxelBannerFrames();
               // Re-bake Rice Paddy & moat-bordering walls/bridges (without huge cast shadow boxes in the water)
               for (const regId of [
-                'structure.rice_paddy',
-                'wall.stone',
-                'wall.stone.v',
-                'wall.stone.corner',
-                'structure.bridge.stone',
-                'structure.tower.watch',
-                'structure.gate.stone',
-                'fauna.lizard',
-                'fauna.deer',
-                'fauna.junglefowl',
+                'structure.resource_field',
+                'wall.perimeter_h',
+                'wall.perimeter_v',
+                'wall.corner_bastion',
+                'structure.bridge',
+                'structure.defense_tower',
+                'structure.main_gate',
+                'fauna.critter_small',
+                'fauna.herbivore_med',
+                'fauna.bird_small',
                 'fx.fire',
                 'fx.smoke',
-                'siege.battering_ram',
-                'siege.siege_tower',
+                'siege.direct_artillery',
+                'support.field_medic',
               ] as const) {
                 const ch = buildAssetById(regId);
                 const def = VOXEL_REGISTRY_BY_ID[regId];
                 if (ch && def) {
                   const wantGroundShadow = !regId.startsWith('fx.');
-                  const isSiegeRebake = regId.startsWith('siege.');
+                  const isSiegeRebake = regId.startsWith('siege.') || regId.startsWith('support.');
                   const isFaunaRebake = regId.startsWith('fauna.');
+                  const anims = Object.keys(ch.animations ?? {});
+                  if (anims.length === 0) anims.push('idle');
                   const baked = bakeSpritesheetNative(ch, {
                     angles: def.defaultDir8,
-                    anims: Object.keys(ch.animations ?? {}),
+                    anims,
                     framesPerClip: isSiegeRebake || isFaunaRebake ? 2 : 1,
                     pxPerVoxel: BAKE_PPV_DEFAULT,
                     groundShadow: wantGroundShadow,
+                    bakeSettings: themeBakeSettings,
                   });
                   const extraSiege: MappedGameFrame[] = [];
-                  if (regId === 'siege.battering_ram') {
-                    const wreckChar = collapseVoxelCharacter(ch);
-                    const wreck = bakeSpritesheetNative(wreckChar, {
-                      angles: def.defaultDir8,
-                      anims: ['idle'],
-                      framesPerClip: 1,
-                      pxPerVoxel: BAKE_PPV_DEFAULT,
-                      groundShadow: true,
-                    });
-                    for (const m of mapFramesToGameKeys(wreck.manifest.frames, def.gameSlot)) {
-                      const wKey = `wreck_battering_ram_${m.frame.angle8 ?? m.frame.angle}`;
-                      extraSiege.push({
-                        ...m,
-                        srcKey: wKey,
-                        destKey: m.destKey.replace(/_(idle|attack)_\d+$/, '_breached'),
-                        frame: { ...m.frame, key: wKey },
-                        src: wreck.canvas,
-                      });
-                    }
-                  } else if (regId === 'siege.siege_tower') {
+                  if (regId === 'siege.direct_artillery') {
+                    extraSiege.push(
+                      ...buildBreachedMappedFrames(ch, def.gameSlot, def.id, def.defaultDir8, BAKE_PPV_DEFAULT).frames,
+                    );
+                  } else if (regId === 'support.field_medic') {
                     for (const fr of baked.manifest.frames) {
                       if (fr.anim === 'death') {
                         extraSiege.push({
                           srcKey: fr.key,
-                          destKey: `siege_tower_${fr.angle}_death_${fr.frame}`,
+                          destKey: `field_medic_${fr.angle}_death_${fr.frame}`,
                           frame: fr,
                         });
                       }
@@ -759,123 +889,12 @@ export function buildPixelSpriteAtlas(): PixelSpriteAtlas {
                   );
                 }
               }
-              // Bake collapsed 3D wreckage for Trebuchet too (so destroyed trebuchets collapse instead of squashing)
-              {
-                const trebCh = buildAssetById('siege.trebuchet');
-                const trebDef = VOXEL_REGISTRY_BY_ID['siege.trebuchet'];
-                if (trebCh && trebDef) {
-                  const wreckChar = collapseVoxelCharacter(trebCh);
-                  const wreck = bakeSpritesheetNative(wreckChar, {
-                    angles: trebDef.defaultDir8,
-                    anims: ['idle'],
-                    framesPerClip: 1,
-                    pxPerVoxel: BAKE_PPV_DEFAULT,
-                    groundShadow: true,
-                  });
-                  const mappedWreck: MappedGameFrame[] = mapFramesToGameKeys(
-                    wreck.manifest.frames,
-                    trebDef.gameSlot,
-                  ).map((m) => {
-                    const wKey = `wreck_trebuchet_${m.frame.angle8 ?? m.frame.angle}`;
-                    return {
-                      ...m,
-                      srcKey: wKey,
-                      destKey: m.destKey.replace(/_(idle|attack)_\d+$/, '_breached'),
-                      frame: { ...m.frame, key: wKey },
-                      src: wreck.canvas,
-                    };
-                  });
-                  if (mappedWreck.length > 0) {
-                    applyVoxelEntry(
-                      {
-                        id: 'builtin_siege_trebuchet_wreck',
-                        name: 'Trebuchet Wreck',
-                        at: 0,
-                        character: wreckChar,
-                        registryId: trebDef.id,
-                        gameSlot: trebDef.gameSlot,
-                        assetKind: 'prop',
-                        manifest: {
-                          ...wreck.manifest,
-                          frames: wreck.manifest.frames.map((f) => ({
-                            ...f,
-                            key: `wreck_trebuchet_${f.angle8 ?? f.angle}`,
-                          })),
-                        },
-                      },
-                      wreck.canvas,
-                      mappedWreck,
-                    );
-                  }
-                }
-              }
-              // Re-bake chunky scorched rubble variants for buildings over the prebaked sand-like ruins
-              for (const regId of [
-                'structure.house.wood',
-                'structure.tower.watch',
-                'structure.gate.stone',
-                'structure.barracks',
-                'structure.granary',
-                'structure.forge',
-                'structure.market',
-                'structure.palace',
-                'structure.camp.tent',
-              ] as const) {
-                const ch = buildAssetById(regId);
-                const def = VOXEL_REGISTRY_BY_ID[regId];
-                if (ch && def && def.gameSlot.kind === 'structure') {
-                  const slotId = def.gameSlot.id;
-                  const rubbleChar = collapseVoxelCharacter(ch);
-                  const rubbleAngles = def.defaultDir8.length ? def.defaultDir8 : [0, 2, 4, 6];
-                  const rubble = bakeSpritesheetNative(rubbleChar, {
-                    angles: rubbleAngles,
-                    anims: ['idle'],
-                    framesPerClip: 1,
-                    pxPerVoxel: BAKE_PPV_DEFAULT,
-                    groundShadow: true,
-                  });
-                  const mappedRubble: MappedGameFrame[] = mapFramesToGameKeys(
-                    rubble.manifest.frames,
-                    def.gameSlot,
-                  ).map((m) => {
-                    const ruinKey = `ruin_${slotId}_${m.frame.angle8 ?? m.frame.angle}`;
-                    const destBreached = m.destKey.replace(/_0$/, '_breached');
-                    return {
-                      ...m,
-                      srcKey: ruinKey,
-                      destKey: destBreached,
-                      frame: { ...m.frame, key: ruinKey },
-                      src: rubble.canvas,
-                    };
-                  });
-                  if (mappedRubble.length > 0) {
-                    applyVoxelEntry(
-                      {
-                        id: `builtin_${regId}_rubble`,
-                        name: `${def.label.en} Rubble`,
-                        at: 0,
-                        character: rubbleChar,
-                        registryId: def.id,
-                        gameSlot: def.gameSlot,
-                        assetKind: 'prop',
-                        manifest: {
-                          ...rubble.manifest,
-                          frames: rubble.manifest.frames.map((f) => ({
-                            ...f,
-                            key: `ruin_${slotId}_${f.angle8 ?? f.angle}`,
-                          })),
-                        },
-                      },
-                      rubble.canvas,
-                      mappedRubble,
-                    );
-                  }
-                }
-              }
-              // Bake any newly added builtin registry units (e.g. char.laser_rifle) missing from the prebaked atlas
+              // Re-bake chunky scorched rubble variants for buildings, walls & heavy artillery over prebaked atlas
+              backfillMissingBreachedSprites(true);
+              // Bake any newly added builtin registry units (e.g. char.special_ranged) missing from the prebaked atlas
               if (!rects.has('laser_rifle_attacker_0_idle_0')) {
-                const laserCh = buildAssetById('char.laser_rifle');
-                const laserDef = VOXEL_REGISTRY_BY_ID['char.laser_rifle'];
+                const laserCh = buildAssetById('char.special_ranged');
+                const laserDef = VOXEL_REGISTRY_BY_ID['char.special_ranged'];
                 if (laserCh && laserDef) {
                   const baked = bakeSpritesheetNative(laserCh, {
                     angles: laserDef.defaultDir8,
@@ -883,6 +902,7 @@ export function buildPixelSpriteAtlas(): PixelSpriteAtlas {
                     framesPerClip: 2,
                     pxPerVoxel: BAKE_PPV_DEFAULT,
                     groundShadow: true,
+                    bakeSettings: themeBakeSettings,
                   });
                   applyVoxelEntry(
                     {
@@ -934,98 +954,88 @@ export function buildPixelSpriteAtlas(): PixelSpriteAtlas {
 
           for (let i = 0; i < allEntries.length; i++) {
             const entry = allEntries[i];
+            if (
+              entry.registryId === 'siege.ladder_crew' ||
+              (entry.gameSlot?.kind === 'siege' && entry.gameSlot.id === 'ladder_crew')
+            ) {
+              report((i + 1) / total, entry.name);
+              continue;
+            }
+            const canonicalRegId = resolveRegistryId(entry.registryId);
+            const canonicalSlot = resolveGameSlot(entry.gameSlot, entry.registryId);
+            const entryResolved = {
+              ...entry,
+              registryId: canonicalRegId ?? entry.registryId,
+              gameSlot: canonicalSlot,
+            };
             try {
               if (entry.sheetDataUrl && entry.manifest) {
                 await new Promise<void>((resolve) => {
                   const voxImg = new Image();
                   voxImg.onload = () => {
-                    applyVoxelEntry(entry, voxImg);
+                    applyVoxelEntry(entryResolved, voxImg);
                     resolve();
                   };
                   voxImg.onerror = () => resolve();
                   voxImg.src = entry.sheetDataUrl as string;
                 });
               } else if (entry.character) {
-                const def = entry.registryId ? VOXEL_REGISTRY_BY_ID[entry.registryId] : undefined;
-                const cacheKey = voxCacheKey(entry);
+                const def = canonicalRegId ? VOXEL_REGISTRY_BY_ID[canonicalRegId] : undefined;
+                const cacheKey = voxCacheKey(entryResolved, themeBakeSettings);
                 let baked = voxBakeCache.get(cacheKey);
                 if (!baked) {
-                  const wantGroundShadow = !(entry.registryId ?? '').startsWith('fx.');
+                  const wantGroundShadow = !(canonicalRegId ?? '').startsWith('fx.');
                   const hasBlink = Boolean(
                     entry.character.lights &&
                       Object.values(entry.character.lights).some((l) => Boolean(l?.blink)),
                   );
+                  const anims = Object.keys(entry.character.animations ?? {});
+                  if (anims.length === 0) anims.push('idle');
                   baked = bakeSpritesheetNative(entry.character, {
                     angles: def?.defaultDir8 ?? [0, 2, 4, 6],
-                    anims: Object.keys(entry.character.animations ?? {}),
+                    anims,
                     framesPerClip:
-                      def?.kind === 'character' || def?.kind === 'siege' || (entry.registryId ?? '').startsWith('fauna.')
+                      def?.kind === 'character' || def?.kind === 'siege' || (canonicalRegId ?? '').startsWith('fauna.')
                         ? 2
                         : def?.kind === 'tree' || hasBlink
                           ? 4
                           : 1,
                     pxPerVoxel: BAKE_PPV_DEFAULT,
                     groundShadow: wantGroundShadow,
+                    bakeSettings: themeBakeSettings,
                   });
                   voxBakeCache.set(cacheKey, baked);
                 }
-                // Ruins: bake a collapsed rubble variant for structures/walls so a
-                // breached building renders as scattered debris instead of intact art.
+                // Ruins: bake a collapsed rubble variant for structures/walls/artillery so breached objects render as debris.
                 const extra: MappedGameFrame[] = [];
-                if (entry.gameSlot?.kind === 'structure') {
-                  const rubbleKey = `${cacheKey}|rubble`;
-                  let rubble = voxBakeCache.get(rubbleKey);
-                  if (!rubble) {
-                    const rubbleChar = collapseVoxelCharacter(entry.character);
-                    rubble = bakeSpritesheetNative(rubbleChar, {
-                      angles: def?.defaultDir8 ?? [0, 2, 4, 6],
-                      anims: ['idle'],
-                      framesPerClip: 1,
-                      pxPerVoxel: BAKE_PPV_DEFAULT,
-                      groundShadow: true,
-                    });
-                    voxBakeCache.set(rubbleKey, rubble);
-                  }
-                  for (const m of mapFramesToGameKeys(rubble.manifest.frames, entry.gameSlot)) {
-                    // Unique key so rubble never collides with intact sheet keys, while preserving
-                    // exact mapFramesToGameKeys angle mapping (e.g. axisDir8 for gatehouse/wall_h).
-                    const ruinKey = `ruin_${entry.gameSlot.id}_${m.frame.angle8 ?? m.frame.angle}`;
-                    extra.push({
-                      ...m,
-                      srcKey: ruinKey,
-                      destKey: m.destKey.replace(/_0$/, '_breached'),
-                      frame: { ...m.frame, key: ruinKey },
-                      src: rubble.canvas,
-                      depthSrc: rubble.depthCanvas,
-                    } as MappedGameFrame & { depthSrc?: CanvasImageSource });
-                  }
-                } else if (entry.gameSlot?.kind === 'siege' && (entry.gameSlot.id === 'trebuchet' || entry.gameSlot.id === 'battering_ram')) {
-                  const wreckKey = `${cacheKey}|wreck`;
-                  let wreck = voxBakeCache.get(wreckKey);
-                  if (!wreck) {
-                    const wreckChar = collapseVoxelCharacter(entry.character);
-                    wreck = bakeSpritesheetNative(wreckChar, {
-                      angles: def?.defaultDir8 ?? [0, 2, 4, 6],
-                      anims: ['idle'],
-                      framesPerClip: 1,
-                      pxPerVoxel: BAKE_PPV_DEFAULT,
-                      groundShadow: true,
-                    });
-                    voxBakeCache.set(wreckKey, wreck);
-                  }
-                  for (const m of mapFramesToGameKeys(wreck.manifest.frames, entry.gameSlot)) {
-                    const wKey = `wreck_${entry.gameSlot.id}_${m.frame.angle8 ?? m.frame.angle}`;
-                    extra.push({
-                      ...m,
-                      srcKey: wKey,
-                      destKey: m.destKey.replace(/_(idle|attack)_\d+$/, '_breached'),
-                      frame: { ...m.frame, key: wKey },
-                      src: wreck.canvas,
-                      depthSrc: wreck.depthCanvas,
-                    } as MappedGameFrame & { depthSrc?: CanvasImageSource });
+                if (
+                  canonicalSlot &&
+                  (canonicalSlot.kind === 'structure' ||
+                    (canonicalSlot.kind === 'siege' &&
+                      (canonicalSlot.id === 'heavy_artillery' || canonicalSlot.id === 'direct_artillery')))
+                ) {
+                  extra.push(
+                    ...buildBreachedMappedFrames(
+                      entry.character,
+                      canonicalSlot,
+                      canonicalRegId ?? entry.registryId ?? '',
+                      def?.defaultDir8 ?? [0, 2, 4, 6],
+                      BAKE_PPV_DEFAULT,
+                      cacheKey,
+                    ).frames,
+                  );
+                } else if (canonicalSlot?.kind === 'siege' && canonicalSlot.id === 'field_medic') {
+                  for (const fr of baked.manifest.frames) {
+                    if (fr.anim === 'death') {
+                      extra.push({
+                        srcKey: fr.key,
+                        destKey: `field_medic_${fr.angle}_death_${fr.frame}`,
+                        frame: fr,
+                      });
+                    }
                   }
                 }
-                applyVoxelEntry({ ...entry, manifest: baked.manifest }, baked.canvas, extra, baked.depthCanvas);
+                applyVoxelEntry({ ...entryResolved, manifest: baked.manifest }, baked.canvas, extra, baked.depthCanvas);
               }
             } catch (err) {
               console.warn(`[voxel-atlas] entry "${entry.name}" gagal:`, err);
@@ -1053,10 +1063,11 @@ export function buildPixelSpriteAtlas(): PixelSpriteAtlas {
             }
             void saveServerVoxelThemeAtlas(activeThemeId, {
               manifest: {
-                schemaVersion: 9,
+                schemaVersion: 10,
                 size: width,
                 ppv: VOXEL_ATLAS_PPV,
                 themeUpdatedAt,
+                bakeSettings: themeBakeSettings,
                 rects: rectsObj,
               },
               pngDataUrl: canvas.toDataURL('image/png'),

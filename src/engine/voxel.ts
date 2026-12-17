@@ -5,9 +5,12 @@ import {
   GAME_TO_DIR8,
   VOXEL_8_ANGLES,
   VOXEL_ANGLES,
+  getSunVectorFromBake,
+  normalizeVoxelBakeSettings,
   type VoxelAnimClip,
   type VoxelAngleId,
   type VoxelAssetKind,
+  type VoxelBakeSettings,
   type VoxelCharacter,
   type VoxelChatMessage,
   type VoxelKeyframe,
@@ -16,63 +19,68 @@ import {
   type VoxelValidation,
   type VoxelVec3,
 } from '../types/voxel';
-import { VOXEL_ASSET_REGISTRY } from '../data/voxelAssetRegistry';
+import { VOXEL_ASSET_REGISTRY, resolveRegistryId } from '../data/voxelAssetRegistry';
+import { bakeSheetKey, loadBakeSheet, storeBakeSheet } from '../lib/bakeSheetCache';
 
-export const VOXEL_SYSTEM_PROMPT = `You are a 3D Voxel Character & Procedural Animation Architect for a Three.js game engine.
-Your task is to convert a text description or reference image into a strict, compact, valid JSON object representing a rigged 3D voxel character and its animations.
+export const VOXEL_SYSTEM_PROMPT = `3D Voxel Character Architect (Three.js, Y-up, +X=left, +Z=front, y=0 ground, 1 voxel=0.1m, max y<=20).
+Output ONLY raw valid JSON (no markdown, no comments).
 
-### 1. SPATIAL & SCALE RULES (STRICT)
-- Scale: 1 voxel = 0.1 meters (10 cm).
-- Total Height Limit: Maximum 20 voxels tall (2.0m) in neutral standing pose (y = 0 at ground level up to y <= 20).
-- Coordinate System: Right-handed Y-up (+X = character's left, -X = character's right, +Y = up, +Z = forward facing).
-- Articulated Parts: NEVER output a single merged mesh. Split the character into rigid articulated parts:
-  - Required: pelvis, torso, head, armL, armR, legL, legR
-  - Optional: weaponR, shieldL, backpack, tail
+SCHEMA:
+{"name":"...","palette":{"1":"#RRGGBB"},"parts":{"legL":{"size":[2,8,2],"pivot":[1,8,0],"offset":[0,0,-1],"ops":[["box",0,0,0,1,1,1,"4"],["box",0,2,0,1,7,1,"1"]]}},"animations":{"idle":{"duration":1.6,"loop":true,"tracks":{"torso":[[0,[0,0,0]],[0.5,[2,0,0]],[1,[0,0,0]]]}}}}
 
-### 2. VOXEL ENCODING FORMAT (TOKEN-EFFICIENT)
-- Define a compact palette mapping single alphanumeric keys ("1", "2", "a", etc.) to #RRGGBB hex colors. "0" is ALWAYS reserved for empty/transparent space.
-- For each body part:
-  - size: [sx, sy, sz] integer dimensions of that part's local bounding box.
-  - pivot: [px, py, pz] joint rotation origin in world voxel coordinates (relative to ground center [0, 0, 0]).
-  - offset: [ox, oy, oz] local voxel offset from the part's pivot to the minimum corner (0,0,0) of its local layers grid.
-  - layers: Array of sy strings (ordered from bottom y = 0 to top y = sy - 1). Each string represents a flattened sz * sx 2D slice (ordered row-by-row from back z = 0 to front z = sz - 1, and left x = 0 to right x = sx - 1).
-  - Exact length check: layers.length === sy, and every string in layers MUST have exact length sx * sz.
+LOCAL VOXEL OPS (ALWAYS "ops", NEVER "layers", max 6 ops/part):
+Writes to local [0..sx-1, 0..sy-1, 0..sz-1] (later ops overwrite; k="0" carves):
+- ["box", x0,y0,z0, x1,y1,z1, "k"]
+- ["ellip", cx,cy,cz, rx,ry,rz, "k"]
+- ["cyl", cx,y0,cz, rBot,rTop,y1, "k"]
+- ["line", x0,y0,z0, x1,y1,z1, "k", r, shape?] ("circle"|"box")
+- ["polyline", "circle"|"box", [[x,y,z,r,"k"],...]] or ["polyline", n, x0,y0,z0,r0,"k0", ..., shape?] (tapered limb/horn/cape)
+- ["pt", x,y,z, "k"]
 
-### 3. ANIMATION CONTRACT (KEYFRAME + PROCEDURAL)
-- Output an animations dictionary containing clips: idle, walk, attack, death.
-- Each clip defines:
-  - duration: float in seconds.
-  - loop: boolean.
-  - tracks: Object mapping partName to an array of keyframes [timeRatio, [rotX, rotY, rotZ], [posOffsetX, posOffsetY, posOffsetZ]]:
-    - timeRatio: 0.0 to 1.0.
-    - rotX, rotY, rotZ: Euler angles in degrees (converted to radians by viewer).
-    - posOffset: Optional [dx, dy, dz] in voxel units (default [0,0,0]).
+STANDARD HUMANOID RIG (y=0 ground; STRICTLY enforce offset[1]+size[1]<=20 on ALL parts!):
+- legL: size[2,8,2], pivot[1,8,0], offset[0,0,-1]
+- legR: size[2,8,2], pivot[-1,8,0], offset[-2,0,-1]
+- pelvis: size[6,2,2], pivot[0,9,0], offset[-3,8,-1]
+- torso: size[6,6,3], pivot[0,10,0], offset[-3,10,-1]
+- head: size[4,4,4], pivot[0,16,0], offset[-2,16,-2] (face +Z: z=3). For tall hats/plumes, lower head/torso/leg heights so top <= 20!
+- armL: size[2,6,2], pivot[3,15,0], offset[3,10,-1]
+- armR: size[2,6,2], pivot[-3,15,0], offset[-5,10,-1]
+- Optional: weaponR (parent:"armR", near [-4,10,1]), shieldL (parent:"armL", near [5,12,1]), backpack (parent:"torso"), tail.
+- Hierarchy (FK): parts automatically follow parent ("pelvis"->"torso"->"head"/"armL"/"armR"/"backpack", "armR"->"weaponR", "armL"->"shieldL", or custom "parent":"<name>"; ""="none" for root). Child tracks are LOCAL offsets relative to parent!
+- Animation: set "animPreset":"humanoid_melee" or "humanoid_caster" to auto-generate smooth FK idle/walk/attack/death (saves ~250 tokens!). Add "animations":{...} only to override specific clips. "0"=empty (never in palette).`;
 
-### 4. OUTPUT RULES
-- Output ONLY raw, valid JSON. No markdown fences, no commentary, no trailing commas.
-- Ensure bilateral symmetry for humanoid base parts (armL/armR, legL/legR) unless asymmetry is explicitly requested.
-- Keep silhouettes readable at 20-voxel resolution: emphasize distinct headgear, shoulder pads, torso armor/clothing contrast, and clear limb separation.
-- Shape sketch: {"name":"...","palette":{"1":"#RRGGBB"},"parts":{"torso":{"size":[6,6,3],"pivot":[0,10,0],"offset":[-3,10,-1],"layers":["..."]}, "...":"..."},"animations":{"idle":{"duration":1.6,"loop":true,"tracks":{...}},"walk":{...},"attack":{...},"death":{...}}}`;
+export const VOXEL_PROP_SYSTEM_PROMPT = `3D Voxel Prop Architect (Three.js isometric, Y-up, +X=left, +Z=front, y=0 ground, 1 voxel=0.1m).
+Output ONLY raw valid JSON (no markdown, no comments).
 
-export const VOXEL_PROP_SYSTEM_PROMPT = `You are a 3D Voxel Prop Architect for a Three.js isometric game engine.
-Convert a text description or reference image into a strict, compact, valid JSON object representing a rigged voxel PROP (tree, plant, building, tower, rock, decoration — NOT a character).
+SCHEMA:
+{"name":"...","palette":{"1":"#6B4423","2":"#3A7D32"},"parts":{"trunk":{"size":[16,22,16],"pivot":[0,0,0],"offset":[-8,0,-8],"ops":[["cyl",8,0,8,3,2,18,"1"],["line",8,14,8,14,20,10,"1",1]]},"canopy":{"size":[18,10,18],"pivot":[0,18,0],"offset":[-9,18,-9],"ops":[["ellip",9,4,9,8,4,8,"2"]]}},"animations":{"idle":{"duration":2.4,"loop":true,"tracks":{"canopy":[[0,[0,0,0]],[0.5,[0,0,3]],[1,[0,0,0]]]}}}}
 
-### 1. SPATIAL & SCALE RULES (STRICT)
-- Scale: 1 voxel = 0.1 meters (10 cm). Ground level y = 0, right-handed Y-up (+X = left, +Z = front).
-- Height (1 voxel = 10cm, physical): grass tufts 3-8 voxels (0.3-0.8m), small rocks 3-16, trees 35-56 (3.5-5.6m), houses ~40-50 (4-5m to roof peak), towers/gates/palaces 70-100, fortress walls 40-60 tall. Size footprints in voxels the same way (a 4m-wide house = 40 voxels).
-- Articulated Parts: split into rigid named parts that can sway/move separately (tree: trunk, canopy, canopyTop; house: base, roof, chimney, smoke; tower: frame, platform, cabin, roof, banner). NEVER one merged mesh. Part names are free-form.
+LOCAL VOXEL OPS (ALWAYS "ops" for EVERY part, NEVER "layers", max 8 ops/part):
+Writes to local [0..sx-1, 0..sy-1, 0..sz-1] (later ops overwrite; k="0" carves):
+- ["box", x0,y0,z0, x1,y1,z1, "k"] (use "0" to hollow interiors/doorways)
+- ["ellip", cx,cy,cz, rx,ry,rz, "k"]
+- ["cyl", cx,y0,cz, rBot,rTop,y1, "k"]
+- ["line", x0,y0,z0, x1,y1,z1, "k", r, shape?] ("circle"|"box")
+- ["polyline", "circle"|"box", [[x,y,z,r,"k"],...]] or ["polyline", n, x0,y0,z0,r0,"k0", ..., shape?] (tapered trunks/cones/roots)
+- ["pt", x,y,z, "k"]
 
-### 2. VOXEL ENCODING FORMAT (TOKEN-EFFICIENT)
-- palette: single alphanumeric keys ("1","2",...) -> #RRGGBB. "0" is ALWAYS reserved for empty/transparent space (use it to hollow out frames/interiors).
-- Per part: size [sx,sy,sz]; pivot = joint origin in world voxel coords; offset = minimum corner (0,0,0) in world voxel coords; layers = sy strings bottom-to-top, each flattened sz*sx (row z=0..sz-1, x=0..sx-1). layers.length === sy and every string length === sx*sz exactly.
+RULES:
+- Physical scale (1 voxel=10cm, MUST match category footprint):
+  * grass: 4-8 tall; rock: 4-18 tall.
+  * tree (grove): ALWAYS generate a cluster of 3-5 varied trees in 1 asset (spread across ~48x48 footprint, heights 36-68) with gnarled branching trunks ("line" ops) and organic jagged stepped foliage pads/clusters (6+ overlapping flattened sub-clusters with "0" carve notches and leaf fringes — NEVER smooth lollipop balls, and NO solid green ground disc).
+  * rice_paddy / farm: WIDE FLAT ground-flush footprint ~172x12x172 (offset[-86,0,-86]) with low y=0..2 earthen dikes (NEVER tall stepped blocks!), irregular organic asymmetric plots, shallow water, and varied crop clumps.
+  * buildings: house ~92x76x84; camp ~112x94x94; market ~104x74x82; granary ~96x102x96; forge ~108x112x90; barracks ~126x96x88; watchtower ~100x160x100 (taller & wider than walls); palace ~184x178x144; bridge X-axis [200,30,96] offset[-100,0,-48].
+  * walls/gates (EXACT tile span & axis): wall_h (SE-NW) X-axis [164,74,32] offset[-82,0,-16]; wall_v (SW-NE) Z-axis [32,74,164] offset[-16,0,-82]; wall_corner L-junction [104,78,104] offset[-24,0,-24]; palisade X-axis [128,54,22] offset[-64,0,-11]; gatehouse X-axis [276,168,70] offset[-138,0,-35] locking flush with 74-tall walls.
+- "parts" MUST be an object of named rigid parts (never 1 merged mesh, never array). Optional "parent":"partName" attaches articulated sub-parts (e.g. turret->barrel) so they inherit parent transforms.
+- Animation: set "animPreset":"prop_sway" (or provide "animations":{"idle":...}). Use multi-tone shading (dark underside, mid body, bright top).`;
 
-### 3. ANIMATION CONTRACT
-- animations MUST contain at least "idle" (looping ambient motion): trees sway (canopy rotZ/rotX ±2-5 degrees, phase-offset per canopy layer), banners wave (rotY), smoke rises (posOffset +Y loop). Static buildings may have an almost-static idle with small moving details only.
-- Clip shape: {"duration":seconds,"loop":bool,"tracks":{partName:[[timeRatio,[rotX,rotY,rotZ degrees],[posOffset dx,dy,dz]], ...]}}.
-
-### 4. OUTPUT RULES
-- Output ONLY raw valid JSON (same top-level shape as character spec: name, palette, parts, animations). No markdown fences, no commentary.
-- Front (+Z) should carry doors/windows/signage. Keep silhouette readable at low resolution; strong value contrast between separate parts.`;
+export const VOXEL_EDIT_PATCH_PREFIX = `EDIT MODE (PATCH ONLY - DO NOT RETURN UNCHANGED PARTS):
+Return ONLY a compact JSON patch with changed fields:
+{"patch":true,"name":"optional","palette":{"k":"#RRGGBB"},"parts":{"changedOrNewPart":{"size":[...],"pivot":[...],"offset":[...],"ops":[...]}},"deleteParts":["optional"],"animations":{"changedAnim":{...}}}
+Rules:
+1. Only include palette keys, parts, or animations you modified/added. Use "ops" for new/modified parts.
+2. STRICT: offset[1]+size[1] <= 20 on every character part!
+CURRENT SPECIMEN SUMMARY:`;
 
 export function inferKind(c: VoxelCharacter | null | undefined): VoxelAssetKind {
   if (!c?.parts) return 'character';
@@ -130,8 +138,7 @@ export function validateCharacter(c: VoxelCharacter, kind: VoxelAssetKind = 'cha
     if (bad.size) errors.push(`${name}: karakter tidak ada di palette: ${[...bad].join(' ')}`);
     height = Math.max(height, (part.offset?.[1] ?? 0) + sy);
   }
-  const maxH = kind === 'prop' ? 200 : (c.parts && 'horseBody' in c.parts ? 24 : 20);
-  if (height > maxH) errors.push(`tinggi total ${height} voxel > batas ${maxH}`);
+  // ponytail: no height cap (large monsters are allowed); add a size limit only if bake perf becomes an issue.
   const requiredAnims = kind === 'prop' ? (['idle'] as const) : REQUIRED_ANIMS;
   for (const anim of requiredAnims) {
     if (!c.animations?.[anim]) errors.push(`animasi wajib hilang: ${anim}`);
@@ -146,6 +153,316 @@ export function validateCharacter(c: VoxelCharacter, kind: VoxelAssetKind = 'cha
     }
   }
   return { errors, warnings, height };
+}
+
+function decodeRleLayer(raw: string): string {
+  const s = raw.trim();
+  if (!s.includes('*')) return s.replace(/[,\s]+/g, '');
+  let out = '';
+  for (const tok of s.split(/[,\s]+/).filter(Boolean)) {
+    const m = /^([a-zA-Z0-9])\*(\d+)$/.exec(tok);
+    out += m ? m[1].repeat(Math.min(40000, parseInt(m[2], 10))) : tok;
+  }
+  return out;
+}
+
+function decodeRleLayers(layers: unknown): string[] {
+  if (!Array.isArray(layers)) return [];
+  const out: string[] = [];
+  for (const item of layers) {
+    const raw = typeof item === 'string' ? item.trim() : '';
+    if (raw === '=' || raw === '^') out.push(out.length ? out[out.length - 1] : '');
+    else out.push(decodeRleLayer(raw));
+  }
+  return out;
+}
+
+/** Compile compact 3D voxel primitives ("ops") into flattened Y-up layers. */
+export function compilePartOps(size: VoxelVec3, ops: unknown[]): string[] {
+  const [sx, sy, sz] = size;
+  const grid = new Array<string>(sx * sy * sz).fill('0');
+  const setV = (x: number, y: number, z: number, k: string) => {
+    const xi = Math.round(x), yi = Math.round(y), zi = Math.round(z);
+    if (xi >= 0 && xi < sx && yi >= 0 && yi < sy && zi >= 0 && zi < sz) {
+      grid[(yi * sz + zi) * sx + xi] = k;
+    }
+  };
+  const normalizeTubeShape = (rawShape: unknown): 'circle' | 'box' => {
+    const s = typeof rawShape === 'string' ? rawShape.trim().toLowerCase() : '';
+    return s === 'box' || s === 'square' || s === 'cube' || s === 'kotak' || s === 'b' ? 'box' : 'circle';
+  };
+  const stampTubeSegment = (
+    x0: number, y0: number, z0: number, r0: number, k0: string,
+    x1: number, y1: number, z1: number, r1: number, k1: string,
+    shape: 'circle' | 'box',
+  ) => {
+    const steps = Math.max(1, Math.ceil(Math.max(Math.abs(x1 - x0), Math.abs(y1 - y0), Math.abs(z1 - z0)) * 2));
+    for (let i = 0; i <= steps; i++) {
+      const t = i / steps;
+      const px = x0 + (x1 - x0) * t;
+      const py = y0 + (y1 - y0) * t;
+      const pz = z0 + (z1 - z0) * t;
+      const pr = Math.max(0, r0 + (r1 - r0) * t);
+      const pk = t < 0.5 ? k0 : k1;
+      if (pr <= 0.4) {
+        setV(px, py, pz, pk);
+        continue;
+      }
+      const cr = Math.ceil(pr);
+      for (let dy = -cr; dy <= cr; dy++) {
+        for (let dz = -cr; dz <= cr; dz++) {
+          for (let dx = -cr; dx <= cr; dx++) {
+            const inside = shape === 'box'
+              ? (Math.abs(dx) <= pr + 0.15 && Math.abs(dy) <= pr + 0.15 && Math.abs(dz) <= pr + 0.15)
+              : (dx * dx + dy * dy + dz * dz <= pr * pr + 0.25);
+            if (inside) setV(px + dx, py + dy, pz + dz, pk);
+          }
+        }
+      }
+    }
+  };
+  for (const op of ops) {
+    if (!Array.isArray(op) || op.length < 2) continue;
+    const cmd = String(op[0]);
+    if (cmd === 'box' && op.length >= 8) {
+      const [x0, y0, z0, x1, y1, z1] = op.slice(1, 7).map(Number);
+      const k = String(op[7]);
+      for (let y = Math.min(y0, y1); y <= Math.max(y0, y1); y++)
+        for (let z = Math.min(z0, z1); z <= Math.max(z0, z1); z++)
+          for (let x = Math.min(x0, x1); x <= Math.max(x0, x1); x++) setV(x, y, z, k);
+    } else if (cmd === 'ellip' && op.length >= 8) {
+      const [cx, cy, cz, rx, ry, rz] = op.slice(1, 7).map(Number);
+      const k = String(op[7]);
+      const arx = Math.max(0.5, rx), ary = Math.max(0.5, ry), arz = Math.max(0.5, rz);
+      for (let y = Math.floor(cy - ary); y <= Math.ceil(cy + ary); y++)
+        for (let z = Math.floor(cz - arz); z <= Math.ceil(cz + arz); z++)
+          for (let x = Math.floor(cx - arx); x <= Math.ceil(cx + arx); x++) {
+            if (((x - cx) / arx) ** 2 + ((y - cy) / ary) ** 2 + ((z - cz) / arz) ** 2 <= 1.05) setV(x, y, z, k);
+          }
+    } else if (cmd === 'cyl' && op.length >= 8) {
+      const [cx, y0, cz, rBot, rTop, y1] = op.slice(1, 7).map(Number);
+      const k = String(op[7]);
+      const lo = Math.min(y0, y1), hi = Math.max(y0, y1);
+      for (let y = lo; y <= hi; y++) {
+        const t = hi === lo ? 0 : (y - lo) / (hi - lo);
+        const r = Math.max(0.5, rBot + (rTop - rBot) * t);
+        for (let z = Math.floor(cz - r); z <= Math.ceil(cz + r); z++)
+          for (let x = Math.floor(cx - r); x <= Math.ceil(cx + r); x++)
+            if ((x - cx) ** 2 + (z - cz) ** 2 <= r * r + 0.25) setV(x, y, z, k);
+      }
+    } else if (cmd === 'line' && op.length >= 8) {
+      const [x0, y0, z0, x1, y1, z1] = op.slice(1, 7).map(Number);
+      const k = String(op[7]);
+      const r = op.length >= 9 ? Math.max(0, Number(op[8])) : 0;
+      const shape = op.length >= 10 ? normalizeTubeShape(op[9]) : 'circle';
+      stampTubeSegment(x0, y0, z0, r, k, x1, y1, z1, r, k, shape);
+    } else if (cmd === 'polyline' && op.length >= 2) {
+      // Supports:
+      // 1) ["polyline", "circle"|"box", [[x,y,z,r,"k"], ...]] or ["polyline", [[x,y,z,r,"k"], ...], shape?]
+      // 2) ["polyline", n, x0,y0,z0,r0,"k0", ..., shape?] or ["polyline", shape, n, x0,y0,z0,r0,"k0", ...]
+      let idx = 1;
+      let shape: 'circle' | 'box' = 'circle';
+      if (typeof op[idx] === 'string') {
+        shape = normalizeTubeShape(op[idx]);
+        idx++;
+      }
+      interface PolyPt { x: number; y: number; z: number; r: number; k: string }
+      const pts: PolyPt[] = [];
+      if (Array.isArray(op[idx])) {
+        const arr = op[idx] as unknown[];
+        if (typeof op[idx + 1] === 'string') shape = normalizeTubeShape(op[idx + 1]);
+        for (const item of arr) {
+          if (!Array.isArray(item) || item.length < 4) continue;
+          if (typeof item[3] === 'string') {
+            pts.push({ x: Number(item[0]), y: Number(item[1]), z: Number(item[2]), r: 0, k: item[3] });
+          } else {
+            pts.push({
+              x: Number(item[0]),
+              y: Number(item[1]),
+              z: Number(item[2]),
+              r: Math.max(0, Number(item[3])),
+              k: String(item[4] ?? '1'),
+            });
+          }
+        }
+      } else if (typeof op[idx] === 'number') {
+        const declared = Math.max(0, Math.floor(op[idx]));
+        idx++;
+        const avail = Math.floor((op.length - idx) / 5);
+        const count = declared > 0 ? Math.min(declared, avail) : avail;
+        for (let p = 0; p < count; p++) {
+          const base = idx + p * 5;
+          pts.push({
+            x: Number(op[base]),
+            y: Number(op[base + 1]),
+            z: Number(op[base + 2]),
+            r: Math.max(0, Number(op[base + 3])),
+            k: String(op[base + 4] ?? '1'),
+          });
+        }
+        const tailIdx = idx + count * 5;
+        if (typeof op[tailIdx] === 'string') shape = normalizeTubeShape(op[tailIdx]);
+      }
+      if (pts.length === 1) {
+        const p = pts[0];
+        stampTubeSegment(p.x, p.y, p.z, p.r, p.k, p.x, p.y, p.z, p.r, p.k, shape);
+      } else {
+        for (let i = 0; i < pts.length - 1; i++) {
+          const a = pts[i], b = pts[i + 1];
+          stampTubeSegment(a.x, a.y, a.z, a.r, a.k, b.x, b.y, b.z, b.r, b.k, shape);
+        }
+      }
+    } else if (cmd === 'pt' && op.length >= 5) {
+      setV(Number(op[1]), Number(op[2]), Number(op[3]), String(op[4]));
+    }
+  }
+  const layers: string[] = [];
+  for (let y = 0; y < sy; y++) layers.push(grid.slice(y * sz * sx, (y + 1) * sz * sx).join(''));
+  return layers;
+}
+
+export function summarizeSpecimenForEdit(c: VoxelCharacter): Record<string, unknown> {
+  const parts: Record<string, unknown> = {};
+  for (const [k, p] of Object.entries(c.parts ?? {})) {
+    parts[k] = {
+      size: p.size,
+      pivot: p.pivot,
+      offset: p.offset,
+      ...(p.parent !== undefined ? { parent: p.parent } : {}),
+    };
+  }
+  return { name: c.name, ...(c.rig ? { rig: c.rig } : {}), palette: c.palette, parts, animations: Object.keys(c.animations ?? {}) };
+}
+
+export function applyVoxelPatch(base: VoxelCharacter, patchRaw: unknown): unknown {
+  if (!patchRaw || typeof patchRaw !== 'object') return patchRaw;
+  const patch = patchRaw as Record<string, any>;
+  if (!patch.patch && patch.parts && Object.keys(patch.parts).length >= 5 && patch.animations && Object.keys(patch.animations).length >= 3) {
+    return patchRaw;
+  }
+  if (!patch.patch) return patchRaw;
+  const next: VoxelCharacter = JSON.parse(JSON.stringify(base));
+  if (typeof patch.name === 'string' && patch.name.trim()) next.name = patch.name.trim();
+  if (patch.palette && typeof patch.palette === 'object') next.palette = { ...next.palette, ...patch.palette };
+  if (Array.isArray(patch.deleteParts)) {
+    for (const dp of patch.deleteParts) if (typeof dp === 'string') delete next.parts[dp];
+  }
+  if (patch.parts && typeof patch.parts === 'object') {
+    for (const [name, p] of Object.entries(patch.parts)) {
+      if (p && typeof p === 'object') next.parts[name] = p as VoxelPart;
+    }
+  }
+  if (patch.animations && typeof patch.animations === 'object') next.animations = { ...next.animations, ...patch.animations };
+  return next;
+}
+
+function buildAnimPreset(preset: string, parts: Record<string, VoxelPart>): Record<string, VoxelAnimClip> {
+  const p = preset.toLowerCase();
+  if (p === 'prop_sway' || p === 'sway') {
+    const tracks: Record<string, VoxelKeyframe[]> = {};
+    const swayParts = Object.keys(parts).filter((k) => /canopy|leaf|leaves|foliage|banner|flag|smoke|flame/i.test(k));
+    const targets = swayParts.length ? swayParts : Object.keys(parts).slice(-1);
+    targets.forEach((k, idx) => {
+      const sign = idx % 2 === 0 ? 1 : -1;
+      tracks[k] = [[0, [0, 0, 0]], [0.25, [2 * sign, 0, 3 * sign]], [0.5, [0, 0, 0]], [0.75, [-2 * sign, 0, -3 * sign]], [1, [0, 0, 0]]];
+    });
+    return { idle: { duration: 2.4, loop: true, tracks } };
+  }
+  const isCaster = p.includes('caster') || p.includes('mage');
+  const hasWeapon = 'weaponR' in parts;
+  const hasShield = 'shieldL' in parts;
+  const hasHorse = 'horseBody' in parts;
+  // Pure Forward Kinematics (local to parent) + 2-frame bake extremes at t=0.0 & t=0.5!
+  // Children (weaponR -> armR, shieldL -> armL, head/arms -> torso -> pelvis) automatically follow parents.
+  const idle: VoxelAnimClip = {
+    duration: 1.6,
+    loop: true,
+    tracks: {
+      torso: [[0, [1, 0, 0], [0, 0, 0]], [0.5, [5, 0, 0], [0, 0.4, 0]], [1, [1, 0, 0], [0, 0, 0]]],
+      head: [[0, [-1, -3, 0]], [0.5, [-5, 5, 0]], [1, [-1, -3, 0]]],
+      armR: [[0, [-10, 0, 0]], [0.5, [-26, 0, 0]], [1, [-10, 0, 0]]],
+      armL: [[0, [4, 0, 0]], [0.5, [15, 0, 0]], [1, [4, 0, 0]]],
+      ...(hasWeapon ? { weaponR: [[0, [0, 0, 0]], [0.5, [-8, 0, 0]], [1, [0, 0, 0]]] } : {}),
+      ...(hasHorse ? {
+        horseBody: [[0, [0, 0, 0], [0, 0, 0]], [0.5, [0, 0, 0], [0, 0.15, 0]], [1, [0, 0, 0], [0, 0, 0]]],
+        horseNeck: [[0, [0, 0, 0]], [0.5, [5, 0, 0]], [1, [0, 0, 0]]],
+        horseHead: [[0, [0, 0, 0]], [0.5, [4, 0, 0]], [1, [0, 0, 0]]],
+        horseTail: [[0, [0, -6, 0]], [0.5, [0, 6, 0]], [1, [0, -6, 0]]],
+      } : {}),
+    },
+  };
+  const walk: VoxelAnimClip = {
+    duration: 0.8,
+    loop: true,
+    tracks: {
+      legL: [[0, [32, 0, 0]], [0.25, [0, 0, 0]], [0.5, [-32, 0, 0]], [0.75, [0, 0, 0]], [1, [32, 0, 0]]],
+      legR: [[0, [-32, 0, 0]], [0.25, [0, 0, 0]], [0.5, [32, 0, 0]], [0.75, [0, 0, 0]], [1, [-32, 0, 0]]],
+      armL: [[0, [-24, 0, 0]], [0.25, [0, 0, 0]], [0.5, [24, 0, 0]], [0.75, [0, 0, 0]], [1, [-24, 0, 0]]],
+      armR: [[0, [24, 0, 0]], [0.25, [0, 0, 0]], [0.5, [-24, 0, 0]], [0.75, [0, 0, 0]], [1, [24, 0, 0]]],
+      pelvis: hasHorse
+        ? [[0, [0, 3, 0]], [0.5, [0, -3, 0]], [1, [0, 3, 0]]]
+        : [[0, [0, 4, 0], [0, 0.35, 0]], [0.25, [0, 0, 0], [0, 0, 0]], [0.5, [0, -4, 0], [0, 0.35, 0]], [0.75, [0, 0, 0], [0, 0, 0]], [1, [0, 4, 0], [0, 0.35, 0]]],
+      torso: [[0, [4, -6, 0]], [0.5, [4, 6, 0]], [1, [4, -6, 0]]],
+      ...(hasWeapon ? { weaponR: [[0, [6, 0, 0]], [0.5, [-6, 0, 0]], [1, [6, 0, 0]]] } : {}),
+      ...(hasHorse ? {
+        horseBody: [[0, [3, 0, 0], [0, 0.4, 0]], [0.5, [-3, 0, 0], [0, 0, 0]], [1, [3, 0, 0], [0, 0.4, 0]]],
+        horseLegFL: [[0, [32, 0, 0]], [0.5, [-32, 0, 0]], [1, [32, 0, 0]]],
+        horseLegFR: [[0, [-32, 0, 0]], [0.5, [32, 0, 0]], [1, [-32, 0, 0]]],
+        horseLegBL: [[0, [-30, 0, 0]], [0.5, [30, 0, 0]], [1, [-30, 0, 0]]],
+        horseLegBR: [[0, [30, 0, 0]], [0.5, [-30, 0, 0]], [1, [30, 0, 0]]],
+        horseNeck: [[0, [4, 0, 0]], [0.5, [-4, 0, 0]], [1, [4, 0, 0]]],
+        horseTail: [[0, [10, -8, 0]], [0.5, [18, 8, 0]], [1, [10, -8, 0]]],
+      } : {}),
+    },
+  };
+  const attack: VoxelAnimClip = isCaster
+    ? {
+        duration: 0.7,
+        loop: false,
+        tracks: {
+          torso: [[0, [0, 0, 0]], [0.35, [-10, 0, 0]], [0.7, [12, 0, 0]], [1, [0, 0, 0]]],
+          armR: [[0, [0, 0, 0]], [0.35, [-65, 0, 0]], [0.7, [-45, 0, 0]], [1, [0, 0, 0]]],
+          armL: [[0, [0, 0, 0]], [0.35, [-45, 0, 0]], [0.7, [-28, 0, 0]], [1, [0, 0, 0]]],
+          ...(hasWeapon ? { weaponR: [[0, [0, 0, 0]], [0.35, [-14, 0, 0]], [0.7, [0, 0, 0]], [1, [0, 0, 0]]] } : {}),
+        },
+      }
+    : {
+        duration: 0.65,
+        loop: false,
+        tracks: {
+          torso: [[0, [0, 0, 0]], [0.3, [-12, -14, 0]], [0.6, [16, 14, 0]], [1, [0, 0, 0]]],
+          armR: [[0, [0, 0, 0]], [0.3, [-95, 0, 0]], [0.6, [30, 0, 0]], [1, [0, 0, 0]]],
+          ...(hasWeapon ? { weaponR: [[0, [0, 0, 0]], [0.3, [-20, 0, 0]], [0.6, [22, 0, 0]], [1, [0, 0, 0]]] } : {}),
+          ...(hasShield ? { armL: [[0, [0, 0, 0]], [0.3, [-18, 22, 0]], [0.6, [-10, 12, 0]], [1, [0, 0, 0]]] } : {}),
+        },
+      };
+  const death: VoxelAnimClip = hasHorse
+    ? {
+        duration: 1.0,
+        loop: false,
+        tracks: {
+          horseBody: [[0, [0, 0, 0], [0, 0, 0]], [1, [0, 0, 62], [0, -3, 0]]],
+          pelvis: [[0, [0, 0, 0]], [1, [20, 0, -24]]],
+          torso: [[0, [0, 0, 0]], [1, [28, 0, -10]]],
+          head: [[0, [0, 0, 0]], [1, [15, 8, 6]]],
+          armL: [[0, [0, 0, 0]], [1, [18, 0, -22]]],
+          armR: [[0, [0, 0, 0]], [1, [16, 0, 22]]],
+        },
+      }
+    : {
+        duration: 0.9,
+        loop: false,
+        tracks: {
+          pelvis: [[0, [0, 0, 0], [0, 0, 0]], [0.4, [-25, 0, 0], [0, -1, -1]], [1, [-85, 0, 0], [0, -7, -3]]],
+          torso: [[0, [0, 0, 0]], [1, [-4, 0, 0]]],
+          head: [[0, [0, 0, 0]], [1, [15, 10, 0]]],
+          armL: [[0, [0, 0, 0]], [1, [20, 0, -25]]],
+          armR: [[0, [0, 0, 0]], [1, [20, 0, 25]]],
+          legL: [[0, [0, 0, 0]], [1, [10, 0, -6]]],
+          legR: [[0, [0, 0, 0]], [1, [10, 0, 6]]],
+        },
+      };
+  return { idle, walk, attack, death };
 }
 
 /** Best-effort repair so imperfect LLM output still renders. Returns null if unrecoverable. */
@@ -175,7 +492,9 @@ export function repairCharacter(input: unknown, kind: VoxelAssetKind = 'characte
     const [sx, sy, sz] = size;
     const need = sx * sz;
     const layers: string[] = [];
-    const rawLayers: unknown[] = Array.isArray(p.layers) ? p.layers : [];
+    const rawLayers: unknown[] = Array.isArray(p.ops)
+      ? compilePartOps(size, p.ops)
+      : decodeRleLayers(p.layers);
     if (rawLayers.length !== sy) fixes.push(`${name}: layers ${rawLayers.length} -> ${sy}`);
     for (let y = 0; y < sy; y++) {
       let s = typeof rawLayers[y] === 'string' ? (rawLayers[y] as string) : '';
@@ -183,10 +502,12 @@ export function repairCharacter(input: unknown, kind: VoxelAssetKind = 'characte
       s = [...s].map((ch) => (ch === '0' || ch in palette ? ch : fallbackKey)).join('');
       layers.push(s);
     }
+    const parent = typeof p.parent === 'string' ? p.parent.trim() : undefined;
     return {
       size,
       pivot: vec3(p.pivot, [0, 0, 0], -maxCoord, maxCoord),
       offset: vec3(p.offset, [0, 0, 0], -maxCoord, maxCoord),
+      ...(parent !== undefined ? { parent } : {}),
       layers,
     };
   };
@@ -231,7 +552,7 @@ export function repairCharacter(input: unknown, kind: VoxelAssetKind = 'characte
       const clean: VoxelKeyframe[] = keys
         .filter((k) => Array.isArray(k) && typeof k[0] === 'number')
         .map((k) => {
-          const rot = vec3(k[1] ?? [0, 0, 0], [0, 0, 0]);
+          const rot = vec3(k[1] ?? [0, 0, 0], [0, 0, 0], -360, 360);
           const pos = Array.isArray(k[2]) ? vec3(k[2], [0, 0, 0]) : undefined;
           return pos ? ([clampNum(k[0], 0, 0, 1), rot, pos] as VoxelKeyframe) : ([clampNum(k[0], 0, 0, 1), rot] as VoxelKeyframe);
         })
@@ -240,12 +561,32 @@ export function repairCharacter(input: unknown, kind: VoxelAssetKind = 'characte
     }
     return { duration: clampNum(c?.duration, 1, 0.05, 30), loop: typeof c?.loop === 'boolean' ? c.loop : name !== 'death' && name !== 'attack', tracks };
   };
+  const presetStr = typeof raw.animPreset === 'string' ? raw.animPreset.trim() : '';
+  const presetClips = presetStr
+    ? buildAnimPreset(presetStr, parts)
+    : {};
+  for (const [name, clip] of Object.entries(presetClips)) animations[name] = clip;
   for (const [name, clip] of Object.entries(raw.animations ?? {})) animations[name] = sanitizeClip(name, clip);
   for (const req of kind === 'prop' ? (['idle'] as const) : REQUIRED_ANIMS) {
     if (!animations[req]) { animations[req] = sanitizeClip(req, null); fixes.push(`animasi ${req} dibuat kosong`); }
   }
+  const rig: VoxelCharacter['rig'] =
+    raw.rig === 'fk' || raw.rig === 'flat'
+      ? raw.rig
+      : presetStr && !raw.animations && kind === 'character'
+        ? 'fk'
+        : undefined;
 
-  return { character: { name: typeof raw.name === 'string' ? raw.name.slice(0, 64) : undefined, palette, parts, animations }, fixes };
+  return {
+    character: {
+      name: typeof raw.name === 'string' ? raw.name.slice(0, 64) : undefined,
+      ...(rig ? { rig } : {}),
+      palette,
+      parts,
+      animations,
+    },
+    fixes,
+  };
 }
 
 export function extractCharacterJSON(text: string): unknown {
@@ -253,7 +594,26 @@ export function extractCharacterJSON(text: string): unknown {
   const start = stripped.indexOf('{');
   const end = stripped.lastIndexOf('}');
   if (start === -1 || end <= start) throw new Error('Respons LLM tidak mengandung JSON object');
-  return JSON.parse(stripped.slice(start, end + 1));
+  let slice = stripped.slice(start, end + 1).replace(/,\s*([}\]])/g, '$1');
+  try {
+    return JSON.parse(slice);
+  } catch {
+    // Balance missing closing braces/brackets if model dropped a trailing '}'
+    let braces = 0, brackets = 0, inStr = false, esc = false;
+    for (const ch of slice) {
+      if (esc) { esc = false; continue; }
+      if (ch === '\\') { esc = true; continue; }
+      if (ch === '"') { inStr = !inStr; continue; }
+      if (inStr) continue;
+      if (ch === '{') braces++;
+      else if (ch === '}') braces--;
+      else if (ch === '[') brackets++;
+      else if (ch === ']') brackets--;
+    }
+    if (brackets > 0) slice += ']'.repeat(brackets);
+    if (braces > 0) slice += '}'.repeat(braces);
+    return JSON.parse(slice);
+  }
 }
 
 // ---------------------------------------------------------------- sample specimen
@@ -290,7 +650,13 @@ export function scaleCharacter(char: VoxelCharacter, f: number): VoxelCharacter 
       layers.push(row);
     }
     const scaledVec = (v: VoxelVec3): VoxelVec3 => [Math.round(v[0] * f * 100) / 100, Math.round(v[1] * f * 100) / 100, Math.round(v[2] * f * 100) / 100];
-    parts[name] = { size: [nsx, nsy, nsz], pivot: scaledVec(part.pivot), offset: scaledVec(part.offset).map(Math.round) as VoxelVec3, layers };
+    parts[name] = {
+      size: [nsx, nsy, nsz],
+      pivot: scaledVec(part.pivot),
+      offset: scaledVec(part.offset).map(Math.round) as VoxelVec3,
+      ...(part.parent !== undefined ? { parent: part.parent } : {}),
+      layers,
+    };
   }
   const animations: Record<string, VoxelAnimClip> = {};
   for (const [name, clip] of Object.entries(char.animations ?? {})) {
@@ -316,10 +682,14 @@ export function mergeSpecimens(base: VoxelCharacter, placements: [number, number
   placements.forEach(([dx, dz], i) => {
     const suf = `_${i}`;
     for (const [partName, part] of Object.entries(base.parts ?? {})) {
+      const parent = part.parent !== undefined
+        ? (part.parent.trim() && part.parent !== 'none' && part.parent !== 'root' ? part.parent + suf : part.parent)
+        : undefined;
       parts[partName + suf] = {
         size: [...part.size] as VoxelVec3,
         pivot: [part.pivot[0] + dx, part.pivot[1], part.pivot[2] + dz],
         offset: [part.offset[0] + dx, part.offset[1], part.offset[2] + dz],
+        ...(parent !== undefined ? { parent } : {}),
         layers: part.layers,
       };
     }
@@ -456,44 +826,45 @@ export function buildCavalrySample(variant: CavalryVariant): VoxelCharacter {
     idle: {
       duration: 1.8, loop: true,
       tracks: {
-        horseHead: kf([[0, [0, 0, 0]], [0.5, [7, 0, 0]], [1, [0, 0, 0]]]),
-        horseNeck: kf([[0, [0, 0, 0]], [0.5, [4, 0, 0]], [1, [0, 0, 0]]]),
+        horseBody: kf([[0, [0, 0, 0], [0, 0, 0]], [0.5, [0, 0, 0], [0, 0.18, 0]], [1, [0, 0, 0], [0, 0, 0]]]),
+        horseNeck: kf([[0, [0, 0, 0]], [0.5, [5, 0, 0]], [1, [0, 0, 0]]]),
+        horseHead: kf([[0, [0, 0, 0]], [0.5, [4, 0, 0]], [1, [0, 0, 0]]]),
         tail: kf([[0, [0, 0, -8]], [0.5, [-6, 0, 8]], [1, [0, 0, -8]]]),
-        horseBody: kf([[0, [0, 0, 0], [0, 0, 0]], [0.5, [0, 0, 0], [0, 0.12, 0]], [1, [0, 0, 0], [0, 0, 0]]]),
-        torso: kf([[0, [0, 0, 0]], [0.5, [2, 0, 0], [0, 0.15, 0]], [1, [0, 0, 0]]]),
-        head: kf([[0, [0, 0, 0]], [0.5, [-2, 5, 0]], [1, [0, 0, 0]]]),
-        armL: kf([[0, [0, 0, 4]], [0.5, [3, 0, 4]], [1, [0, 0, 4]]]),
-        armR: kf([[0, [0, 0, -4]], [0.5, [-3, 0, -4]], [1, [0, 0, -4]]]),
+        torso: kf([[0, [0, 0, 0]], [0.5, [3, 0, 0], [0, 0.15, 0]], [1, [0, 0, 0]]]),
+        head: kf([[0, [0, -3, 0]], [0.5, [-3, 5, 0]], [1, [0, -3, 0]]]),
+        armL: kf([[0, [2, 0, 4]], [0.5, [12, 0, 4]], [1, [2, 0, 4]]]),
+        armR: kf([[0, [-8, 0, -4]], [0.5, [-22, 0, -4]], [1, [-8, 0, -4]]]),
+        weaponR: kf([[0, [0, 0, 0]], [0.5, [-8, 0, 0]], [1, [0, 0, 0]]]),
       },
     },
     walk: {
       duration: 0.7, loop: true,
       tracks: {
         legFL: trot(false), legBR: trot(false), legFR: trot(true), legBL: trot(true),
-        horseBody: bob(0.3),
+        horseBody: bob(0.35),
         horseNeck: kf([[0, [5, 0, 0]], [0.5, [-4, 0, 0]], [1, [5, 0, 0]]]),
-        horseHead: kf([[0, [7, 0, 0]], [0.5, [-5, 0, 0]], [1, [7, 0, 0]]]),
+        horseHead: kf([[0, [4, 0, 0]], [0.5, [-3, 0, 0]], [1, [4, 0, 0]]]),
         tail: kf([[0, [-20, 0, 0]], [0.5, [-12, 0, 5]], [1, [-20, 0, 0]]]),
-        torso: kf([[0, [4, 0, 0], [0, 0.3, 0]], [0.5, [4, 0, 0], [0, 0, 0]], [1, [4, 0, 0], [0, 0.3, 0]]]),
-        pelvis: kf([[0, [0, 0, 0], [0, 0.3, 0]], [0.5, [0, 0, 0], [0, 0, 0]], [1, [0, 0, 0], [0, 0.3, 0]]]),
+        torso: kf([[0, [4, -4, 0]], [0.5, [4, 4, 0]], [1, [4, -4, 0]]]),
         armL: kf([[0, [-14, 0, 4]], [0.5, [14, 0, 4]], [1, [-14, 0, 4]]]),
+        armR: kf([[0, [14, 0, -4]], [0.5, [-14, 0, -4]], [1, [14, 0, -4]]]),
       },
     },
     attack: {
       duration: 0.8, loop: false,
       tracks: heavy
         ? {
-            weaponR: kf([[0, [0, 0, 0]], [0.35, [-24, 0, 0]], [0.55, [16, 0, 0]], [1, [0, 0, 0]]]),
-            armR: kf([[0, [0, 0, -4]], [0.35, [-38, 0, -8]], [0.55, [42, 0, -4]], [1, [0, 0, -4]]]),
             torso: kf([[0, [0, -12, 0]], [0.55, [10, 14, 0]], [1, [0, 0, 0]]]),
+            armR: kf([[0, [0, 0, -4]], [0.35, [-38, 0, -8]], [0.55, [42, 0, -4]], [1, [0, 0, -4]]]),
+            weaponR: kf([[0, [0, 0, 0]], [0.35, [-12, 0, 0]], [0.55, [14, 0, 0]], [1, [0, 0, 0]]]),
             horseNeck: kf([[0, [0, 0, 0]], [0.55, [10, 0, 0]], [1, [0, 0, 0]]]),
-            horseHead: kf([[0, [0, 0, 0]], [0.55, [12, 0, 0]], [1, [0, 0, 0]]]),
+            horseHead: kf([[0, [0, 0, 0]], [0.55, [6, 0, 0]], [1, [0, 0, 0]]]),
           }
         : {
-            weaponR: kf([[0, [0, 0, 0]], [0.4, [-30, 0, 8]], [0.6, [-30, 0, 8]], [1, [0, 0, 0]]]),
-            armR: kf([[0, [0, 0, -4]], [0.4, [-55, 0, -10]], [0.6, [-55, 0, -10]], [1, [0, 0, -4]]]),
-            armL: kf([[0, [0, 0, 4]], [0.6, [-25, 0, 12]], [1, [0, 0, 4]]]),
             torso: kf([[0, [0, -14, 0]], [0.6, [6, 16, 0]], [1, [0, 0, 0]]]),
+            armR: kf([[0, [0, 0, -4]], [0.4, [-55, 0, -10]], [0.6, [-55, 0, -10]], [1, [0, 0, -4]]]),
+            weaponR: kf([[0, [0, 0, 0]], [0.4, [-12, 0, 6]], [0.6, [-12, 0, 6]], [1, [0, 0, 0]]]),
+            armL: kf([[0, [0, 0, 4]], [0.6, [-25, 0, 12]], [1, [0, 0, 4]]]),
             horseNeck: kf([[0, [0, 0, 0]], [0.6, [-6, 0, 0]], [1, [0, 0, 0]]]),
           },
     },
@@ -501,24 +872,25 @@ export function buildCavalrySample(variant: CavalryVariant): VoxelCharacter {
       duration: 1.4, loop: false,
       tracks: {
         horseBody: kf([[0, [0, 0, 0]], [1, [0, 0, 62], [0, -3, 0]]]),
-        horseNeck: kf([[0, [0, 0, 0]], [1, [0, 0, 50], [0, -3, 1]]]),
-        horseHead: kf([[0, [0, 0, 0]], [1, [20, 0, 40], [0, -4, 2]]]),
-        legFL: kf([[0, [0, 0, 0]], [1, [10, 0, 30]]]),
-        legFR: kf([[0, [0, 0, 0]], [1, [-8, 0, 42]]]),
-        legBL: kf([[0, [0, 0, 0]], [1, [14, 0, 26]]]),
-        legBR: kf([[0, [0, 0, 0]], [1, [-6, 0, 38]]]),
-        tail: kf([[0, [0, 0, 0]], [1, [0, 0, 30]]]),
-        pelvis: kf([[0, [0, 0, 0]], [1, [30, 0, 30], [0, -4, 1]]]),
-        torso: kf([[0, [0, 0, 0]], [1, [55, 0, 20], [0, -5, 2]]]),
-        head: kf([[0, [0, 0, 0]], [1, [35, 0, 25], [0, -4, 3]]]),
-        armL: kf([[0, [0, 0, 4]], [1, [25, 0, 45], [0, -2, 1]]]),
-        armR: kf([[0, [0, 0, -4]], [1, [20, 0, -40], [0, -2, 1]]]),
+        horseNeck: kf([[0, [0, 0, 0]], [1, [0, 0, -10]]]),
+        horseHead: kf([[0, [0, 0, 0]], [1, [14, 0, -8]]]),
+        legFL: kf([[0, [0, 0, 0]], [1, [10, 0, -24]]]),
+        legFR: kf([[0, [0, 0, 0]], [1, [-8, 0, -16]]]),
+        legBL: kf([[0, [0, 0, 0]], [1, [14, 0, -28]]]),
+        legBR: kf([[0, [0, 0, 0]], [1, [-6, 0, -18]]]),
+        tail: kf([[0, [0, 0, 0]], [1, [0, 0, -24]]]),
+        pelvis: kf([[0, [0, 0, 0]], [1, [20, 0, -24]]]),
+        torso: kf([[0, [0, 0, 0]], [1, [26, 0, -10]]]),
+        head: kf([[0, [0, 0, 0]], [1, [-12, 0, 6]]]),
+        armL: kf([[0, [0, 0, 4]], [1, [-18, 0, 22]]]),
+        armR: kf([[0, [0, 0, -4]], [1, [-20, 0, -36]]]),
       },
     },
   };
 
   return scaleCharacter({
     name: heavy ? 'Heavy Cavalry (Sample)' : 'Horse Archer (Sample)',
+    rig: 'fk',
     palette,
     parts,
     animations,
@@ -654,21 +1026,23 @@ export function buildSampleCharacter(variant: SampleVariant = 'spearman'): Voxel
     idle: {
       duration: 1.6, loop: true,
       tracks: {
-        torso: kf([[0, [0, 0, 0]], [0.5, [2, 0, 0], [0, 0.15, 0]], [1, [0, 0, 0]]]),
-        head: kf([[0, [0, 0, 0]], [0.5, [-2, 4, 0]], [1, [0, 0, 0]]]),
-        armL: kf([[0, [0, 0, 3]], [0.5, [4, 0, 3]], [1, [0, 0, 3]]]),
-        armR: kf([[0, [0, 0, -3]], [0.5, [-4, 0, -3]], [1, [0, 0, -3]]]),
+        torso: kf([[0, [1, 0, 0], [0, 0, 0]], [0.5, [5, 0, 0], [0, 0.35, 0]], [1, [1, 0, 0], [0, 0, 0]]]),
+        head: kf([[0, [-1, -3, 0]], [0.5, [-5, 5, 0]], [1, [-1, -3, 0]]]),
+        armL: kf([[0, [4, 0, 3]], [0.5, [15, 0, 3]], [1, [4, 0, 3]]]),
+        armR: kf([[0, [-10, 0, -3]], [0.5, [-26, 0, -3]], [1, [-10, 0, -3]]]),
+        weaponR: kf([[0, [0, 0, 0]], [0.5, [-8, 0, 0]], [1, [0, 0, 0]]]),
       },
     },
     walk: {
       duration: 0.8, loop: true,
       tracks: {
+        pelvis: kf([[0, [0, 4, 0], [0, 0, 0]], [0.25, [0, 0, 0], [0, 0.35, 0]], [0.5, [0, -4, 0], [0, 0, 0]], [0.75, [0, 0, 0], [0, 0.35, 0]], [1, [0, 4, 0], [0, 0, 0]]]),
         legL: kf([[0, [28, 0, 0]], [0.5, [-28, 0, 0]], [1, [28, 0, 0]]]),
         legR: kf([[0, [-28, 0, 0]], [0.5, [28, 0, 0]], [1, [-28, 0, 0]]]),
-        armL: kf([[0, [-18, 0, 3]], [0.5, [18, 0, 3]], [1, [-18, 0, 3]]]),
-        armR: kf([[0, [18, 0, -3]], [0.5, [-18, 0, -3]], [1, [18, 0, -3]]]),
-        torso: kf([[0, [4, 0, 0], [0, 0, 0]], [0.25, [4, 0, 0], [0, 0.35, 0]], [0.5, [4, 0, 0], [0, 0, 0]], [0.75, [4, 0, 0], [0, 0.35, 0]], [1, [4, 0, 0], [0, 0, 0]]]),
-        weaponR: kf([[0, [12, 0, -3]], [0.5, [-12, 0, -3]], [1, [12, 0, -3]]]),
+        torso: kf([[0, [4, -6, 0]], [0.5, [4, 6, 0]], [1, [4, -6, 0]]]),
+        armL: kf([[0, [-20, 0, 3]], [0.5, [20, 0, 3]], [1, [-20, 0, 3]]]),
+        armR: kf([[0, [20, 0, -3]], [0.5, [-20, 0, -3]], [1, [20, 0, -3]]]),
+        weaponR: kf([[0, [6, 0, 0]], [0.5, [-6, 0, 0]], [1, [6, 0, 0]]]),
       },
     },
     attack: {
@@ -676,7 +1050,7 @@ export function buildSampleCharacter(variant: SampleVariant = 'spearman'): Voxel
       tracks: {
         torso: kf([[0, [0, -14, 0]], [0.35, [-6, -18, 0]], [0.6, [8, 12, 0]], [1, [0, 0, 0]]]),
         armR: kf([[0, [0, 0, -3]], [0.35, [-55, 0, -8]], [0.6, [65, 0, -3]], [1, [0, 0, -3]]]),
-        weaponR: kf([[0, [0, 0, 0]], [0.35, [-70, 0, 0]], [0.6, [80, 0, 0]], [1, [0, 0, 0]]]),
+        weaponR: kf([[0, [0, 0, 0]], [0.35, [-15, 0, 0]], [0.6, [18, 0, 0]], [1, [0, 0, 0]]]),
         armL: kf([[0, [0, 0, 3]], [0.6, [-20, 0, 10]], [1, [0, 0, 3]]]),
         head: kf([[0, [0, 0, 0]], [0.6, [4, 8, 0]], [1, [0, 0, 0]]]),
       },
@@ -684,19 +1058,20 @@ export function buildSampleCharacter(variant: SampleVariant = 'spearman'): Voxel
     death: {
       duration: 1.2, loop: false,
       tracks: {
-        pelvis: kf([[0, [0, 0, 0]], [1, [72, 0, 6], [0, -2, 2]]]),
-        torso: kf([[0, [0, 0, 0]], [1, [80, 0, 4], [0, -4, 3]]]),
-        head: kf([[0, [0, 0, 0]], [1, [60, 0, 10], [0, -4, 4]]]),
-        armL: kf([[0, [0, 0, 3]], [1, [40, 0, 35], [0, -2, 2]]]),
-        armR: kf([[0, [0, 0, -3]], [1, [30, 0, -30], [0, -2, 2]]]),
-        legL: kf([[0, [0, 0, 0]], [1, [18, 0, 4]]]),
-        legR: kf([[0, [0, 0, 0]], [1, [-8, 0, -4]]]),
+        pelvis: kf([[0, [0, 0, 0]], [1, [72, 0, 6], [0, -6, 2]]]),
+        torso: kf([[0, [0, 0, 0]], [1, [8, 0, -2]]]),
+        head: kf([[0, [0, 0, 0]], [1, [-18, 0, 6]]]),
+        armL: kf([[0, [0, 0, 3]], [1, [-30, 0, 30]]]),
+        armR: kf([[0, [0, 0, -3]], [1, [-35, 0, -30]]]),
+        legL: kf([[0, [0, 0, 0]], [1, [-54, 0, -2]]]),
+        legR: kf([[0, [0, 0, 0]], [1, [-80, 0, -6]]]),
       },
     },
   };
 
   return {
     name: ({ spearman: 'Shu Spearman (Sample)', archer: 'Wei Archer (Sample)', shieldman: 'Wu Shieldman (Sample)', halberdier: 'Wei Halberdier (Sample)', crossbowman: 'Shu Crossbowman (Sample)', fire_archer: 'Wu Fire Archer (Sample)', laser_rifle: 'Mars Laser Trooper (Sample)' } as Record<string, string>)[variant] ?? 'Infantry (Sample)',
+    rig: 'fk',
     palette: palettes[variant],
     ...(variant === 'laser_rifle' ? { lights: { '9': { glow: 1.45 } } } : {}),
     parts,
@@ -1623,7 +1998,7 @@ export function buildPropSample(variant: PropSampleVariant): VoxelCharacter {
   };
 }
 
-export type StructureSampleVariant = 'gate' | 'barracks' | 'granary' | 'forge' | 'market' | 'palace' | 'camp' | 'bridge' | 'rice_paddy' | 'trebuchet' | 'siege_tower' | 'battering_ram' | 'ladder_crew';
+export type StructureSampleVariant = 'gate' | 'barracks' | 'granary' | 'forge' | 'market' | 'palace' | 'camp' | 'bridge' | 'rice_paddy' | 'heavy_artillery' | 'field_medic' | 'direct_artillery';
 
 /** Built-in structure & siege specimens — ALL authored strictly at 1:1 10cm voxel resolution! */
 export function buildStructureSample(variant: StructureSampleVariant): VoxelCharacter {
@@ -2240,8 +2615,8 @@ export function buildStructureSample(variant: StructureSampleVariant): VoxelChar
     };
   }
 
-  // ---- Siege Engines scaled proportionally to 7.4m fortress walls at true 1:1 10cm voxel resolution ----
-  if (variant === 'trebuchet') {
+  // ---- Artillery & Support Units scaled proportionally to 7.4m fortress walls at true 1:1 10cm voxel resolution ----
+  if (variant === 'heavy_artillery') {
     const pal = { '1': '#7A5230', '2': '#4D321C', '3': '#A6784A', '4': '#5A5E66', '5': '#C83728', '6': '#E0D2B4' };
     // Authored strictly facing +Z forward (counterweight & firing arc toward +Z, sling tail at -Z)
     const base = createVoxelGrid(48, 14, 64, -24, 0, -32);
@@ -2273,7 +2648,7 @@ export function buildStructureSample(variant: StructureSampleVariant): VoxelChar
     counterweight.boxFn(0, 0, 0, 13, 17, 13, (x, y, z) => (y === 0 || y === 17 || x === 0 || x === 13 || z === 0 || z === 13 ? '4' : '5'));
 
     return {
-      name: 'Trebuchet (10cm)',
+      name: 'Heavy Artillery (10cm)',
       palette: pal,
       parts: {
         base: base.toPart([0, 0, 0]),
@@ -2294,8 +2669,8 @@ export function buildStructureSample(variant: StructureSampleVariant): VoxelChar
     };
   }
 
-  if (variant === 'siege_tower') {
-    // Field Medic (Tabib Medan): 10cm/voxel human healer with white/sage robe, crimson cross & glowing herb staff
+  if (variant === 'field_medic') {
+    // Field Medic: 10cm/voxel human healer with white/sage robe, crimson cross & glowing staff
     const pal: Record<string, string> = {
       '1': '#EDE4D0', // ivory healer robe
       '2': '#3B7A57', // sage-green shoulder mantle
@@ -2345,7 +2720,7 @@ export function buildStructureSample(variant: StructureSampleVariant): VoxelChar
       },
     };
     return {
-      name: 'Tabib Medan (10cm)',
+      name: 'Field Medic (10cm)',
       palette: pal,
       lights: { L: { glow: 1.5 } },
       parts,
@@ -2378,8 +2753,8 @@ export function buildStructureSample(variant: StructureSampleVariant): VoxelChar
     };
   }
 
-  if (variant === 'battering_ram') {
-    // Heavy Ballista (Balista Berat): wheeled oak carriage + wide torsion bow arms + iron-tipped siege bolt (+Z forward)
+  if (variant === 'direct_artillery') {
+    // Direct Artillery: wheeled carriage + wide torsion bow/barrel + piercing bolt/shell (+Z forward)
     const pal = { '1': '#7A5230', '2': '#4D321C', '3': '#A6784A', '4': '#5A5E66', '5': '#C4CCD6', '6': '#E6BA64' };
     const base = createVoxelGrid(38, 22, 52, -19, 0, -26);
     for (const wx of [1, 34]) {
@@ -2401,7 +2776,7 @@ export function buildStructureSample(variant: StructureSampleVariant): VoxelChar
     bow.box(25, 3, 18, 28, 6, 21, '5');
 
     return {
-      name: 'Balista Berat (10cm)',
+      name: 'Direct Artillery (10cm)',
       palette: pal,
       parts: { base: base.toPart([0, 0, 0]), bow: bow.toPart([0, 18, 12]) },
       animations: {
@@ -2411,77 +2786,51 @@ export function buildStructureSample(variant: StructureSampleVariant): VoxelChar
     };
   }
 
-  if (variant === 'ladder_crew') {
-    const pal = { '1': '#9A6C45', '2': '#6B4828', '3': '#A63628', '4': '#3A281A', '5': '#E8C5A0', '6': '#4F555E' };
-    // Authored strictly facing +Z forward (front soldier & grapple tip at +Z)
-    const makeCrew = (oz: number): VoxelPart => {
-      const g = createVoxelGrid(6, 20, 8, -3, 0, oz);
-      g.box(2, 0, 1, 3, 7, 2, '4');
-      g.box(2, 0, 5, 3, 7, 6, '4');
-      g.box(1, 8, 1, 4, 15, 6, '3');
-      g.box(1, 16, 2, 4, 19, 5, '5');
-      g.box(1, 18, 1, 4, 19, 6, '6');
-      return g.toPart([0, 0, oz + 4]);
-    };
-    const ladder = createVoxelGrid(8, 3, 46, -4, 11, -23);
-    ladder.box(0, 0, 0, 1, 1, 45, '2');
-    ladder.box(6, 0, 0, 7, 1, 45, '2');
-    for (let z = 2; z < 45; z += 4) ladder.box(1, 1, z, 6, 2, z + 1, z >= 42 ? '6' : '1');
-    return {
-      name: 'Ladder Crew (10cm)',
-      palette: pal,
-      parts: { crewFront: makeCrew(8), crewBack: makeCrew(-16), ladder: ladder.toPart([0, 12, 0]) },
-      animations: {
-        idle: { duration: 0.9, loop: true, tracks: { ladder: kf([[0, [-8, 0, 0]], [0.5, [-12, 0, 0]], [1, [-8, 0, 0]]]) } },
-        attack: { duration: 0.7, loop: false, tracks: { ladder: kf([[0, [-15, 0, 0]], [0.55, [-62, 0, 0]], [1, [-12, 0, 0]]]) } },
-      },
-    };
-  }
-
   return buildPropSample('house');
 }
 
 /** Build the canonical specimen for a static theme-registry ID (ALL assets strictly 1:1 10cm voxel scale). */
 export function buildAssetById(registryId: string): VoxelCharacter | null {
-  switch (registryId) {
-    case 'char.spearman': return buildSampleCharacter('spearman');
-    case 'char.shieldman': return buildSampleCharacter('shieldman');
-    case 'char.halberdier': return buildSampleCharacter('halberdier');
-    case 'char.archer': return buildSampleCharacter('archer');
-    case 'char.crossbowman': return buildSampleCharacter('crossbowman');
-    case 'char.fire_archer': return buildSampleCharacter('fire_archer');
-    case 'char.laser_rifle': return buildSampleCharacter('laser_rifle');
-    case 'char.heavy_cavalry': return buildSampleCharacter('heavy_cavalry');
-    case 'char.horse_archer': return buildSampleCharacter('horse_archer');
-    case 'siege.trebuchet': return buildStructureSample('trebuchet');
-    case 'siege.siege_tower': return buildStructureSample('siege_tower');
-    case 'siege.battering_ram': return buildStructureSample('battering_ram');
-    case 'siege.ladder_crew': return buildStructureSample('ladder_crew');
-    case 'prop.tree.pine': return buildPropSample('pine');
-    case 'prop.tree.sakura': return buildPropSample('sakura');
-    case 'prop.tree.broadleaf': return buildPropSample('broadleaf');
-    case 'prop.tree.dead': return buildPropSample('dead');
+  switch (resolveRegistryId(registryId) ?? registryId) {
+    case 'char.melee': return buildSampleCharacter('spearman');
+    case 'char.guard': return buildSampleCharacter('shieldman');
+    case 'char.heavy_melee': return buildSampleCharacter('halberdier');
+    case 'char.ranged': return buildSampleCharacter('archer');
+    case 'char.precision_ranged': return buildSampleCharacter('crossbowman');
+    case 'char.explosive_ranged': return buildSampleCharacter('fire_archer');
+    case 'char.special_ranged': return buildSampleCharacter('laser_rifle');
+    case 'char.fast_assault': return buildSampleCharacter('heavy_cavalry');
+    case 'char.mobile_skirmisher': return buildSampleCharacter('horse_archer');
+    case 'siege.heavy_artillery': return buildStructureSample('heavy_artillery');
+    case 'support.field_medic': return buildStructureSample('field_medic');
+    case 'siege.direct_artillery': return buildStructureSample('direct_artillery');
+    case 'prop.flora.tall': return buildPropSample('pine');
+    case 'prop.flora.bloom': return buildPropSample('sakura');
+    case 'prop.flora.canopy': return buildPropSample('broadleaf');
+    case 'prop.flora.dry': return buildPropSample('dead');
+    case 'prop.flora.spreading': return buildPropSample('broadleaf');
+    case 'prop.flora.stalks': return buildPropSample('pine');
     case 'prop.grass.tuft': return buildPropSample('grass');
     case 'prop.grass.tall': return buildPropSample('grassTall');
     case 'prop.rock.small': return buildPropSample('rock');
     case 'prop.rock.cluster': return buildPropSample('rockCluster');
     case 'prop.rock.boulder': return buildPropSample('boulder');
-    case 'structure.house.wood': return buildPropSample('house');
-    case 'structure.tower.watch': return buildPropSample('tower');
-    case 'structure.gate.stone': return buildStructureSample('gate');
+    case 'structure.quarters': return buildPropSample('house');
+    case 'structure.defense_tower': return buildPropSample('tower');
+    case 'structure.main_gate': return buildStructureSample('gate');
     case 'structure.barracks': return buildStructureSample('barracks');
-    case 'structure.granary': return buildStructureSample('granary');
-    case 'structure.forge': return buildStructureSample('forge');
-    case 'structure.market': return buildStructureSample('market');
-    case 'structure.palace': return buildStructureSample('palace');
-    case 'structure.camp.tent': return buildStructureSample('camp');
-    case 'structure.bridge.stone': return buildStructureSample('bridge');
-    case 'structure.rice_paddy': return buildStructureSample('rice_paddy');
-    case 'wall.stone': return buildPropSample('wall');
-    case 'wall.stone.v': return buildPropSample('wallV');
-    case 'wall.stone.corner': return buildPropSample('wallCorner');
-    case 'wall.palisade': return buildPropSample('palisade');
-    case 'fauna.mars_crawler': {
+    case 'structure.supply_depot': return buildStructureSample('granary');
+    case 'structure.workshop': return buildStructureSample('forge');
+    case 'structure.trade_post': return buildStructureSample('market');
+    case 'structure.command_hq': return buildStructureSample('palace');
+    case 'structure.forward_post': return buildStructureSample('camp');
+    case 'structure.bridge': return buildStructureSample('bridge');
+    case 'structure.resource_field': return buildStructureSample('rice_paddy');
+    case 'wall.perimeter_h': return buildPropSample('wall');
+    case 'wall.perimeter_v': return buildPropSample('wallV');
+    case 'wall.corner_bastion': return buildPropSample('wallCorner');
+    case 'wall.barricade': return buildPropSample('palisade');
+    case 'fauna.ambient_ground': {
       const g = createVoxelGrid(10, 7, 12, -5, 0, -6);
       g.box(2, 2, 2, 7, 5, 9, '1'); // armored shell
       g.box(3, 5, 3, 6, 6, 8, '3'); // dorsal ridge
@@ -2498,7 +2847,7 @@ export function buildAssetById(registryId: string): VoxelCharacter | null {
         animations: { idle: { duration: 1, loop: true, tracks: { crawler: [[0, [0, 0, 0]]] } } },
       };
     }
-    case 'fauna.mars_drone': {
+    case 'fauna.aerial_scout': {
       const g = createVoxelGrid(10, 12, 10, -5, 0, -5);
       g.box(3, 6, 3, 6, 9, 6, '1'); // sphere hull
       g.box(1, 7, 4, 2, 8, 5, '2'); // left wing pod
@@ -2512,7 +2861,7 @@ export function buildAssetById(registryId: string): VoxelCharacter | null {
         animations: { idle: { duration: 1, loop: true, tracks: { drone: [[0, [0, 0, 0]]] } } },
       };
     }
-    case 'fauna.lizard': {
+    case 'fauna.critter_small': {
       // Nimble green-olive lizard with splayed legs and curving tail
       const g = createVoxelGrid(8, 5, 14, -4, 0, -7);
       g.box(3, 1, 5, 4, 2, 10, '1'); // body
@@ -2543,7 +2892,7 @@ export function buildAssetById(registryId: string): VoxelCharacter | null {
         },
       };
     }
-    case 'fauna.deer': {
+    case 'fauna.herbivore_med': {
       // Graceful chestnut deer (Kijang) with articulated legs & head for 4-dir walking animation
       const bodyG = createVoxelGrid(8, 10, 14, -4, 0, -7);
       bodyG.box(2, 5, 2, 5, 8, 9, '1');
@@ -2589,7 +2938,7 @@ export function buildAssetById(registryId: string): VoxelCharacter | null {
         },
       };
     }
-    case 'fauna.junglefowl': {
+    case 'fauna.bird_small': {
       // Colorful wild jungle fowl (Ayam Hutan)
       const g = createVoxelGrid(6, 9, 9, -3, 0, -4);
       g.box(2, 0, 4, 2, 2, 4, '5'); // left leg
@@ -2660,8 +3009,9 @@ export function buildAssetById(registryId: string): VoxelCharacter | null {
 }
 
 /** Build a sci-fi Martian themed specimen for a static theme-registry ID (Wars on Mars). */
-export function buildMarsAssetById(registryId: string): VoxelCharacter | null {
-  if (registryId === 'char.laser_rifle') {
+export function buildMarsAssetById(rawRegistryId: string): VoxelCharacter | null {
+  const registryId = resolveRegistryId(rawRegistryId) ?? rawRegistryId;
+  if (registryId === 'char.special_ranged') {
     return buildSampleCharacter('laser_rifle');
   }
 
@@ -2691,9 +3041,9 @@ export function buildMarsAssetById(registryId: string): VoxelCharacter | null {
   };
 
   if (registryId.startsWith('char.')) {
-    if (registryId === 'char.heavy_cavalry' || registryId === 'char.horse_archer') {
+    if (registryId === 'char.fast_assault' || registryId === 'char.mobile_skirmisher') {
       // Mars Mini EV Buggy + Space Armored Rider
-      const isRangedEv = registryId === 'char.horse_archer';
+      const isRangedEv = registryId === 'char.mobile_skirmisher';
       const evChassis = createVoxelGrid(10, 8, 16, -5, 0, -8);
       // 4 dark alloy wheels
       for (const wx of [0, 8]) {
@@ -2756,9 +3106,9 @@ export function buildMarsAssetById(registryId: string): VoxelCharacter | null {
     }
 
     applySpaceHelmet();
-    const isPyro = registryId === 'char.fire_archer';
-    const isShield = registryId === 'char.shieldman';
-    const isSpear = registryId === 'char.spearman' || registryId === 'char.halberdier';
+    const isPyro = registryId === 'char.explosive_ranged';
+    const isShield = registryId === 'char.guard';
+    const isSpear = registryId === 'char.melee' || registryId === 'char.heavy_melee';
 
     cloned.palette = {
       '1': isShield ? '#5A626E' : isPyro ? '#995838' : isSpear ? '#8F3D38' : '#45638A',
@@ -2789,7 +3139,7 @@ export function buildMarsAssetById(registryId: string): VoxelCharacter | null {
           return '7';
         }),
       };
-    } else if (registryId === 'char.archer' || registryId === 'char.crossbowman' || isPyro) {
+    } else if (registryId === 'char.ranged' || registryId === 'char.precision_ranged' || isPyro) {
       // Plasma / Laser Carbine
       cloned.parts.weaponR = {
         size: [2, 3, 6],
@@ -2807,7 +3157,8 @@ export function buildMarsAssetById(registryId: string): VoxelCharacter | null {
     return cloned;
   }
 
-  if (registryId === 'siege.trebuchet') {
+  const canonicalRegId = resolveRegistryId(registryId) ?? registryId;
+  if (canonicalRegId === 'siege.heavy_artillery') {
     // Plasma Mortar Artillery Tank
     const g = createVoxelGrid(34, 34, 44, -17, 0, -22);
     g.box(2, 0, 4, 8, 7, 39, '4'); // left tread
@@ -2821,7 +3172,7 @@ export function buildMarsAssetById(registryId: string): VoxelCharacter | null {
       g.box(14, y, z, 19, y + 4, z + 2, i > 15 ? '6' : i % 4 === 0 ? '5' : '3');
     }
     return {
-      name: 'Plasma Mortar Tank',
+      name: 'Heavy Artillery (Mars)',
       palette: { '1': '#5C6470', '2': '#6C7582', '3': '#414854', '4': '#232830', '5': '#B8B5AD', '6': '#6997AD' },
       parts: { tank: g.toPart([0, 0, 0]) },
       animations: {
@@ -2831,48 +3182,47 @@ export function buildMarsAssetById(registryId: string): VoxelCharacter | null {
     };
   }
 
-  if (registryId === 'siege.battering_ram') {
-    // Laser Drill Siege Dozer
-    const g = createVoxelGrid(30, 24, 44, -15, 0, -22);
-    g.box(2, 0, 4, 7, 6, 36, '4');
-    g.box(22, 0, 4, 27, 6, 36, '4');
-    g.box(6, 3, 6, 23, 17, 34, '1');
-    g.box(8, 17, 10, 21, 20, 26, '5');
-    // Glowing plasma drill cone at front
-    g.box(9, 6, 34, 20, 14, 38, '2');
-    g.box(11, 8, 38, 18, 12, 41, '7');
-    g.box(13, 9, 41, 16, 11, 43, '6');
+  if (canonicalRegId === 'siege.direct_artillery') {
+    // Rail Cannon Direct Artillery Carriage (horizontal twin-rail electromagnetic barrel pointing +Z)
+    const g = createVoxelGrid(30, 24, 48, -15, 0, -24);
+    g.box(2, 0, 5, 7, 6, 36, '4');
+    g.box(22, 0, 5, 27, 6, 36, '4');
+    g.box(6, 4, 6, 23, 13, 33, '1');
+    g.box(9, 13, 10, 20, 18, 26, '2');
+    // Twin rail barrel pointing +Z
+    g.box(11, 14, 20, 13, 17, 46, '5');
+    g.box(16, 14, 20, 18, 17, 46, '5');
+    g.box(14, 15, 22, 15, 16, 45, '6'); // glowing rail core
     return {
-      name: 'Laser Drill Dozer',
-      palette: { '1': '#5C6470', '2': '#6C7582', '4': '#232830', '5': '#B8B5AD', '6': '#6997AD', '7': '#B88642' },
-      parts: { dozer: g.toPart([0, 0, 0]) },
-      animations: {
-        idle: { duration: 1, loop: true, tracks: { dozer: [[0, [0, 0, 0]]] } },
-        attack: { duration: 0.6, loop: false, tracks: { dozer: [[0, [0, 0, 0]], [0.5, [0, 0, 0], [0, 0, 4]], [1, [0, 0, 0]]] } },
-      },
-    };
-  }
-
-  if (registryId === 'siege.siege_tower') {
-    // Orbital Assault Pod Tower
-    const g = createVoxelGrid(34, 76, 34, -17, 0, -17);
-    g.box(2, 0, 2, 31, 6, 31, '4');
-    g.box(5, 7, 5, 28, 66, 28, '1');
-    g.box(7, 14, 7, 26, 58, 26, '2');
-    g.box(12, 18, 27, 21, 52, 29, '6'); // glowing drop-door seam
-    g.box(8, 67, 8, 25, 74, 25, '5');
-    return {
-      name: 'Orbital Assault Pod',
+      name: 'Direct Artillery (Mars)',
       palette: { '1': '#5C6470', '2': '#414854', '4': '#232830', '5': '#B8B5AD', '6': '#6997AD' },
-      parts: { pod: g.toPart([0, 0, 0]) },
+      lights: { '6': { glow: 1.4 } },
+      parts: { cannon: g.toPart([0, 0, 0]) },
       animations: {
-        idle: { duration: 1, loop: true, tracks: { pod: [[0, [0, 0, 0]]] } },
-        attack: { duration: 0.8, loop: false, tracks: { pod: [[0, [0, 0, 0]], [0.5, [6, 0, 0]], [1, [0, 0, 0]]] } },
+        idle: { duration: 1, loop: true, tracks: { cannon: [[0, [0, 0, 0]]] } },
+        attack: { duration: 0.6, loop: false, tracks: { cannon: [[0, [0, 0, 0]], [0.3, [0, 0, 0], [0, 0, -3]], [1, [0, 0, 0]]] } },
       },
     };
   }
 
-  if (registryId.startsWith('siege.')) {
+  if (canonicalRegId === 'support.field_medic') {
+    const medic = buildStructureSample('field_medic');
+    medic.name = 'Field Medic (Mars)';
+    medic.palette = {
+      ...medic.palette,
+      '1': '#D8E2E8',
+      '2': '#2F6E7A',
+      '4': '#232830',
+      '5': '#69D2B0',
+      '6': '#B88642',
+      '7': '#414854',
+      '8': '#2D343F',
+      L: '#7CFFD4',
+    };
+    return medic;
+  }
+
+  if (canonicalRegId.startsWith('siege.') || canonicalRegId.startsWith('support.')) {
     cloned.palette = {
       ...cloned.palette,
       '1': '#5C6470',
@@ -2886,10 +3236,10 @@ export function buildMarsAssetById(registryId: string): VoxelCharacter | null {
     return cloned;
   }
 
-  if (registryId === 'wall.stone' || registryId === 'wall.stone.v' || registryId === 'wall.palisade') {
+  if (registryId === 'wall.perimeter_h' || registryId === 'wall.perimeter_v' || registryId === 'wall.barricade') {
     // Sleek Thin Futuristic Titanium Alloy Wall (tighter span L=196, thin T=12) + glowing strip & blinking beacons
-    const horiz = registryId === 'wall.stone';
-    const isPalisade = registryId === 'wall.palisade';
+    const horiz = registryId === 'wall.perimeter_h';
+    const isPalisade = registryId === 'wall.barricade';
     const L = isPalisade ? 128 : 196;
     const H = isPalisade ? 38 : 54;
     const T = isPalisade ? 8 : 12;
@@ -2918,7 +3268,7 @@ export function buildMarsAssetById(registryId: string): VoxelCharacter | null {
     };
   }
 
-  if (registryId === 'wall.stone.corner') {
+  if (registryId === 'wall.corner_bastion') {
     const g = createVoxelGrid(104, 60, 104, -24, 0, -24);
     g.box(6, 0, 6, 30, 58, 30, '2');
     g.box(8, 59, 8, 28, 59, 28, '5');
@@ -2937,7 +3287,7 @@ export function buildMarsAssetById(registryId: string): VoxelCharacter | null {
     };
   }
 
-  if (registryId === 'structure.palace') {
+  if (registryId === 'structure.command_hq') {
     // Mars Geodesic Command Dome + Comms Spire
     const g = createVoxelGrid(96, 130, 96, -48, 0, -48);
     // Titanium base platform
@@ -2976,7 +3326,7 @@ export function buildMarsAssetById(registryId: string): VoxelCharacter | null {
     };
   }
 
-  if (registryId === 'structure.tower.watch') {
+  if (registryId === 'structure.defense_tower') {
     // Laser Defense Turret Tower
     const g = createVoxelGrid(40, 118, 40, -20, 0, -20);
     g.box(6, 0, 6, 33, 12, 33, '3');
@@ -2996,7 +3346,7 @@ export function buildMarsAssetById(registryId: string): VoxelCharacter | null {
     };
   }
 
-  if (registryId === 'structure.rice_paddy') {
+  if (registryId === 'structure.resource_field') {
     // Solar Array / Hydroponic Energy Grid
     const g = createVoxelGrid(96, 18, 96, -48, 0, -48);
     g.box(2, 0, 2, 93, 2, 93, '6');
@@ -3019,7 +3369,7 @@ export function buildMarsAssetById(registryId: string): VoxelCharacter | null {
     };
   }
 
-  if (registryId === 'structure.gate.stone') {
+  if (registryId === 'structure.main_gate') {
     // Reinforced Airlock Blast Gate
     const g = createVoxelGrid(120, 96, 48, -60, 0, -24);
     g.box(4, 0, 4, 38, 92, 43, '1'); // left pylon
@@ -3037,9 +3387,9 @@ export function buildMarsAssetById(registryId: string): VoxelCharacter | null {
     };
   }
 
-  if (registryId === 'structure.barracks' || registryId === 'structure.house.wood' || registryId === 'structure.camp.tent') {
+  if (registryId === 'structure.barracks' || registryId === 'structure.quarters' || registryId === 'structure.forward_post') {
     // Sci-Fi Marine Hab / Colony Pod / Outpost Pod
-    const isPod = registryId === 'structure.house.wood' || registryId === 'structure.camp.tent';
+    const isPod = registryId === 'structure.quarters' || registryId === 'structure.forward_post';
     const w = isPod ? 52 : 76;
     const h = isPod ? 38 : 54;
     const d = isPod ? 52 : 68;
@@ -3058,7 +3408,7 @@ export function buildMarsAssetById(registryId: string): VoxelCharacter | null {
     };
   }
 
-  if (registryId === 'structure.forge') {
+  if (registryId === 'structure.workshop') {
     // Plasma Foundry / Reactor
     const g = createVoxelGrid(72, 68, 64, -36, 0, -32);
     g.box(2, 0, 2, 69, 8, 61, '3');
@@ -3075,7 +3425,7 @@ export function buildMarsAssetById(registryId: string): VoxelCharacter | null {
     };
   }
 
-  if (registryId === 'structure.granary') {
+  if (registryId === 'structure.supply_depot') {
     // Hydroponics Bio-Dome
     const g = createVoxelGrid(68, 46, 68, -34, 0, -34);
     g.box(4, 0, 4, 63, 8, 63, '2');
@@ -3097,7 +3447,7 @@ export function buildMarsAssetById(registryId: string): VoxelCharacter | null {
     };
   }
 
-  if (registryId === 'structure.market') {
+  if (registryId === 'structure.trade_post') {
     // Cargo & Supply Landing Pad
     const g = createVoxelGrid(72, 36, 72, -36, 0, -36);
     g.box(2, 0, 2, 69, 4, 69, '3');
@@ -3113,7 +3463,7 @@ export function buildMarsAssetById(registryId: string): VoxelCharacter | null {
     };
   }
 
-  if (registryId === 'structure.bridge.stone') {
+  if (registryId === 'structure.bridge') {
     // Full-Span Titanium Truss Bridge (220x34x104 at 10cm/voxel)
     const L = 220, H = 34, W = 104;
     const g = createVoxelGrid(L, H, W, -110, 0, -52);
@@ -3154,7 +3504,7 @@ export function buildMarsAssetById(registryId: string): VoxelCharacter | null {
     };
   }
 
-  if (registryId.startsWith('prop.tree.')) {
+  if (registryId.startsWith('prop.flora.')) {
     // Large Natural Martian Rock Formations (Mesas, Buttes, Basalt Monoliths, Crater Outcrops)
     const pal = {
       '1': '#7A4A38', // sandstone strata mid
@@ -3164,7 +3514,7 @@ export function buildMarsAssetById(registryId: string): VoxelCharacter | null {
       '5': '#9E6E56', // dusty mesa cap
     };
 
-    if (registryId === 'prop.tree.pine') {
+    if (registryId === 'prop.flora.tall') {
       // Large Layered Mars Mesa (wide stepped flat-top rock)
       const g = createVoxelGrid(64, 46, 64, -32, 0, -32);
       for (let y = 0; y < 44; y++) {
@@ -3189,7 +3539,7 @@ export function buildMarsAssetById(registryId: string): VoxelCharacter | null {
       };
     }
 
-    if (registryId === 'prop.tree.sakura') {
+    if (registryId === 'prop.flora.bloom') {
       // Weathered Canyon Butte & Talus Outcrop
       const g = createVoxelGrid(60, 42, 60, -30, 0, -30);
       const mounds = [
@@ -3218,7 +3568,7 @@ export function buildMarsAssetById(registryId: string): VoxelCharacter | null {
       };
     }
 
-    if (registryId === 'prop.tree.broadleaf') {
+    if (registryId === 'prop.flora.canopy') {
       // Twin Basalt Monoliths (chunky rounded domes)
       const g = createVoxelGrid(58, 52, 58, -29, 0, -29);
       const domes = [
@@ -3427,20 +3777,233 @@ const applyMat = (m: Mat3, v: V3): V3 => [
   m[3] * v[0] + m[4] * v[1] + m[5] * v[2],
   m[6] * v[0] + m[7] * v[1] + m[8] * v[2],
 ];
+const transposeMat = (m: Mat3): Mat3 => [
+  m[0], m[3], m[6],
+  m[1], m[4], m[7],
+  m[2], m[5], m[8],
+];
+
+/** Default skeletal rig parent candidates (first existing part wins unless `part.parent` opts out). */
+const DEFAULT_PART_PARENTS: Record<string, readonly string[]> = {
+  pelvis: ['horseBody'],
+  rider: ['horseBody'],
+  torso: ['pelvis', 'horseBody'],
+  neck: ['torso', 'body'],
+  head: ['torso', 'neck', 'body'],
+  backpack: ['torso', 'body'],
+  cape: ['torso', 'body'],
+  sashimono: ['torso', 'horseBody'],
+  flag: ['torso', 'horseBody'],
+  armL: ['torso', 'body'],
+  armR: ['torso', 'body'],
+  handL: ['armL'],
+  handR: ['armR'],
+  weaponR: ['handR', 'armR', 'torso'],
+  weaponL: ['handL', 'armL', 'torso'],
+  shieldL: ['handL', 'armL', 'torso'],
+  legL: ['pelvis', 'horseBody'],
+  legR: ['pelvis', 'horseBody'],
+  horseNeck: ['horseBody'],
+  horseHead: ['horseNeck', 'horseBody'],
+  horseTail: ['horseBody'],
+  tail: ['horseBody', 'pelvis', 'torso', 'body'],
+  horseLegFL: ['horseBody'],
+  horseLegFR: ['horseBody'],
+  horseLegBL: ['horseBody'],
+  horseLegBR: ['horseBody'],
+  legFL: ['horseBody'],
+  legFR: ['horseBody'],
+  legBL: ['horseBody'],
+  legBR: ['horseBody'],
+};
+
+/** Resolve effective parent part name (`""` / `"none"` / `"root"` opts out to root). */
+export function resolvePartParent(
+  partName: string,
+  parts: Record<string, VoxelPart>,
+): string | undefined {
+  const part = parts[partName];
+  if (!part) return undefined;
+  if (part.parent !== undefined) {
+    const p = part.parent.trim();
+    if (!p || p === 'none' || p === 'root') return undefined;
+    return p !== partName && parts[p] ? p : undefined;
+  }
+  const candidates = DEFAULT_PART_PARENTS[partName];
+  if (!candidates) return undefined;
+  for (const cand of candidates) {
+    if (cand !== partName && parts[cand]) return cand;
+  }
+  return undefined;
+}
+
+export interface WorldPartTransform {
+  part: VoxelPart;
+  M: Mat3;
+  T: V3;
+  ox0: number;
+  oy0: number;
+  oz0: number;
+}
+
+/**
+ * Evaluate hierarchical Forward Kinematics transforms for every valid part.
+ * - Pure FK (`char.rig === 'fk'` or explicit `parent` on parts): child tracks are strictly local to parent.
+ * - Legacy flat clips (no `rig: 'fk'` and no explicit `parent`): untracked attachments follow parent 1:1,
+ *   while tracked children inherit parent translation/pivot orbit without double-rotating parent angles.
+ */
+export function resolveWorldPartTransforms(
+  char: VoxelCharacter,
+  anim: string,
+  timeSec: number,
+  yawDeg: number,
+): WorldPartTransform[] {
+  const parts = char.parts ?? {};
+  const pose = samplePose(char, anim, timeSec);
+  const clipTracks = char.animations?.[anim]?.tracks ?? {};
+  const yawMat = rotMatXYZ([0, yawDeg, 0]);
+  const hasExplicitFK =
+    char.rig === 'fk' || Object.values(parts).some((p) => p.parent !== undefined);
+
+  const parentOf = new Map<string, string | undefined>();
+  for (const name of Object.keys(parts)) {
+    parentOf.set(name, resolvePartParent(name, parts));
+  }
+
+  // Topological order (parents before children) with cycle guard
+  const modelXform = new Map<string, { R: Mat3; t: V3 }>();
+  const visiting = new Set<string>();
+  const resolveModel = (name: string): { R: Mat3; t: V3 } => {
+    const hit = modelXform.get(name);
+    if (hit) return hit;
+    const part = parts[name];
+    if (!part || visiting.has(name)) {
+      return { R: [1, 0, 0, 0, 1, 0, 0, 0, 1], t: [0, 0, 0] };
+    }
+    visiting.add(name);
+    const parentName = parentOf.get(name);
+    const wp = parentName && parentName !== name ? resolveModel(parentName) : undefined;
+    visiting.delete(name);
+
+    const p = pose.get(name) ?? { rot: [0, 0, 0] as V3, pos: [0, 0, 0] as V3 };
+    let res: { R: Mat3; t: V3 };
+    if (!wp) {
+      const R = rotMatXYZ(p.rot);
+      const t = sub(add(part.pivot, p.pos), applyMat(R, part.pivot));
+      res = { R, t };
+    } else if (hasExplicitFK) {
+      const Rl = rotMatXYZ(p.rot);
+      const tl = sub(add(part.pivot, p.pos), applyMat(Rl, part.pivot));
+      res = {
+        R: matMul(wp.R, Rl),
+        t: add(applyMat(wp.R, tl), wp.t),
+      };
+    } else {
+      const hasTrack = Boolean(clipTracks[name]?.length);
+      if (!hasTrack) {
+        res = wp;
+      } else {
+        // Legacy flat-authored track: preserve desired world orientation while orbiting parent joint
+        const Rdesired = rotMatXYZ(p.rot);
+        const Rl = matMul(transposeMat(wp.R), Rdesired);
+        const tl = sub(add(part.pivot, p.pos), applyMat(Rl, part.pivot));
+        res = {
+          R: matMul(wp.R, Rl),
+          t: add(applyMat(wp.R, tl), wp.t),
+        };
+      }
+    }
+    modelXform.set(name, res);
+    return res;
+  };
+
+  const out: WorldPartTransform[] = [];
+  for (const [partName, part] of Object.entries(parts)) {
+    const [sx, sy, sz] = part.size;
+    if (sx <= 0 || sy <= 0 || sz <= 0) continue;
+    const w = resolveModel(partName);
+    const M = matMul(yawMat, w.R);
+    const T = applyMat(yawMat, w.t);
+    out.push({
+      part,
+      M,
+      T,
+      ox0: part.offset[0] + 0.5,
+      oy0: part.offset[1] + 0.5,
+      oz0: part.offset[2] + 0.5,
+    });
+  }
+  return out;
+}
+
+const gammaLutCache = new Map<string, Uint8Array>();
+function getGammaLut(gamma: number): Uint8Array | null {
+  if (Math.abs(gamma - 1) < 0.005) return null;
+  const g = Math.max(0.5, Math.min(2.2, Math.round(gamma * 100) / 100));
+  const key = g.toFixed(2);
+  const hit = gammaLutCache.get(key);
+  if (hit) return hit;
+  const inv = 1 / g;
+  const lut = new Uint8Array(256);
+  for (let i = 0; i < 256; i++) {
+    lut[i] = Math.min(255, Math.max(0, Math.round(Math.pow(i / 255, inv) * 255)));
+  }
+  gammaLutCache.set(key, lut);
+  return lut;
+}
+
+/** Alpha-safe 3x3 unsharp sharpen applied to high-res cell canvas right before downsampling. */
+function sharpenCanvasBeforeDownsample(ctx: CanvasRenderingContext2D, w: number, h: number, amount = 0.45): void {
+  if (w < 3 || h < 3 || amount <= 0) return;
+  const img = ctx.getImageData(0, 0, w, h);
+  const src = img.data;
+  const dst = new Uint8ClampedArray(src);
+  const centerW = 1 + 4 * amount;
+  for (let y = 1; y < h - 1; y++) {
+    const row = y * w;
+    for (let x = 1; x < w - 1; x++) {
+      const idx = (row + x) * 4;
+      const a = src[idx + 3];
+      if (a <= 16) continue;
+      const iL = idx - 4;
+      const iR = idx + 4;
+      const iU = idx - w * 4;
+      const iD = idx + w * 4;
+      const cR = src[idx], cG = src[idx + 1], cB = src[idx + 2];
+      // Substitute center color where neighbor is transparent so edges don't get dark halos
+      const lR = src[iL + 3] > 64 ? src[iL] : cR, lG = src[iL + 3] > 64 ? src[iL + 1] : cG, lB = src[iL + 3] > 64 ? src[iL + 2] : cB;
+      const rR = src[iR + 3] > 64 ? src[iR] : cR, rG = src[iR + 3] > 64 ? src[iR + 1] : cG, rB = src[iR + 3] > 64 ? src[iR + 2] : cB;
+      const uR = src[iU + 3] > 64 ? src[iU] : cR, uG = src[iU + 3] > 64 ? src[iU + 1] : cG, uB = src[iU + 3] > 64 ? src[iU + 2] : cB;
+      const dR = src[iD + 3] > 64 ? src[iD] : cR, dG = src[iD + 3] > 64 ? src[iD + 1] : cG, dB = src[iD + 3] > 64 ? src[iD + 2] : cB;
+      dst[idx] = Math.min(255, Math.max(0, Math.round(cR * centerW - (lR + rR + uR + dR) * amount)));
+      dst[idx + 1] = Math.min(255, Math.max(0, Math.round(cG * centerW - (lG + rG + uG + dG) * amount)));
+      dst[idx + 2] = Math.min(255, Math.max(0, Math.round(cB * centerW - (lB + rB + uB + dB) * amount)));
+    }
+  }
+  img.data.set(dst);
+  ctx.putImageData(img, 0, 0);
+}
 
 const shadeCache = new Map<string, string>();
-function shadeColor(hex: string, f: number, tone: 'w' | 'n' | 'c' = 'n'): string {
+function shadeColor(hex: string, f: number, tone: 'w' | 'n' | 'c' = 'n', gamma = 1.0): string {
   const q = Math.round(f * 36) / 36;
-  const key = `${hex}|${q.toFixed(2)}|${tone}`;
+  const gq = Math.round(gamma * 100) / 100;
+  const key = `${hex}|${q.toFixed(2)}|${tone}|${gq.toFixed(2)}`;
   const hit = shadeCache.get(key);
   if (hit) return hit;
   const n = parseInt(hex.slice(1), 16);
   const tr = tone === 'w' ? 1.03 : tone === 'c' ? 0.94 : 1.0;
   const tg = tone === 'w' ? 1.01 : tone === 'c' ? 0.97 : 1.0;
   const tb = tone === 'w' ? 0.96 : tone === 'c' ? 1.05 : 1.0;
-  const r = Math.min(255, Math.max(0, Math.round(((n >> 16) & 255) * q * tr)));
-  const g = Math.min(255, Math.max(0, Math.round(((n >> 8) & 255) * q * tg)));
-  const b = Math.min(255, Math.max(0, Math.round((n & 255) * q * tb)));
+  let r = Math.min(255, Math.max(0, Math.round(((n >> 16) & 255) * q * tr)));
+  let g = Math.min(255, Math.max(0, Math.round(((n >> 8) & 255) * q * tg)));
+  let b = Math.min(255, Math.max(0, Math.round((n & 255) * q * tb)));
+  const lut = getGammaLut(gq);
+  if (lut) {
+    r = lut[r];
+    g = lut[g];
+    b = lut[b];
+  }
   const out = `rgb(${r},${g},${b})`;
   if (shadeCache.size > 8000) shadeCache.clear();
   shadeCache.set(key, out);
@@ -3461,16 +4024,20 @@ const FACE_DEFS: { n: V3; d: [number, number, number]; u: V3; v: V3; c: V3[]; sh
 ];
 // Camera direction (2:1 iso elevation atan(0.5)): closeness = dot(p, V), draw far first.
 const VIEW: V3 = [0.6325, 0.4472, 0.6325];
-// Crisp high-afternoon upper-left-front sun + 5 Fibonacci sky-dome hemisphere lights
-const SUN: V3 = [-0.46, 0.851, 0.25];
-const SUN_STEP_X = -(SUN[0] / SUN[1]);
-const SUN_STEP_Z = -(SUN[2] / SUN[1]);
-const DOME_LIGHTS: V3[] = Array.from({ length: 5 }, (_, i) => {
-  const y = 0.64 + ((i + 0.5) / 5) * 0.30;
-  const r = Math.sqrt(Math.max(0, 1 - y * y));
-  const phi = i * 2.399963229728653;
-  return [r * Math.cos(phi), y, r * Math.sin(phi)] as V3;
-});
+const domeLightsCache = new Map<number, V3[]>();
+function getDomeLights(count: number): V3[] {
+  const n = Math.max(0, Math.min(16, Math.round(count)));
+  const hit = domeLightsCache.get(n);
+  if (hit) return hit;
+  const arr: V3[] = Array.from({ length: n }, (_, i) => {
+    const y = 0.64 + ((i + 0.5) / n) * 0.30;
+    const r = Math.sqrt(Math.max(0, 1 - y * y));
+    const phi = i * 2.399963229728653;
+    return [r * Math.cos(phi), y, r * Math.sin(phi)] as V3;
+  });
+  domeLightsCache.set(n, arr);
+  return arr;
+}
 
 const dot3 = (a: V3, b: V3) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
 const IS_LE = typeof Uint32Array !== 'undefined' && new Uint8Array(new Uint32Array([0x01020304]).buffer)[0] === 4;
@@ -3610,40 +4177,51 @@ function traceGroundShadowGrid(
   gBaseX: number, gBaseZ: number,
   gmW: number, gmD: number,
   maxY: number,
+  bs: VoxelBakeSettings,
 ): void {
-  const sunMaxDist = Math.max(18, Math.min(110, maxY * 1.35 + 6));
-  const domeLen = DOME_LIGHTS.length;
-  const sunTerm = 0.44 * SUN[1];
-  const litRef = 0.12 + 0.44 + sunTerm; // brightness of unoccluded white ground
+  const sun = getSunVectorFromBake(bs);
+  const sunMaxDist = Math.max(18, Math.min(125, maxY * (1.25 / Math.max(0.25, sun[1])) + 6));
+  const domeLights = getDomeLights(bs.aoRays);
+  const domeLen = domeLights.length;
+  const ambMul = bs.ambientIntensity;
+  const sunMul = bs.sunIntensity;
+  const sunTerm = 0.44 * sun[1] * sunMul;
+  const litRef = Math.max(0.05, (0.12 + 0.44) * ambMul + sunTerm); // brightness of unoccluded white ground
+  const invGamma = Math.abs(bs.gamma - 1) >= 0.005 ? 1 / Math.max(0.5, Math.min(2.2, bs.gamma)) : 1;
   for (let gz = 0; gz < gmD; gz++) {
     const wz = gBaseZ + gz + 0.5;
     const row = gz * gmW;
     for (let gx = 0; gx < gmW; gx++) {
       const wx = gBaseX + gx + 0.5;
-      const sunHit = traceOccRayDDA(
+      const sunHit = sunMul > 0.01 && traceOccRayDDA(
         occBits, brickBits,
         bMinX, bMinY, bMinZ, gSx, gSy, gSz,
         gRowStride, gLayerStride, bRowStride, bLayerStride,
-        wx, 0.05, wz, SUN[0], SUN[1], SUN[2], sunMaxDist,
+        wx, 0.05, wz, sun[0], sun[1], sun[2], sunMaxDist,
       );
-      let open = 0;
-      for (let di = 0; di < domeLen; di++) {
-        const dl = DOME_LIGHTS[di];
-        if (
-          !traceOccRayDDA(
-            occBits, brickBits,
-            bMinX, bMinY, bMinZ, gSx, gSy, gSz,
-            gRowStride, gLayerStride, bRowStride, bLayerStride,
-            wx, 0.05, wz, dl[0], dl[1], dl[2], 9.0,
-          )
-        ) {
-          open++;
+      let skyVis = 1.0;
+      if (domeLen > 0) {
+        let open = 0;
+        for (let di = 0; di < domeLen; di++) {
+          const dl = domeLights[di];
+          if (
+            !traceOccRayDDA(
+              occBits, brickBits,
+              bMinX, bMinY, bMinZ, gSx, gSy, gSz,
+              gRowStride, gLayerStride, bRowStride, bLayerStride,
+              wx, 0.05, wz, dl[0], dl[1], dl[2], 9.0,
+            )
+          ) {
+            open++;
+          }
         }
+        skyVis = open / domeLen;
       }
-      const skyVis = open / domeLen;
       const sunVis = sunHit ? 0.0 : 1.0;
-      const whiteGroundShade = 0.12 + 0.44 * skyVis + sunTerm * sunVis;
-      const shadowAlpha = Math.max(0, Math.min(1, 1 - whiteGroundShade / litRef));
+      const whiteGroundShade = (0.12 + 0.44 * skyVis) * ambMul + sunTerm * sunVis;
+      const linearRatio = Math.max(0, Math.min(1, whiteGroundShade / litRef));
+      const curvedRatio = invGamma !== 1 ? Math.pow(linearRatio, invGamma) : linearRatio;
+      const shadowAlpha = Math.max(0, Math.min(1, 1 - curvedRatio));
       if (shadowAlpha > 0.004) groundBuf[row + gx] = shadowAlpha;
     }
   }
@@ -3734,6 +4312,8 @@ export interface VoxelRenderOpts {
   fixedScale?: number;
   /** Screen position of unit ground origin (0,0) when fixedScale is set. */
   fixedOrigin?: [number, number];
+  /** Optional global lighting, quality, gamma & sharpen settings. */
+  bakeSettings?: Partial<VoxelBakeSettings>;
 }
 
 /**
@@ -3769,12 +4349,12 @@ export function collectVoxelFaces(
   yawDeg: number,
   anim: string,
   timeSec: number,
-  collectOpts?: { collectGroundShadow?: boolean; frameIdx?: number },
+  collectOpts?: { collectGroundShadow?: boolean; frameIdx?: number; bakeSettings?: Partial<VoxelBakeSettings> },
 ): VoxelBounds {
   const frameIdx = collectOpts?.frameIdx ?? 0;
+  const bs = normalizeVoxelBakeSettings(collectOpts?.bakeSettings);
+  const domeLights = getDomeLights(bs.aoRays);
   const lightDefs = char.lights;
-  const pose = samplePose(char, anim, timeSec);
-  const yawMat = rotMatXYZ([0, yawDeg, 0]);
   const faces: VoxelFace[] = [];
   let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
 
@@ -3783,29 +4363,13 @@ export function collectVoxelFaces(
     if (k !== '0' && isHex(hex)) validHex[k] = hex;
   }
 
-  interface PreparedPart {
-    part: VoxelPart;
-    M: Mat3;
-    T: V3;
-    ox0: number;
-    oy0: number;
-    oz0: number;
-  }
-  const prepared: PreparedPart[] = [];
+  const prepared = resolveWorldPartTransforms(char, anim, timeSec, yawDeg);
   let wMinX = Infinity, wMaxX = -Infinity;
   let wMinY = Infinity, wMaxY = -Infinity;
   let wMinZ = Infinity, wMaxZ = -Infinity;
 
-  for (const [partName, part] of Object.entries(char.parts ?? {})) {
+  for (const { part, M, T, ox0, oy0, oz0 } of prepared) {
     const [sx, sy, sz] = part.size;
-    if (sx <= 0 || sy <= 0 || sz <= 0) continue;
-    const p = pose.get(partName) ?? { rot: [0, 0, 0] as V3, pos: [0, 0, 0] as V3 };
-    const M = matMul(yawMat, rotMatXYZ(p.rot));
-    const yawedPivotPos = applyMat(yawMat, add(part.pivot, p.pos));
-    const Mp = applyMat(M, part.pivot);
-    const T: V3 = [yawedPivotPos[0] - Mp[0], yawedPivotPos[1] - Mp[1], yawedPivotPos[2] - Mp[2]];
-    const ox0 = part.offset[0] + 0.5, oy0 = part.offset[1] + 0.5, oz0 = part.offset[2] + 0.5;
-    prepared.push({ part, M, T, ox0, oy0, oz0 });
 
     // Tight world-space AABB from part corners for the 3D AO/shadow occupancy grid
     for (const dx of [0, sx - 1]) {
@@ -3858,8 +4422,10 @@ export function collectVoxelFaces(
     return (occBits[bi >>> 5] & (1 << (bi & 31))) !== 0;
   };
 
+  const sun = getSunVectorFromBake(bs);
+  const sunHorizSlope = Math.hypot(sun[0], sun[2]) / Math.max(0.25, sun[1]);
   const wantGroundShadow = Boolean(collectOpts?.collectGroundShadow);
-  const gmPad = Math.min(72, Math.max(20, Math.ceil(Math.max(0, wMaxY) * 0.65) + 14));
+  const gmPad = Math.min(120, Math.max(20, Math.ceil(Math.max(0, wMaxY) * Math.max(0.65, sunHorizSlope)) + 14));
   const gBaseX = Math.floor(wMinX) - gmPad;
   const gBaseZ = Math.floor(wMinZ) - gmPad;
   const gmW = Math.max(8, Math.ceil(wMaxX) - gBaseX + gmPad + 2);
@@ -3914,8 +4480,8 @@ export function collectVoxelFaces(
       const wu = applyMat(M, face.u);
       const wv = applyMat(M, face.v);
       const cOff = face.c.map((c) => projectIso(applyMat(M, c))) as [number, number][];
-      const nDotSun = dot3(wn, SUN);
-      const activeDomes = DOME_LIGHTS.filter((dl) => dot3(wn, dl) > 0.06);
+      const nDotSun = dot3(wn, sun);
+      const activeDomes = domeLights.filter((dl) => dot3(wn, dl) > 0.06);
       return [{ d: face.d, wn, wu, wv, nDotSun, activeDomes, depthBias: nDot * 0.5, cOff }];
     });
     if (!vis.length) continue;
@@ -3995,13 +4561,13 @@ export function collectVoxelFaces(
                 skyVis = open / domes.length;
               }
 
-              if (sunVis > 0) {
+              if (sunVis > 0 && bs.sunIntensity > 0.01) {
                 if (
                   traceOccRayDDA(
                     occBits, brickBits,
                     bMinX, bMinY, bMinZ, gSx, gSy, gSz,
                     gRowStride, gLayerStride, bRowStride, bLayerStride,
-                    rx0, ry0, rz0, SUN[0], SUN[1], SUN[2], 48.0,
+                    rx0, ry0, rz0, sun[0], sun[1], sun[2], 48.0,
                   )
                 ) {
                   sunVis = 0.0;
@@ -4014,17 +4580,17 @@ export function collectVoxelFaces(
             if (light) {
               const isOn = !light.blink || (frameIdx % (light.blink[0] + light.blink[1])) < light.blink[0];
               faceColor = isOn
-                ? shadeColor(validHex[ch], light.glow ?? 1.45, 'w')
-                : shadeColor(validHex[ch], 0.22, 'c');
+                ? shadeColor(validHex[ch], light.glow ?? 1.45, 'w', bs.gamma)
+                : shadeColor(validHex[ch], 0.22, 'c', bs.gamma);
             } else {
               const baseGroundBounce = vf.wn[1] <= 0.45 && cy <= 2.5 ? ((2.5 - Math.max(0, cy)) / 2.5) * 0.06 : 0;
-              // MagicaVoxel-style lighting: cool sky-dome ambient (0.12..0.56) + warm directional key sun.
-              const ambient = 0.12 + 0.44 * skyVis;
-              const sunAdd = vf.nDotSun > 0 ? (vf.wn[1] > 0.45 ? 0.44 : 0.50) * vf.nDotSun * sunVis : 0;
+              // MagicaVoxel-style lighting: cool sky-dome ambient + warm directional key sun.
+              const ambient = (0.12 + 0.44 * skyVis) * bs.ambientIntensity;
+              const sunAdd = (vf.nDotSun > 0 ? (vf.wn[1] > 0.45 ? 0.44 : 0.50) * vf.nDotSun * sunVis : 0) * bs.sunIntensity;
               const rawShade = ambient * (1 - baseGroundBounce) + sunAdd;
-              const finalShade = Math.max(0.12, Math.min(1.06, rawShade));
+              const finalShade = Math.max(0.06, Math.min(1.45, rawShade));
               const tone: 'w' | 'n' | 'c' = sunVis < 0.5 || vf.nDotSun <= 0.02 || skyVis < 0.68 ? 'c' : vf.nDotSun > 0.18 ? 'w' : 'n';
-              faceColor = shadeColor(validHex[ch], finalShade, tone);
+              faceColor = shadeColor(validHex[ch], finalShade, tone, bs.gamma);
             }
 
             const co = vf.cOff;
@@ -4059,7 +4625,7 @@ export function collectVoxelFaces(
         occBits, brickBits,
         bMinX, bMinY, bMinZ, gSx, gSy, gSz,
         gRowStride, gLayerStride, bRowStride, bLayerStride,
-        groundBuf, gBaseX, gBaseZ, gmW, gmD, wMaxY,
+        groundBuf, gBaseX, gBaseZ, gmW, gmD, wMaxY, bs,
       );
     }
     if (occBits) {
@@ -4148,8 +4714,9 @@ export function measureVoxelBounds(
   anim: string,
   timeSec: number,
   wantGroundShadow = false,
+  bakeSettings?: Partial<VoxelBakeSettings>,
 ): { minX: number; maxX: number; minY: number; maxY: number } {
-  return measureFastBakeBounds(char, yawDeg, anim, timeSec, wantGroundShadow);
+  return measureFastBakeBounds(char, yawDeg, anim, timeSec, wantGroundShadow, bakeSettings);
 }
 
 function drawBlurredGroundShadow(
@@ -4159,6 +4726,7 @@ function drawBlurredGroundShadow(
   s: number,
   originX: number,
   groundY: number,
+  gamma = 1.0,
 ): void {
   if (shadowMaskCanvas.width < gs.w) shadowMaskCanvas.width = gs.w;
   if (shadowMaskCanvas.height < gs.d) shadowMaskCanvas.height = gs.d;
@@ -4167,10 +4735,14 @@ function drawBlurredGroundShadow(
   const imgData = smCtx.createImageData(gs.w, gs.d);
   const data = imgData.data;
   const src = gs.alpha;
+  const gammaLut = getGammaLut(gamma);
+  const sr = gammaLut ? gammaLut[18] : 18;
+  const sg = gammaLut ? gammaLut[22] : 22;
+  const sb = gammaLut ? gammaLut[32] : 32;
   for (let i = 0, j = 0; i < src.length; i++, j += 4) {
-    data[j] = 18;
-    data[j + 1] = 22;
-    data[j + 2] = 32;
+    data[j] = sr;
+    data[j + 1] = sg;
+    data[j + 2] = sb;
     data[j + 3] = src[i];
   }
   smCtx.putImageData(imgData, 0, 0);
@@ -4214,7 +4786,7 @@ function renderVoxelFromBounds(
   }
 
   if (groundShadow && shadowMaskCanvas) {
-    drawBlurredGroundShadow(ctx, groundShadow, shadowMaskCanvas, s, originX, groundY);
+    drawBlurredGroundShadow(ctx, groundShadow, shadowMaskCanvas, s, originX, groundY, opts.bakeSettings?.gamma ?? 1.0);
   } else if (opts.shadow) {
     ctx.fillStyle = 'rgba(12,10,8,0.28)';
     ctx.beginPath();
@@ -4249,6 +4821,7 @@ let previewFastCanvas: HTMLCanvasElement | null = null;
 
 export function renderVoxel(ctx: CanvasRenderingContext2D, char: VoxelCharacter, opts: VoxelRenderOpts): void {
   const wantShadow = Boolean(opts.shadow);
+  const bs = normalizeVoxelBakeSettings(opts.bakeSettings);
   if (!opts.outline && typeof document !== 'undefined') {
     const W = opts.width;
     const H = opts.height;
@@ -4259,7 +4832,7 @@ export function renderVoxel(ctx: CanvasRenderingContext2D, char: VoxelCharacter,
     let originX = opts.fixedOrigin?.[0];
     let groundY = opts.fixedOrigin?.[1];
     if (s === undefined || originX === undefined || groundY === undefined) {
-      const b = measureFastBakeBounds(char, opts.yawDeg, opts.anim, opts.timeSec, wantShadow);
+      const b = measureFastBakeBounds(char, opts.yawDeg, opts.anim, opts.timeSec, wantShadow, bs);
       const bw = Math.max(0.001, b.maxX - b.minX);
       const bh = Math.max(0.001, b.maxY - b.minY);
       const pad = Math.max(2, Math.min(W, H) * 0.04);
@@ -4288,7 +4861,10 @@ export function renderVoxel(ctx: CanvasRenderingContext2D, char: VoxelCharacter,
         groundY * ratio,
         mask,
         0,
+        undefined,
+        bs,
       );
+      if (bs.sharpen) sharpenCanvasBeforeDownsample(fctx, rw, rh, 0.35);
       ctx.clearRect(0, 0, W, H);
       if (opts.background) {
         ctx.fillStyle = opts.background;
@@ -4303,6 +4879,7 @@ export function renderVoxel(ctx: CanvasRenderingContext2D, char: VoxelCharacter,
   }
   const bounds = collectVoxelFaces(char, opts.yawDeg, opts.anim, opts.timeSec, {
     collectGroundShadow: wantShadow,
+    bakeSettings: bs,
   });
   const mask = wantShadow ? getPreviewShadowMask(opts.width, opts.height) : undefined;
   renderVoxelFromBounds(ctx, bounds, opts, mask);
@@ -4319,9 +4896,12 @@ function measureFastBakeBounds(
   anim: string,
   timeSec: number,
   wantGroundShadow: boolean,
+  bakeSettings?: Partial<VoxelBakeSettings>,
 ): { minX: number; maxX: number; minY: number; maxY: number } {
-  const pose = samplePose(char, anim, timeSec);
-  const yawMat = rotMatXYZ([0, yawDeg, 0]);
+  const bs = normalizeVoxelBakeSettings(bakeSettings);
+  const sun = getSunVectorFromBake(bs);
+  const sunStepX = -(sun[0] / Math.max(0.25, sun[1]));
+  const sunStepZ = -(sun[2] / Math.max(0.25, sun[1]));
   const validHex: Record<string, boolean> = {};
   for (const [k, hex] of Object.entries(char.palette ?? {})) {
     if (k !== '0' && isHex(hex)) validHex[k] = true;
@@ -4330,15 +4910,9 @@ function measureFastBakeBounds(
   let wMinX = Infinity, wMaxX = -Infinity, wMinZ = Infinity, wMaxZ = -Infinity;
   let shMinX = Infinity, shMaxX = -Infinity, shMinZ = Infinity, shMaxZ = -Infinity;
 
-  for (const [partName, part] of Object.entries(char.parts ?? {})) {
+  const prepared = resolveWorldPartTransforms(char, anim, timeSec, yawDeg);
+  for (const { part, M, T, ox0, oy0, oz0 } of prepared) {
     const [sx, sy, sz] = part.size;
-    if (sx <= 0 || sy <= 0 || sz <= 0) continue;
-    const p = pose.get(partName) ?? { rot: [0, 0, 0] as V3, pos: [0, 0, 0] as V3 };
-    const M = matMul(yawMat, rotMatXYZ(p.rot));
-    const yawedPivotPos = applyMat(yawMat, add(part.pivot, p.pos));
-    const Mp = applyMat(M, part.pivot);
-    const T: V3 = [yawedPivotPos[0] - Mp[0], yawedPivotPos[1] - Mp[1], yawedPivotPos[2] - Mp[2]];
-    const ox0 = part.offset[0] + 0.5, oy0 = part.offset[1] + 0.5, oz0 = part.offset[2] + 0.5;
     const cOff = FACE_DEFS.flatMap((face) => {
       if (dot3(applyMat(M, face.n), VIEW) <= 0.01) return [];
       return face.c.map((c) => projectIso(applyMat(M, c)));
@@ -4380,8 +4954,8 @@ function measureFastBakeBounds(
           if (cz < wMinZ) wMinZ = cz; if (cz > wMaxZ) wMaxZ = cz;
           if (wantGroundShadow && cy >= 0.3) {
             const reach = cy < 88 ? cy : 88;
-            const sGx = cx + reach * SUN_STEP_X;
-            const sGz = cz + reach * SUN_STEP_Z;
+            const sGx = cx + reach * sunStepX;
+            const sGz = cz + reach * sunStepZ;
             if (sGx < shMinX) shMinX = sGx; if (sGx > shMaxX) shMaxX = sGx;
             if (sGz < shMinZ) shMinZ = sGz; if (sGz > shMaxZ) shMaxZ = sGz;
             if (cy <= 32) {
@@ -4435,10 +5009,13 @@ function rasterizeVoxelBakeToCanvas(
   shadowMaskCanvas?: HTMLCanvasElement,
   frameIdx = 0,
   depthOutCtx?: CanvasRenderingContext2D,
+  bakeSettings?: Partial<VoxelBakeSettings>,
 ): void {
+  const bs = normalizeVoxelBakeSettings(bakeSettings);
+  const domeLights = getDomeLights(bs.aoRays);
+  const gammaLut = getGammaLut(bs.gamma);
   const lightDefs = char.lights;
   ctx.clearRect(0, 0, W, H);
-  const pose = samplePose(char, anim, timeSec);
 
   const palR: Record<string, number> = {};
   const palG: Record<string, number> = {};
@@ -4452,21 +5029,11 @@ function rasterizeVoxelBakeToCanvas(
     }
   }
 
-  const yawMat = rotMatXYZ([0, yawDeg, 0]);
-  interface BakedPart { part: VoxelPart; M: Mat3; T: V3; ox0: number; oy0: number; oz0: number }
-  const prepared: BakedPart[] = [];
+  const prepared = resolveWorldPartTransforms(char, anim, timeSec, yawDeg);
   let wMinX = Infinity, wMaxX = -Infinity, wMinY = Infinity, wMaxY = -Infinity, wMinZ = Infinity, wMaxZ = -Infinity;
 
-  for (const [partName, part] of Object.entries(char.parts ?? {})) {
+  for (const { part, M, T, ox0, oy0, oz0 } of prepared) {
     const [sx, sy, sz] = part.size;
-    if (sx <= 0 || sy <= 0 || sz <= 0) continue;
-    const p = pose.get(partName) ?? { rot: [0, 0, 0] as V3, pos: [0, 0, 0] as V3 };
-    const M = matMul(yawMat, rotMatXYZ(p.rot));
-    const yawedPivotPos = applyMat(yawMat, add(part.pivot, p.pos));
-    const Mp = applyMat(M, part.pivot);
-    const T: V3 = [yawedPivotPos[0] - Mp[0], yawedPivotPos[1] - Mp[1], yawedPivotPos[2] - Mp[2]];
-    const ox0 = part.offset[0] + 0.5, oy0 = part.offset[1] + 0.5, oz0 = part.offset[2] + 0.5;
-    prepared.push({ part, M, T, ox0, oy0, oz0 });
     for (const dx of [0, sx - 1]) {
       for (const dy of [0, sy - 1]) {
         for (const dz of [0, sz - 1]) {
@@ -4498,8 +5065,10 @@ function rasterizeVoxelBakeToCanvas(
   const bLayerStride = bSx * bSz;
   const brickBits = occBits ? ensureBrickBits(bSx * bSy * bSz) : null;
 
+  const sun = getSunVectorFromBake(bs);
+  const sunHorizSlope = Math.hypot(sun[0], sun[2]) / Math.max(0.25, sun[1]);
   const wantGroundShadow = Boolean(shadowMaskCanvas);
-  const gmPad = Math.min(72, Math.max(20, Math.ceil(Math.max(0, wMaxY) * 0.65) + 14));
+  const gmPad = Math.min(120, Math.max(20, Math.ceil(Math.max(0, wMaxY) * Math.max(0.65, sunHorizSlope)) + 14));
   const gBaseX = Math.floor(wMinX) - gmPad;
   const gBaseZ = Math.floor(wMinZ) - gmPad;
   const gmW = Math.max(8, Math.ceil(wMaxX) - gBaseX + gmPad + 2);
@@ -4571,8 +5140,8 @@ function rasterizeVoxelBakeToCanvas(
       return [{
         d: face.d,
         wn,
-        nDotSun: dot3(wn, SUN),
-        activeDomes: DOME_LIGHTS.filter((dl) => dot3(wn, dl) > 0.06),
+        nDotSun: dot3(wn, sun),
+        activeDomes: domeLights.filter((dl) => dot3(wn, dl) > 0.06),
         depthBias: nDot * 0.5,
         u0x, u0y, u1x, u1y, u2x, u2y, u3x, u3y,
         dx0, dy0, eps0: -0.04 * Math.hypot(dx0, dy0),
@@ -4655,13 +5224,13 @@ function rasterizeVoxelBakeToCanvas(
                 }
                 skyVis = open / domes.length;
               }
-              if (sunVis > 0) {
+              if (sunVis > 0 && bs.sunIntensity > 0.01) {
                 if (
                   traceOccRayDDA(
                     occBits, brickBits,
                     bMinX, bMinY, bMinZ, gSx, gSy, gSz,
                     gRowStride, gLayerStride, bRowStride, bLayerStride,
-                    rx0, ry0, rz0, SUN[0], SUN[1], SUN[2], 48.0,
+                    rx0, ry0, rz0, sun[0], sun[1], sun[2], 48.0,
                   )
                 ) {
                   sunVis = 0.0;
@@ -4679,11 +5248,11 @@ function rasterizeVoxelBakeToCanvas(
               b = Math.min(255, Math.max(0, Math.round(baseB * mult)));
             } else {
               const baseGroundBounce = vf.wn[1] <= 0.45 && cy <= 2.5 ? ((2.5 - Math.max(0, cy)) / 2.5) * 0.06 : 0;
-              // MagicaVoxel-style lighting: cool sky-dome ambient (0.12..0.56) + warm directional key sun.
-              const ambient = 0.12 + 0.44 * skyVis;
-              const sunAdd = vf.nDotSun > 0 ? (vf.wn[1] > 0.45 ? 0.44 : 0.50) * vf.nDotSun * sunVis : 0;
+              // MagicaVoxel-style lighting: cool sky-dome ambient + warm directional key sun.
+              const ambient = (0.12 + 0.44 * skyVis) * bs.ambientIntensity;
+              const sunAdd = (vf.nDotSun > 0 ? (vf.wn[1] > 0.45 ? 0.44 : 0.50) * vf.nDotSun * sunVis : 0) * bs.sunIntensity;
               const rawShade = ambient * (1 - baseGroundBounce) + sunAdd;
-              const q = Math.round(Math.max(0.12, Math.min(1.06, rawShade)) * 40) / 40;
+              const q = Math.round(Math.max(0.06, Math.min(1.45, rawShade)) * 40) / 40;
               const warm = !(sunVis < 0.5 || vf.nDotSun <= 0.02 || skyVis < 0.68);
               const tr = !warm ? 0.90 : vf.nDotSun > 0.18 ? 1.04 : 1.0;
               const tg = !warm ? 0.95 : vf.nDotSun > 0.18 ? 1.01 : 1.0;
@@ -4691,6 +5260,11 @@ function rasterizeVoxelBakeToCanvas(
               r = Math.min(255, Math.max(0, Math.round(baseR * q * tr)));
               g = Math.min(255, Math.max(0, Math.round(baseG * q * tg)));
               b = Math.min(255, Math.max(0, Math.round(baseB * q * tb)));
+            }
+            if (gammaLut) {
+              r = gammaLut[r];
+              g = gammaLut[g];
+              b = gammaLut[b];
             }
             const abgr = IS_LE ? ((255 << 24) | (b << 16) | (g << 8) | r) : ((r << 24) | (g << 16) | (b << 8) | 255);
 
@@ -4736,7 +5310,7 @@ function rasterizeVoxelBakeToCanvas(
         occBits, brickBits,
         bMinX, bMinY, bMinZ, gSx, gSy, gSz,
         gRowStride, gLayerStride, bRowStride, bLayerStride,
-        groundBuf, gBaseX, gBaseZ, gmW, gmD, wMaxY,
+        groundBuf, gBaseX, gBaseZ, gmW, gmD, wMaxY, bs,
       );
     }
     if (occBits) {
@@ -4791,7 +5365,7 @@ function rasterizeVoxelBakeToCanvas(
           alpha[dstRow + x] = Math.min(255, Math.round(Math.min(1, groundBuf[srcRow + x]) * MAX_ALPHA * 255));
         }
       }
-      drawBlurredGroundShadow(ctx, { baseX: gBaseX + sMinX, baseZ: gBaseZ + sMinZ, w: sw, d: sd, alpha }, shadowMaskCanvas, s, originX, groundY);
+      drawBlurredGroundShadow(ctx, { baseX: gBaseX + sMinX, baseZ: gBaseZ + sMinZ, w: sw, d: sd, alpha }, shadowMaskCanvas, s, originX, groundY, bs.gamma);
     }
   }
 
@@ -4836,13 +5410,38 @@ export interface BakeResult {
   manifest: { spriteSize: number; cellWidth?: number; cellHeight?: number; pxPerVoxel?: number; cols: number; rows: number; frames: BakeManifestFrame[] };
 }
 
+function sampleClipPoseAt(clip: VoxelAnimClip, t: number): number[] {
+  const out: number[] = [];
+  for (const part of Object.keys(clip.tracks ?? {}).sort()) {
+    const keys = clip.tracks[part];
+    if (!keys?.length) continue;
+    let a = keys[0], b = keys[keys.length - 1];
+    for (let i = 0; i < keys.length - 1; i++) {
+      if (t >= keys[i][0] && t <= keys[i + 1][0]) { a = keys[i]; b = keys[i + 1]; break; }
+    }
+    const span = b[0] - a[0];
+    const alpha = span > 1e-6 ? (t - a[0]) / span : 0;
+    for (let k = 0; k < 3; k++) out.push(a[1][k] + (b[1][k] - a[1][k]) * alpha);
+  }
+  return out;
+}
+
 function frameTimeRatio(anim: string, f: number, cols: number, clip?: VoxelAnimClip): number {
   if (cols <= 1) {
     if (anim === 'death') return 1.0;
     if (anim === 'attack') return 0.56;
     return 0;
   }
-  if (clip?.loop) return f / cols;
+  if (clip?.loop) {
+    // When baking 2-frame loops (e.g. walk), pick (0.0, 0.5) vs (0.25, 0.75) whichever has stronger stride contrast!
+    if (cols === 2 && clip.tracks) {
+      const p0a = sampleClipPoseAt(clip, 0), p0b = sampleClipPoseAt(clip, 0.5);
+      const p1a = sampleClipPoseAt(clip, 0.25), p1b = sampleClipPoseAt(clip, 0.75);
+      const diff = (x: number[], y: number[]) => x.reduce((s, v, i) => s + Math.abs(v - (y[i] ?? 0)), 0);
+      if (diff(p1a, p1b) > diff(p0a, p0b) + 1e-3) return f === 0 ? 0.25 : 0.75;
+    }
+    return f / cols;
+  }
   if (anim === 'attack') {
     if (cols === 2) return f === 0 ? 0.35 : 0.58;
     return Math.max(0.15, Math.min(0.85, (f + 0.5) / (cols + 0.2)));
@@ -4856,9 +5455,17 @@ function frameTimeRatio(anim: string, f: number, cols: number, clip?: VoxelAnimC
 
 export function bakeSpritesheet(
   char: VoxelCharacter,
-  opts: { angles: number[]; anims: string[]; framesPerClip: number; spriteSize: number; supersample?: number },
+  opts: {
+    angles: number[];
+    anims: string[];
+    framesPerClip: number;
+    spriteSize: number;
+    supersample?: number;
+    bakeSettings?: Partial<VoxelBakeSettings>;
+  },
 ): BakeResult {
-  const SS = Math.max(1, Math.min(6, opts.supersample ?? 4));
+  const bs = normalizeVoxelBakeSettings(opts.bakeSettings);
+  const SS = Math.max(1, Math.min(bs.maxSupersample, opts.supersample ?? bs.maxSupersample));
   const size = opts.spriteSize;
   const cols = Math.max(1, opts.framesPerClip);
   const rows = opts.angles.length * opts.anims.length;
@@ -4866,8 +5473,8 @@ export function bakeSpritesheet(
   sheet.width = cols * size;
   sheet.height = Math.max(1, rows) * size;
   const sctx = sheet.getContext('2d')!;
-  sctx.imageSmoothingEnabled = true;
-  sctx.imageSmoothingQuality = 'high';
+  sctx.imageSmoothingEnabled = SS > 1;
+  if (SS > 1) sctx.imageSmoothingQuality = 'high';
   const frames: BakeManifestFrame[] = [];
 
   let row = 0;
@@ -4882,7 +5489,8 @@ export function bakeSpritesheet(
         cell.width = size * SS;
         cell.height = size * SS;
         const cctx = cell.getContext('2d')!;
-        renderVoxel(cctx, char, { yawDeg: angle.yawDeg, anim, timeSec: ratio * dur, width: cell.width, height: cell.height });
+        renderVoxel(cctx, char, { yawDeg: angle.yawDeg, anim, timeSec: ratio * dur, width: cell.width, height: cell.height, bakeSettings: bs });
+        if (SS > 1 && bs.sharpen) sharpenCanvasBeforeDownsample(cctx, cell.width, cell.height);
         const dx = f * size, dy = row * size;
         sctx.drawImage(cell, dx, dy, size, size);
         frames.push({ key: `${angle.id}_${anim}_${f}`, angle: angle.gameAngle, angle8: angle.id, anim, frame: f, x: dx, y: dy, w: size, h: size, anchorX: 0.5, anchorY: 1 });
@@ -4900,8 +5508,16 @@ export function bakeSpritesheet(
  */
 export function bakeSpritesheetNative(
   char: VoxelCharacter,
-  opts: { angles: number[]; anims: string[]; framesPerClip: number; pxPerVoxel?: number; groundShadow?: boolean },
+  opts: {
+    angles: number[];
+    anims: string[];
+    framesPerClip: number;
+    pxPerVoxel?: number;
+    groundShadow?: boolean;
+    bakeSettings?: Partial<VoxelBakeSettings>;
+  },
 ): BakeResult {
+  const bs = normalizeVoxelBakeSettings(opts.bakeSettings);
   const ppv = Math.max(0.25, opts.pxPerVoxel ?? 1);
   const cols = Math.max(1, opts.framesPerClip);
   const rows = opts.angles.length * opts.anims.length;
@@ -4925,7 +5541,7 @@ export function bakeSpritesheetNative(
   let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
   for (let i = 0; i < jobs.length; i++) {
     const job = jobs[i];
-    const b = measureFastBakeBounds(char, job.yawDeg, job.anim, job.timeSec, Boolean(opts.groundShadow));
+    const b = measureFastBakeBounds(char, job.yawDeg, job.anim, job.timeSec, Boolean(opts.groundShadow), bs);
     if (!Number.isFinite(b.minX)) continue;
     minX = Math.min(minX, b.minX); maxX = Math.max(maxX, b.maxX);
     minY = Math.min(minY, b.minY); maxY = Math.max(maxY, b.maxY);
@@ -4939,21 +5555,21 @@ export function bakeSpritesheetNative(
   const anchorX = Math.round((originX / cellW) * 10000) / 10000;
   const anchorY = Math.round((originY / cellH) * 10000) / 10000;
 
+  const frames: BakeManifestFrame[] = [];
+  const SS = Math.max(1, Math.min(bs.maxSupersample, Math.floor(880 / Math.max(cellW, cellH)) || 1));
+
   const sheet = document.createElement('canvas');
   sheet.width = cols * cellW;
   sheet.height = Math.max(1, rows) * cellH;
   const sctx = sheet.getContext('2d')!;
-  sctx.imageSmoothingEnabled = true;
-  sctx.imageSmoothingQuality = 'high';
+  sctx.imageSmoothingEnabled = SS > 1;
+  if (SS > 1) sctx.imageSmoothingQuality = 'high';
 
   const depthSheet = document.createElement('canvas');
   depthSheet.width = sheet.width;
   depthSheet.height = sheet.height;
   const dsctx = depthSheet.getContext('2d')!;
   dsctx.imageSmoothingEnabled = false;
-
-  const frames: BakeManifestFrame[] = [];
-  const SS = Math.max(2, Math.min(3, Math.floor(880 / Math.max(cellW, cellH)) || 2));
 
   const cell = document.createElement('canvas');
   cell.width = cellW * SS;
@@ -4985,7 +5601,9 @@ export function bakeSpritesheetNative(
       shadowMaskCanvas,
       job.f,
       dcctx,
+      bs,
     );
+    if (SS > 1 && bs.sharpen) sharpenCanvasBeforeDownsample(cctx, cell.width, cell.height);
     const dx = job.f * cellW, dy = job.row * cellH;
     sctx.drawImage(cell, 0, 0, cell.width, cell.height, dx, dy, cellW, cellH);
     dsctx.drawImage(depthCell, 0, 0, depthCell.width, depthCell.height, dx, dy, cellW, cellH);
@@ -4995,21 +5613,65 @@ export function bakeSpritesheetNative(
 }
 function fKey(f: number): number { return f; }
 
+export type VoxelCollapseKind = 'building' | 'wall' | 'gate' | 'bridge' | 'field' | 'artillery';
+
+export function getCollapseKindForRegistryId(regId?: string | null): VoxelCollapseKind {
+  if (!regId) return 'building';
+  const r = resolveRegistryId(regId) ?? regId;
+  if (r.startsWith('wall.')) return 'wall';
+  if (r === 'structure.main_gate') return 'gate';
+  if (r === 'structure.bridge') return 'bridge';
+  if (r === 'structure.resource_field') return 'field';
+  if (r === 'siege.heavy_artillery' || r === 'siege.direct_artillery') return 'artillery';
+  return 'building';
+}
+
+export interface VoxelCollapseOptions {
+  kind?: VoxelCollapseKind;
+  isWallOrGate?: boolean;
+  bakeSettings?: Partial<VoxelBakeSettings>;
+  heightRatio?: number;
+  spreadFactor?: number;
+  scorchIntensity?: number;
+}
+
+const collapseCharCache = new WeakMap<VoxelCharacter, Map<string, VoxelCharacter>>();
+
 /**
- * Build a low mound of ruins from a building's OWN voxels: every filled voxel is
- * kept (total count identical) but scattered outward & dropped under gravity onto
- * a column grid — a cheap "sand" collapse. Deterministic (seeded by voxel
- * position), so the result is stable across bakes. Returns a single-part
- * character with the same palette that renders as scattered rubble around the
- * original footprint.
+ * Build realistic ruins from a voxel model's OWN voxels tailored by object kind:
+ * - wall/gate: directional V-breach crater opening through center + flanking jagged battlements
+ * - building: asymmetric corner-impact slope + draped tilted roof slab + scorched rubble
+ * - bridge: collapsed center chasm over water with jagged drooping edge spans
+ * - field: cratered & scorched farmland without tall fake mounds
+ * - artillery: toppled sideways & scorched wreckage frame
+ * Large meshes run fracture/rubble simulation on 20cm (2×2×2) flat TypedArrays (zero-GC BFS)
+ * then upsample back to 10cm while keeping crisp 10cm lower wall detail. Cached per char+tuning.
  */
-export function collapseVoxelCharacter(char: VoxelCharacter): VoxelCharacter {
-  interface Vox { x: number; y: number; z: number; ch: string }
-  const voxels: Vox[] = [];
-  let minY = Infinity;
-  let maxY = -Infinity;
+export function collapseVoxelCharacter(
+  char: VoxelCharacter,
+  options?: VoxelCollapseOptions,
+): VoxelCharacter {
+  const kind: VoxelCollapseKind = options?.kind ?? (options?.isWallOrGate ? 'wall' : 'building');
+  const isWallOrGate = kind === 'wall' || kind === 'gate';
+  const bs = normalizeVoxelBakeSettings(options?.bakeSettings);
+  const rawRatio = options?.heightRatio ?? (isWallOrGate ? bs.wallRuinHeightRatio : bs.ruinHeightRatio);
+  const heightRatio = Math.max(0.08, Math.min(0.8, rawRatio));
+  const spreadFactor = Math.max(0.04, Math.min(0.45, options?.spreadFactor ?? bs.ruinSpread));
+  const scorchIntensity = Math.max(0, Math.min(1, options?.scorchIntensity ?? bs.ruinScorch));
+
+  const cacheKey = `${kind}|${heightRatio.toFixed(2)}|${spreadFactor.toFixed(2)}|${scorchIntensity.toFixed(2)}`;
+  let perCharCache = collapseCharCache.get(char);
+  const cached = perCharCache?.get(cacheKey);
+  if (cached) return cached;
+
+  const parts = Object.values(char.parts ?? {});
+  let minY = Infinity, maxY = -Infinity;
   let minX = Infinity, maxX = -Infinity, minZ = Infinity, maxZ = -Infinity;
-  for (const part of Object.values(char.parts ?? {})) {
+  const palCharToId = new Map<string, number>();
+  const idToChar: string[] = ['0']; // 0 = empty
+
+  for (let pi = 0; pi < parts.length; pi++) {
+    const part = parts[pi];
     const [sx, sy, sz] = part.size;
     if (sx <= 0 || sy <= 0 || sz <= 0) continue;
     const layers = part.layers ?? [];
@@ -5017,22 +5679,26 @@ export function collapseVoxelCharacter(char: VoxelCharacter): VoxelCharacter {
     for (let y = 0; y < sy; y++) {
       const layer = layers[y] ?? '';
       if (!layer) continue;
+      const wy = oy + y;
       for (let z = 0; z < sz; z++) {
         const rowOff = z * sx;
+        const wz = oz + z;
         for (let x = 0; x < sx; x++) {
           const ch = layer[rowOff + x];
           if (!ch || ch === '0') continue;
-          const wx = ox + x, wy = oy + y, wz = oz + z;
-          voxels.push({ x: wx, y: wy, z: wz, ch });
-          if (wy < minY) minY = wy;
-          if (wy > maxY) maxY = wy;
+          const wx = ox + x;
+          if (wy < minY) minY = wy; if (wy > maxY) maxY = wy;
           if (wx < minX) minX = wx; if (wx > maxX) maxX = wx;
           if (wz < minZ) minZ = wz; if (wz > maxZ) maxZ = wz;
+          if (!palCharToId.has(ch) && idToChar.length < 252) {
+            palCharToId.set(ch, idToChar.length);
+            idToChar.push(ch);
+          }
         }
       }
     }
   }
-  if (!voxels.length) return char;
+  if (!Number.isFinite(minY)) return char;
 
   const h = (n: number): number => {
     let s = (n ^ 61) ^ (n >>> 16);
@@ -5043,211 +5709,700 @@ export function collapseVoxelCharacter(char: VoxelCharacter): VoxelCharacter {
     return ((s >>> 0) % 10000) / 10000;
   };
 
-  const baseY = Number.isFinite(minY) ? minY : 0;
+  const baseY = minY;
   const maxH = Math.max(1, maxY - baseY);
-  // Keep roughly half the building height (+ jagged random breaks); anything above collapses into chunky clumps.
-  const keepHeight = Math.max(4, Math.round(maxH * 0.5));
-  const spanX = Math.max(6, maxX - minX);
-  const spanZ = Math.max(6, maxZ - minZ);
-  const radius = Math.max(4, Math.round(Math.hypot(spanX, spanZ) * 0.14));
+  const keepHeight = Math.max(isWallOrGate ? 3 : 4, Math.round(maxH * heightRatio));
+  const rubbleCapH = Math.max(isWallOrGate ? 5 : 6, Math.round(maxH * Math.min(0.88, heightRatio + 0.14)));
+  const spanX = Math.max(6, maxX - minX + 1);
+  const spanZ = Math.max(6, maxZ - minZ + 1);
+  const radius = Math.max(4, Math.round(Math.hypot(spanX, spanZ) * spreadFactor));
+  const longAlongX = spanX >= spanZ;
+  const midX = (minX + maxX) * 0.5;
+  const midZ = (minZ + maxZ) * 0.5;
+
+  // Downsample fracture + rubble calculation to 20cm (2x2x2) for large models, then upsample back to 10cm.
+  const STEP = kind === 'building' || isWallOrGate ? (maxH >= 44 || spanX * spanZ >= 1600 ? 2 : 1) : 1;
+
+  const existingPal = char.palette ?? {};
+  const scorchCandidates = ['X', 'Y', 'Z', '~', '@', '#', '^', '&', '*', '?', '_', '+'];
+  const pickScorchKey = (fallback: string, offset: number): string => {
+    for (let k = offset; k < scorchCandidates.length; k++) {
+      const cand = scorchCandidates[k];
+      if (!(cand in existingPal)) return cand;
+    }
+    return fallback;
+  };
+  const sootCh = pickScorchKey('~', 0);
+  const ashCh = pickScorchKey('@', 1);
+  const charWoodCh = pickScorchKey('#', 2);
+  const ensurePalId = (ch: string): number => {
+    const cur = palCharToId.get(ch);
+    if (cur !== undefined) return cur;
+    const idx = idToChar.length;
+    idToChar.push(ch);
+    palCharToId.set(ch, idx);
+    return idx;
+  };
+  const sootId = ensurePalId(sootCh);
+  const ashId = ensurePalId(ashCh);
+  const charWoodId = ensurePalId(charWoodCh);
+
+  const scorchScale = scorchIntensity / 0.35;
+  const nearBreakChance = Math.min(0.9, 0.55 * scorchScale);
+  const generalChance = Math.min(0.85, 0.3 * scorchScale);
+  const scorchIdFn = (x: number, y: number, z: number, origId: number, nearBreak: boolean): number => {
+    if (scorchIntensity <= 0.001) return origId;
+    const qx = Math.floor(x / 3);
+    const qz = Math.floor(z / 3);
+    const qy = Math.floor((y - baseY) / 3);
+    const burnRoll = h(qx * 97 + qy * 37 + qz * 151 + 19);
+    if (nearBreak && burnRoll < nearBreakChance) {
+      return burnRoll < nearBreakChance * 0.44 ? sootId : ashId;
+    }
+    if (burnRoll < generalChance) {
+      return burnRoll < generalChance * 0.4 ? sootId : burnRoll < generalChance * 0.73 ? ashId : charWoodId;
+    }
+    return origId;
+  };
 
   const gMinX = Math.floor(minX) - radius - 4;
   const gMinZ = Math.floor(minZ) - radius - 4;
   const gW = Math.max(6, Math.ceil(maxX) - gMinX + radius + 6);
   const gD = Math.max(6, Math.ceil(maxZ) - gMinZ + radius + 6);
-  const top = new Int32Array(gW * gD);
 
-  // Pick a few scorch-patch centers for realistic random burn marks
-  const scorchChar = (x: number, y: number, z: number, origCh: string, nearBreak: boolean): string => {
-    const qx = Math.floor(x / 3);
-    const qz = Math.floor(z / 3);
-    const qy = Math.floor((y - baseY) / 3);
-    const burnRoll = h(qx * 97 + qy * 37 + qz * 151 + 19);
-    if (nearBreak && burnRoll < 0.55) return burnRoll < 0.24 ? 'X' : 'Y';
-    if (burnRoll < 0.30) return burnRoll < 0.12 ? 'X' : burnRoll < 0.22 ? 'Y' : 'Z';
-    return origCh;
-  };
-
-  // Standing fragment: jagged broken height per 3x3 column (~34%–60% of original height)
-  const rawStanding: Vox[] = [];
-  const falling: Vox[] = [];
-  for (let i = 0; i < voxels.length; i++) {
-    const v = voxels[i];
-    const colX = Math.floor(v.x / 3);
-    const colZ = Math.floor(v.z / 3);
-    const localBreakH = keepHeight * (0.68 + 0.52 * h(colX * 73 + colZ * 199 + 11));
-    const relY = v.y - baseY;
-    if (relY <= localBreakH) {
-      rawStanding.push(v);
+  // Special crisp 10cm collapses for bridge (broken center chasm), field (scorch craters), and artillery (tipped wreck)
+  const encodeFinalGrid = (
+    outIds: Uint8Array,
+    sx2: number,
+    sy2: number,
+    sz2: number,
+    oMinX: number,
+    oMinY: number,
+    oMinZ: number,
+  ): VoxelCharacter => {
+    const outLayerSize = sx2 * sz2;
+    const idToAsciiByte = new Uint8Array(idToChar.length);
+    let allAscii = true;
+    for (let i = 0; i < idToChar.length; i++) {
+      const code = idToChar[i].charCodeAt(0);
+      if (code > 127 || idToChar[i].length !== 1) { allAscii = false; break; }
+      idToAsciiByte[i] = code;
+    }
+    const layers: string[] = new Array(sy2);
+    if (allAscii && typeof TextDecoder !== 'undefined') {
+      const decoder = new TextDecoder('ascii');
+      const rowBuf = new Uint8Array(outLayerSize);
+      for (let y = 0; y < sy2; y++) {
+        const base = y * outLayerSize;
+        for (let i = 0; i < outLayerSize; i++) rowBuf[i] = idToAsciiByte[outIds[base + i]];
+        layers[y] = decoder.decode(rowBuf);
+      }
     } else {
-      falling.push(v);
-    }
-  }
-
-  // Structural ground-connectivity check (6-neighbor BFS from ground y == baseY):
-  // Any standing voxel not connected to the ground falls into the rubble pile so nothing floats.
-  const standing: Vox[] = [];
-  if (rawStanding.length > 0) {
-    const posToIdx = new Map<string, number>();
-    for (let i = 0; i < rawStanding.length; i++) {
-      const v = rawStanding[i];
-      posToIdx.set(`${Math.round(v.x)},${Math.round(v.y)},${Math.round(v.z)}`, i);
-    }
-    const visited = new Uint8Array(rawStanding.length);
-    const queue: number[] = [];
-    for (let i = 0; i < rawStanding.length; i++) {
-      if (Math.round(rawStanding[i].y - baseY) <= 0) {
-        visited[i] = 1;
-        queue.push(i);
+      const rowChars = new Array<string>(outLayerSize);
+      for (let y = 0; y < sy2; y++) {
+        const base = y * outLayerSize;
+        for (let i = 0; i < outLayerSize; i++) rowChars[i] = idToChar[outIds[base + i]];
+        layers[y] = rowChars.join('');
       }
     }
-    const dirs = [
-      [1, 0, 0], [-1, 0, 0],
-      [0, 1, 0], [0, -1, 0],
-      [0, 0, 1], [0, 0, -1],
-    ];
-    for (let qi = 0; qi < queue.length; qi++) {
-      const cur = rawStanding[queue[qi]];
-      const rx = Math.round(cur.x), ry = Math.round(cur.y), rz = Math.round(cur.z);
-      for (let d = 0; d < 6; d++) {
-        const nIdx = posToIdx.get(`${rx + dirs[d][0]},${ry + dirs[d][1]},${rz + dirs[d][2]}`);
-        if (nIdx !== undefined && !visited[nIdx]) {
-          visited[nIdx] = 1;
-          queue.push(nIdx);
+    const result: VoxelCharacter = {
+      name: `${char.name ?? 'Bangunan'} (reruntuhan)`,
+      palette: {
+        ...existingPal,
+        [sootCh]: existingPal[sootCh] ?? '#1F1B18',
+        [ashCh]: existingPal[ashCh] ?? '#38322E',
+        [charWoodCh]: existingPal[charWoodCh] ?? '#4F392A',
+      },
+      parts: {
+        ruin: {
+          size: [sx2, sy2, sz2],
+          pivot: [0, 0, 0],
+          offset: [oMinX, oMinY, oMinZ],
+          layers,
+        },
+      },
+      animations: {
+        idle: { duration: 1, loop: true, tracks: {} },
+      },
+    };
+    if (!perCharCache) {
+      perCharCache = new Map();
+      collapseCharCache.set(char, perCharCache);
+    }
+    if (perCharCache.size >= 16) {
+      const oldest = perCharCache.keys().next().value;
+      if (oldest !== undefined) perCharCache.delete(oldest);
+    }
+    perCharCache.set(cacheKey, result);
+    return result;
+  };
+
+  if (kind === 'bridge' || kind === 'field' || kind === 'artillery') {
+    const pad = kind === 'artillery' ? Math.max(4, Math.round(radius * 0.6)) : 2;
+    const sx2 = spanX + pad * 2;
+    const sy2 = maxH + 3;
+    const sz2 = spanZ + pad * 2;
+    const oMinX = minX - pad;
+    const oMinY = baseY;
+    const oMinZ = minZ - pad;
+    const outLayerSize = sx2 * sz2;
+    const outIds = new Uint8Array(sx2 * sy2 * sz2);
+
+    const fC1X = minX + spanX * (0.34 + 0.14 * h(spanX * 19));
+    const fC1Z = minZ + spanZ * (0.38 + 0.16 * h(spanZ * 23));
+    const fC2X = minX + spanX * (0.64 + 0.14 * h(spanZ * 29));
+    const fC2Z = minZ + spanZ * (0.62 + 0.16 * h(spanX * 31));
+    const fRad = Math.max(6, Math.min(spanX, spanZ) * 0.24);
+    const tipSign = h(spanX * 41 + maxH * 17) > 0.5 ? 1 : -1;
+    const tipDrop = Math.max(2, Math.round((longAlongX ? spanZ : spanX) * 0.18));
+
+    for (let pi = 0; pi < parts.length; pi++) {
+      const part = parts[pi];
+      const [sx, sy, sz] = part.size;
+      if (sx <= 0 || sy <= 0 || sz <= 0) continue;
+      const layers = part.layers ?? [];
+      const ox = part.offset[0], oy = part.offset[1], oz = part.offset[2];
+      for (let y = 0; y < sy; y++) {
+        const layer = layers[y] ?? '';
+        if (!layer) continue;
+        const wy = oy + y;
+        const relY = wy - baseY;
+        for (let z = 0; z < sz; z++) {
+          const rowOff = z * sx;
+          const wz = oz + z;
+          for (let x = 0; x < sx; x++) {
+            const ch = layer[rowOff + x];
+            if (!ch || ch === '0') continue;
+            const wx = ox + x;
+            let pid = palCharToId.get(ch) ?? 1;
+            let tx = wx, ty = relY, tz = wz;
+
+            if (kind === 'bridge') {
+              const tPos = longAlongX ? (wx - minX) / spanX : (wz - minZ) / spanZ;
+              const edgeNoise = (h(Math.floor(wx / 2) * 31 + Math.floor(wz / 2) * 59) - 0.5) * 0.08;
+              const distMid = Math.abs(tPos - 0.5) + edgeNoise;
+              if (distMid < 0.17) continue; // open broken chasm across center
+              if (distMid < 0.25) {
+                const slump = Math.max(0, Math.round((0.25 - distMid) * 36));
+                ty = Math.max(0, relY - slump);
+                pid = scorchIdFn(wx, wy, wz, pid, distMid < 0.21);
+              }
+            } else if (kind === 'field') {
+              const dMin = Math.min(Math.hypot(wx - fC1X, wz - fC1Z), Math.hypot(wx - fC2X, wz - fC2Z));
+              const j = (h(Math.floor(wx / 3) * 19 + Math.floor(wz / 3) * 43) - 0.5) * 5;
+              if (dMin + j < fRad * 0.65 && relY >= 2) continue;
+              if (dMin + j < fRad * 1.15) pid = scorchIdFn(wx, wy, wz, pid, dMin < fRad * 0.75);
+            } else {
+              if (relY > maxH * 0.84) continue;
+              const perpOffset = (longAlongX ? wz - midZ : wx - midX) * tipSign;
+              const rollY = relY * 0.86 + perpOffset * 0.36;
+              const rollPerp = perpOffset * 0.88 - relY * 0.32;
+              ty = Math.max(0, Math.round(rollY - tipDrop * 0.35));
+              if (longAlongX) tz = Math.round(midZ + tipSign * rollPerp);
+              else tx = Math.round(midX + tipSign * rollPerp);
+              if (relY > maxH * 0.45 || perpOffset > 0) {
+                pid = scorchIdFn(wx, wy, wz, pid, h(wx * 13 + wz * 29) < 0.55);
+              }
+            }
+
+            const ix = Math.round(tx - oMinX);
+            const iy = Math.round(ty);
+            const iz = Math.round(tz - oMinZ);
+            if (ix >= 0 && ix < sx2 && iy >= 0 && iy < sy2 && iz >= 0 && iz < sz2) {
+              outIds[iy * outLayerSize + iz * sx2 + ix] = pid;
+            }
+          }
         }
       }
     }
-    for (let i = 0; i < rawStanding.length; i++) {
-      if (visited[i]) standing.push(rawStanding[i]);
-      else falling.push(rawStanding[i]);
+
+    if (kind === 'artillery') {
+      for (let k = 0; k < 6; k++) {
+        const ang = h(k * 71 + 13) * Math.PI * 2;
+        const dist = Math.max(5, radius * (0.45 + 0.55 * h(k * 29 + 3)));
+        const sx0 = Math.round(midX + Math.cos(ang) * dist - oMinX);
+        const sz0 = Math.round(midZ + Math.sin(ang) * dist - oMinZ);
+        for (let dy = 0; dy < 2; dy++) {
+          for (let dz = 0; dz < 3; dz++) {
+            for (let dx = 0; dx < 3; dx++) {
+              const px = sx0 + dx, pz = sz0 + dz;
+              if (px >= 0 && px < sx2 && pz >= 0 && pz < sz2) {
+                const idx = dy * outLayerSize + pz * sx2 + px;
+                if (outIds[idx] === 0) outIds[idx] = k % 2 === 0 ? charWoodId : ashId;
+              }
+            }
+          }
+        }
+      }
+    }
+
+    let tMinX = sx2, tMaxX = -1, tMinZ = sz2, tMaxZ = -1, tMaxY = 0;
+    for (let y = 0; y < sy2; y++) {
+      const yOff = y * outLayerSize;
+      for (let z = 0; z < sz2; z++) {
+        const zOff = yOff + z * sx2;
+        for (let x = 0; x < sx2; x++) {
+          if (outIds[zOff + x] !== 0) {
+            if (x < tMinX) tMinX = x; if (x > tMaxX) tMaxX = x;
+            if (z < tMinZ) tMinZ = z; if (z > tMaxZ) tMaxZ = z;
+            if (y > tMaxY) tMaxY = y;
+          }
+        }
+      }
+    }
+    if (tMaxX < tMinX) return char;
+    const fW = tMaxX - tMinX + 1, fH = tMaxY + 1, fD = tMaxZ - tMinZ + 1;
+    const tightIds = new Uint8Array(fW * fH * fD);
+    for (let y = 0; y < fH; y++) {
+      for (let z = 0; z < fD; z++) {
+        const srcOff = y * outLayerSize + (z + tMinZ) * sx2 + tMinX;
+        tightIds.set(outIds.subarray(srcOff, srcOff + fW), y * (fW * fD) + z * fW);
+      }
+    }
+    return encodeFinalGrid(tightIds, fW, fH, fD, oMinX + tMinX, oMinY, oMinZ + tMinZ);
+  }
+
+  const cW = Math.max(4, Math.ceil(gW / STEP));
+  const cD = Math.max(4, Math.ceil(gD / STEP));
+  const cLayerSize = cW * cD;
+  const maxFlankH = isWallOrGate ? Math.max(keepHeight * 2.1, maxH * 0.58) : Math.max(keepHeight * 1.75, maxH * 0.68);
+  const cCapH = Math.max(4, Math.ceil(Math.max(rubbleCapH, maxFlankH) / STEP) + 3);
+  const coarseGrid = new Uint8Array(cLayerSize * cCapH);
+  const colBreak = new Float32Array(cLayerSize);
+  colBreak.fill(-1);
+
+  const breachCenter = longAlongX
+    ? minX + spanX * (kind === 'gate' ? 0.5 : 0.42 + 0.16 * h(minX * 17 + minZ * 31))
+    : minZ + spanZ * (kind === 'gate' ? 0.5 : 0.42 + 0.16 * h(minX * 17 + minZ * 31));
+  const breachHalf = Math.max(8, (longAlongX ? spanX : spanZ) * (kind === 'gate' ? 0.24 : 0.28));
+
+  const cornerSeed = Math.floor(h(spanX * 37 + spanZ * 53 + maxH * 13) * 4);
+  const impAngle = cornerSeed * (Math.PI / 2) + Math.PI / 4;
+  const impDirX = Math.cos(impAngle);
+  const impDirZ = Math.sin(impAngle);
+  const halfDiag = Math.max(8, Math.hypot(spanX, spanZ) * 0.5);
+
+  const getImpactProj = (wx: number, wz: number): number => {
+    const dot = (wx - midX) * (-impDirX) + (wz - midZ) * (-impDirZ);
+    return Math.max(0, Math.min(1, 0.5 + dot / (halfDiag * 1.7)));
+  };
+
+  const getColBreak = (colIdx: number, wx: number, wz: number): number => {
+    let b = colBreak[colIdx];
+    if (b < 0) {
+      const colX = Math.floor(wx / 3);
+      const colZ = Math.floor(wz / 3);
+      const colHash = h(colX * 73 + colZ * 199 + 11);
+      if (isWallOrGate) {
+        const dist = Math.abs((longAlongX ? wx : wz) - breachCenter);
+        const t = Math.min(1.5, dist / breachHalf);
+        if (t < 0.46) {
+          b = Math.round(t * 2.5 * (0.2 + colHash * 0.8));
+        } else {
+          const ramp = Math.pow(t - 0.36, 1.15);
+          b = Math.min(maxFlankH, keepHeight * (0.28 + 1.75 * ramp) * (0.72 + 0.56 * colHash));
+        }
+      } else {
+        const proj = getImpactProj(wx, wz);
+        b = Math.min(maxFlankH, keepHeight * (0.28 + 1.38 * Math.pow(proj, 1.25)) * (0.72 + 0.56 * colHash));
+      }
+      colBreak[colIdx] = b;
+    }
+    return b;
+  };
+
+  const trackRoof = kind === 'building' && maxH >= 36;
+  const roofColPid = trackRoof ? new Uint8Array(cLayerSize) : null;
+  let roofCellsCount = 0;
+
+  // Sample falling debris onto compact flat typed buffers (bounded sample reservoir at coarse scale).
+  const MAX_FALL_SAMPLES = 360;
+  const fallWX = new Int16Array(MAX_FALL_SAMPLES);
+  const fallWY = new Int16Array(MAX_FALL_SAMPLES);
+  const fallWZ = new Int16Array(MAX_FALL_SAMPLES);
+  const fallIds = new Uint8Array(MAX_FALL_SAMPLES);
+  let fallSeen = 0;
+  const fallGridStep = STEP === 2 ? 2 : 1; // already coarsened when STEP=2
+
+  const recordFallSample = (wx: number, wy: number, wz: number, pid: number) => {
+    const idx = fallSeen++;
+    if (idx < MAX_FALL_SAMPLES) {
+      fallWX[idx] = wx;
+      fallWY[idx] = wy;
+      fallWZ[idx] = wz;
+      fallIds[idx] = pid;
+    } else {
+      const rep = Math.floor(h(wx * 131 + wy * 17 + wz * 7 + idx) * (idx + 1));
+      if (rep < MAX_FALL_SAMPLES) {
+        fallWX[rep] = wx;
+        fallWY[rep] = wy;
+        fallWZ[rep] = wz;
+        fallIds[rep] = pid;
+      }
+    }
+  };
+
+  // Pass 2: populate 20cm coarse standing grid + capture roof cap + sample falling rubble (zero object allocations).
+  let fallStrideTick = 0;
+  const roofMinRelY = Math.max(keepHeight + 2, Math.round(maxH * 0.68));
+  const roofMaxRelY = Math.round(maxH * 0.94);
+  for (let pi = 0; pi < parts.length; pi++) {
+    const part = parts[pi];
+    const [sx, sy, sz] = part.size;
+    if (sx <= 0 || sy <= 0 || sz <= 0) continue;
+    const layers = part.layers ?? [];
+    const ox = part.offset[0], oy = part.offset[1], oz = part.offset[2];
+    for (let y = 0; y < sy; y++) {
+      const layer = layers[y] ?? '';
+      if (!layer) continue;
+      const wy = oy + y;
+      const relY = wy - baseY;
+      const cy = Math.floor(relY / STEP);
+      const inRoofBand = roofColPid !== null && relY >= roofMinRelY && relY <= roofMaxRelY;
+      for (let z = 0; z < sz; z++) {
+        const rowOff = z * sx;
+        const wz = oz + z;
+        const cz = Math.floor((wz - gMinZ) / STEP);
+        for (let x = 0; x < sx; x++) {
+          const ch = layer[rowOff + x];
+          if (!ch || ch === '0') continue;
+          const pid = palCharToId.get(ch) ?? 1;
+          const wx = ox + x;
+          const cx = Math.floor((wx - gMinX) / STEP);
+          const colIdx = cz * cW + cx;
+          if (inRoofBand && roofColPid![colIdx] === 0) {
+            roofColPid![colIdx] = pid;
+            roofCellsCount++;
+          }
+          const localBreakH = getColBreak(colIdx, wx, wz);
+          if (relY <= localBreakH && cy >= 0 && cy < cCapH) {
+            const cIdx = cy * cLayerSize + colIdx;
+            if (coarseGrid[cIdx] === 0) coarseGrid[cIdx] = pid;
+          } else {
+            fallStrideTick++;
+            if (fallStrideTick % (fallGridStep * 12) === 0) {
+              recordFallSample(Math.round(wx), Math.round(wy), Math.round(wz), pid);
+            }
+          }
+        }
+      }
     }
   }
 
-  // Pile output = grounded jagged scorched walls + large chunky collapsed masonry blocks.
-  const out: Vox[] = [];
-  for (let i = 0; i < standing.length; i++) {
-    const v = standing[i];
-    out.push(v);
-    let cx = Math.floor(v.x) - gMinX;
-    let cz = Math.floor(v.z) - gMinZ;
-    if (cx < 0) cx = 0; else if (cx >= gW) cx = gW - 1;
-    if (cz < 0) cz = 0; else if (cz >= gD) cz = gD - 1;
-    const ci = cz * gW + cx;
-    const ly = Math.round(v.y - baseY) + 1;
-    if (ly > top[ci]) top[ci] = ly;
+  // Pass 3: Zero-allocation flat-array 6-neighbor BFS on coarse grid from ground (cy = 0).
+  const visited = new Uint8Array(coarseGrid.length);
+  const queue = new Int32Array(coarseGrid.length);
+  let head = 0;
+  let tail = 0;
+  for (let i = 0; i < cLayerSize; i++) {
+    if (coarseGrid[i] !== 0) {
+      visited[i] = 1;
+      queue[tail++] = i;
+    }
+  }
+  if (tail === 0) {
+    // Fallback: seed lowest occupied coarse layer if base had no cy=0 cells
+    for (let cy = 1; cy < cCapH && tail === 0; cy++) {
+      const off = cy * cLayerSize;
+      for (let i = 0; i < cLayerSize; i++) {
+        if (coarseGrid[off + i] !== 0) {
+          visited[off + i] = 1;
+          queue[tail++] = off + i;
+        }
+      }
+    }
+  }
+  while (head < tail) {
+    const cur = queue[head++];
+    const cy = Math.floor(cur / cLayerSize);
+    const rem = cur - cy * cLayerSize;
+    const cz = Math.floor(rem / cW);
+    const cx = rem - cz * cW;
+    if (cx > 0) {
+      const n = cur - 1;
+      if (coarseGrid[n] !== 0 && !visited[n]) { visited[n] = 1; queue[tail++] = n; }
+    }
+    if (cx + 1 < cW) {
+      const n = cur + 1;
+      if (coarseGrid[n] !== 0 && !visited[n]) { visited[n] = 1; queue[tail++] = n; }
+    }
+    if (cz > 0) {
+      const n = cur - cW;
+      if (coarseGrid[n] !== 0 && !visited[n]) { visited[n] = 1; queue[tail++] = n; }
+    }
+    if (cz + 1 < cD) {
+      const n = cur + cW;
+      if (coarseGrid[n] !== 0 && !visited[n]) { visited[n] = 1; queue[tail++] = n; }
+    }
+    if (cy > 0) {
+      const n = cur - cLayerSize;
+      if (coarseGrid[n] !== 0 && !visited[n]) { visited[n] = 1; queue[tail++] = n; }
+    }
+    if (cy + 1 < cCapH) {
+      const n = cur + cLayerSize;
+      if (coarseGrid[n] !== 0 && !visited[n]) { visited[n] = 1; queue[tail++] = n; }
+    }
   }
 
-  // Scatter larger 3x3x2 / 4x3x2 masonry & charred timber chunks (no 1x1x1 sand grains, no floating overhangs).
-  const CLUMP = 3;
-  const order = falling.map((_, i) => i);
-  for (let i = order.length - 1; i > 0; i--) {
-    const v = falling[i];
-    const j = Math.floor(h(v.x * 131 + v.y * 17 + v.z * 7 + i) * (i + 1));
-    const t = order[i]; order[i] = order[j]; order[j] = t;
+  // Clear floating unvisited standing coarse cells and feed a few to rubble samples.
+  let detachedTick = 0;
+  for (let i = 0; i < coarseGrid.length; i++) {
+    if (coarseGrid[i] !== 0 && !visited[i]) {
+      const pid = coarseGrid[i];
+      coarseGrid[i] = 0;
+      detachedTick++;
+      if (detachedTick % 8 === 0) {
+        const cy = Math.floor(i / cLayerSize);
+        const rem = i - cy * cLayerSize;
+        const cz = Math.floor(rem / cW);
+        const cx = rem - cz * cW;
+        recordFallSample(gMinX + cx * STEP, Math.round(baseY + cy * STEP), gMinZ + cz * STEP, pid);
+      }
+    }
   }
-  const stride = Math.max(18, Math.min(42, Math.floor(order.length / 24) || 18));
-  for (let k = 0; k < order.length; k += stride) {
-    const v = falling[order[k]];
-    const qx = Math.floor(v.x / CLUMP);
-    const qy = Math.floor((v.y - baseY) / CLUMP);
-    const qz = Math.floor(v.z / CLUMP);
+
+  // Compute column top height on coarse grid
+  const topCY = new Int32Array(cLayerSize);
+  for (let colIdx = 0; colIdx < cLayerSize; colIdx++) {
+    for (let cy = cCapH - 1; cy >= 0; cy--) {
+      if (coarseGrid[cy * cLayerSize + colIdx] !== 0) {
+        topCY[colIdx] = cy + 1;
+        break;
+      }
+    }
+  }
+
+  // Pass 4: Scatter chunky masonry/timber blocks onto coarse grid (capped at cRubbleCapY).
+  const rubbleGrid = new Uint8Array(coarseGrid.length);
+  const cRubbleCapY = Math.max(2, Math.min(cCapH, Math.ceil(rubbleCapH / STEP)));
+  const CLUMP = 3;
+  const fallSampleCount = Math.min(fallSeen, MAX_FALL_SAMPLES);
+  for (let k = 0; k < fallSampleCount; k++) {
+    const vx = fallWX[k], vy = fallWY[k], vz = fallWZ[k], vid = fallIds[k];
+    const qx = Math.floor(vx / CLUMP);
+    const qy = Math.floor((vy - baseY) / CLUMP);
+    const qz = Math.floor(vz / CLUMP);
     const ang = h(qx * 131 + qy * 17 + qz * 5 + 7) * Math.PI * 2;
     const rr = Math.sqrt(h(qx * 29 + qy * 11 + qz * 3 + 61)) * radius;
-    const cx = Math.max(0, Math.min(gW - 5, Math.floor(v.x + Math.cos(ang) * rr) - gMinX));
-    const cz = Math.max(0, Math.min(gD - 5, Math.floor(v.z + Math.sin(ang) * rr) - gMinZ));
+    let targetX = vx + Math.cos(ang) * rr;
+    let targetZ = vz + Math.sin(ang) * rr;
+    let localRubCap = cRubbleCapY;
+    if (isWallOrGate) {
+      const dist = Math.abs((longAlongX ? targetX : targetZ) - breachCenter);
+      if (dist < breachHalf * 0.48) {
+        const pushPerp = (h(k * 97 + 11) > 0.5 ? 1 : -1) * Math.max(6, radius * 0.65);
+        if (longAlongX) targetZ += pushPerp; else targetX += pushPerp;
+        localRubCap = Math.max(1, Math.min(2, cRubbleCapY));
+      }
+    }
+    const destCX = Math.max(0, Math.min(cW - 3, Math.floor((targetX - gMinX) / STEP)));
+    const destCZ = Math.max(0, Math.min(cD - 3, Math.floor((targetZ - gMinZ) / STEP)));
 
     const shapeRoll = h(k * 53 + qx * 17 + qz * 31);
-    const bw = shapeRoll > 0.65 ? 4 : 3;
-    const bd = shapeRoll < 0.35 ? 4 : 3;
-    const bh = shapeRoll > 0.72 ? 3 : 2;
+    const cbw = STEP === 2 ? (shapeRoll > 0.6 ? 2 : 1) : shapeRoll > 0.65 ? 4 : 3;
+    const cbd = STEP === 2 ? (shapeRoll < 0.4 ? 2 : 1) : shapeRoll < 0.35 ? 4 : 3;
+    const cbh = STEP === 2 ? 1 : shapeRoll > 0.72 ? 3 : 2;
 
     let minTh = Infinity;
     let maxTh = 0;
-    for (let dz = 0; dz < bd; dz++) {
-      for (let dx = 0; dx < bw; dx++) {
-        const th = top[(cz + dz) * gW + (cx + dx)];
+    for (let dz = 0; dz < cbd; dz++) {
+      for (let dx = 0; dx < cbw; dx++) {
+        const th = topCY[(destCZ + dz) * cW + (destCX + dx)];
         if (th < minTh) minTh = th;
         if (th > maxTh) maxTh = th;
       }
     }
-    const flatChunk = maxTh - minTh <= 2;
-    const targetTop = maxTh + bh;
-    const chunkCh = scorchChar(cx + gMinX, baseY + maxTh, cz + gMinZ, v.ch, shapeRoll < 0.45);
-    for (let dz = 0; dz < bd; dz++) {
-      for (let dx = 0; dx < bw; dx++) {
-        const px = cx + dx;
-        const pz = cz + dz;
-        const colBase = top[pz * gW + px];
-        const colTop = flatChunk ? targetTop : colBase + bh;
+    if (maxTh >= localRubCap) continue;
+    const flatChunk = maxTh - minTh <= 1;
+    const targetTop = Math.min(localRubCap, maxTh + cbh);
+    const chunkId = scorchIdFn(
+      gMinX + destCX * STEP,
+      baseY + maxTh * STEP,
+      gMinZ + destCZ * STEP,
+      vid,
+      shapeRoll < 0.45,
+    );
+    for (let dz = 0; dz < cbd; dz++) {
+      for (let dx = 0; dx < cbw; dx++) {
+        const px = destCX + dx;
+        const pz = destCZ + dz;
+        const colIdx = pz * cW + px;
+        const colBase = topCY[colIdx];
+        if (colBase >= localRubCap) continue;
+        const colTop = Math.min(localRubCap, flatChunk ? targetTop : colBase + cbh);
         for (let py = colBase; py < colTop; py++) {
-          out.push({ x: px + gMinX, y: baseY + py, z: pz + gMinZ, ch: chunkCh });
+          const idx = py * cLayerSize + colIdx;
+          if (coarseGrid[idx] === 0) rubbleGrid[idx] = chunkId;
         }
-        if (colTop > top[pz * gW + px]) top[pz * gW + px] = colTop;
+        if (colTop > topCY[colIdx]) topCY[colIdx] = colTop;
       }
     }
   }
 
-  let oMinX = Infinity, oMaxX = -Infinity;
-  let oMinY = Infinity, oMaxY = -Infinity;
-  let oMinZ = Infinity, oMaxZ = -Infinity;
-  for (let i = 0; i < out.length; i++) {
-    const v = out[i];
-    if (v.x < oMinX) oMinX = v.x; if (v.x > oMaxX) oMaxX = v.x;
-    if (v.y < oMinY) oMinY = v.y; if (v.y > oMaxY) oMaxY = v.y;
-    if (v.z < oMinZ) oMinZ = v.z; if (v.z > oMaxZ) oMaxZ = v.z;
-  }
-  const sx2 = Math.max(1, Math.round(oMaxX - oMinX) + 1);
-  const sy2 = Math.max(1, Math.round(oMaxY - oMinY) + 1);
-  const sz2 = Math.max(1, Math.round(oMaxZ - oMinZ) + 1);
-
-  const cellCh = new Map<number, string>();
-  for (let i = 0; i < out.length; i++) {
-    const v = out[i];
-    const ix = Math.round(v.x - oMinX);
-    const iy = Math.round(v.y - oMinY);
-    const iz = Math.round(v.z - oMinZ);
-    if (ix < 0 || ix >= sx2 || iy < 0 || iy >= sy2 || iz < 0 || iz >= sz2) continue;
-    const cell = (iy * sz2 + iz) * sx2 + ix;
-    if (!cellCh.has(cell)) cellCh.set(cell, v.ch);
-  }
-
-  const layers: string[] = [];
-  for (let y = 0; y < sy2; y++) {
-    let s = '';
-    for (let z = 0; z < sz2; z++) {
-      for (let x = 0; x < sx2; x++) {
-        s += cellCh.get((y * sz2 + z) * sx2 + x) ?? '0';
+  // Pass 4b: Drape a coherent tilted roof slab onto collapsed buildings so ruins stay recognizable
+  if (roofColPid && roofCellsCount >= 6) {
+    const shiftCX = Math.round(impDirX * Math.max(2, Math.round((spanX * 0.08) / STEP)));
+    const shiftCZ = Math.round(impDirZ * Math.max(2, Math.round((spanZ * 0.08) / STEP)));
+    const roofMaxCY = Math.min(cCapH - 1, Math.max(cRubbleCapY + 2, Math.ceil((maxH * 0.62) / STEP)));
+    for (let cz = 0; cz < cD; cz++) {
+      for (let cx = 0; cx < cW; cx++) {
+        const rPid = roofColPid[cz * cW + cx];
+        if (rPid === 0) continue;
+        if (h(cx * 41 + cz * 83 + 17) < 0.25) continue;
+        const destCX = cx + shiftCX;
+        const destCZ = cz + shiftCZ;
+        if (destCX < 0 || destCX >= cW || destCZ < 0 || destCZ >= cD) continue;
+        const destCol = destCZ * cW + destCX;
+        const surfaceY = topCY[destCol];
+        if (surfaceY >= roofMaxCY) continue;
+        const wx = gMinX + destCX * STEP;
+        const wz = gMinZ + destCZ * STEP;
+        const proj = getImpactProj(wx, wz);
+        const roofTopY = Math.min(roofMaxCY, surfaceY + 1 + Math.round(proj * 1.4));
+        const finalRoofId = scorchIdFn(wx, baseY + roofTopY * STEP, wz, rPid, proj < 0.45);
+        for (let py = surfaceY; py <= roofTopY; py++) {
+          const idx = py * cLayerSize + destCol;
+          if (coarseGrid[idx] === 0) rubbleGrid[idx] = finalRoofId;
+        }
+        if (roofTopY + 1 > topCY[destCol]) topCY[destCol] = roofTopY + 1;
       }
     }
-    layers.push(s);
   }
 
-  return {
-    name: `${char.name ?? 'Bangunan'} (reruntuhan)`,
-    palette: {
-      ...char.palette,
-      X: '#1F1B18', // deep soot / charred black
-      Y: '#38322E', // burnt ash grey
-      Z: '#4F392A', // scorched timber/brick
-    },
-    parts: {
-      ruin: {
-        size: [sx2, sy2, sz2],
-        pivot: [0, 0, 0],
-        offset: [oMinX, oMinY, oMinZ],
-        layers,
-      },
-    },
-    animations: {
-      idle: { duration: 1, loop: true, tracks: {} },
-    },
-  };
+  // Pass 5: Find tight output coarse bounds, then upsample coarse 20cm fracture/rubble back to 10cm!
+  let oMinCX = cW, oMaxCX = -1, oMinCZ = cD, oMaxCZ = -1, oMaxCY = 0;
+  for (let cy = 0; cy < cCapH; cy++) {
+    const off = cy * cLayerSize;
+    for (let cz = 0; cz < cD; cz++) {
+      const zOff = off + cz * cW;
+      for (let cx = 0; cx < cW; cx++) {
+        const idx = zOff + cx;
+        if (coarseGrid[idx] !== 0 || rubbleGrid[idx] !== 0) {
+          if (cx < oMinCX) oMinCX = cx; if (cx > oMaxCX) oMaxCX = cx;
+          if (cz < oMinCZ) oMinCZ = cz; if (cz > oMaxCZ) oMaxCZ = cz;
+          if (cy > oMaxCY) oMaxCY = cy;
+        }
+      }
+    }
+  }
+  if (oMaxCX < oMinCX || oMaxCZ < oMinCZ) return char;
+
+  const spanCX = oMaxCX - oMinCX + 1;
+  const spanCZ = oMaxCZ - oMinCZ + 1;
+  const sx2 = spanCX * STEP;
+  const sy2 = (oMaxCY + 1) * STEP;
+  const sz2 = spanCZ * STEP;
+  const oMinX = gMinX + oMinCX * STEP;
+  const oMinY = baseY;
+  const oMinZ = gMinZ + oMinCZ * STEP;
+
+  // Store final 10cm voxel palette IDs in flat Uint8Array (0 = empty '0')
+  const outIds = new Uint8Array(sx2 * sy2 * sz2);
+  const outLayerSize = sx2 * sz2;
+
+  for (let cy = 0; cy <= oMaxCY; cy++) {
+    const cOff = cy * cLayerSize;
+    for (let cz = oMinCZ; cz <= oMaxCZ; cz++) {
+      const zOff = cOff + cz * cW;
+      for (let cx = oMinCX; cx <= oMaxCX; cx++) {
+        const cIdx = zOff + cx;
+        const standPid = coarseGrid[cIdx];
+        const rubPid = rubbleGrid[cIdx];
+        if (standPid === 0 && rubPid === 0) continue;
+
+        const baseOX = (cx - oMinCX) * STEP;
+        const baseOY = cy * STEP;
+        const baseOZ = (cz - oMinCZ) * STEP;
+
+        if (standPid !== 0) {
+          const breakH = colBreak[cz * cW + cx];
+          // Lower intact cells (below fracture band) when STEP=2 get crisp 10cm detail copied in next pass.
+          if (STEP === 2 && breakH >= 0 && (cy + 1) * STEP < breakH - 2) continue;
+          const isNear = breakH >= 0 && (cy + 1) * STEP >= breakH - 3;
+          const wx = gMinX + cx * STEP;
+          const wz = gMinZ + cz * STEP;
+          const wy = baseY + baseOY;
+          const finalPid = isNear ? scorchIdFn(wx, wy, wz, standPid, true) : standPid;
+          for (let dy = 0; dy < STEP; dy++) {
+            const yOff = (baseOY + dy) * outLayerSize;
+            for (let dz = 0; dz < STEP; dz++) {
+              const rowOff = yOff + (baseOZ + dz) * sx2 + baseOX;
+              for (let dx = 0; dx < STEP; dx++) {
+                outIds[rowOff + dx] = finalPid;
+              }
+            }
+          }
+        } else if (rubPid !== 0) {
+          for (let dy = 0; dy < STEP; dy++) {
+            const yOff = (baseOY + dy) * outLayerSize;
+            for (let dz = 0; dz < STEP; dz++) {
+              const rowOff = yOff + (baseOZ + dz) * sx2 + baseOX;
+              for (let dx = 0; dx < STEP; dx++) {
+                outIds[rowOff + dx] = rubPid;
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // When STEP === 2, fill crisp original 10cm voxels below the fracture band on surviving columns.
+  if (STEP === 2) {
+    for (let pi = 0; pi < parts.length; pi++) {
+      const part = parts[pi];
+      const [sx, sy, sz] = part.size;
+      if (sx <= 0 || sy <= 0 || sz <= 0) continue;
+      const layers = part.layers ?? [];
+      const ox = part.offset[0], oy = part.offset[1], oz = part.offset[2];
+      for (let y = 0; y < sy; y++) {
+        const layer = layers[y] ?? '';
+        if (!layer) continue;
+        const wy = oy + y;
+        const relY = wy - baseY;
+        const cy = Math.floor(relY / STEP);
+        if (cy < 0 || cy > oMaxCY) continue;
+        const iy = Math.round(wy - oMinY);
+        if (iy < 0 || iy >= sy2) continue;
+        const yOff = iy * outLayerSize;
+        for (let z = 0; z < sz; z++) {
+          const wz = oz + z;
+          const cz = Math.floor((wz - gMinZ) / STEP);
+          if (cz < oMinCZ || cz > oMaxCZ) continue;
+          const iz = Math.round(wz - oMinZ);
+          if (iz < 0 || iz >= sz2) continue;
+          const rowIn = z * sx;
+          const rowOut = yOff + iz * sx2;
+          const cRowOff = cy * cLayerSize + cz * cW;
+          for (let x = 0; x < sx; x++) {
+            const ch = layer[rowIn + x];
+            if (!ch || ch === '0') continue;
+            const wx = ox + x;
+            const cx = Math.floor((wx - gMinX) / STEP);
+            if (cx < oMinCX || cx > oMaxCX) continue;
+            const colIdx = cz * cW + cx;
+            const breakH = colBreak[colIdx];
+            if (breakH < 0 || (cy + 1) * STEP >= breakH - 2) continue;
+            if (!visited[cRowOff + cx]) continue;
+            const ix = Math.round(wx - oMinX);
+            if (ix >= 0 && ix < sx2) {
+              outIds[rowOut + ix] = palCharToId.get(ch) ?? 1;
+            }
+          }
+        }
+      }
+    }
+  }
+
+  return encodeFinalGrid(outIds, sx2, sy2, sz2, oMinX, oMinY, oMinZ);
 }
 
 export interface ThemeAtlasManifest {
   schemaVersion?: number;
   size: number;
   ppv: number;
+  themeUpdatedAt?: number;
+  bakeSettings?: VoxelBakeSettings;
   registryIds: string[];
   rects: Record<string, { x: number; y: number; w: number; h: number; anchorX: number; anchorY: number }>;
 }
@@ -5256,78 +6411,352 @@ export interface ThemeAtlasManifest {
  * Pre-bake ANY complete voxel theme (all 36 registry entries + overrides) into ONE 4096² atlas
  * at 1 voxel = 1 pixel (ppv = 1.0) so zooming up to 400% renders every voxel natively!
  */
+export interface BakeAtlasOptions {
+  /** Ignore the IndexedDB sheet cache and rebake everything (used after lighting changes). */
+  fullBake?: boolean;
+  /** Namespace for cached sheets, normally the theme id. */
+  cacheScope?: string;
+}
+
+export interface BakeAtlasStats {
+  baked: number;
+  cached: number;
+}
+
 export async function bakeDefaultThemeAtlas(
   ppv = 1.0,
   overrides?: { registryId?: string; character?: VoxelCharacter; name?: string }[],
   onProgress?: (done: number, total: number, id: string) => void,
-): Promise<{ canvas: HTMLCanvasElement; manifest: ThemeAtlasManifest }> {
-  const SIZE = ppv >= 0.8 ? 4096 : 2048;
-  const canvas = document.createElement('canvas');
-  canvas.width = SIZE; canvas.height = SIZE;
-  const ctx = canvas.getContext('2d')!;
-  ctx.imageSmoothingEnabled = true;
-  ctx.imageSmoothingQuality = 'high';
-
-  // Reserve bottom strip y = SIZE-64..SIZE for tiny utility glyphs (banners, shadows, digits);
-  // pack ALL 36 voxel assets cleanly across the entire upper region with 4px mipmap-safe gaps.
+  bakeSettings?: Partial<VoxelBakeSettings>,
+  themeUpdatedAt?: number,
+  opts?: BakeAtlasOptions,
+): Promise<{ canvas: HTMLCanvasElement; manifest: ThemeAtlasManifest; stats: BakeAtlasStats }> {
+  const bs = normalizeVoxelBakeSettings(bakeSettings);
+  const requestedPpv = Math.max(0.4, ppv);
+  const SIZE = requestedPpv >= 0.6 ? 4096 : 2048;
   const PAD = 4;
-  let cx = PAD, cy = PAD, shelf = 0;
   const maxW = SIZE - PAD;
   const maxH = SIZE - 72;
-  const rects: ThemeAtlasManifest['rects'] = {};
-  const registryIds: string[] = [];
+
   const overrideMap = new Map<string, VoxelCharacter>();
   for (const ov of overrides ?? []) {
-    if (ov.registryId && ov.character) overrideMap.set(ov.registryId, ov.character);
+    const canonical = resolveRegistryId(ov.registryId);
+    if (canonical && ov.character && !overrideMap.has(canonical)) overrideMap.set(canonical, ov.character);
   }
 
+  interface AssetPrep {
+    def: (typeof VOXEL_ASSET_REGISTRY)[number];
+    char: VoxelCharacter;
+    anims: string[];
+    framesPerClip: number;
+    wantGroundShadow: boolean;
+    rubbleChar: VoxelCharacter | null;
+    isStruct: boolean;
+  }
+
+  const preps: AssetPrep[] = [];
   for (let i = 0; i < VOXEL_ASSET_REGISTRY.length; i++) {
     const def = VOXEL_ASSET_REGISTRY[i];
-    onProgress?.(i, VOXEL_ASSET_REGISTRY.length, def.id);
     const char = overrideMap.get(def.id) ?? buildAssetById(def.id);
     if (!char) continue;
     const wantGroundShadow = !def.id.startsWith('fx.');
-    const baked = bakeSpritesheetNative(char, {
-      angles: def.defaultDir8,
-      anims: Object.keys(char.animations ?? {}),
-      framesPerClip: def.kind === 'character' || def.kind === 'siege' ? 2 : def.kind === 'tree' ? 4 : 1,
-      pxPerVoxel: ppv,
-      groundShadow: wantGroundShadow,
-    });
-    const placed = new Map<string, { x: number; y: number; w: number; h: number; anchorX: number; anchorY: number }>();
-    for (const m of mapFramesToGameKeys(baked.manifest.frames, def.gameSlot)) {
-      const variantKey = `${m.srcKey}|${m.flipX ? 'f' : 'n'}|${m.scale ?? 1}`;
-      let at = placed.get(variantKey);
-      if (!at) {
-        const scale = m.scale ?? 1;
-        const dw = Math.max(1, Math.round(m.frame.w * scale));
-        const dh = Math.max(1, Math.round(m.frame.h * scale));
-        if (cx + dw > maxW) { cx = PAD; cy += shelf + PAD; shelf = 0; }
-        if (cy + dh > maxH) {
-          throw new Error(`Atlas tema penuh sebelum ${def.id} (${SIZE}×${SIZE})`);
+    const anims = Object.keys(char.animations ?? {});
+    if (anims.length === 0) anims.push('idle');
+    const hasBlink = Boolean(char.lights && Object.values(char.lights).some((l) => Boolean(l?.blink)));
+    const framesPerClip =
+      def.kind === 'character' || def.kind === 'siege' || def.id.startsWith('fauna.')
+        ? 2
+        : def.kind === 'tree' || hasBlink
+          ? 4
+          : 1;
+    const isStruct = def.gameSlot.kind === 'structure';
+    const isArtillery = def.id === 'siege.heavy_artillery' || def.id === 'siege.direct_artillery';
+    const rubbleChar =
+      isStruct || isArtillery
+        ? collapseVoxelCharacter(char, { kind: getCollapseKindForRegistryId(def.id), bakeSettings: bs })
+        : null;
+    preps.push({ def, char, anims, framesPerClip, wantGroundShadow, rubbleChar, isStruct });
+  }
+
+  // Fast bounds pre-pass (~60ms) + Best-Fit Decreasing Height Shelf simulation to auto-fit ppv inside 4096×4024
+  interface MeasuredSheet {
+    rawW: number;
+    rawH: number;
+    variants: { scale: number; count: number }[];
+  }
+  const measureModel = (char: VoxelCharacter, angles: number[], anims: string[], fpc: number, shadowOn: boolean) => {
+    let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+    const cols = Math.max(1, fpc);
+    const jobs: { angleId: number; gameAngle: VoxelAngleId; anim: string; f: number }[] = [];
+    for (const d of angles) {
+      const a = VOXEL_8_ANGLES.find((x) => x.id === d) ?? VOXEL_8_ANGLES[0];
+      for (const anim of anims) {
+        const clip = char.animations?.[anim];
+        const dur = clip?.duration ?? 1;
+        for (let f = 0; f < cols; f++) {
+          const b = measureFastBakeBounds(char, a.yawDeg, anim, frameTimeRatio(anim, f, cols, clip) * dur, shadowOn, bs);
+          if (Number.isFinite(b.minX)) {
+            minX = Math.min(minX, b.minX); maxX = Math.max(maxX, b.maxX);
+            minY = Math.min(minY, b.minY); maxY = Math.max(maxY, b.maxY);
+          }
+          jobs.push({ angleId: a.id, gameAngle: a.gameAngle, anim, f });
         }
-        const ax = m.flipX ? Math.round((1 - m.frame.anchorX) * 10000) / 10000 : m.frame.anchorX;
-        at = { x: cx, y: cy, w: dw, h: dh, anchorX: ax, anchorY: m.frame.anchorY };
-        placed.set(variantKey, at);
-        if (m.flipX) {
-          ctx.save();
-          ctx.translate(at.x + dw, at.y);
-          ctx.scale(-1, 1);
-          ctx.drawImage(baked.canvas, m.frame.x, m.frame.y, m.frame.w, m.frame.h, 0, 0, dw, dh);
-          ctx.restore();
-        } else {
-          ctx.drawImage(baked.canvas, m.frame.x, m.frame.y, m.frame.w, m.frame.h, at.x, at.y, dw, dh);
-        }
-        cx += dw + PAD;
-        shelf = Math.max(shelf, dh);
       }
-      rects[m.destKey] = { x: at.x, y: at.y, w: at.w, h: at.h, anchorX: at.anchorX, anchorY: at.anchorY };
     }
-    registryIds.push(def.id);
+    if (!Number.isFinite(minX)) { minX = 0; maxX = 1; minY = -1; maxY = 0; }
+    return {
+      rawW: maxX - minX,
+      rawH: maxY - minY,
+      frames: jobs.map((j) => ({
+        key: `${j.angleId}_${j.anim}_${j.f}`,
+        angle: j.gameAngle,
+        angle8: j.angleId,
+        anim: j.anim,
+        frame: j.f,
+        x: 0,
+        y: 0,
+        w: 1,
+        h: 1,
+        anchorX: 0.5,
+        anchorY: 0.85,
+      })) as BakeManifestFrame[],
+    };
+  };
+
+  const measured: MeasuredSheet[] = [];
+  for (const p of preps) {
+    const m = measureModel(p.char, p.def.defaultDir8, p.anims, p.framesPerClip, p.wantGroundShadow);
+    const seen = new Map<string, number>();
+    for (const mg of mapFramesToGameKeys(m.frames, p.def.gameSlot)) {
+      const vk = `${mg.srcKey}|${mg.flipX ? 'f' : 'n'}|${mg.scale ?? 1}`;
+      if (!seen.has(vk)) seen.set(vk, mg.scale ?? 1);
+    }
+    const variants: { scale: number; count: number }[] = [];
+    for (const sc of seen.values()) variants.push({ scale: sc, count: 1 });
+    measured.push({ rawW: m.rawW, rawH: m.rawH, variants });
+
+    if (p.rubbleChar) {
+      const rm = measureModel(p.rubbleChar, p.def.defaultDir8, ['idle'], 1, true);
+      const rSeen = new Set<string>();
+      for (const mg of mapFramesToGameKeys(rm.frames, p.def.gameSlot)) {
+        rSeen.add(`${mg.srcKey}|${mg.flipX ? 'f' : 'n'}|${mg.scale ?? 1}`);
+      }
+      measured.push({ rawW: rm.rawW, rawH: rm.rawH, variants: Array.from(rSeen).map(() => ({ scale: 1, count: 1 })) });
+    }
+  }
+
+  const fitsBestShelf = (testPpv: number): boolean => {
+    const boxes: { w: number; h: number }[] = [];
+    for (const ms of measured) {
+      const cw = Math.max(1, Math.ceil(ms.rawW * testPpv) + 4);
+      const ch = Math.max(1, Math.ceil(ms.rawH * testPpv) + 4);
+      for (const v of ms.variants) {
+        boxes.push({ w: Math.max(1, Math.round(cw * v.scale)), h: Math.max(1, Math.round(ch * v.scale)) });
+      }
+    }
+    boxes.sort((a, b) => (b.h - a.h) || (b.w - a.w));
+    const shelves: { h: number; cx: number }[] = [];
+    let nextY = PAD;
+    for (const b of boxes) {
+      let best: { h: number; cx: number } | null = null;
+      for (const s of shelves) {
+        if (s.cx + b.w <= maxW && b.h <= s.h && (!best || s.h - b.h < best.h - b.h)) best = s;
+      }
+      if (best) {
+        best.cx += b.w + PAD;
+      } else {
+        if (nextY + b.h > maxH) return false;
+        shelves.push({ h: b.h, cx: PAD + b.w + PAD });
+        nextY += b.h + PAD;
+      }
+    }
+    return true;
+  };
+
+  let effectivePpv = requestedPpv;
+  while (effectivePpv > 0.42 && !fitsBestShelf(effectivePpv)) {
+    effectivePpv = Math.max(0.42, Math.round((effectivePpv - 0.06) * 100) / 100);
+  }
+
+  const canvas = document.createElement('canvas');
+  canvas.width = SIZE; canvas.height = SIZE;
+  const ctx = canvas.getContext('2d')!;
+  ctx.imageSmoothingEnabled = bs.maxSupersample > 1;
+  if (bs.maxSupersample > 1) ctx.imageSmoothingQuality = 'high';
+
+  interface PackBlock {
+    sheet: CanvasImageSource;
+    frame: BakeManifestFrame;
+    flipX?: boolean;
+    dw: number;
+    dh: number;
+    ax: number;
+    ay: number;
+    destKeys: string[];
+  }
+  const blocks: PackBlock[] = [];
+  const registryIds: string[] = [];
+  const stats: BakeAtlasStats = { baked: 0, cached: 0 };
+
+  const ruinTag = `${bs.ruinHeightRatio},${bs.wallRuinHeightRatio},${bs.ruinSpread},${bs.ruinScorch}`;
+  // Lighting/post settings are intentionally absent from the key: cached sheets
+  // keep their old shading until a Full Bake (UI warns about the drift).
+  const loadOrBake = async (
+    key: string,
+    run: () => BakeResult,
+  ): Promise<{ canvas: HTMLCanvasElement | ImageBitmap; frames: BakeManifestFrame[] }> => {
+    if (!opts?.fullBake) {
+      const hit = await loadBakeSheet(key);
+      if (hit) {
+        stats.cached++;
+        return { canvas: hit.bitmap, frames: hit.frames };
+      }
+    }
+    const baked = run();
+    stats.baked++;
+    await storeBakeSheet(key, baked.canvas, baked.manifest.frames);
+    return { canvas: baked.canvas, frames: baked.manifest.frames };
+  };
+
+  const collectSheet = (sheetCanvas: CanvasImageSource, mapped: MappedGameFrame[]) => {
+    const byVariant = new Map<string, PackBlock>();
+    for (const m of mapped) {
+      const vk = `${m.srcKey}|${m.flipX ? 'f' : 'n'}|${m.scale ?? 1}`;
+      let blk = byVariant.get(vk);
+      if (!blk) {
+        const scale = m.scale ?? 1;
+        blk = {
+          sheet: sheetCanvas,
+          frame: m.frame,
+          flipX: m.flipX,
+          dw: Math.max(1, Math.round(m.frame.w * scale)),
+          dh: Math.max(1, Math.round(m.frame.h * scale)),
+          ax: m.flipX ? Math.round((1 - m.frame.anchorX) * 10000) / 10000 : m.frame.anchorX,
+          ay: m.frame.anchorY,
+          destKeys: [],
+        };
+        byVariant.set(vk, blk);
+        blocks.push(blk);
+      }
+      blk.destKeys.push(m.destKey);
+    }
+  };
+
+  for (let i = 0; i < preps.length; i++) {
+    const p = preps[i];
+    onProgress?.(i, preps.length, p.def.id);
+    const baked = await loadOrBake(
+      bakeSheetKey({
+        registryId: p.def.id,
+        character: p.char,
+        angles: p.def.defaultDir8,
+        anims: p.anims,
+        framesPerClip: p.framesPerClip,
+        groundShadow: p.wantGroundShadow,
+        ppv: effectivePpv,
+        cacheScope: opts?.cacheScope,
+      }),
+      () => bakeSpritesheetNative(p.char, {
+        angles: p.def.defaultDir8,
+        anims: p.anims,
+        framesPerClip: p.framesPerClip,
+        pxPerVoxel: effectivePpv,
+        groundShadow: p.wantGroundShadow,
+        bakeSettings: bs,
+      }),
+    );
+    collectSheet(baked.canvas, mapFramesToGameKeys(baked.frames, p.def.gameSlot));
+
+    if (p.rubbleChar) {
+      const rubbleBaked = await loadOrBake(
+        bakeSheetKey({
+          registryId: p.def.id,
+          character: p.rubbleChar,
+          angles: p.def.defaultDir8,
+          anims: ['idle'],
+          framesPerClip: 1,
+          groundShadow: true,
+          ppv: effectivePpv,
+          cacheScope: opts?.cacheScope,
+          tag: `rubble|${ruinTag}`,
+        }),
+        () => bakeSpritesheetNative(p.rubbleChar!, {
+          angles: p.def.defaultDir8,
+          anims: ['idle'],
+          framesPerClip: 1,
+          pxPerVoxel: effectivePpv,
+          groundShadow: true,
+          bakeSettings: bs,
+        }),
+      );
+      const rubbleMapped: MappedGameFrame[] = mapFramesToGameKeys(rubbleBaked.frames, p.def.gameSlot).map((m) => ({
+        ...m,
+        destKey: p.isStruct
+          ? m.destKey.replace(/_0$/, '_breached')
+          : m.destKey.replace(/_(idle|attack)_\d+$/, '_breached'),
+      }));
+      collectSheet(rubbleBaked.canvas, rubbleMapped);
+    }
+    registryIds.push(p.def.id);
     if (i % 4 === 3) await new Promise<void>((r) => setTimeout(r, 0));
   }
-  onProgress?.(VOXEL_ASSET_REGISTRY.length, VOXEL_ASSET_REGISTRY.length, 'done');
-  return { canvas, manifest: { schemaVersion: 9, size: SIZE, ppv, registryIds, rects } };
+
+  // Sort tallest-first & place with Best-Fit Shelf Packing for tightest fit in 4096×4024
+  blocks.sort((a, b) => (b.dh - a.dh) || (b.dw - a.dw));
+  const rects: ThemeAtlasManifest['rects'] = {};
+  const shelves: { y: number; h: number; cx: number }[] = [];
+  let nextY = PAD;
+
+  for (const blk of blocks) {
+    let best: { y: number; h: number; cx: number } | null = null;
+    for (const s of shelves) {
+      if (s.cx + blk.dw <= maxW && blk.dh <= s.h && (!best || s.h - blk.dh < best.h - blk.dh)) {
+        best = s;
+      }
+    }
+    let px: number;
+    let py: number;
+    if (best) {
+      px = best.cx;
+      py = best.y;
+      best.cx += blk.dw + PAD;
+    } else {
+      if (nextY + blk.dh > maxH) {
+        throw new Error(`Atlas tema penuh (${SIZE}×${SIZE}, ppv=${effectivePpv})`);
+      }
+      px = PAD;
+      py = nextY;
+      shelves.push({ y: nextY, h: blk.dh, cx: PAD + blk.dw + PAD });
+      nextY += blk.dh + PAD;
+    }
+    if (blk.flipX) {
+      ctx.save();
+      ctx.translate(px + blk.dw, py);
+      ctx.scale(-1, 1);
+      ctx.drawImage(blk.sheet, blk.frame.x, blk.frame.y, blk.frame.w, blk.frame.h, 0, 0, blk.dw, blk.dh);
+      ctx.restore();
+    } else {
+      ctx.drawImage(blk.sheet, blk.frame.x, blk.frame.y, blk.frame.w, blk.frame.h, px, py, blk.dw, blk.dh);
+    }
+    for (const dk of blk.destKeys) {
+      rects[dk] = { x: px, y: py, w: blk.dw, h: blk.dh, anchorX: blk.ax, anchorY: blk.ay };
+    }
+  }
+
+  onProgress?.(preps.length, preps.length, 'done');
+  return {
+    canvas,
+    stats,
+    manifest: {
+      schemaVersion: 10,
+      size: SIZE,
+      ppv: effectivePpv,
+      ...(typeof themeUpdatedAt === 'number' ? { themeUpdatedAt } : {}),
+      bakeSettings: bs,
+      registryIds,
+      rects,
+    },
+  };
 }
 
 export interface MappedGameFrame {
@@ -5390,11 +6819,23 @@ export function mapFramesToGameKeys(
       }
     }
   } else if (slot.kind === 'siege') {
+    const isMedicSlot = slot.id === 'field_medic' || slot.id === 'siege_tower';
     for (const a of [0, 1, 2, 3] as VoxelAngleId[]) {
       for (const anim of ['idle', 'attack'] as const) {
         for (const fIdx of [0, 1]) {
-          const frame = findGame(a, anim, fIdx) ?? findGame(a, 'idle', 0) ?? frames.find((x) => x.angle === a) ?? frames[0];
+          // field_medic slot prefers 'walk' clip for its moving 'idle' frames if authored.
+          const frame = (isMedicSlot && anim === 'idle' ? findGame(a, 'walk', fIdx) : undefined)
+            ?? findGame(a, anim, fIdx)
+            ?? findGame(a, 'idle', 0)
+            ?? frames.find((x) => x.angle === a)
+            ?? frames[0];
           push(`${slot.id}_${a}_${anim}_${fIdx}`, frame);
+        }
+      }
+      if (isMedicSlot) {
+        for (const fIdx of [0, 1]) {
+          const dFrame = findGame(a, 'death', fIdx);
+          if (dFrame) push(`${slot.id}_${a}_death_${fIdx}`, dFrame);
         }
       }
     }
@@ -5470,7 +6911,14 @@ export async function chatVoxelLLM(
   const base = settings.baseUrl.trim().replace(/\/+$/, '');
   if (!base) throw new Error('Base URL kosong');
   if (!settings.model.trim()) throw new Error('Model kosong');
-  const payload = { model: settings.model.trim(), messages, temperature: settings.temperature, stream: false };
+  const isSenseNova = base.includes('sensenova') || settings.model.toLowerCase().includes('sensenova');
+  const payload: Record<string, unknown> = {
+    model: settings.model.trim(),
+    messages,
+    temperature: settings.temperature,
+    stream: false,
+    ...(isSenseNova ? { thinking: { type: 'disabled' } } : {}),
+  };
   // Prefer same-origin dev-server proxy (/api/voxel-llm): many providers block browser CORS.
   try {
     const json = await proxyPost('/api/voxel-llm', { baseUrl: base, apiKey: settings.apiKey.trim(), ...payload }, signal) as { content?: unknown };

@@ -1,18 +1,60 @@
-import React from 'react';
+import React, { useMemo } from 'react';
+import { renderVoxelPortraitDataUrl } from '../lib/voxelPortrait';
 import type { CityData, FactionData, Officer } from '../types/game';
+import type { VoxelBakeSettings, VoxelCharacter } from '../types/voxel';
 
 interface PortraitProps {
   officer: Officer;
   size?: number;
   className?: string;
+  voxelCharacter?: VoxelCharacter | null;
+  bakeSettings?: Partial<VoxelBakeSettings>;
+  accentColor?: string;
 }
 
 export const OfficerPortrait: React.FC<PortraitProps> = ({
   officer,
   size = 72,
   className = '',
+  voxelCharacter,
+  bakeSettings,
+  accentColor,
 }) => {
   const p = officer.portraitPalette;
+  const effectiveVoxel = voxelCharacter ?? officer.voxelCharacter ?? null;
+  const voxelUrl = useMemo(() => {
+    if (!effectiveVoxel) return null;
+    return renderVoxelPortraitDataUrl(effectiveVoxel, {
+      size,
+      bakeSettings,
+    });
+  }, [effectiveVoxel, size, bakeSettings]);
+
+  if (voxelUrl) {
+    const tint = accentColor ?? p.robe ?? '#D4A13E';
+    return (
+      <div
+        style={{
+          width: size,
+          height: size,
+          background: `radial-gradient(circle at 50% 42%, ${tint}44 0%, #241A13 72%, #140E09 100%)`,
+        }}
+        className={`shrink-0 rounded-sm border border-[#7A5C38] overflow-hidden flex items-center justify-center relative ${className}`}
+        aria-label={officer.name}
+        title={officer.name}
+      >
+        <img
+          src={voxelUrl}
+          alt={officer.name}
+          width={size}
+          height={size}
+          style={{ imageRendering: 'pixelated' }}
+          className="w-full h-full object-contain block select-none pointer-events-none"
+        />
+      </div>
+    );
+  }
+
   return (
     <svg
       width={size}

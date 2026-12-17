@@ -1,24 +1,20 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
-  Dices,
+  AlertTriangle,
+  ArrowRight,
+  Droplets,
   Eraser,
-  FolderOpen,
-  HardDriveDownload,
-  Mountain,
+  Grid,
   Play,
   RotateCcw,
   RotateCw,
   Save,
-  Spline,
+  Shield,
   Trash2,
   ZoomIn,
   ZoomOut,
 } from 'lucide-react';
-import {
-  buildContinuousLandscape,
-  derivePlacedStructuresFromMap,
-  deriveSplinesFromLegacyMap,
-} from '../engine/landscapeGenerator';
+import { buildContinuousLandscape } from '../engine/landscapeGenerator';
 import { generateSkirmishMap, randomSeedCode } from '../engine/skirmishGenerator';
 import { buildPixelSpriteAtlas, type PixelSpriteAtlas } from '../engine/spriteAtlas';
 import {
@@ -29,128 +25,171 @@ import {
   type SpriteDrawItem,
 } from '../engine/webgl25d';
 import { soundFX } from '../lib/audio';
+import {
+  BUILTIN_FORTRESS_TEMPLATES,
+  deleteFortressTemplate,
+  listFortressTemplates,
+  normalizeTemplateName,
+  saveFortressTemplate,
+} from '../lib/fortressTemplates';
+import {
+  fetchServerVoxelTheme,
+  readLocalThemeBakeSettings,
+  readLocalThemeTextConfig,
+  type VoxelThemeTextConfig,
+} from '../lib/voxelThemes';
 import type {
   FacingAngle,
-  FactionSide,
   FortressMapData,
-  LandscapeSpline,
+  FortressTemplate,
+  FortressTemplateStructure,
   LanguageMode,
-  PlacedStructure,
-  SkirmishBiome,
-  SplinePoint,
   StructureType,
 } from '../types/game';
-
-const LOCAL_MAPS_KEY = 'tk_offline_skirmish_maps_v1';
+import { normalizeVoxelBakeSettings, type VoxelBakeSettings } from '../types/voxel';
 
 interface FortressEditorViewProps {
-  initialMap: FortressMapData;
+  initialMap?: FortressMapData;
   lang: LanguageMode;
   voxelThemeId?: string;
+  embedded?: boolean;
   onTestBattle: (map: FortressMapData) => void;
   onBack: () => void;
 }
 
+const STUDIO_WORLD = 1000;
+const STUDIO_CENTER = 500;
+const STUDIO_RADIUS = 112;
+const STUDIO_HEIGHT_SIZE = 120;
+
 type EditorTool =
-  | { kind: 'sculpt'; mode: 'raise' | 'lower' | 'flatten'; label: string }
-  | { kind: 'spline'; splineKind: LandscapeSpline['kind']; width: number; label: string }
-  | { kind: 'structure'; value: StructureType; label: string }
-  | { kind: 'erase_struct'; label: string };
+  | { kind: 'structure'; value: StructureType; label: string; idLabel: string }
+  | { kind: 'erase_struct'; label: string; idLabel: string };
 
-const SCULPT_TOOLS: EditorTool[] = [
-  { kind: 'sculpt', mode: 'raise', label: 'Raise Hill' },
-  { kind: 'sculpt', mode: 'lower', label: 'Lower Valley' },
-  { kind: 'sculpt', mode: 'flatten', label: 'Flatten Plateau' },
-];
-
-const SPLINE_TOOLS: EditorTool[] = [
-  { kind: 'spline', splineKind: 'river', width: 24, label: 'Draw River Spline' },
-  { kind: 'spline', splineKind: 'road', width: 20, label: 'Draw Road Spline' },
-  { kind: 'spline', splineKind: 'trench', width: 11, label: 'Draw Siege Trench' },
-  { kind: 'spline', splineKind: 'moat', width: 15, label: 'Draw Fortress Moat' },
-  { kind: 'spline', splineKind: 'forest_zone', width: 20, label: 'Draw Forest Zone (Closed)' },
-];
-
-const STRUCT_TOOLS: EditorTool[] = [
-  { kind: 'structure', value: 'wall_h', label: 'Wall (NE-SW)' },
-  { kind: 'structure', value: 'wall_v', label: 'Wall (NW-SE)' },
-  { kind: 'structure', value: 'gatehouse', label: 'Gatehouse' },
-  { kind: 'structure', value: 'watchtower', label: 'Watchtower' },
-  { kind: 'structure', value: 'bridge', label: 'Stone Bridge' },
-  { kind: 'structure', value: 'palisade', label: 'Palisade' },
-  { kind: 'structure', value: 'palace', label: 'Imperial Palace' },
-  { kind: 'structure', value: 'barracks', label: 'Barracks' },
-  { kind: 'structure', value: 'granary', label: 'Granary' },
-  { kind: 'structure', value: 'rice_paddy', label: 'Persawahan (Grain)' },
-  { kind: 'structure', value: 'forge', label: 'Siege Forge' },
-  { kind: 'structure', value: 'market', label: 'Market' },
-  { kind: 'structure', value: 'house', label: 'Town House' },
-  { kind: 'structure', value: 'camp', label: 'Outpost Camp' },
+const STRUCT_TOOLS: { value: StructureType; label: string; idLabel: string; color: string }[] = [
+  { value: 'wall_h', label: 'Wall (Horizontal)', idLabel: 'Tembok Datar (H)', color: '#9CA3AF' },
+  { value: 'wall_v', label: 'Wall (Vertical)', idLabel: 'Tembok Tegak (V)', color: '#9CA3AF' },
+  { value: 'wall_corner', label: 'Wall Corner', idLabel: 'Sudut Tembok', color: '#CBD5E1' },
+  { value: 'gatehouse', label: 'Main Gatehouse', idLabel: 'Gerbang Utama', color: '#F59E0B' },
+  { value: 'watchtower', label: 'Defense Tower', idLabel: 'Menara Jaga', color: '#EF4444' },
+  { value: 'bridge', label: 'Moat Bridge', idLabel: 'Jembatan Parit', color: '#D9C8A6' },
+  { value: 'palisade', label: 'Barricade', idLabel: 'Barikade Depan', color: '#A16207' },
+  { value: 'palace', label: 'Command HQ', idLabel: 'Markas Utama', color: '#EAB308' },
+  { value: 'barracks', label: 'Barracks', idLabel: 'Barak Pasukan', color: '#3B82F6' },
+  { value: 'forge', label: 'Armory Workshop', idLabel: 'Bengkel Senjata', color: '#F97316' },
+  { value: 'granary', label: 'Goods Depot', idLabel: 'Gudang Logistik', color: '#10B981' },
+  { value: 'rice_paddy', label: 'Resource Site', idLabel: 'Penghasil Goods', color: '#22C55E' },
+  { value: 'market', label: 'Trade Post', idLabel: 'Pos Perdagangan', color: '#14B8A6' },
+  { value: 'house', label: 'Quarters', idLabel: 'Permukiman', color: '#A855F7' },
+  { value: 'camp', label: 'Forward Outpost', idLabel: 'Pos Terdepan', color: '#EC4899' },
 ];
 
 const ANGLE_LABELS: Record<FacingAngle, string> = {
-  0: '↘ SE',
-  1: '↙ SW',
-  2: '↗ NE',
-  3: '↖ NW',
+  0: '↘ SE (+Y)',
+  1: '↙ +X Kanan (Depan)',
+  2: '↗ NE (-Y)',
+  3: '↖ NW (-X)',
 };
 
-function readLocalMaps(): FortressMapData[] {
-  try {
-    const raw = localStorage.getItem(LOCAL_MAPS_KEY);
-    if (!raw) return [];
-    const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) ? parsed : [];
-  } catch {
-    return [];
-  }
-}
+function buildStudioMap(structures: FortressTemplateStructure[], hasMoat: boolean, radius: number): FortressMapData {
+  const flatHeight = new Array(STUDIO_HEIGHT_SIZE * STUDIO_HEIGHT_SIZE).fill(8);
+  const minX = STUDIO_CENTER - radius;
+  const maxX = STUDIO_CENTER + radius;
+  const minY = STUDIO_CENTER - radius;
+  const maxY = STUDIO_CENTER + radius;
+  const moatPad = radius + 34;
 
-function writeLocalMaps(list: FortressMapData[]) {
-  try {
-    localStorage.setItem(LOCAL_MAPS_KEY, JSON.stringify(list));
-  } catch {
-    // ignore storage quota errors
-  }
+  const splines: FortressMapData['splines'] = hasMoat
+    ? [
+        {
+          id: 'studio_moat',
+          kind: 'moat',
+          width: 17,
+          points: [
+            { x: STUDIO_CENTER - moatPad, y: STUDIO_CENTER - moatPad },
+            { x: STUDIO_CENTER + moatPad, y: STUDIO_CENTER - moatPad },
+            { x: STUDIO_CENTER + moatPad, y: STUDIO_CENTER + moatPad },
+            { x: STUDIO_CENTER - moatPad, y: STUDIO_CENTER + moatPad },
+            { x: STUDIO_CENTER - moatPad, y: STUDIO_CENTER - moatPad },
+          ],
+        },
+      ]
+    : [];
+
+  return {
+    id: 'template_studio_flat',
+    title: 'Fortress Template Studio',
+    description: 'Flat white studio',
+    gridSize: 32,
+    terrain: [],
+    structures: [],
+    worldSize: STUDIO_WORLD,
+    heightSize: STUDIO_HEIGHT_SIZE,
+    heightmap: flatHeight,
+    noAutoNature: true,
+    splines,
+    townBounds: [{ minX, minY, maxX, maxY, centerX: STUDIO_CENTER, centerY: STUDIO_CENTER }],
+    placedStructures: structures.map((st, idx) => ({
+      id: st.id || `tpl_st_${idx}`,
+      type: st.type,
+      x: STUDIO_CENTER + st.lx,
+      y: STUDIO_CENTER + st.ly,
+      angle: st.angle,
+      hp: 1000,
+      maxHp: 1000,
+      ownerSide: 'attacker',
+    })),
+    attackerSpawn: { x: STUDIO_CENTER + radius + 50, y: STUDIO_CENTER },
+    defenderSpawn: { x: STUDIO_CENTER + radius + 120, y: STUDIO_CENTER },
+  };
 }
 
 export const FortressEditorView: React.FC<FortressEditorViewProps> = ({
-  initialMap,
   lang,
   voxelThemeId,
+  embedded = false,
   onTestBattle,
   onBack,
 }) => {
-  const [title, setTitle] = useState(initialMap.title);
-  const [worldSize, setWorldSize] = useState(initialMap.worldSize ?? 1600);
-  const [heightSize, setHeightSize] = useState(initialMap.heightSize ?? 160);
-  const [townBounds, setTownBounds] = useState(initialMap.townBounds);
-  const [splines, setSplines] = useState<LandscapeSpline[]>(() =>
-    initialMap.splines ? [...initialMap.splines] : deriveSplinesFromLegacyMap(initialMap),
+  const [templates, setTemplates] = useState<FortressTemplate[]>(() => listFortressTemplates());
+  const [selectedTplId, setSelectedTplId] = useState<string>(() => listFortressTemplates()[0].id);
+  const initialTpl = useMemo(
+    () => templates.find((t) => t.id === selectedTplId) ?? BUILTIN_FORTRESS_TEMPLATES[0],
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [],
   );
-  const [placedStructures, setPlacedStructures] = useState<PlacedStructure[]>(() =>
-    derivePlacedStructuresFromMap(initialMap),
+
+  const [tplName, setTplName] = useState(initialTpl.name);
+  const [hasMoat, setHasMoat] = useState<boolean>(initialTpl.hasMoat);
+  const [structures, setStructures] = useState<FortressTemplateStructure[]>(() =>
+    initialTpl.structures.map((s) => ({ ...s })),
   );
-  const [heightmap, setHeightmap] = useState<number[]>(() => {
-    if (initialMap.heightmap) return [...initialMap.heightmap];
-    const base = buildContinuousLandscape(initialMap);
-    return Array.from(base.heightmap);
+  const [tool, setTool] = useState<EditorTool>({
+    kind: 'structure',
+    value: STRUCT_TOOLS[3].value,
+    label: STRUCT_TOOLS[3].label,
+    idLabel: STRUCT_TOOLS[3].idLabel,
   });
-  const [activeSplinePoints, setActiveSplinePoints] = useState<SplinePoint[]>([]);
-  const [tool, setTool] = useState<EditorTool>(STRUCT_TOOLS[0]);
-  const [placeAngle, setPlaceAngle] = useState<FacingAngle>(0);
-  const [placeOwner, setPlaceOwner] = useState<FactionSide>('attacker');
+  const [placeAngle, setPlaceAngle] = useState<FacingAngle>(1);
+  const [showTopDown, setShowTopDown] = useState<boolean>(true);
   const [statusMsg, setStatusMsg] = useState<string>('');
-  const [localMaps, setLocalMaps] = useState<FortressMapData[]>(() => readLocalMaps());
-  const [showLocalModal, setShowLocalModal] = useState(false);
+  const [pendingOverwrite, setPendingOverwrite] = useState<{
+    template: FortressTemplate;
+    isBuiltinTarget: boolean;
+  } | null>(null);
+  const [themeLabel, setThemeLabel] = useState<string>(voxelThemeId ?? 'default');
+  const [themeTextConfig, setThemeTextConfig] = useState<VoxelThemeTextConfig>(
+    () => readLocalThemeTextConfig(voxelThemeId ?? 'default') ?? {},
+  );
 
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const topDownRef = useRef<HTMLCanvasElement | null>(null);
   const atlasRef = useRef<PixelSpriteAtlas | null>(null);
   const rendererRef = useRef<WebGL25DRenderer | null>(null);
-  const landscapeRef = useRef(buildContinuousLandscape(initialMap));
+  const landscapeRef = useRef(buildContinuousLandscape(buildStudioMap(structures, hasMoat, STUDIO_RADIUS)));
   const camRef = useRef<{ x: number; y: number }>({ x: 0, y: 0 });
-  const zoomRef = useRef<number>(1);
-  const [zoomPct, setZoomPct] = useState<number>(100);
+  const zoomRef = useRef<number>(1.5);
+  const [zoomPct, setZoomPct] = useState<number>(150);
   const atlasReadyRef = useRef<boolean>(false);
   const [atlasReady, setAtlasReady] = useState<boolean>(false);
   const [atlasProgress, setAtlasProgress] = useState<number>(0);
@@ -161,22 +200,31 @@ export const FortressEditorView: React.FC<FortressEditorViewProps> = ({
     cx: 0,
     cy: 0,
   });
-  const sculptingRef = useRef(false);
-  const hoverWorldRef = useRef<{ wx: number; wy: number } | null>(null);
+  const hoverLocalRef = useRef<{ lx: number; ly: number } | null>(null);
+  const themeBakeSettingsRef = useRef<VoxelBakeSettings>(
+    normalizeVoxelBakeSettings(readLocalThemeBakeSettings(voxelThemeId ?? 'default')),
+  );
 
-  const [editingMapId, setEditingMapId] = useState(initialMap.id);
-  const placedRef = useRef(placedStructures);
-  placedRef.current = placedStructures;
-  const activeSplineRef = useRef(activeSplinePoints);
-  activeSplineRef.current = activeSplinePoints;
+  const structuresRef = useRef(structures);
+  structuresRef.current = structures;
+  const hasMoatRef = useRef(hasMoat);
+  hasMoatRef.current = hasMoat;
   const toolRef = useRef(tool);
   toolRef.current = tool;
   const placeAngleRef = useRef(placeAngle);
   placeAngleRef.current = placeAngle;
 
+  const loadTemplate = (tpl: FortressTemplate) => {
+    setSelectedTplId(tpl.id);
+    setTplName(tpl.name);
+    setHasMoat(tpl.hasMoat);
+    setStructures(tpl.structures.map((s) => ({ ...s })));
+    setStatusMsg('');
+  };
+
   const applyZoom = (nextZoom: number, anchorClientX?: number, anchorClientY?: number) => {
     const oldZoom = zoomRef.current;
-    const clamped = Math.max(1.0, Math.min(4.0, Math.round(nextZoom * 100) / 100));
+    const clamped = Math.max(0.8, Math.min(4.0, Math.round(nextZoom * 100) / 100));
     if (clamped === oldZoom) return;
     const rect = canvasRef.current?.getBoundingClientRect();
     const mx =
@@ -190,35 +238,134 @@ export const FortressEditorView: React.FC<FortressEditorViewProps> = ({
     setZoomPct(Math.round(clamped * 100));
   };
 
+  const recenterCamera = () => {
+    const z = zoomRef.current;
+    const rect = canvasRef.current?.getBoundingClientRect();
+    const cw = rect?.width ?? window.innerWidth - 256;
+    const ch = rect?.height ?? window.innerHeight - 60;
+    const center = worldToIso25D(STUDIO_CENTER, STUDIO_CENTER, 8);
+    camRef.current = { x: center.x - cw / (2 * z), y: center.y - ch / (2 * z) };
+  };
+
   useEffect(() => {
-    const ws = initialMap.worldSize ?? 1600;
-    const center = worldToIso25D(ws * 0.5, ws * 0.5, 8);
-    camRef.current = { x: center.x - window.innerWidth / 2 + 120, y: center.y - window.innerHeight / 2 };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+    const z = 1.5;
+    zoomRef.current = z;
+    setZoomPct(150);
+    const center = worldToIso25D(STUDIO_CENTER, STUDIO_CENTER, 8);
+    camRef.current = { x: center.x - (window.innerWidth - 260) / (2 * z), y: center.y - (window.innerHeight - 60) / (2 * z) };
   }, []);
 
   useEffect(() => {
-    const mapStub: FortressMapData = {
-      ...initialMap,
-      id: editingMapId,
-      title,
-      worldSize,
-      heightSize,
-      heightmap,
-      splines,
-      placedStructures,
-      townBounds,
-    };
-    const nextLandscape = buildContinuousLandscape(mapStub);
+    const studioMap = buildStudioMap(structures, hasMoat, STUDIO_RADIUS);
+    const nextLandscape = buildContinuousLandscape(studioMap);
     landscapeRef.current = nextLandscape;
     if (rendererRef.current) {
       rendererRef.current.uploadLandscape(nextLandscape);
     }
-  }, [splines, heightmap, initialMap, editingMapId, title, worldSize, heightSize, placedStructures, townBounds]);
+  }, [structures, hasMoat]);
+
+  // Render crisp 2D Top-Down Blueprint mini overlay
+  useEffect(() => {
+    if (!showTopDown || !topDownRef.current) return;
+    const ctx = topDownRef.current.getContext('2d');
+    if (!ctx) return;
+    const W = topDownRef.current.width;
+    const H = topDownRef.current.height;
+    const span = 440; // covers local [-220..+220]
+    const toPx = (lx: number, ly: number) => ({
+      x: ((lx + span * 0.5) / span) * W,
+      y: ((ly + span * 0.5) / span) * H,
+    });
+
+    ctx.fillStyle = '#F7F8FA';
+    ctx.fillRect(0, 0, W, H);
+
+    // Subtle grid every 32u
+    ctx.strokeStyle = '#E2E6ED';
+    ctx.lineWidth = 1;
+    for (let g = -192; g <= 192; g += 32) {
+      const p = toPx(g, 0);
+      ctx.beginPath();
+      ctx.moveTo(p.x, 0);
+      ctx.lineTo(p.x, H);
+      ctx.stroke();
+      const q = toPx(0, g);
+      ctx.beginPath();
+      ctx.moveTo(0, q.y);
+      ctx.lineTo(W, q.y);
+      ctx.stroke();
+    }
+
+    // Moat perimeter if active
+    if (hasMoat) {
+      const mPad = STUDIO_RADIUS + 34;
+      const tl = toPx(-mPad, -mPad);
+      const br = toPx(mPad, mPad);
+      ctx.strokeStyle = 'rgba(46, 148, 186, 0.72)';
+      ctx.lineWidth = 7;
+      ctx.strokeRect(tl.x, tl.y, br.x - tl.x, br.y - tl.y);
+    }
+
+    // Fortress perimeter square
+    const fl = toPx(-STUDIO_RADIUS, -STUDIO_RADIUS);
+    const fr = toPx(STUDIO_RADIUS, STUDIO_RADIUS);
+    ctx.strokeStyle = '#3B6CB8';
+    ctx.lineWidth = 1.5;
+    ctx.strokeRect(fl.x, fl.y, fr.x - fl.x, fr.y - fl.y);
+
+    // Front (Right / +X) indicator arrow
+    const arrowStart = toPx(STUDIO_RADIUS + 18, 0);
+    const arrowEnd = toPx(STUDIO_RADIUS + 64, 0);
+    ctx.strokeStyle = '#D97706';
+    ctx.lineWidth = 2.5;
+    ctx.beginPath();
+    ctx.moveTo(arrowStart.x, arrowStart.y);
+    ctx.lineTo(arrowEnd.x, arrowEnd.y);
+    ctx.lineTo(arrowEnd.x - 6, arrowEnd.y - 5);
+    ctx.moveTo(arrowEnd.x, arrowEnd.y);
+    ctx.lineTo(arrowEnd.x - 6, arrowEnd.y + 5);
+    ctx.stroke();
+    ctx.fillStyle = '#B45309';
+    ctx.font = 'bold 9px sans-serif';
+    ctx.fillText('KANAN', arrowStart.x - 4, arrowStart.y - 8);
+
+    // Draw structures in 2D top-down
+    const colorMap = new Map(STRUCT_TOOLS.map((t) => [t.value, t.color]));
+    for (const st of structures) {
+      const p = toPx(st.lx, st.ly);
+      ctx.fillStyle = colorMap.get(st.type) ?? '#64748B';
+      let bw = 10;
+      let bh = 10;
+      if (st.type === 'wall_h') {
+        bw = 16;
+        bh = 5;
+      } else if (st.type === 'wall_v') {
+        bw = 5;
+        bh = 16;
+      } else if (st.type === 'gatehouse') {
+        const horiz = st.angle === 0 || st.angle === 2;
+        bw = horiz ? 26 : 9;
+        bh = horiz ? 9 : 26;
+      } else if (st.type === 'palace') {
+        bw = 18;
+        bh = 15;
+      } else if (st.type === 'rice_paddy') {
+        bw = 20;
+        bh = 20;
+      } else if (st.type === 'bridge') {
+        bw = st.angle % 2 === 0 ? 18 : 8;
+        bh = st.angle % 2 === 0 ? 8 : 18;
+      }
+      ctx.fillRect(p.x - bw * 0.5, p.y - bh * 0.5, bw, bh);
+      ctx.strokeStyle = 'rgba(15,23,42,0.35)';
+      ctx.lineWidth = 0.8;
+      ctx.strokeRect(p.x - bw * 0.5, p.y - bh * 0.5, bw, bh);
+    }
+  }, [structures, hasMoat, showTopDown]);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.key.toLowerCase() === 'r') {
+      if (e.key.toLowerCase() === 'r' && document.activeElement?.tagName !== 'INPUT') {
         setPlaceAngle((a) => ((a + 1) % 4) as FacingAngle);
       }
     };
@@ -230,16 +377,27 @@ export const FortressEditorView: React.FC<FortressEditorViewProps> = ({
     const canvas = canvasRef.current;
     if (!canvas) return;
     if (!atlasRef.current) atlasRef.current = buildPixelSpriteAtlas();
-    const renderer = new WebGL25DRenderer(
-      canvas,
-      atlasRef.current,
-      landscapeRef.current,
-    );
+    const renderer = new WebGL25DRenderer(canvas, atlasRef.current, landscapeRef.current);
     rendererRef.current = renderer;
     const curAtlas = atlasRef.current;
     atlasReadyRef.current = false;
     setAtlasReady(false);
     setAtlasProgress(0);
+
+    const activeThemeKey = voxelThemeId ?? 'default';
+    themeBakeSettingsRef.current = normalizeVoxelBakeSettings(readLocalThemeBakeSettings(activeThemeKey));
+    void fetchServerVoxelTheme(activeThemeKey)
+      .then((data) => {
+        if (!data) return;
+        if (data.name) setThemeLabel(data.name);
+        const localTc = readLocalThemeTextConfig(activeThemeKey);
+        setThemeTextConfig({ ...(data.textConfig ?? {}), ...(localTc ?? {}) });
+        themeBakeSettingsRef.current = normalizeVoxelBakeSettings(
+          data.bakeSettings ?? data.textConfig?.bakeSettings ?? readLocalThemeBakeSettings(activeThemeKey),
+        );
+      })
+      .catch(() => {});
+
     curAtlas.loadNanoBananaSheets(() => {
       renderer.refreshAtlas(curAtlas);
       atlasReadyRef.current = true;
@@ -267,36 +425,15 @@ export const FortressEditorView: React.FC<FortressEditorViewProps> = ({
       const landscape = landscapeRef.current;
       const sprites: SpriteDrawItem[] = [];
       const rects: { x: number; y: number; w: number; h: number; r: number; g: number; b: number; a: number }[] = [];
+      const lines: { x0: number; y0: number; x1: number; y1: number; r: number; g: number; b: number; a: number }[] = [];
 
-      const nowSec = now * 0.001;
-      for (const tr of landscape.trees) {
-        const elev = sampleHeightAt(landscape, tr.x, tr.y);
-        const iso = worldToIso25D(tr.x, tr.y, elev);
-        const treePhase = Math.abs(Math.floor(tr.x * 0.09 + tr.y * 0.05)) % 4;
-        const treeFrame = (Math.floor(nowSec * 2.6) + treePhase) % 4;
-        const r = atlas.getTreeSprite(tr.variant, tr.flip, tr.sizeTier, treeFrame);
-        sprites.push({
-          sortY: iso.y,
-          x: iso.x - r.w * r.anchorX,
-          y: iso.y - r.h * r.anchorY,
-          w: r.w,
-          h: r.h,
-          u0: r.u0,
-          v0: r.v0,
-          u1: r.u1,
-          v1: r.v1,
-          tintR: 1,
-          tintG: 1,
-          tintB: 1,
-          tintA: 1,
-          emissive: 0,
-        });
-      }
-
-      for (const st of placedRef.current) {
-        const rawElev = sampleHeightAt(landscape, st.x, st.y);
+      // Draw template structures
+      for (const st of structuresRef.current) {
+        const wx = STUDIO_CENTER + st.lx;
+        const wy = STUDIO_CENTER + st.ly;
+        const rawElev = sampleHeightAt(landscape, wx, wy);
         const elev = st.type === 'bridge' ? rawElev + 2.2 : rawElev;
-        const iso = worldToIso25D(st.x, st.y, elev);
+        const iso = worldToIso25D(wx, wy, elev);
         const r = atlas.getStructureSprite(st.type, st.angle, false);
         sprites.push({
           sortY: st.type === 'bridge' ? iso.y - 45 : st.type === 'rice_paddy' ? iso.y - 42 : iso.y,
@@ -316,61 +453,45 @@ export const FortressEditorView: React.FC<FortressEditorViewProps> = ({
         });
       }
 
-      const activePts = activeSplineRef.current;
-      const lines: { x0: number; y0: number; x1: number; y1: number; r: number; g: number; b: number; a: number }[] = [];
-      for (let i = 0; i < activePts.length; i++) {
-        const pt = activePts[i];
-        const elev = sampleHeightAt(landscape, pt.x, pt.y);
-        const iso = worldToIso25D(pt.x, pt.y, elev);
-        const sx = (iso.x - camRef.current.x) * zoom;
-        const sy = (iso.y - camRef.current.y) * zoom;
-        rects.push({
-          x: sx - 3,
-          y: sy - 3,
-          w: 6,
-          h: 6,
-          r: 0.96,
-          g: 0.78,
-          b: 0.3,
-          a: 0.95,
-        });
-        if (i > 0) {
-          const prev = activePts[i - 1];
-          const pIso = worldToIso25D(prev.x, prev.y, sampleHeightAt(landscape, prev.x, prev.y));
-          lines.push({
-            x0: (pIso.x - camRef.current.x) * zoom,
-            y0: (pIso.y - camRef.current.y) * zoom,
-            x1: sx,
-            y1: sy,
-            r: 0.4,
-            g: 0.92,
-            b: 0.55,
-            a: 0.9,
-          });
-        }
-      }
-      if (toolRef.current.kind === 'spline' && toolRef.current.splineKind === 'forest_zone' && activePts.length >= 3) {
-        const first = activePts[0];
-        const last = activePts[activePts.length - 1];
-        const fIso = worldToIso25D(first.x, first.y, sampleHeightAt(landscape, first.x, first.y));
-        const lIso = worldToIso25D(last.x, last.y, sampleHeightAt(landscape, last.x, last.y));
-        lines.push({
-          x0: (lIso.x - camRef.current.x) * zoom,
-          y0: (lIso.y - camRef.current.y) * zoom,
-          x1: (fIso.x - camRef.current.x) * zoom,
-          y1: (fIso.y - camRef.current.y) * zoom,
-          r: 0.4,
-          g: 0.92,
-          b: 0.55,
-          a: 0.75,
-        });
-      }
+      // Draw crisp East/Right (+X) front facing guide arrow on flat white studio
+      const pA = worldToIso25D(STUDIO_CENTER + STUDIO_RADIUS + 52, STUDIO_CENTER, 8.5);
+      const pB = worldToIso25D(STUDIO_CENTER + STUDIO_RADIUS + 108, STUDIO_CENTER, 8.5);
+      const pL = worldToIso25D(STUDIO_CENTER + STUDIO_RADIUS + 88, STUDIO_CENTER - 16, 8.5);
+      const pR = worldToIso25D(STUDIO_CENTER + STUDIO_RADIUS + 88, STUDIO_CENTER + 16, 8.5);
+      const sxA = (pA.x - camRef.current.x) * zoom;
+      const syA = (pA.y - camRef.current.y) * zoom;
+      const sxB = (pB.x - camRef.current.x) * zoom;
+      const syB = (pB.y - camRef.current.y) * zoom;
+      lines.push({ x0: sxA, y0: syA, x1: sxB, y1: syB, r: 0.85, g: 0.42, b: 0.05, a: 0.92 });
+      lines.push({
+        x0: sxB,
+        y0: syB,
+        x1: (pL.x - camRef.current.x) * zoom,
+        y1: (pL.y - camRef.current.y) * zoom,
+        r: 0.85,
+        g: 0.42,
+        b: 0.05,
+        a: 0.92,
+      });
+      lines.push({
+        x0: sxB,
+        y0: syB,
+        x1: (pR.x - camRef.current.x) * zoom,
+        y1: (pR.y - camRef.current.y) * zoom,
+        r: 0.85,
+        g: 0.42,
+        b: 0.05,
+        a: 0.92,
+      });
 
-      if (hoverWorldRef.current) {
-        const { wx, wy } = hoverWorldRef.current;
-        const elev = sampleHeightAt(landscape, wx, wy);
-        const iso = worldToIso25D(wx, wy, elev);
+      // Hover preview in studio
+      if (hoverLocalRef.current) {
+        const { lx, ly } = hoverLocalRef.current;
+        const wx = STUDIO_CENTER + lx;
+        const wy = STUDIO_CENTER + ly;
         const curTool = toolRef.current;
+        const elev = curTool.kind === 'structure' && curTool.value === 'bridge' ? 8 + 2.2 : 8;
+        const iso = worldToIso25D(wx, wy, elev);
         if (curTool.kind === 'structure') {
           const r = atlas.getStructureSprite(curTool.value, placeAngleRef.current, false);
           sprites.push({
@@ -383,11 +504,11 @@ export const FortressEditorView: React.FC<FortressEditorViewProps> = ({
             v0: r.v0,
             u1: r.u1,
             v1: r.v1,
-            tintR: 1.0,
-            tintG: 0.95,
-            tintB: 0.65,
-            tintA: 0.72,
-            emissive: 0.2,
+            tintR: 0.85,
+            tintG: 0.72,
+            tintB: 0.35,
+            tintA: 0.78,
+            emissive: 0.15,
           });
         } else {
           rects.push({
@@ -395,10 +516,10 @@ export const FortressEditorView: React.FC<FortressEditorViewProps> = ({
             y: (iso.y - camRef.current.y) * zoom - 6 * zoom,
             w: 24 * zoom,
             h: 12 * zoom,
-            r: 0.95,
-            g: 0.8,
-            b: 0.35,
-            a: 0.45,
+            r: 0.88,
+            g: 0.25,
+            b: 0.22,
+            a: 0.55,
           });
         }
       }
@@ -412,6 +533,10 @@ export const FortressEditorView: React.FC<FortressEditorViewProps> = ({
         timeSec: now * 0.001,
         weather: 'clear',
         timeOfDay: 'noon',
+        whiteStudio: true,
+        terrainDetail: false,
+        voxelTerrain: false,
+        bakeSettings: themeBakeSettingsRef.current,
         torchesWorld: [],
         sprites,
         rects,
@@ -426,504 +551,456 @@ export const FortressEditorView: React.FC<FortressEditorViewProps> = ({
       renderer.dispose();
       rendererRef.current = null;
     };
-  }, []);
+  }, [voxelThemeId]);
 
-  const sculptAt = (wx: number, wy: number, mode: 'raise' | 'lower' | 'flatten') => {
-    const hs = heightSize;
-    const cx = (wx / worldSize) * (hs - 1);
-    const cy = (wy / worldSize) * (hs - 1);
-    const radius = 9;
-    setHeightmap((prev) => {
-      const next = [...prev];
-      const centerVal = prev[Math.round(cy) * hs + Math.round(cx)] ?? 5;
-      for (let iy = Math.max(0, Math.floor(cy - radius)); iy <= Math.min(hs - 1, Math.ceil(cy + radius)); iy++) {
-        for (let ix = Math.max(0, Math.floor(cx - radius)); ix <= Math.min(hs - 1, Math.ceil(cx + radius)); ix++) {
-          const d = Math.hypot(ix - cx, iy - cy);
-          if (d > radius) continue;
-          const falloff = (1 - d / radius) ** 2;
-          const idx = iy * hs + ix;
-          if (mode === 'raise') next[idx] = Math.min(42, next[idx] + 2.2 * falloff);
-          else if (mode === 'lower') next[idx] = Math.max(-12, next[idx] - 2.2 * falloff);
-          else next[idx] = next[idx] + (centerVal - next[idx]) * 0.45 * falloff;
-        }
-      }
-      return next;
-    });
+  const placeOrEraseAtLocal = (rawLx: number, rawLy: number) => {
+    const snap = (v: number) => Math.max(-210, Math.min(210, Math.round(v / 4) * 4));
+    const lx = snap(rawLx);
+    const ly = snap(rawLy);
+    const curTool = toolRef.current;
+
+    if (curTool.kind === 'erase_struct') {
+      setStructures((prev) => {
+        let bestIdx = -1;
+        let bestD2 = 38 * 38;
+        prev.forEach((st, idx) => {
+          const d2 = (st.lx - lx) ** 2 + (st.ly - ly) ** 2;
+          if (d2 < bestD2) {
+            bestD2 = d2;
+            bestIdx = idx;
+          }
+        });
+        if (bestIdx === -1) return prev;
+        soundFX.playClick();
+        return prev.filter((_, idx) => idx !== bestIdx);
+      });
+    } else if (curTool.kind === 'structure') {
+      const id = `tpl_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+      setStructures((prev) => [
+        ...prev,
+        { id, type: curTool.value, lx, ly, angle: placeAngleRef.current },
+      ]);
+      soundFX.playClick();
+    }
   };
 
-  const commitActiveSpline = () => {
-    if (tool.kind !== 'spline') {
-      setActiveSplinePoints([]);
+  const handleCanvasMouseDown = (e: React.MouseEvent<HTMLCanvasElement>) => {
+    const rect = canvasRef.current!.getBoundingClientRect();
+    const sx = e.clientX - rect.left;
+    const sy = e.clientY - rect.top;
+
+    if (e.button === 2 || e.button === 1 || e.shiftKey) {
+      panningRef.current = { active: true, sx, sy, cx: camRef.current.x, cy: camRef.current.y };
       return;
     }
-    const isClosed = tool.splineKind === 'forest_zone';
-    const minPts = isClosed ? 3 : 2;
-    if (activeSplinePoints.length < minPts) {
-      setActiveSplinePoints([]);
+
+    const ix = camRef.current.x + sx / zoomRef.current;
+    const iy = camRef.current.y + sy / zoomRef.current;
+    const wPt = screenIsoToWorld(landscapeRef.current, ix, iy);
+    placeOrEraseAtLocal(wPt.wx - STUDIO_CENTER, wPt.wy - STUDIO_CENTER);
+  };
+
+  const handleCanvasMouseMove = (e: React.MouseEvent<HTMLCanvasElement>) => {
+    const rect = canvasRef.current?.getBoundingClientRect();
+    if (!rect) return;
+    const sx = e.clientX - rect.left;
+    const sy = e.clientY - rect.top;
+
+    if (panningRef.current.active) {
+      const z = zoomRef.current;
+      camRef.current = {
+        x: panningRef.current.cx - (sx - panningRef.current.sx) / z,
+        y: panningRef.current.cy - (sy - panningRef.current.sy) / z,
+      };
       return;
     }
-    setSplines((prev) => [
-      ...prev,
-      {
-        id: `sp_${Date.now()}`,
-        kind: tool.splineKind,
-        width: tool.width,
-        closed: isClosed,
-        points: activeSplinePoints,
-      },
-    ]);
-    setActiveSplinePoints([]);
-    soundFX.playClick();
+
+    const ix = camRef.current.x + sx / zoomRef.current;
+    const iy = camRef.current.y + sy / zoomRef.current;
+    const wPt = screenIsoToWorld(landscapeRef.current, ix, iy);
+    hoverLocalRef.current = {
+      lx: Math.max(-210, Math.min(210, Math.round((wPt.wx - STUDIO_CENTER) / 4) * 4)),
+      ly: Math.max(-210, Math.min(210, Math.round((wPt.wy - STUDIO_CENTER) / 4) * 4)),
+    };
   };
 
-  const buildCurrentMapData = (): FortressMapData => ({
-    ...initialMap,
-    id: editingMapId.startsWith('local_') ? editingMapId : `local_${Date.now()}`,
-    title,
-    worldSize,
-    heightSize,
-    heightmap,
-    splines,
-    placedStructures,
-    townBounds,
-  });
-
-  const loadMapIntoEditor = (m: FortressMapData) => {
-    setEditingMapId(m.id);
-    setTitle(m.title);
-    setWorldSize(m.worldSize ?? 1600);
-    setHeightSize(m.heightSize ?? 160);
-    setTownBounds(m.townBounds);
-    setSplines(m.splines ?? deriveSplinesFromLegacyMap(m));
-    setPlacedStructures(derivePlacedStructuresFromMap(m));
-    const base = buildContinuousLandscape(m);
-    setHeightmap(Array.from(base.heightmap));
+  const handleCanvasMouseUp = () => {
+    panningRef.current.active = false;
   };
 
-  const handleSaveLocal = () => {
-    const mapData = buildCurrentMapData();
-    setEditingMapId(mapData.id);
-    const existing = readLocalMaps().filter((m) => m.id !== mapData.id);
-    const updated = [mapData, ...existing].slice(0, 12);
-    writeLocalMaps(updated);
-    setLocalMaps(updated);
-    setStatusMsg(lang === 'en' ? 'Saved locally!' : 'Peta tersimpan di perangkat!');
+  const commitSaveTemplate = (saved: FortressTemplate, overwritten: boolean) => {
+    const nextList = saveFortressTemplate(saved);
+    setTemplates(nextList);
+    const stored =
+      nextList.find((t) => normalizeTemplateName(t.name) === normalizeTemplateName(saved.name)) ??
+      saved;
+    setSelectedTplId(stored.id);
+    setTplName(stored.name);
+    setPendingOverwrite(null);
+    setStatusMsg(
+      overwritten
+        ? lang === 'en'
+          ? `Overwrote template "${stored.name}"!`
+          : `Template "${stored.name}" ditimpa!`
+        : lang === 'en'
+          ? `Saved template "${stored.name}"!`
+          : `Template "${stored.name}" tersimpan!`,
+    );
     soundFX.playHorn();
   };
 
-  const handleDeleteLocal = (id: string) => {
-    const updated = localMaps.filter((m) => m.id !== id);
-    writeLocalMaps(updated);
-    setLocalMaps(updated);
+  const handleSaveTemplate = () => {
+    const cleanName = tplName.trim() || 'Template Benteng Kustom';
+    const normName = normalizeTemplateName(cleanName);
+    const existingByName = templates.find((t) => normalizeTemplateName(t.name) === normName);
+    const builtinTarget = BUILTIN_FORTRESS_TEMPLATES.find(
+      (b) => normalizeTemplateName(b.name) === normName,
+    );
+
+    const id = existingByName
+      ? builtinTarget?.id ?? existingByName.id
+      : `tpl_${Date.now().toString(36)}`;
+
+    const draft: FortressTemplate = {
+      id,
+      name: cleanName,
+      radius: STUDIO_RADIUS,
+      hasMoat,
+      structures: structures.map((s) => ({ ...s })),
+      updatedAt: Date.now(),
+    };
+
+    if (existingByName || builtinTarget) {
+      setPendingOverwrite({
+        template: draft,
+        isBuiltinTarget: Boolean(builtinTarget),
+      });
+      return;
+    }
+
+    commitSaveTemplate(draft, false);
   };
 
-  const handleGenerateRandomSkirmish = (biome: SkirmishBiome) => {
-    const generated = generateSkirmishMap(randomSeedCode(), biome);
-    loadMapIntoEditor(generated);
-    setStatusMsg(`Auto-generated ${generated.title}`);
+  const handleDeleteTemplate = () => {
+    const cur = templates.find((t) => t.id === selectedTplId);
+    if (!cur || cur.builtin === true) return;
+    const next = deleteFortressTemplate(selectedTplId);
+    setTemplates(next);
+    loadTemplate(next[0]);
+    setStatusMsg(lang === 'en' ? 'Deleted template.' : 'Template dihapus.');
+  };
+
+  const handleBuildCleanPerimeter = () => {
+    const classic = BUILTIN_FORTRESS_TEMPLATES[0].structures.filter(
+      (s) => s.type.startsWith('wall_') || s.type === 'watchtower' || s.type === 'gatehouse',
+    );
+    setStructures((prev) => [
+      ...prev.filter((s) => !s.type.startsWith('wall_') && s.type !== 'watchtower' && s.type !== 'gatehouse'),
+      ...classic.map((c, idx) => ({ ...c, id: `ring_${Date.now()}_${idx}` })),
+    ]);
     soundFX.playClick();
   };
+
+  const buildDraftTemplate = (): FortressTemplate => ({
+    id: selectedTplId || 'preview_tpl',
+    name: tplName.trim() || 'Custom Template',
+    radius: STUDIO_RADIUS,
+    hasMoat,
+    structures,
+    updatedAt: Date.now(),
+  });
+
+  const handleTestOnProceduralMap = () => {
+    const draft = buildDraftTemplate();
+    const map = generateSkirmishMap(randomSeedCode(), 'river_valley', 'three_kingdoms', {
+      templatesById: { [draft.id]: draft },
+      battleSlots: [
+        { side: 'attacker', teamId: 0, factionId: 'attacker', name: 'Benteng Anda', tag: 'P1', color: '#B83A2A', actorName: 'Komandan', templateId: draft.id, isPlayer: true },
+        { side: 'defender', teamId: 1, factionId: 'defender', name: 'Benteng Musuh', tag: 'AI', color: '#2B4C7E', actorName: 'Komandan AI', templateId: draft.id, isPlayer: false },
+      ],
+    });
+    soundFX.playHorn();
+    onTestBattle(map);
+  };
+
+  const selectedTemplateObj = templates.find((t) => t.id === selectedTplId);
+  const isBuiltinSelected = selectedTemplateObj?.builtin === true;
 
   return (
     <div className="relative w-full h-full flex flex-col overflow-hidden bg-[#1B1510] select-none">
       {/* Top Toolbar */}
-      <header className="z-20 flex items-center justify-between gap-3 px-4 py-2 imperial-panel border-x-0 border-t-0">
-        <div className="flex items-center gap-3">
-          <button onClick={onBack} className="imperial-btn px-3 py-1 text-xs rounded-sm">
-            {lang === 'en' ? 'Back' : 'Kembali'}
-          </button>
+      <header className="z-20 flex items-center justify-between gap-2 px-3 py-2 imperial-panel border-x-0 border-t-0 flex-wrap">
+        <div className="flex items-center gap-2 flex-wrap">
+          {!embedded && (
+            <button onClick={onBack} className="imperial-btn px-2.5 py-1 text-xs rounded-sm">
+              {lang === 'en' ? 'Back' : 'Kembali'}
+            </button>
+          )}
+          <select
+            value={selectedTplId}
+            onChange={(e) => {
+              const found = templates.find((t) => t.id === e.target.value);
+              if (found) loadTemplate(found);
+            }}
+            className="imperial-inset px-2 py-1 text-xs rounded-sm text-[#F5DFAD]"
+          >
+            {templates.map((t) => (
+              <option key={t.id} value={t.id}>
+                {t.name}{t.hasMoat ? ' [Parit]' : ' [Tanpa Parit]'}
+              </option>
+            ))}
+          </select>
           <input
             type="text"
-            value={title}
-            maxLength={80}
-            onChange={(e) => setTitle(e.target.value)}
-            className="imperial-inset px-2.5 py-1 text-xs font-display text-[#F5DFAD] rounded-sm w-60"
+            value={tplName}
+            maxLength={50}
+            onChange={(e) => setTplName(e.target.value)}
+            className="imperial-inset px-2.5 py-1 text-xs font-display text-[#F5DFAD] rounded-sm w-44"
+            placeholder="Nama Template..."
           />
+          {!embedded && (
+            <span className="text-[10px] px-2 py-0.5 rounded-sm bg-[#271C12] border border-[#6E512E] text-[#E6BA64]">
+              {lang === 'en' ? 'Theme' : 'Tema'}: {themeLabel}
+            </span>
+          )}
           {statusMsg && <span className="text-xs text-[#6CC47E]">{statusMsg}</span>}
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-1.5 flex-wrap">
+          <button
+            type="button"
+            onClick={() => {
+              setHasMoat((m) => !m);
+              soundFX.playClick();
+            }}
+            className={`px-2.5 py-1 text-xs rounded-sm flex items-center gap-1 border ${
+              hasMoat
+                ? 'bg-[#173A4A] border-[#38BDF8] text-[#BAE6FD] font-bold'
+                : 'imperial-btn text-[#B6A489]'
+            }`}
+            title={lang === 'en' ? 'Toggle perimeter fortress moat' : 'Nyalakan/Matikan sungai parit di sekeliling benteng'}
+          >
+            <Droplets className="w-3.5 h-3.5" />
+            <span>{lang === 'en' ? 'Moat River' : 'Parit Sungai'}: {hasMoat ? 'ON' : 'OFF'}</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setShowTopDown((v) => !v)}
+            className={`px-2 py-1 text-xs rounded-sm flex items-center gap-1 ${showTopDown ? 'imperial-btn-primary' : 'imperial-btn'}`}
+            title="Toggle 2D Top-Down Blueprint"
+          >
+            <Grid className="w-3.5 h-3.5" />
+            <span>2D</span>
+          </button>
+
           <div className="flex items-center gap-0.5 imperial-inset rounded-sm px-1 py-0.5">
-            <button
-              onClick={() => applyZoom(zoomRef.current - 0.5)}
-              disabled={zoomPct <= 100}
-              className="p-1 text-[#D4A13E] hover:text-[#F5DFAD] disabled:opacity-35"
-              title="Zoom Out (100%-400%)"
-            >
+            <button onClick={() => applyZoom(zoomRef.current - 0.35)} className="p-1 text-[#D4A13E] hover:text-[#F5DFAD]">
               <ZoomOut className="w-3.5 h-3.5" />
             </button>
-            <button
-              onClick={() => applyZoom(zoomPct >= 395 ? 1.0 : 4.0)}
-              className="px-1.5 text-[11px] font-mono-num tabular-nums text-[#F5DFAD] font-semibold"
-              title="Toggle 100% / 400% (1:1 voxel)"
-            >
+            <button onClick={recenterCamera} className="px-1.5 text-[11px] font-mono-num text-[#F5DFAD]" title="Center camera">
               {zoomPct}%
             </button>
-            <button
-              onClick={() => applyZoom(zoomRef.current + 0.5)}
-              disabled={zoomPct >= 400}
-              className="p-1 text-[#D4A13E] hover:text-[#F5DFAD] disabled:opacity-35"
-              title="Zoom In (max 400% = 1:1 voxel)"
-            >
+            <button onClick={() => applyZoom(zoomRef.current + 0.35)} className="p-1 text-[#D4A13E] hover:text-[#F5DFAD]">
               <ZoomIn className="w-3.5 h-3.5" />
             </button>
           </div>
+
           <button
             onClick={() => setPlaceAngle((a) => ((a + 1) % 4) as FacingAngle)}
-            className="imperial-btn px-2.5 py-1 text-xs rounded-sm flex items-center gap-1"
-            title="Rotate Structure Angle (R)"
+            className="imperial-btn px-2 py-1 text-xs rounded-sm flex items-center gap-1"
+            title="Rotate building angle (R)"
           >
             <RotateCw className="w-3.5 h-3.5 text-[#D4A13E]" />
             <span>{ANGLE_LABELS[placeAngle]} (R)</span>
           </button>
 
-          {activeSplinePoints.length > 0 && (
+          <button
+            onClick={handleSaveTemplate}
+            className="imperial-btn px-2.5 py-1 text-xs rounded-sm flex items-center gap-1"
+          >
+            <Save className="w-3.5 h-3.5 text-[#D4A13E]" />
+            <span>{lang === 'en' ? 'Save Template' : 'Simpan Template'}</span>
+          </button>
+
+          {!isBuiltinSelected && (
             <button
-              onClick={commitActiveSpline}
-              className="imperial-btn-primary px-3 py-1 text-xs rounded-sm"
+              onClick={handleDeleteTemplate}
+              className="imperial-btn px-2 py-1 text-xs rounded-sm text-[#F08A7A]"
+              title={lang === 'en' ? 'Delete custom template' : 'Hapus template kustom'}
             >
-              Finish Spline ({activeSplinePoints.length})
+              <Trash2 className="w-3.5 h-3.5" />
             </button>
           )}
 
           <button
-            onClick={() => handleGenerateRandomSkirmish('river_valley')}
-            className="imperial-btn px-2.5 py-1 text-xs rounded-sm flex items-center gap-1"
-            title="Auto-generate a fresh Twin-Fortress map"
-          >
-            <Dices className="w-3.5 h-3.5 text-[#E6BA64]" />
-            <span>{lang === 'en' ? 'Auto-Gen' : 'Acak 2 Benteng'}</span>
-          </button>
-
-          <button
-            onClick={() => {
-              setLocalMaps(readLocalMaps());
-              setShowLocalModal(true);
-            }}
-            className="imperial-btn px-2.5 py-1 text-xs rounded-sm flex items-center gap-1"
-          >
-            <HardDriveDownload className="w-3.5 h-3.5" />
-            <span>{lang === 'en' ? 'Load' : 'Muat'}</span>
-          </button>
-          <button
-            onClick={handleSaveLocal}
-            className="imperial-btn px-2.5 py-1 text-xs rounded-sm flex items-center gap-1"
-          >
-            <Save className="w-3.5 h-3.5 text-[#D4A13E]" />
-            <span>{lang === 'en' ? 'Save Local' : 'Simpan'}</span>
-          </button>
-          <button
-            onClick={() => {
-              soundFX.playHorn();
-              onTestBattle(buildCurrentMapData());
-            }}
-            className="imperial-btn-primary px-3.5 py-1 text-xs rounded-sm flex items-center gap-1.5"
+            onClick={handleTestOnProceduralMap}
+            className="imperial-btn-primary px-3 py-1 text-xs rounded-sm flex items-center gap-1.5 font-bold"
           >
             <Play className="w-3.5 h-3.5" />
-            <span>{lang === 'en' ? 'Play Map' : 'Mainkan Peta'}</span>
+            <span>{lang === 'en' ? 'Test on Random Map' : 'Uji di Peta Acak'}</span>
           </button>
         </div>
       </header>
 
       <div className="relative flex-1 flex overflow-hidden">
-        {/* Left Tool Palette */}
+        {/* Left Palette */}
         <aside className="z-10 w-64 imperial-panel border-y-0 border-l-0 p-2.5 overflow-y-auto space-y-3">
-          <div className="text-[11px] text-[#B6A489] leading-snug">
-            Left-click to sculpt, add spline node, or place 4-angle structure. Right-drag to pan.
-          </div>
-
-          {/* Faction Owner Toggle for Placed Structures */}
-          <div className="space-y-1">
-            <div className="text-[11px] font-bold text-[#E6BA64]">
-              {lang === 'en' ? 'Structure Owner' : 'Pemilik Bangunan'}
+          <div className="bg-[#261B11] border border-[#8B5E2A] p-2 rounded-sm space-y-1 text-[11px]">
+            <div className="font-bold text-[#F5C56B] flex items-center gap-1">
+              <ArrowRight className="w-3.5 h-3.5" />
+              <span>{lang === 'en' ? 'Canonical East (+X) Orientation' : 'Orientasi Wajib Hadap Kanan (+X)'}</span>
             </div>
-            <div className="grid grid-cols-2 gap-1">
-              <button
-                onClick={() => setPlaceOwner('attacker')}
-                className={`px-2 py-1 text-[11px] rounded-sm ${
-                  placeOwner === 'attacker' ? 'imperial-btn-primary' : 'imperial-btn'
-                }`}
-              >
-                {lang === 'en' ? 'Player Base' : 'Benteng Saya'}
-              </button>
-              <button
-                onClick={() => setPlaceOwner('defender')}
-                className={`px-2 py-1 text-[11px] rounded-sm ${
-                  placeOwner === 'defender' ? 'imperial-btn-primary' : 'imperial-btn'
-                }`}
-              >
-                {lang === 'en' ? 'Enemy Base' : 'Benteng Musuh'}
-              </button>
-            </div>
+            <p className="text-[#C7B497] leading-snug text-[10px]">
+              {lang === 'en'
+                ? 'Design your fortress facing RIGHT (+X). When dropped on a procedural map, the engine auto-rotates (0°/90°/180°/270°) to face the map center!'
+                : 'Desain pintu gerbang utama menghadap KANAN (+X). Saat ditaruh di peta acak, game otomatis merotasi 4 arah agar menghadap tengah peta!'}
+            </p>
           </div>
 
           <div>
             <div className="text-xs font-bold text-[#E6BA64] mb-1.5 flex items-center gap-1">
-              <Mountain className="w-3.5 h-3.5" />
-              <span>Heightmap Terrain Sculpt</span>
+              <Shield className="w-3.5 h-3.5" />
+              <span>{lang === 'en' ? 'Fortress Structures' : 'Struktur Benteng'}</span>
             </div>
             <div className="grid grid-cols-1 gap-1">
-              {SCULPT_TOOLS.map((tItem) => (
-                <button
-                  key={tItem.label}
-                  onClick={() => setTool(tItem)}
-                  className={`px-2 py-1 text-[11px] rounded-sm text-left ${
-                    tool.label === tItem.label ? 'imperial-btn-primary' : 'imperial-btn'
-                  }`}
-                >
-                  {tItem.label}
-                </button>
-              ))}
-            </div>
-          </div>
-
-          <div>
-            <div className="text-xs font-bold text-[#E6BA64] mb-1.5 flex items-center gap-1">
-              <Spline className="w-3.5 h-3.5" />
-              <span>Natural Splines (River / Road)</span>
-            </div>
-            <div className="grid grid-cols-1 gap-1">
-              {SPLINE_TOOLS.map((tItem) => (
-                <button
-                  key={tItem.label}
-                  onClick={() => {
-                    setActiveSplinePoints([]);
-                    setTool(tItem);
-                  }}
-                  className={`px-2 py-1 text-[11px] rounded-sm text-left ${
-                    tool.label === tItem.label ? 'imperial-btn-primary' : 'imperial-btn'
-                  }`}
-                >
-                  {tItem.label}
-                </button>
-              ))}
-            </div>
-          </div>
-
-          <div>
-            <div className="text-xs font-bold text-[#E6BA64] mb-1.5">
-              4-Angle Fortress & Town Assets
-            </div>
-            <div className="grid grid-cols-2 gap-1">
               {STRUCT_TOOLS.map((tItem) => (
                 <button
-                  key={tItem.label}
-                  onClick={() => setTool(tItem)}
-                  className={`px-2 py-1 text-[11px] rounded-sm text-left truncate ${
-                    tool.label === tItem.label ? 'imperial-btn-primary' : 'imperial-btn'
+                  key={tItem.value}
+                  onClick={() => setTool({ kind: 'structure', ...tItem })}
+                  className={`px-2 py-1 text-[11px] rounded-sm text-left flex items-center justify-between gap-1.5 ${
+                    tool.kind === 'structure' && tool.value === tItem.value ? 'imperial-btn-primary font-bold' : 'imperial-btn'
                   }`}
                 >
-                  {tItem.label}
+                  <span className="truncate">
+                    {themeTextConfig.structures?.[tItem.value]?.trim() || (lang === 'en' ? tItem.label : tItem.idLabel)}
+                  </span>
+                  <span className="w-2.5 h-2.5 rounded-xs shrink-0 border border-black/40" style={{ backgroundColor: tItem.color }} />
                 </button>
               ))}
             </div>
           </div>
 
-          <div className="space-y-1 pt-1 border-t border-[#47331F]">
+          <div className="space-y-1.5 pt-2 border-t border-[#47331F]">
             <button
-              onClick={() => setTool({ kind: 'erase_struct', label: 'Remove Building' })}
+              onClick={() => setTool({ kind: 'erase_struct', label: 'Erase Structure', idLabel: 'Hapus Bangunan' })}
               className={`w-full px-2 py-1 text-[11px] rounded-sm flex items-center gap-1.5 ${
-                tool.kind === 'erase_struct' ? 'imperial-btn-primary' : 'imperial-btn'
+                tool.kind === 'erase_struct' ? 'imperial-btn-primary font-bold' : 'imperial-btn'
               }`}
             >
               <Eraser className="w-3 h-3" />
-              <span>Remove Nearest Structure</span>
+              <span>{lang === 'en' ? 'Erase Nearest Structure' : 'Hapus Bangunan Terdekat'}</span>
             </button>
             <button
-              onClick={() => {
-                setSplines([]);
-                setPlacedStructures([]);
-                setHeightmap(new Array(heightSize * heightSize).fill(6));
-              }}
+              onClick={handleBuildCleanPerimeter}
+              className="w-full imperial-btn px-2 py-1 text-[11px] rounded-sm text-left"
+            >
+              + {lang === 'en' ? 'Auto Wall Ring (East Gate)' : 'Isi Tembok Kotak + Gerbang Kanan'}
+            </button>
+            <button
+              onClick={() => setStructures([])}
               className="w-full imperial-btn px-2 py-1 text-[11px] rounded-sm flex items-center gap-1.5 text-[#E89084]"
             >
               <RotateCcw className="w-3 h-3" />
-              <span>Reset Flat Landscape</span>
+              <span>{lang === 'en' ? 'Clear All Structures' : 'Kosongkan Semua Struktur'}</span>
             </button>
+          </div>
+
+          <div className="text-[10px] text-[#9E8B70] pt-1 border-t border-[#47331F]">
+            {lang === 'en' ? 'Left-click: Place / Erase · Right-drag or Shift+Drag: Pan · Wheel: Zoom' : 'Klik kiri: Taruh / Hapus · Klik kanan drag: Geser · Scroll: Zoom'}
           </div>
         </aside>
 
-        {/* WebGL 2.5D Isometric Editor Viewport */}
-        <div className="relative flex-1 h-full overflow-hidden">
+        {/* Isometric White Studio Viewport */}
+        <div className="relative flex-1 h-full overflow-hidden bg-[#F3F4F6]">
           {!atlasReady && (
-            <div className="absolute inset-0 z-20 flex items-center justify-center bg-[#18130E]/92">
+            <div className="absolute inset-0 z-20 flex items-center justify-center bg-[#18130E]/90">
               <div className="imperial-panel px-5 py-3 rounded-sm text-center space-y-1">
-                <div className="font-display text-sm font-bold text-[#F5DFAD]">
-                  {lang === 'en' ? 'Loading Unified Voxel Assets…' : 'Menyiapkan 1 Paket Aset Voxel…'}
-                </div>
-                <div className="text-[11px] text-[#B6A489]">
-                  {lang === 'en' ? '1:1 Voxel Atlas (400% Zoom Ready)' : 'Atlas Voxel Tunggal (Siap Zoom 400%)'}
-                </div>
-                <div className="space-y-1">
-                  <div className="h-1.5 w-40 mx-auto rounded-full bg-[#3c2f1e] overflow-hidden">
-                    <div
-                      className="h-full bg-[#E6BA64] transition-[width] duration-150 ease-out"
-                      style={{ width: `${Math.round(atlasProgress * 100)}%` }}
-                    />
-                  </div>
-                  <div className="text-[10px] font-mono-num tabular-nums text-[#D8C08A]">
-                    {Math.round(atlasProgress * 100)}% ·{' '}
-                    {lang === 'en' ? 'baking assets' : 'membakar aset'}
-                  </div>
+                <div className="font-display text-sm text-[#F5DFAD]">
+                  Loading Voxel Theme ({Math.round(atlasProgress * 100)}%)
                 </div>
               </div>
             </div>
           )}
+
+          {/* Directional Banner Badge */}
+          <div className="absolute top-3 left-3 z-10 pointer-events-none bg-white/90 border border-slate-300 shadow-sm px-2.5 py-1 rounded-sm text-[11px] font-bold text-slate-800 flex items-center gap-1.5">
+            <span>{lang === 'en' ? 'Studio: Flat White Isometric' : 'Studio Isometric Datar Putih'}</span>
+            <span className="text-amber-700">· ➡ {lang === 'en' ? 'FRONT = RIGHT (+X)' : 'DEPAN = KANAN (+X)'}</span>
+            <span className="text-slate-500 font-mono-num">({structures.length} struct)</span>
+          </div>
+
+          {/* 2D Top-Down Mini Blueprint Overlay (clickable!) */}
+          {showTopDown && (
+            <div className="absolute bottom-3 right-3 z-10 bg-white/95 border border-slate-400 shadow-lg rounded-sm p-1.5 space-y-1">
+              <div className="text-[10px] font-bold text-slate-700 flex items-center justify-between px-0.5">
+                <span>Top-Down 2D ({STUDIO_RADIUS * 2}×{STUDIO_RADIUS * 2})</span>
+                <span className="text-amber-700">➡ +X</span>
+              </div>
+              <canvas
+                ref={topDownRef}
+                width={184}
+                height={184}
+                onClick={(e) => {
+                  const rect = e.currentTarget.getBoundingClientRect();
+                  const nx = (e.clientX - rect.left) / rect.width;
+                  const ny = (e.clientY - rect.top) / rect.height;
+                  placeOrEraseAtLocal((nx - 0.5) * 440, (ny - 0.5) * 440);
+                }}
+                className="block cursor-crosshair border border-slate-300 rounded-xs"
+                title={lang === 'en' ? 'Click 2D blueprint to place/erase directly' : 'Klik langsung di denah 2D untuk taruh/hapus'}
+              />
+            </div>
+          )}
+
           <canvas
             ref={canvasRef}
+            onMouseDown={handleCanvasMouseDown}
+            onMouseMove={handleCanvasMouseMove}
+            onMouseUp={handleCanvasMouseUp}
+            onMouseLeave={() => {
+              panningRef.current.active = false;
+              hoverLocalRef.current = null;
+            }}
+            onContextMenu={(e) => e.preventDefault()}
             onWheel={(e) => {
               e.preventDefault();
-              const factor = e.deltaY < 0 ? 1.2 : 1 / 1.2;
-              applyZoom(zoomRef.current * factor, e.clientX, e.clientY);
+              applyZoom(zoomRef.current + (e.deltaY < 0 ? 0.25 : -0.25), e.clientX, e.clientY);
             }}
-            onMouseDown={(e) => {
-              if (e.button === 2 || e.button === 1) {
-                panningRef.current = {
-                  active: true,
-                  sx: e.clientX,
-                  sy: e.clientY,
-                  cx: camRef.current.x,
-                  cy: camRef.current.y,
-                };
-                return;
-              }
-              if (e.button === 0) {
-                const rect = e.currentTarget.getBoundingClientRect();
-                const ix = (e.clientX - rect.left) / zoomRef.current + camRef.current.x;
-                const iy = (e.clientY - rect.top) / zoomRef.current + camRef.current.y;
-                const { wx, wy } = screenIsoToWorld(landscapeRef.current, ix, iy);
-              if (wx < 0 || wy < 0 || wx > worldSize || wy > worldSize) return;
-
-              if (tool.kind === 'sculpt') {
-                sculptingRef.current = true;
-                sculptAt(wx, wy, tool.mode);
-              } else if (tool.kind === 'spline') {
-                setActiveSplinePoints((pts) => [...pts, { x: wx, y: wy }]);
-                soundFX.playClick();
-              } else if (tool.kind === 'structure') {
-                const maxHp =
-                  tool.value === 'palace'
-                    ? 2600
-                    : tool.value === 'gatehouse'
-                      ? 1450
-                      : tool.value === 'watchtower'
-                        ? 1100
-                        : 950;
-                setPlacedStructures((prev) => [
-                  ...prev,
-                  {
-                    id: `st_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`,
-                    type: tool.value,
-                    x: wx,
-                    y: wy,
-                    angle: placeAngle,
-                    hp: maxHp,
-                    maxHp,
-                    breached: false,
-                    ownerSide: placeOwner,
-                  },
-                ]);
-                soundFX.playClick();
-              } else if (tool.kind === 'erase_struct') {
-                setPlacedStructures((prev) => {
-                  let bestIdx = -1;
-                  let bestD = 36;
-                  prev.forEach((s, idx) => {
-                    const d = Math.hypot(s.x - wx, s.y - wy);
-                    if (d < bestD) {
-                      bestD = d;
-                      bestIdx = idx;
-                    }
-                  });
-                  if (bestIdx >= 0) {
-                    const copy = [...prev];
-                    copy.splice(bestIdx, 1);
-                    return copy;
-                  }
-                  return prev;
-                });
-              }
-            }
-          }}
-          onMouseMove={(e) => {
-            if (panningRef.current.active) {
-              camRef.current.x = panningRef.current.cx - (e.clientX - panningRef.current.sx) / zoomRef.current;
-              camRef.current.y = panningRef.current.cy - (e.clientY - panningRef.current.sy) / zoomRef.current;
-              return;
-            }
-            const rect = e.currentTarget.getBoundingClientRect();
-            const ix = (e.clientX - rect.left) / zoomRef.current + camRef.current.x;
-            const iy = (e.clientY - rect.top) / zoomRef.current + camRef.current.y;
-            const { wx, wy } = screenIsoToWorld(landscapeRef.current, ix, iy);
-            hoverWorldRef.current = { wx, wy };
-            if (sculptingRef.current && tool.kind === 'sculpt') {
-              sculptAt(wx, wy, tool.mode);
-            }
-          }}
-          onMouseUp={() => {
-            sculptingRef.current = false;
-            panningRef.current.active = false;
-          }}
-          onContextMenu={(e) => e.preventDefault()}
-          className="w-full h-full block pixel-canvas cursor-crosshair"
-        />
+            className="w-full h-full block cursor-crosshair"
+          />
         </div>
       </div>
 
-      {/* Offline Saved Maps Loader Modal */}
-      {showLocalModal && (
-        <div className="fixed inset-0 z-40 flex items-center justify-center bg-black/65">
-          <div className="imperial-panel p-5 rounded-sm max-w-lg w-full space-y-3">
-            <div className="flex items-center justify-between border-b border-[#594126] pb-2">
-              <h3 className="font-display text-base font-bold text-[#F5DFAD] flex items-center gap-2">
-                <FolderOpen className="w-4 h-4 text-[#D4A13E]" />
-                <span>{lang === 'en' ? 'Saved Local Maps' : 'Peta Tersimpan (Offline)'}</span>
-              </h3>
-              <button
-                onClick={() => setShowLocalModal(false)}
-                className="imperial-btn px-2 py-0.5 text-xs rounded-sm"
-              >
-                Close
-              </button>
+      {pendingOverwrite && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4">
+          <div className="imperial-panel max-w-md w-full p-4 rounded-sm border-2 border-[#E6BA64] space-y-3">
+            <div className="flex items-center gap-2 text-[#F5C56B] font-display font-bold text-sm">
+              <AlertTriangle className="w-4 h-4 shrink-0" />
+              <span>
+                {lang === 'en' ? 'Overwrite Existing Template?' : 'Timpa Template yang Sudah Ada?'}
+              </span>
             </div>
-            <div className="space-y-2 max-h-72 overflow-y-auto">
-              {localMaps.length === 0 ? (
-                <div className="text-xs text-[#B6A489] py-4 text-center">
-                  {lang === 'en'
-                    ? 'No custom maps saved yet. Edit and click Save Local.'
-                    : 'Belum ada peta lokal tersimpan. Klik Simpan untuk menyimpan peta ini.'}
-                </div>
-              ) : (
-                localMaps.map((cm) => (
-                  <div
-                    key={cm.id}
-                    className="imperial-inset p-2.5 rounded-sm flex items-center justify-between gap-2"
-                  >
-                    <div className="min-w-0">
-                      <div className="text-xs font-semibold text-[#F3E2C1] truncate">{cm.title}</div>
-                      <div className="text-[11px] text-[#B6A489] truncate">{cm.description}</div>
-                    </div>
-                    <div className="flex items-center gap-1.5 shrink-0">
-                      <button
-                        onClick={() => {
-                          loadMapIntoEditor(cm);
-                          setShowLocalModal(false);
-                        }}
-                        className="imperial-btn-primary px-3 py-1 text-xs rounded-sm"
-                      >
-                        Load
-                      </button>
-                      <button
-                        onClick={() => handleDeleteLocal(cm.id)}
-                        className="imperial-btn p-1 rounded-sm text-[#E89084]"
-                        title="Delete"
-                      >
-                        <Trash2 className="w-3.5 h-3.5" />
-                      </button>
-                    </div>
-                  </div>
-                ))
-              )}
+            <p className="text-xs text-[#E8D9BE] leading-relaxed">
+              {lang === 'en'
+                ? `A template named "${pendingOverwrite.template.name}" already exists. Saving will overwrite the existing template${pendingOverwrite.isBuiltinTarget ? ' (you can delete it later to restore default)' : ''}. Continue?`
+                : `Nama template "${pendingOverwrite.template.name}" sudah ada. Menyimpan akan menimpa (overwrite) template tersebut${pendingOverwrite.isBuiltinTarget ? ' (bisa dihapus nanti untuk kembali ke bawaan)' : ''}. Lanjutkan?`}
+            </p>
+            <div className="flex justify-end gap-2 pt-1">
+              <button
+                type="button"
+                onClick={() => setPendingOverwrite(null)}
+                className="imperial-btn px-3 py-1.5 text-xs rounded-sm"
+              >
+                {lang === 'en' ? 'Cancel' : 'Batal'}
+              </button>
+              <button
+                type="button"
+                onClick={() => commitSaveTemplate(pendingOverwrite.template, true)}
+                className="imperial-btn-primary px-3 py-1.5 text-xs rounded-sm font-bold"
+              >
+                {lang === 'en' ? 'Yes, Overwrite' : 'Ya, Timpa Template'}
+              </button>
             </div>
           </div>
         </div>

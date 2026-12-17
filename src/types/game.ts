@@ -1,3 +1,5 @@
+import type { VoxelCharacter } from './voxel';
+
 export type GameScreen =
   | 'TITLE_MENU'
   | 'SIEGE_BATTLE'
@@ -75,10 +77,24 @@ export type UnitTypeId =
   | 'laser_rifle'
   | 'heavy_cavalry'
   | 'horse_archer'
-  | 'trebuchet'
-  | 'siege_tower'
-  | 'battering_ram'
-  | 'ladder_crew';
+  | 'heavy_artillery'
+  | 'direct_artillery'
+  | 'field_medic';
+
+export function normalizeUnitTypeId(id: string): UnitTypeId {
+  switch (id) {
+    case 'trebuchet':
+      return 'heavy_artillery';
+    case 'battering_ram':
+      return 'direct_artillery';
+    case 'siege_tower':
+      return 'field_medic';
+    case 'ladder_crew':
+      return 'spearman';
+    default:
+      return id as UnitTypeId;
+  }
+}
 
 export type FormationType =
   | 'line'
@@ -92,7 +108,44 @@ export type WeatherType = 'clear' | 'rain' | 'fog' | 'gale' | 'snow';
 
 export type TimeOfDay = 'dawn' | 'noon' | 'dusk' | 'night';
 
-export type FactionSide = 'attacker' | 'defender';
+export type FactionSide = 'attacker' | 'defender' | 'faction_2' | 'faction_3';
+
+export type BattleMatchFormat = '1v1' | '1v2' | '2v1' | 'ffa3' | '2v2' | 'ffa4';
+
+export interface BattleSlotSpec {
+  side: FactionSide;
+  teamId: number;
+  factionId: string;
+  name: string;
+  tag: string;
+  color: string;
+  actorName: string;
+  actorTitle?: string;
+  templateId?: string;
+  isPlayer?: boolean;
+}
+
+export interface FortressTemplateStructure {
+  id: string;
+  type: StructureType;
+  /** Local coordinate relative to fortress center (0,0). Canonical main gate faces RIGHT (+X). */
+  lx: number;
+  ly: number;
+  angle: FacingAngle;
+}
+
+export interface FortressTemplate {
+  id: string;
+  name: string;
+  description?: string;
+  /** Half-extent radius around center (default 112 for 224x224 perimeter ring). */
+  radius: number;
+  /** Whether a water moat spline & moat bridges surround this fortress when placed on the map. */
+  hasMoat: boolean;
+  structures: FortressTemplateStructure[];
+  updatedAt: number;
+  builtin?: boolean;
+}
 
 export interface BilingualText {
   en: string;
@@ -134,6 +187,29 @@ export interface PlacedStructure {
   permanentlyRuined?: boolean;
 }
 
+export type ProjectileShape = 'line' | 'ball' | 'box';
+
+export interface UnitProjectileSpec {
+  /** Render primitive type: 'line' (garis), 'ball' (bola), or 'box' (kotak). */
+  shape?: ProjectileShape;
+  /** Velocity in meters/second (1 world unit ≈ 0.30 m). Very fast projectiles (>= 180 m/s at 50m) fire flat with ~0 launch angle. */
+  speed: number;
+  /** Visual streak length in world units (used by 'line'). */
+  length: number;
+  /** Projectile mass in kg (0 = massless energy/laser beam; heavier projectiles have steeper ballistic drop & impact). */
+  weight: number;
+  /** AoE splash damage radius in world units (0 = strictly single individual target). */
+  areaRadius: number;
+  /** Render color [r, g, b, a] in 0..1 (0..255 RGB values are auto-normalized). */
+  color: [number, number, number, number];
+  /** Per-projectile blend mode: 'additive' (e.g. laser/plasma) or 'normal' (bullets/arrows/shells). */
+  blendMode: ProjectileBlendMode;
+  /** Emit ember/smoke flight trail particles. */
+  trail?: boolean;
+  /** Diameter / pixel size for 'ball' and 'box' (or thick line tip). */
+  size?: number;
+}
+
 export interface UnitDefinition {
   id: UnitTypeId;
   name: BilingualText;
@@ -158,6 +234,7 @@ export interface UnitDefinition {
     /** Ranged ammo count (arrows/bolts). When depleted, the unit fights hand-to-hand. */
     ammo?: number;
   };
+  projectile?: UnitProjectileSpec;
   requiredTech?: string;
 }
 
@@ -189,6 +266,9 @@ export interface Officer {
     headgear: 'crown' | 'helmet' | 'scholar' | 'bandana' | 'plume';
     beard: 'long' | 'full' | 'goatee' | 'none';
   };
+  /** Optional voxel character model (from active theme) used to render a 3D voxel portrait. */
+  voxelCharacter?: VoxelCharacter;
+  voxelSlot?: string;
   bio: BilingualText;
 }
 
@@ -313,8 +393,10 @@ export interface FortressMapData {
   splines?: LandscapeSpline[];
   placedStructures?: PlacedStructure[];
   townBounds?: FortressBounds[];
+  battleSlots?: BattleSlotSpec[];
   skirmishSeed?: string;
   biome?: SkirmishBiome;
+  noAutoNature?: boolean;
   attackerSpawn: { x: number; y: number };
   defenderSpawn: { x: number; y: number };
   isPublic?: boolean;
