@@ -26405,74 +26405,62 @@
       "spearman": {
         "label": "Penombak Batu",
         "shortLabel": "Tombak",
-        "role": "Infanteri Tombak Prasejarah",
-        "count": 80
+        "role": "Infanteri Tombak Prasejarah"
       },
       "shieldman": {
         "label": "Garda Kulit",
         "shortLabel": "Garda",
-        "role": "Pelindung Perisai Kulit",
-        "count": 80
+        "role": "Pelindung Perisai Kulit"
       },
       "halberdier": {
         "label": "Pemburu Kapak",
         "shortLabel": "Kapak",
-        "role": "Serbu Kapak Batu",
-        "count": 80
+        "role": "Serbu Kapak Batu"
       },
       "archer": {
         "label": "Pelempar Tombak",
         "shortLabel": "Tombak Lempar",
-        "role": "Penyerang Jarak Jauh",
-        "count": 80
+        "role": "Penyerang Jarak Jauh"
       },
       "crossbowman": {
         "label": "Penembak Busur",
         "shortLabel": "Busur",
-        "role": "Pemanah Presisi",
-        "count": 80
+        "role": "Pemanah Presisi"
       },
       "fire_archer": {
         "label": "Pelempar Api",
         "shortLabel": "Api",
-        "role": "Penyerang Bakar",
-        "count": 80
+        "role": "Penyerang Bakar"
       },
       "laser_rifle": {
         "label": "Peniup Sumpit",
         "shortLabel": "Sumpit",
-        "role": "Penembak Khusus",
-        "count": 80
+        "role": "Penembak Khusus"
       },
       "heavy_cavalry": {
         "label": "Penunggang Mammoth",
         "shortLabel": "Mammoth",
-        "role": "Serbu Berat Cepat",
-        "count": 80
+        "role": "Serbu Berat Cepat"
       },
       "horse_archer": {
         "label": "Penunggang Rusa",
         "shortLabel": "Rusa",
-        "role": "Skirmisher Bergerak",
-        "count": 80
+        "role": "Skirmisher Bergerak"
       },
       "heavy_artillery": {
         "label": "Katapel Kayu",
         "shortLabel": "Katapel",
-        "role": "Artileri Berat",
-        "count": 80
+        "role": "Artileri Berat"
       },
       "direct_artillery": {
         "label": "Balista Kayu",
         "shortLabel": "Balista",
-        "role": "Artileri Tembak Lurus",
-        "count": 80
+        "role": "Artileri Tembak Lurus"
       },
       "field_medic": {
         "label": "Dukun Perang",
         "shortLabel": "Dukun",
-        "role": "Penyembuh Lapangan",
-        "count": 80
+        "role": "Penyembuh Lapangan"
       }
     },
     "structures": {

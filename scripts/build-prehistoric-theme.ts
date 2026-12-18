@@ -365,7 +365,10 @@ const theme = {
       VOXEL_ASSET_REGISTRY.filter((d) => d.gameSlot.kind === 'unit' || d.gameSlot.kind === 'siege').map((d) => {
         const v = unitLabels[d.id];
         const id = (d.gameSlot as { id: string }).id;
-        return [id, { label: v?.label ?? d.label.id, shortLabel: v?.short ?? d.label.en, role: v?.role ?? d.label.id, count: 80 }];
+        // No `count` override — squad sizes fall back to the game's recruit catalog
+        // (Garda 32, Tombak 34, ..., Katapel 3). A hardcoded count here silently
+        // inflated EVERY unit to 80, both in the main game and the Balance Lab.
+        return [id, { label: v?.label ?? d.label.id, shortLabel: v?.short ?? d.label.en, role: v?.role ?? d.label.id }];
       }),
     ),
     structures: structureTextConfig,
