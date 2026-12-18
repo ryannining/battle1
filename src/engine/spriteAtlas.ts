@@ -52,7 +52,7 @@ function voxCacheKey(entry: VoxelLibraryEntry, bs?: VoxelBakeSettings): string {
   const json = JSON.stringify(entry.character ?? {});
   let h = 5381;
   for (let i = 0; i < json.length; i++) h = ((h << 5) + h + json.charCodeAt(i)) >>> 0;
-  const bTag = bs ? `${bs.sunIntensity},${bs.ambientIntensity},${bs.aoRays},${bs.maxSupersample},${bs.sharpen ? 1 : 0},${bs.gamma},${bs.sunAzimuth},${bs.sunElevation},${bs.ruinHeightRatio},${bs.wallRuinHeightRatio},${bs.ruinSpread},${bs.ruinScorch}` : 'def';
+  const bTag = bs ? `${bs.sunIntensity},${bs.ambientIntensity},${bs.aoRays},${bs.maxSupersample},${bs.sharpen ? 1 : 0},${bs.gamma},${bs.sunAzimuth},${bs.sunElevation},${bs.ruinHeightRatio},${bs.wallRuinHeightRatio},${bs.ruinSpread},${bs.ruinScorch},${bs.shareSkyVis ? 1 : 0}` : 'def';
   return `${entry.registryId ?? entry.name}|${json.length}|${h.toString(36)}|${bTag}`;
 }
 

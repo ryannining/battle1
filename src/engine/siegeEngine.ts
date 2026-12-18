@@ -41,14 +41,14 @@ const BASE_UNIT_STATS: Record<string, Record<string, number | undefined>> = Obje
 );
 
 /** Apply per-theme stat overrides (hp/attack/speed/range/etc). Call before creating a battle. */
-export function applyThemeUnitStats(overrides?: Record<string, Partial<Record<string, number>>> | null): void {
+export function applyThemeUnitStats(overrides?: Record<string, unknown> | null): void {
   for (const [id, def] of Object.entries(UNIT_DEFINITIONS)) {
     const base = BASE_UNIT_STATS[id];
     if (!base) continue;
     Object.assign(def.stats, base);
     const ov = overrides?.[id];
-    if (!ov) continue;
-    for (const [k, v] of Object.entries(ov)) {
+    if (!ov || typeof ov !== 'object') continue;
+    for (const [k, v] of Object.entries(ov as Record<string, unknown>)) {
       if (typeof v === 'number' && Number.isFinite(v)) (def.stats as unknown as Record<string, number>)[k] = v;
     }
   }
@@ -331,6 +331,16 @@ export function getRecruitCatalog(
   });
 }
 
+/** Balance Lab catalog: EXACTLY the main game's recruit roster (same types, same counts,
+ * same costs) — Ryan: "jenis tentaranya sesuai game saja". */
+export function getBalanceLabCatalog(
+  theme: BattleThemeId = 'three_kingdoms',
+  lang: LanguageMode = 'id',
+  textConfig?: VoxelThemeTextConfig,
+): SkirmishRecruitOption[] {
+  return getRecruitCatalog(theme, lang, textConfig);
+}
+
 export interface ProductionQueueItem {
   id: string;
   side: FactionSide;
@@ -446,6 +456,8 @@ export interface Squad {
   pathTargetY?: number;
   pathNavVersion?: number;
   pathRecomputeAt?: number;
+  /** Balance Lab staging slot index (0..BALANCE_LAB_MAX_SQUADS_PER_SIDE-1). */
+  balanceSlot?: number;
 }
 
 export interface AmbientCitizen {
@@ -482,6 +494,8 @@ export interface Projectile {
   arcHeight: number;
   kind: 'arrow' | 'fire_arrow' | 'boulder' | 'laser' | 'plasma';
   side: FactionSide;
+  /** Firing unit type, used for Balance Lab per-unit damage attribution. */
+  unitType?: UnitTypeId;
   damage: number;
   siegeDamage: number;
   /** Render primitive shape: 'line' (garis), 'ball' (bola), or 'box' (kotak). */
@@ -930,6 +944,95 @@ export interface SiegeSimulation {
   unitSpacing?: Partial<Record<UnitTypeId, number>>;
   themeTextConfig?: VoxelThemeTextConfig;
   logs: BattleLogEntry[];
+  // --- Balance Lab sandbox mode (manual free spawn, no AI / economy / fog) ---
+  sandboxMode?: boolean;
+  sandboxStarted?: boolean;
+  sandboxStartedAt?: number;
+  sandboxEndedAt?: number;
+  sandboxFirstBloodAt?: number;
+  /** Outcome label recorded when one side is wiped — the sim KEEPS RUNNING. */
+  sandboxWinner?: FactionSide | 'draw' | null;
+  /** True only after the user manually stops the run ("Akhiri" button). */
+  sandboxStopped?: boolean;
+  balanceStats?: Record<string, BalanceLabUnitStat>;
+}
+
+export interface BalanceLabUnitStat {
+  side: FactionSide;
+  unitType: UnitTypeId;
+  squads: number;
+  spawned: number;
+  alive: number;
+  losses: number;
+  kills: number;
+  damageDealt: number;
+  healingDone: number;
+}
+
+export interface BalanceLabReport {
+  winner: FactionSide | 'draw' | null;
+  /** Outcome decided (one side wiped or manual stop). The sim may still run. */
+  ended: boolean;
+  /** Sim frozen by the user's manual "Akhiri". */
+  stopped: boolean;
+  durationSec: number;
+  firstBloodSec: number | null;
+  attackerAlive: number;
+  defenderAlive: number;
+  attackerSpawned: number;
+  defenderSpawned: number;
+  attackerLosses: number;
+  defenderLosses: number;
+  units: BalanceLabUnitStat[];
+}
+
+function balanceStatKey(side: FactionSide, unitType: UnitTypeId): string {
+  return `${side}:${unitType}`;
+}
+
+function ensureBalanceStat(
+  sim: SiegeSimulation,
+  side: FactionSide,
+  unitType: UnitTypeId,
+): BalanceLabUnitStat {
+  if (!sim.balanceStats) sim.balanceStats = {};
+  const key = balanceStatKey(side, unitType);
+  let stat = sim.balanceStats[key];
+  if (!stat) {
+    stat = {
+      side,
+      unitType,
+      squads: 0,
+      spawned: 0,
+      alive: 0,
+      losses: 0,
+      kills: 0,
+      damageDealt: 0,
+      healingDone: 0,
+    };
+    sim.balanceStats[key] = stat;
+  }
+  return stat;
+}
+
+function recordBalanceDamage(
+  sim: SiegeSimulation,
+  side: FactionSide,
+  unitType: UnitTypeId,
+  amount: number,
+) {
+  if (!sim.sandboxMode || !Number.isFinite(amount) || amount <= 0) return;
+  ensureBalanceStat(sim, side, unitType).damageDealt += amount;
+}
+
+function recordBalanceHeal(
+  sim: SiegeSimulation,
+  side: FactionSide,
+  unitType: UnitTypeId,
+  amount: number,
+) {
+  if (!sim.sandboxMode || !Number.isFinite(amount) || amount <= 0) return;
+  ensureBalanceStat(sim, side, unitType).healingDone += amount;
 }
 
 function getStructureHalfExtents(
@@ -2225,6 +2328,24 @@ export function unitSpacingFor(sim: Pick<SiegeSimulation, 'unitSpacing'>, unitTy
   return sim.unitSpacing?.[unitType] ?? unitFootprintWorld(unitType);
 }
 
+/**
+ * Convert a theme voxel horizontal bbox (in voxels) to spacing in world units.
+ * Density rule: bbox × 1.2. Physical scale: 1 voxel = 0.1 m, 1 world unit = 0.3 m.
+ */
+export function unitSpacingFromVoxelBbox(bboxVoxels: number): number {
+  return (Math.max(4, bboxVoxels) * 1.2 * 0.1) / WORLD_UNIT_METERS;
+}
+
+/** Formation slot spacing (world units) matching the unit's voxel bbox or stats.footprint. */
+function formationSlotSpacingFor(sim: Pick<SiegeSimulation, 'unitSpacing'>, unitType: UnitTypeId): number {
+  const def = UNIT_DEFINITIONS[unitType];
+  const footprint = unitSpacingFor(sim, unitType);
+  return Math.max(
+    def.category === 'siege' ? 12 : def.category === 'cavalry' ? 4.8 : 2.8,
+    Math.min(footprint * 1.05, def.category === 'cavalry' ? 12 : Infinity),
+  );
+}
+
 export function soldierTurnRate(unitType: UnitTypeId): number {
   const def = UNIT_DEFINITIONS[unitType];
   const radius = def?.stats.turnRadius ?? 0;
@@ -2408,6 +2529,7 @@ function killSoldierWithImpact(
   hitFromX: number,
   hitFromY: number,
   heavyImpact = false,
+  killer?: { side: FactionSide; unitType: UnitTypeId },
 ) {
   if (!victim.alive) return;
   victim.alive = false;
@@ -2417,6 +2539,10 @@ function killSoldierWithImpact(
     sim.scoutRespawnTimers[victim.scoutIndex ?? 0] = 6.5;
   }
   recordSoldierKill(sim, victim.side);
+  if (sim.sandboxMode) {
+    if (sim.sandboxFirstBloodAt === undefined) sim.sandboxFirstBloodAt = sim.timeAccumulator;
+    if (killer) ensureBalanceStat(sim, killer.side, killer.unitType).kills += 1;
+  }
 
   const dx0 = victim.wx - hitFromX;
   const dy0 = victim.wy - hitFromY;
@@ -2587,14 +2713,9 @@ function spawnSquadInternal(
   const { id, name, side, color, unitType, wx, wy, formation, stance, role, count } = params;
   const def = UNIT_DEFINITIONS[unitType];
   const footprint = unitSpacingFor(sim, unitType);
-  // Cavalry wedge slots were 22u apart (theme bbox 10u x 2.2) -> a 132u-wide
-  // wedge, wider than the gate gap, reading as "renggang" at the rally point.
-  // Cap cavalry slot spacing at 12u (still above the 9u horse-horse physics
-  // min distance); infantry/siege unchanged.
-  const spacing = Math.max(
-    def.category === 'siege' ? 12 : def.category === 'cavalry' ? 4.8 : 2.8,
-    Math.min(footprint * 2.2, def.category === 'cavalry' ? 12 : Infinity),
-  );
+  // Formation slots follow the unit's horizontal voxel bbox (× 1.2 density).
+  // Cavalry slots are capped at 12u so wedge formations stay cohesive near gates.
+  const spacing = formationSlotSpacingFor(sim, unitType);
   const rad = Math.max(def.category === 'siege' ? 4.2 : 1.8, footprint * 0.6);
   const trait = rollSquadTrait();
 
@@ -3219,6 +3340,11 @@ export function sampleFogAt(sim: SiegeSimulation, wx: number, wy: number): numbe
 function updateFogOfWar(sim: SiegeSimulation): void {
   const fs = sim.fogSize;
   const fog = sim.fogBytes;
+  if (sim.sandboxMode) {
+    fog.fill(255);
+    sim.fogDirty = true;
+    return;
+  }
   const ws = sim.landscape.worldSize;
   const cellW = ws / fs;
 
@@ -3448,8 +3574,15 @@ function refreshEconomyRates(sim: SiegeSimulation) {
     econ.incomeGoldGross = Number(incomeGold.toFixed(1));
     econ.incomeGold = Number((incomeGold - upkeepGold).toFixed(1));
     econ.incomeGrain = Number(incomeGrain.toFixed(1));
-    econ.hasBarracks = hasBarracks;
-    econ.hasForge = hasForge;
+    if (sim.sandboxMode) {
+      // Balance Lab has no structures — keep the garrison flags forced on so
+      // elimination-by-economy can never trigger from the periodic refresh.
+      econ.hasBarracks = true;
+      econ.hasForge = true;
+    } else {
+      econ.hasBarracks = hasBarracks;
+      econ.hasForge = hasForge;
+    }
   }
 }
 
@@ -4071,6 +4204,19 @@ function pickMedicSupportTarget(
   sq.targetY = Math.max(65, Math.min(maxCoord, ownTown.centerY));
 }
 
+function autonomousStandoffFor(sim: SiegeSimulation, sq: Squad): number {
+  const def = UNIT_DEFINITIONS[sq.unitType];
+  const range = effectiveRangeFor(sim, sq.unitType);
+  if (sq.unitType === 'heavy_artillery') {
+    // Heavy artillery has a 95u minimum range: hold just outside it so it can
+    // actually fire at squads too (Balance Lab has no structures to bombard).
+    return Math.min(Math.max(96, range * 0.9), Math.max(96, range - 4));
+  }
+  if (def.category === 'siege') return Math.min(range * 0.78, 88);
+  if (def.category === 'ranged') return Math.min(range * 0.65, 82);
+  return 6;
+}
+
 function pickAutonomousAttackTarget(
   sim: SiegeSimulation,
   sq: Squad,
@@ -4120,8 +4266,14 @@ function pickAutonomousAttackTarget(
       const dirY = sq.centerY - sy;
       const dist = Math.hypot(dirX, dirY) || 1;
       const standoff =
-        sq.unitType === 'heavy_artillery' ? Math.min(effectiveRangeFor(sim, sq.unitType) * 0.72, Math.max(90, dist)) : 28;
-      if (sq.unitType === 'heavy_artillery' && dist <= effectiveRangeFor(sim, sq.unitType) * 0.82 && dist >= 70) {
+        sq.unitType === 'heavy_artillery'
+          ? Math.min(effectiveRangeFor(sim, sq.unitType) - 4, Math.max(97, dist))
+          : 28;
+      if (
+        sq.unitType === 'heavy_artillery' &&
+        dist <= effectiveRangeFor(sim, sq.unitType) * 0.9 &&
+        dist >= 95
+      ) {
         sq.targetX = sq.centerX;
         sq.targetY = sq.centerY;
       } else {
@@ -4181,8 +4333,8 @@ function pickAutonomousAttackTarget(
     const dirX = sq.centerX - bestSquad.centerX;
     const dirY = sq.centerY - bestSquad.centerY;
     const dist = Math.hypot(dirX, dirY) || 1;
-    // Archers stop slightly back at firing distance; melee/cavalry charge directly into contact
-    const standoff = def.category === 'ranged' ? Math.min(effectiveRangeFor(sim, sq.unitType) * 0.65, 82) : 6;
+    // Ranged & siege hold at firing standoff; melee/cavalry charge directly into contact
+    const standoff = autonomousStandoffFor(sim, sq);
     sq.targetX = Math.max(65, Math.min(maxCoord, bestSquad.centerX + (dirX / dist) * standoff));
     sq.targetY = Math.max(65, Math.min(maxCoord, bestSquad.centerY + (dirY / dist) * standoff));
     return;
@@ -4721,8 +4873,7 @@ export function applySquadFormation(sim: SiegeSimulation, squadId: string, forma
   if (!squad) return;
   squad.formation = formation;
   const members = sim.soldiers.filter((s) => s.squadId === squadId && s.alive);
-  const def = UNIT_DEFINITIONS[squad.unitType];
-  const spacing = def.category === 'siege' ? 12 : def.category === 'cavalry' ? 4.8 : 2.8;
+  const spacing = formationSlotSpacingFor(sim, squad.unitType);
   members.forEach((m, idx) => {
     const { ox, oy } = getOrganicFormationOffset(idx, members.length, formation, spacing);
     m.offsetX = ox;
@@ -4929,7 +5080,7 @@ function stepEnemyAI(sim: SiegeSimulation, aiFaction: FactionRuntimeState) {
 }
 
 export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
-  if (sim.paused || sim.winner) return;
+  if (sim.paused || sim.winner || (sim.sandboxMode && sim.sandboxStopped === true)) return;
   const dt = Math.min(0.05, dtRaw) * sim.speedMultiplier;
   sim.tick += 1;
   sim.timeAccumulator += dt;
@@ -5300,6 +5451,7 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
   // Step ALL AI Commanders (hostile enemies + any AI allies!)
   const aiInterval = sim.difficulty === 'legendary' ? 2.6 : sim.difficulty === 'hard' ? 3.2 : 4.0;
   for (const f of sim.factions) {
+    if (sim.sandboxMode) break;
     if (f.isPlayer || f.eliminated) continue;
     f.aiDecisionTimer -= dt;
     if (f.aiDecisionTimer <= 0) {
@@ -5468,6 +5620,7 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
       // sesaat — kecuali benar-benar hancur (shattered).
       const rallyCommit = sim.timeAccumulator - (sq.lastRallyAt ?? -999) < 15;
       if (
+        !sim.sandboxMode &&
         sq.aiMode !== 'retreat_recover' &&
         sq.aiMode !== 'merge_seek' &&
         distToOwnTown > 245 &&
@@ -5545,7 +5698,7 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
           sq.targetX = partner.centerX;
           sq.targetY = partner.centerY;
           pushBattleLog(sim, `${sq.name} tinggal ${alive}/${sq.initialCount} — mencari ${partner.name} untuk bergabung!`, 'info');
-        } else {
+        } else if (!sim.sandboxMode) {
           fallbackSquadToRally(sim, sq, alive);
         }
       }
@@ -5554,26 +5707,30 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
       if (sq.aiMode === 'rally_gather') {
         sq.stance = 'hold';
         const distToSlot = Math.hypot(sq.centerX - sq.targetX, sq.centerY - sq.targetY);
-        let nearSoldiers = 0;
-        let livingSoldiers = 0;
+        // Ready once the center is at the slot and at least 80% of the living
+        // squad has arrived — one straggler stuck at the gate must not veto
+        // the whole squad (and the Serang button) forever. The arrival radius
+        // scales with formation size: an 80-man cohort (~65u wide) must not be
+        // judged by the same 52u ring as a 12-man scout band.
         if (distToSlot <= 24) {
+          let livingSoldiers = 0;
+          let nearSoldiers = 0;
+          const arriveR = 44 + Math.sqrt(Math.max(1, sq.initialCount)) * 3.2;
+          const arriveR2 = arriveR * arriveR;
           for (let i = 0; i < sim.soldiers.length; i++) {
             const m = sim.soldiers[i];
             if (!m.alive || m.squadId !== sq.id) continue;
             livingSoldiers++;
             const d2 = (m.wx - sq.targetX) ** 2 + (m.wy - sq.targetY) ** 2;
-            if (d2 <= 52 * 52) nearSoldiers++;
+            if (d2 <= arriveR2) nearSoldiers++;
           }
-        }
-        // Ready once the center is at the slot and at least 80% of the living
-        // squad has arrived — one straggler stuck at the gate must not veto
-        // the whole squad (and the Serang button) forever.
-        if (distToSlot <= 24 && livingSoldiers > 0 && nearSoldiers >= Math.ceil(livingSoldiers * 0.8)) {
-          sq.aiMode = 'rally_ready';
-          sq.stance = 'hold';
-          sq.manualHold = true;
-          sq.targetX = sq.centerX;
-          sq.targetY = sq.centerY;
+          if (livingSoldiers > 0 && nearSoldiers >= Math.ceil(livingSoldiers * 0.8)) {
+            sq.aiMode = 'rally_ready';
+            sq.stance = 'hold';
+            sq.manualHold = true;
+            sq.targetX = sq.centerX;
+            sq.targetY = sq.centerY;
+          }
         }
         continue;
       }
@@ -6020,7 +6177,7 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
           const dirY = sq.centerY - targetSq.centerY;
           const dist = Math.hypot(dirX, dirY) || 1;
           curTargetDist = dist;
-          const standoff = def.category === 'ranged' ? Math.min(effectiveRangeFor(sim, sq.unitType) * 0.65, 82) : 6;
+          const standoff = autonomousStandoffFor(sim, sq);
           sq.targetX = Math.max(65, Math.min(maxCoord, targetSq.centerX + (dirX / dist) * standoff));
           sq.targetY = Math.max(65, Math.min(maxCoord, targetSq.centerY + (dirY / dist) * standoff));
         }
@@ -6056,7 +6213,7 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
           const dirX = sq.centerX - closerEnemy.centerX;
           const dirY = sq.centerY - closerEnemy.centerY;
           const dist = Math.hypot(dirX, dirY) || 1;
-          const standoff = def.category === 'ranged' ? Math.min(effectiveRangeFor(sim, sq.unitType) * 0.65, 82) : 6;
+          const standoff = autonomousStandoffFor(sim, sq);
           sq.targetX = Math.max(65, Math.min(maxCoord, closerEnemy.centerX + (dirX / dist) * standoff));
           sq.targetY = Math.max(65, Math.min(maxCoord, closerEnemy.centerY + (dirY / dist) * standoff));
         } else if ((sim.tick + squadSalt) % 120 === 0 && curTargetDist > 90) {
@@ -6422,6 +6579,7 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
             arcHeight: motion.arcHeight,
             kind: scoutSpec.blendMode === 'additive' ? 'laser' : 'arrow',
             side: s.side,
+            unitType: s.unitType,
             damage: def.stats.attack * 0.85,
             siegeDamage: 0,
             shape: scoutSpec.shape,
@@ -6595,6 +6753,7 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
           s.cooldown = 1.45;
           s.arrowsLeft = Math.max(0, (s.arrowsLeft ?? 0) - 1);
           const healAmt = 24;
+          recordBalanceHeal(sim, s.side, s.unitType, Math.min(healAmt, woundedAlly.maxHp - woundedAlly.hp));
           woundedAlly.hp = Math.min(woundedAlly.maxHp, woundedAlly.hp + healAmt);
           if (sim.particles.length < 700) {
             for (let hp = 0; hp < 3; hp++) {
@@ -6626,6 +6785,7 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
               if (ally.alive && ally.side === s.side && ally.id !== woundedAlly.id && ally.hp < ally.maxHp) {
                 const ad2 = (ally.wx - woundedAlly.wx) ** 2 + (ally.wy - woundedAlly.wy) ** 2;
                 if (ad2 <= 28 * 28) {
+                  recordBalanceHeal(sim, s.side, s.unitType, Math.min(16, ally.maxHp - ally.hp));
                   ally.hp = Math.min(ally.maxHp, ally.hp + 16);
                   splash++;
                 }
@@ -6706,6 +6866,7 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
                 arcHeight: motion.arcHeight,
                 kind: projKind,
                 side: s.side,
+                unitType: s.unitType,
                 damage: def.stats.attack,
                 siegeDamage:
                   def.stats.siegeDamage *
@@ -6836,6 +6997,7 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
               arcHeight: motion.arcHeight,
               kind,
               side: s.side,
+              unitType: s.unitType,
               damage:
                 def.stats.attack *
                 sq.atkMult *
@@ -6903,6 +7065,7 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
             (victimSq?.defMult ?? 1) *
             defenderMoraleMods.defMult;
           const dmg = Math.max(3, (def.stats.attack * 0.42 * atkBonus - effectiveDef * 0.35) * defBuffMult);
+          recordBalanceDamage(sim, s.side, s.unitType, dmg);
           nearestEnemy.hp -= dmg;
           if (Math.random() < 0.28) {
             soundFX.playSwordClash(0.8 + Math.random() * 0.4);
@@ -6911,7 +7074,10 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
             soundFX.playHitGrunt(0.85);
           }
           if (nearestEnemy.hp <= 0) {
-            killSoldierWithImpact(sim, nearestEnemy, s.wx, s.wy, false);
+            killSoldierWithImpact(sim, nearestEnemy, s.wx, s.wy, false, {
+              side: s.side,
+              unitType: s.unitType,
+            });
           }
         } else {
           s.cooldown = 0.85;
@@ -6942,6 +7108,7 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
             counterMult = 1.35;
           }
           const dmg = Math.max(3, (def.stats.attack * atkBonus * counterMult - effectiveDef * 0.25) * defBuffMult);
+          recordBalanceDamage(sim, s.side, s.unitType, dmg);
           nearestEnemy.hp -= dmg;
           if (Math.random() < 0.28) {
             soundFX.playSwordClash(0.8 + Math.random() * 0.4);
@@ -6956,6 +7123,7 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
               s.wx,
               s.wy,
               def.category === 'cavalry' || s.unitType === 'halberdier',
+              { side: s.side, unitType: s.unitType },
             );
           }
         }
@@ -7272,6 +7440,7 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
               const shieldMitigation =
                 victim.unitType === 'shieldman' && victimSq?.stance !== 'retreat' ? 0.65 : 1.0;
               const finalDmg = Math.max(4, (p.damage * falloff - armor) * defBuffMult * shieldMitigation);
+              if (p.unitType) recordBalanceDamage(sim, p.side, p.unitType, finalDmg);
               victim.hp -= finalDmg;
               hitCount++;
               if (victim.hp > 0 && Math.random() < 0.14) {
@@ -7284,6 +7453,7 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
                   p.startX,
                   p.startY,
                   isHeavyImpact,
+                  p.unitType ? { side: p.side, unitType: p.unitType } : undefined,
                 );
               }
             }
@@ -7554,7 +7724,11 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
     f.palaceMaxHp = pal?.maxHp ?? 2600;
     const palaceLost = Boolean(pal && (pal.breached || pal.hp <= 0));
     const armyDead = f.aliveCount === 0 && !f.economy.hasBarracks && !f.economy.hasForge;
-    if (!f.eliminated && (palaceLost || armyDead)) {
+    // Balance Lab never eliminates factions here: with no palace/barracks/forge
+    // structures both sides would be flagged dead the moment they recruit zero
+    // squads, instantly "finishing" the battle before Start is pressed. The
+    // sandbox has its own end-check (below) that only runs after Start.
+    if (!sim.sandboxMode && !f.eliminated && (palaceLost || armyDead)) {
       f.eliminated = true;
       if (!f.isPlayer) {
         pushBattleLog(sim, `${f.name} (${f.tag}) tumbang dan tersingkir dari pertempuran!`, 'victory');
@@ -7574,7 +7748,7 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
   sim.enemyPalaceMaxHp = firstEnemySlot.palaceMaxHp;
   sim.enemyTown = firstEnemySlot.town;
 
-  if (!sim.winner) {
+  if (!sim.winner && !sim.sandboxMode) {
     const playerTeamAlive = sim.factions.some((f) => f.teamId === sim.playerTeamId && !f.eliminated);
     const enemyTeamAlive = sim.factions.some((f) => f.teamId !== sim.playerTeamId && !f.eliminated);
     if (!enemyTeamAlive) {
@@ -7585,6 +7759,423 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
       pushBattleLog(sim, 'KEKALAHAN! Markas Utama Anda telah runtuh.', 'alert');
     }
   }
+
+  // Balance Lab: record the outcome when one army is wiped out OR routed (all
+  // its remaining squads are fleeing with broken morale), but NEVER stop the
+  // simulation automatically — the run keeps going and the user decides when
+  // to stop ("Akhiri") or reset. The winner is just a label + report.
+  if (sim.sandboxMode && sim.sandboxStarted && sim.sandboxWinner == null) {
+    const livingSquadsOf = (side: FactionSide) =>
+      sim.squads.filter((q) => q.side === side && sim.soldiers.some((s) => s.alive && s.squadId === q.id));
+    const routed = (side: FactionSide) => {
+      const ls = livingSquadsOf(side);
+      return ls.length > 0 && ls.every((q) => q.aiMode === 'retreat_recover' || q.stance === 'retreat');
+    };
+    if (sim.attackerAlive === 0 && sim.defenderAlive === 0) {
+      sim.sandboxWinner = 'draw';
+      sim.sandboxEndedAt = sim.timeAccumulator;
+      pushBattleLog(sim, 'Seri — kedua pasukan habis! Simulasi tetap berjalan.', 'info');
+    } else if (sim.defenderAlive === 0 || (routed('defender') && sim.attackerAlive > 0)) {
+      sim.sandboxWinner = 'attacker';
+      sim.sandboxEndedAt = sim.sandboxEndedAt ?? sim.timeAccumulator;
+      pushBattleLog(
+        sim,
+        sim.defenderAlive === 0
+          ? 'Pasukan KIRI unggul — pasukan KANAN habis! Simulasi tetap berjalan.'
+          : 'Pasukan KANAN lobos — seluruh regunya mundur! Simulasi tetap berjalan.',
+        'victory',
+      );
+    } else if (sim.attackerAlive === 0 || (routed('attacker') && sim.defenderAlive > 0)) {
+      sim.sandboxWinner = 'defender';
+      sim.sandboxEndedAt = sim.sandboxEndedAt ?? sim.timeAccumulator;
+      pushBattleLog(
+        sim,
+        sim.attackerAlive === 0
+          ? 'Pasukan KANAN unggul — pasukan KIRI habis! Simulasi tetap berjalan.'
+          : 'Pasukan KIRI lobos — seluruh regunya mundur! Simulasi tetap berjalan.',
+        'victory',
+      );
+    }
+    if (sim.sandboxWinner != null) soundFX.playHorn();
+  }
+}
+
+export const BALANCE_LAB_WORLD_SIZE = 400;
+export const BALANCE_LAB_MAX_SQUADS_PER_SIDE = 10;
+
+/** Flat white-grid training ground used by the Balance Lab (no structures/trees/water). */
+export function createBalanceLabMap(): FortressMapData {
+  const ws = BALANCE_LAB_WORLD_SIZE;
+  const hs = 64;
+  const flat = new Array(hs * hs).fill(8);
+  return {
+    id: 'balance_lab_flat',
+    title: 'Balance Lab',
+    description: 'Flat white-grid battle sandbox',
+    gridSize: 32,
+    terrain: [],
+    structures: [],
+    worldSize: ws,
+    heightSize: hs,
+    heightmap: flat,
+    noAutoNature: true,
+    splines: [],
+    townBounds: [],
+    placedStructures: [],
+    battleSlots: [
+      {
+        side: 'attacker',
+        teamId: 0,
+        factionId: 'lab_left',
+        name: 'Left Army',
+        tag: 'L',
+        color: '#C0392B',
+        actorName: 'Left Commander',
+        isPlayer: true,
+      },
+      {
+        side: 'defender',
+        teamId: 1,
+        factionId: 'lab_right',
+        name: 'Right Army',
+        tag: 'R',
+        color: '#2563EB',
+        actorName: 'Right Commander',
+        isPlayer: false,
+      },
+    ],
+    attackerSpawn: { x: 90, y: ws * 0.5 },
+    defenderSpawn: { x: ws - 90, y: ws * 0.5 },
+  };
+}
+
+/** The SINGLE rally flag per faction in the Balance Lab (Ryan: "titik kumpul ya per fraksi cuma 1").
+ * Merah di ujung kiri peta '<', biru di ujung kanan '>' — mengikuti diagonal iso. */
+export function balanceLabRallyPoint(side: FactionSide, worldSize: number): { x: number; y: number } {
+  const r = Math.round(worldSize * 0.1875);
+  return side === 'attacker'
+    ? { x: r, y: worldSize - r }
+    : { x: worldSize - r, y: r };
+}
+
+/** Recruit gate per faction: digeser ke arah tengah peta dari bendera fraksi
+ * (di dalam zona aman pusat regu [0.1625, 0.8375]·ws), supaya regu baru
+ * langsung terlihat BERJALAN menuju bendera tanpa kena snap clamp engine. */
+export function balanceLabGate(side: FactionSide, worldSize: number): { x: number; y: number } {
+  const rp = balanceLabRallyPoint(side, worldSize);
+  const s = Math.round(worldSize * 0.14);
+  const dx = side === 'attacker' ? s : -s;
+  const dy = side === 'attacker' ? -s : s;
+  return { x: rp.x + dx, y: rp.y + dy };
+}
+
+/** Offset formasi untuk regu ke-n yang berkumpul di bendera fraksi yang sama:
+ * spiral golden-angle sehingga banyak regu memadat MENGELILINGI satu bendera. */
+function balanceLabRallyOffset(n: number, worldSize: number): { x: number; y: number } {
+  if (n <= 0) return { x: 0, y: 0 };
+  const angle = n * 2.399963;
+  const radius = 80 * (worldSize / 800) * Math.sqrt(n);
+  return { x: Math.cos(angle) * radius, y: Math.sin(angle) * radius };
+}
+
+export function createBalanceLabSimulation(opts: {
+  playerColor?: string;
+  enemyColor?: string;
+  battleTheme?: BattleThemeId;
+  unitSpacing?: Partial<Record<UnitTypeId, number>>;
+  weather?: WeatherType;
+  timeOfDay?: TimeOfDay;
+} = {}): SiegeSimulation {
+  const map = createBalanceLabMap();
+  const sim = createInitialSiegeSimulation(
+    map,
+    'attacker',
+    opts.playerColor ?? '#C0392B',
+    opts.enemyColor ?? '#2563EB',
+    undefined,
+    opts.weather ?? 'clear',
+    opts.timeOfDay ?? 'noon',
+    'normal',
+    opts.battleTheme ?? 'three_kingdoms',
+    opts.unitSpacing,
+  );
+  sim.sandboxMode = true;
+  sim.sandboxStarted = false;
+  sim.sandboxStartedAt = undefined;
+  sim.sandboxWinner = null;
+  sim.sandboxStopped = false;
+  sim.sandboxEndedAt = undefined;
+  sim.sandboxFirstBloodAt = undefined;
+  sim.balanceStats = {};
+  sim.structures = [];
+  sim.squads = [];
+  sim.soldiers = [];
+  sim.ambientCitizens = [];
+  sim.projectiles = [];
+  sim.particles = [];
+  sim.orderPings = [];
+  sim.productionQueue = [];
+  sim.logs = [];
+  sim.scoutRespawnTimers = [0, 0, 0];
+  sim.autoRepairPlayer = false;
+  sim.autoAttackRecruits = false;
+  sim.fogBytes.fill(255);
+  sim.fogDirty = true;
+  sim.trailValues.fill(0);
+  sim.trailBytes.fill(0);
+  sim.trailDirty = true;
+  sim.nextSoldierId = 1;
+  sim.nextSquadSeq = 1;
+  sim.tick = 0;
+  sim.timeAccumulator = 0;
+  sim.playerKills = 0;
+  sim.playerLosses = 0;
+  sim.recentPlayerKills = 0;
+  sim.recentPlayerLosses = 0;
+  sim.playerMorale = 60;
+  sim.enemyMorale = 60;
+  sim.attackerAlive = 0;
+  sim.defenderAlive = 0;
+  sim.attackerInitialCount = 0;
+  sim.defenderInitialCount = 0;
+  sim.winner = null;
+  for (const f of sim.factions) {
+    f.aliveCount = 0;
+    f.initialCount = 0;
+    f.kills = 0;
+    f.losses = 0;
+    f.recentKills = 0;
+    f.recentLosses = 0;
+    f.eliminated = false;
+    f.morale = 60;
+    f.economy.gold = 0;
+    f.economy.grain = 0;
+    f.economy.incomeGold = 0;
+    f.economy.incomeGoldGross = 0;
+    f.economy.incomeGrain = 0;
+    f.economy.upkeepGold = 0;
+    f.economy.civilianPop = 0;
+    f.economy.militaryPop = 0;
+    f.economy.hasBarracks = true;
+    f.economy.hasForge = true;
+  }
+  return sim;
+}
+
+/** Free immediate squad spawn for the Balance Lab (no economy / production queue / AI). */
+export function spawnBalanceLabSquad(
+  sim: SiegeSimulation,
+  side: FactionSide,
+  unitType: UnitTypeId,
+): { ok: boolean; reason?: string; squadId?: string; slot?: { x: number; y: number }; count?: number } {
+  if (!sim.sandboxMode) return { ok: false, reason: 'Not a sandbox simulation.' };
+  if (sim.sandboxEndedAt != null) return { ok: false, reason: 'Battle already ended.' };
+  const opt = getBalanceLabCatalog(sim.battleTheme, 'id', sim.themeTextConfig).find(
+    (o) => o.unitType === unitType,
+  );
+  if (!opt) return { ok: false, reason: 'Unknown unit type.' };
+
+  const usedSlots = new Set<number>();
+  let aliveSide = 0;
+  for (const q of sim.squads) {
+    if (q.side === side && q.balanceSlot != null) usedSlots.add(q.balanceSlot);
+  }
+  for (const s of sim.soldiers) {
+    if (s.alive && s.side === side) aliveSide++;
+  }
+  if (aliveSide + opt.count > MAX_SOLDIERS_PER_SIDE) {
+    return { ok: false, reason: 'Side soldier capacity reached.' };
+  }
+  let slotIndex = -1;
+  for (let i = 0; i < BALANCE_LAB_MAX_SQUADS_PER_SIDE; i++) {
+    if (!usedSlots.has(i)) {
+      slotIndex = i;
+      break;
+    }
+  }
+  if (slotIndex < 0) {
+    return { ok: false, reason: `Max ${BALANCE_LAB_MAX_SQUADS_PER_SIDE} squads per side in Balance Lab.` };
+  }
+
+  const ws = sim.landscape.worldSize;
+  // ONE rally flag per faction (red '<' left edge, blue '>' right edge): recruits
+  // spawn at the faction gate and visibly MARCH to a spiral slot AROUND the flag.
+  const gate = balanceLabGate(side, ws);
+  const rp = balanceLabRallyPoint(side, ws);
+  const off = balanceLabRallyOffset(slotIndex, ws);
+  // Keep targets inside the engine's squad-center safe zone (±0.1625·ws) so the
+  // commander never gets clamp-snapped away from its marching troops.
+  const clamp = (v: number) => Math.min(ws * 0.8375, Math.max(ws * 0.1625, v));
+  const spawnX = gate.x;
+  const spawnY = gate.y;
+  const tgtX = clamp(rp.x + off.x);
+  const tgtY = clamp(rp.y + off.y);
+  const seq = sim.nextSquadSeq++;
+  const fState = getFaction(sim, side);
+  const squad = spawnSquadInternal(sim, {
+    id: `lab_${side}_${seq}`,
+    name: opt.shortLabel,
+    side,
+    color: fState.color,
+    unitType,
+    wx: spawnX,
+    wy: spawnY,
+    formation: opt.defaultFormation,
+    stance: 'hold',
+    role: 'rally',
+    guardX: tgtX,
+    guardY: tgtY,
+    count: opt.count,
+  });
+  squad.balanceSlot = slotIndex;
+  squad.aiMode = 'rally_gather';
+  squad.role = 'rally';
+  squad.stance = 'hold';
+  squad.manualHold = false;
+  squad.guardX = tgtX;
+  squad.guardY = tgtY;
+  squad.targetX = tgtX;
+  squad.targetY = tgtY;
+  squad.centerX = spawnX;
+  squad.centerY = spawnY;
+  squad.stuckCheckAt = undefined;
+  const stat = ensureBalanceStat(sim, side, unitType);
+  stat.squads += 1;
+  stat.spawned += opt.count;
+  updateFogOfWar(sim);
+  return { ok: true, squadId: squad.id, slot: { x: tgtX, y: tgtY }, count: opt.count };
+}
+
+/** Order every living squad on both sides to attack (Balance Lab Start button). */
+export function orderBalanceLabAttack(sim: SiegeSimulation): number {
+  if (!sim.sandboxMode || sim.sandboxEndedAt != null) return 0;
+  // Require armies on BOTH sides — starting with one side empty would trip the
+  // sandbox end-check on the very next tick (instant, meaningless "win").
+  let leftAlive = 0;
+  let rightAlive = 0;
+  for (const s of sim.soldiers) {
+    if (!s.alive) continue;
+    if (s.side === 'attacker') leftAlive++;
+    else rightAlive++;
+  }
+  if (leftAlive <= 0 || rightAlive <= 0) return 0;
+  let ordered = 0;
+  for (const sq of sim.squads) {
+    let alive = 0;
+    for (const s of sim.soldiers) {
+      if (s.alive && s.squadId === sq.id) alive++;
+    }
+    if (alive <= 0) continue;
+    sq.role = 'attack';
+    sq.aiMode = 'advance';
+    sq.stance = 'attack';
+    sq.manualHold = false;
+    sq.orderMoveTimer = 0;
+    sq.attackTargetSquadId = undefined;
+    sq.attackTargetStructId = undefined;
+    sq.stuckCount = 0;
+    sq.stuckRecoveries = 0;
+    if (sq.morale < 58) sq.morale = 58;
+    pickAutonomousAttackTarget(sim, sq);
+    ordered++;
+  }
+  if (ordered > 0) {
+    sim.sandboxStarted = true;
+    if (sim.sandboxStartedAt == null) sim.sandboxStartedAt = sim.timeAccumulator;
+    pushBattleLog(sim, 'Semua pasukan diperintahkan MENYERANG!', 'victory');
+    soundFX.playHorn();
+    soundFX.playBattleShout('charge', 0.9);
+  }
+  return ordered;
+}
+
+/**
+ * Manual "Akhiri" (Balance Lab): stop the run and declare the winner by
+ * remaining soldiers. If the outcome was already decided automatically (one
+ * side wiped) that verdict is kept — this only freezes the simulation.
+ */
+export function endBalanceLabBattle(
+  sim: SiegeSimulation,
+): { ok: boolean; winner?: FactionSide | 'draw'; reason?: string } {
+  if (!sim.sandboxMode) return { ok: false, reason: 'Not a sandbox simulation.' };
+  if (sim.sandboxStopped) return { ok: false, reason: 'Already stopped.' };
+  let atk = 0;
+  let def = 0;
+  for (const s of sim.soldiers) {
+    if (!s.alive) continue;
+    if (s.side === 'attacker') atk++;
+    else def++;
+  }
+  const winner: FactionSide | 'draw' =
+    atk === def ? 'draw' : atk > def ? 'attacker' : 'defender';
+  if (sim.sandboxWinner == null) {
+    sim.sandboxWinner = winner;
+    sim.sandboxEndedAt = sim.timeAccumulator;
+    pushBattleLog(
+      sim,
+      winner === 'draw'
+        ? `Dihentikan manual — seri ${atk} vs ${def}.`
+        : `Dihentikan manual — ${winner === 'attacker' ? 'Pasukan KIRI' : 'Pasukan KANAN'} unggul ${Math.max(atk, def)} vs ${Math.min(atk, def)}.`,
+      'info',
+    );
+  }
+  sim.sandboxStopped = true;
+  return { ok: true, winner };
+}
+
+export function getBalanceLabReport(sim: SiegeSimulation): BalanceLabReport {
+  const aliveMap = new Map<string, number>();
+  for (const s of sim.soldiers) {
+    if (!s.alive) continue;
+    const key = balanceStatKey(s.side, s.unitType);
+    aliveMap.set(key, (aliveMap.get(key) ?? 0) + 1);
+  }
+  const units: BalanceLabUnitStat[] = Object.entries(sim.balanceStats ?? {}).map(([key, raw]) => {
+    const alive = aliveMap.get(key) ?? 0;
+    return {
+      ...raw,
+      alive,
+      losses: Math.max(0, raw.spawned - alive),
+    };
+  });
+  let attackerSpawned = 0;
+  let defenderSpawned = 0;
+  let attackerAlive = 0;
+  let defenderAlive = 0;
+  let attackerLosses = 0;
+  let defenderLosses = 0;
+  for (const u of units) {
+    if (u.side === 'attacker') {
+      attackerSpawned += u.spawned;
+      attackerAlive += u.alive;
+      attackerLosses += u.losses;
+    } else {
+      defenderSpawned += u.spawned;
+      defenderAlive += u.alive;
+      defenderLosses += u.losses;
+    }
+  }
+  const started = sim.sandboxStartedAt ?? 0;
+  const winner = sim.sandboxWinner ?? null;
+  const ended = winner != null || sim.sandboxStopped === true;
+  const endTime = sim.sandboxEndedAt ?? sim.timeAccumulator;
+  return {
+    winner,
+    ended,
+    stopped: sim.sandboxStopped === true,
+    durationSec: sim.sandboxStarted ? Math.max(0, endTime - started) : 0,
+    firstBloodSec:
+      sim.sandboxFirstBloodAt != null && sim.sandboxStarted
+        ? Math.max(0, sim.sandboxFirstBloodAt - started)
+        : null,
+    attackerAlive,
+    defenderAlive,
+    attackerSpawned,
+    defenderSpawned,
+    attackerLosses,
+    defenderLosses,
+    units,
+  };
 }
 
 export function buildWebGLFrameData(
@@ -8199,7 +8790,8 @@ export function buildWebGLFrameData(
   }
 
   // 4c. Player Rally Point Flag (Gold/Cyan Beacon Ring + Flagpole + Waving Banner)
-  {
+  // Hidden in Balance Lab: each squad gets its own rally marker below instead.
+  if (!sim.sandboxMode) {
     const rx = sim.playerRallyPoint.x;
     const ry = sim.playerRallyPoint.y;
     const rh = sampleHeightAt(sim.landscape, rx, ry);
@@ -8247,6 +8839,51 @@ export function buildWebGLFrameData(
       b: 0.18,
       a: 0.96,
     });
+  } else {
+    // Balance Lab faction rally flags — ONE per faction (red '<' left, blue '>' right),
+    // visible from the moment the lab opens, gone once the battle starts (Serang).
+    if (!sim.sandboxStarted) {
+      for (const side of ['attacker', 'defender'] as const) {
+        const rp = balanceLabRallyPoint(side, sim.landscape.worldSize);
+        const rx = rp.x;
+        const ry = rp.y;
+        const rh = sampleHeightAt(sim.landscape, rx, ry);
+        const rIso = worldToIso25D(rx, ry, rh);
+        const sx = (rIso.x - camX) * zoom;
+        const sy = (rIso.y - camY) * zoom;
+        const isLeft = side === 'attacker';
+        const cr = isLeft ? 0.95 : 0.16;
+        const cg = isLeft ? 0.42 : 0.5;
+        const cb = isLeft ? 0.24 : 0.98;
+        const pulse = 0.78 + 0.22 * Math.sin(sim.timeAccumulator * 4 + (isLeft ? 0 : 2.5));
+        const ringR = 34;
+        const pN = worldToIso25D(rx, ry - ringR, sampleHeightAt(sim.landscape, rx, ry - ringR));
+        const pE = worldToIso25D(rx + ringR, ry, sampleHeightAt(sim.landscape, rx + ringR, ry));
+        const pS = worldToIso25D(rx, ry + ringR, sampleHeightAt(sim.landscape, rx, ry + ringR));
+        const pW = worldToIso25D(rx - ringR, ry, sampleHeightAt(sim.landscape, rx - ringR, ry));
+        const pts = [pN, pE, pS, pW].map((pt) => ({ x: (pt.x - camX) * zoom, y: (pt.y - camY) * zoom }));
+        for (let k = 0; k < 4; k++) {
+          const a = pts[k];
+          const b = pts[(k + 1) % 4];
+          // Double-stroke each edge so the ring stays crisp at half-res rendering.
+          lines.push({ x0: a.x, y0: a.y, x1: b.x, y1: b.y, r: cr, g: cg, b: cb, a: pulse });
+          lines.push({ x0: a.x, y0: a.y + 1.5, x1: b.x, y1: b.y + 1.5, r: cr, g: cg, b: cb, a: pulse * 0.7 });
+        }
+        // Flagpole + waving pennant above the ring
+        const poleH = Math.round(22 * uiScale);
+        lines.push({ x0: sx, y0: sy, x1: sx, y1: sy - poleH, r: 0.25, g: 0.22, b: 0.18, a: 0.9 });
+        rects.push({
+          x: sx + 1,
+          y: sy - poleH,
+          w: Math.round(11 * uiScale),
+          h: Math.round(6 * uiScale),
+          r: cr,
+          g: cg,
+          b: cb,
+          a: 0.96,
+        });
+      }
+    }
   }
 
   // 5. Projectiles & Particles (true 3D linear/parabolic height interpolation so lasers/arrows never bend over terrain!)

@@ -62,6 +62,9 @@ const LAUNCH_MODE = import.meta.env.VITE_LAUNCH_MODE === '1';
 const VoxelGeneratorView = React.lazy(() =>
   import('./components/VoxelGeneratorView').then((m) => ({ default: m.VoxelGeneratorView })),
 );
+const BalanceLabView = React.lazy(() =>
+  import('./components/BalanceLabView').then((m) => ({ default: m.BalanceLabView })),
+);
 
 class AppErrorBoundary extends React.Component<
   { children: React.ReactNode },
@@ -1148,6 +1151,24 @@ export default function App() {
                           : (lang === 'id' ? 'Mulai Skirmish 2 Benteng' : 'Start Twin-Fortress Skirmish')}
                       </span>
                     </button>
+                    {!LAUNCH_MODE && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          soundFX.playClick();
+                          setScreen('BALANCE_LAB');
+                        }}
+                        className="imperial-btn px-4 py-2.5 text-xs rounded-sm flex items-center gap-1.5 shrink-0"
+                        title={
+                          lang === 'id'
+                            ? 'Sandbox uji balance pertempuran 3 panel'
+                            : '3-panel battle balance sandbox'
+                        }
+                      >
+                        <Swords className="w-4 h-4" />
+                        <span>{lang === 'id' ? 'Balance Lab' : 'Balance Lab'}</span>
+                      </button>
+                    )}
                     <div className="text-[11px] text-[#B6A489] leading-snug">
                       {lang === 'id'
                         ? 'Rekrut pasukan dari Barak/Bengkel, hancurkan Markas Utama musuh, & perbaiki benteng saat aman.'
@@ -1331,6 +1352,17 @@ export default function App() {
               setScreen('TITLE_MENU');
             }}
           />
+        )}
+
+        {/* 2b. BALANCE LAB SANDBOX */}
+        {screen === 'BALANCE_LAB' && !LAUNCH_MODE && (
+          <React.Suspense fallback={null}>
+            <BalanceLabView
+              initialThemeId={activeVoxelThemeId}
+              lang={lang}
+              onBack={() => setScreen('TITLE_MENU')}
+            />
+          </React.Suspense>
         )}
 
         {/* 3. UNIFIED THEME & FORTRESS STUDIO (MULTI-TAB) */}

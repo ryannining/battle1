@@ -8,6 +8,7 @@ import {
   effectiveRangeFor,
   unitReloadSeconds,
   applyThemeUnitStats,
+  unitSpacingFromVoxelBbox,
 } from '../src/engine/siegeEngine';
 import { characterFootprintVoxels } from '../src/engine/voxel';
 import { UNIT_DEFINITIONS } from '../src/data/campaigns';
@@ -18,7 +19,7 @@ const SEED = process.argv[3] ?? 'BALANCE-PREHISTORIC';
 
 const map = generateSkirmishMap(SEED, 'river_valley', 'three_kingdoms', 'left');
 
-// Mirror what the game passes from the active theme: voxel bbox × 1.2.
+// Mirror what the game passes from the active theme: voxel bbox × 1.2 converted to world units.
 let spacing: Partial<Record<UnitTypeId, number>> = {};
 let theme: any = null;
 try {
@@ -26,19 +27,20 @@ try {
   spacing = Object.fromEntries(
     (theme.entries ?? [])
       .filter((e: any) => e.character && (e.gameSlot?.kind === 'unit' || e.gameSlot?.kind === 'siege'))
-      .map((e: any) => [e.gameSlot.id, characterFootprintVoxels(e.character) * 1.2]),
+      .map((e: any) => [e.gameSlot.id, unitSpacingFromVoxelBbox(characterFootprintVoxels(e.character))]),
   );
 } catch {
   console.warn('[balance] default.json tidak terbaca, pakai fallback stats.footprint');
 }
 
+// Apply theme stat overrides BEFORE creating the simulation so spawned squads inherit them.
+applyThemeUnitStats(theme?.unitStats ?? null);
 const sim = createInitialSiegeSimulation(
   map, 'attacker', '#b06a2b', '#6b7a3a',
   undefined, 'clear', 'noon', 'normal', 'three_kingdoms', spacing,
 );
 
 if (theme) {
-  applyThemeUnitStats(theme.unitStats);
   sim.unitProjectiles = { ...(theme.projectiles ?? {}), ...(theme.textConfig?.projectiles ?? {}) };
   sim.themeTextConfig = theme.textConfig;
 }

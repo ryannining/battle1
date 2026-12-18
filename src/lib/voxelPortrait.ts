@@ -94,7 +94,7 @@ export function renderVoxelPortraitDataUrl(
   const timeSec = opts?.timeSec ?? 0.2;
   const bs = normalizeVoxelBakeSettings(opts?.bakeSettings);
   const portraitBs: VoxelBakeSettings = { ...bs, aoRays: Math.min(4, bs.aoRays) };
-  const cacheKey = `${px}|${yawDeg}|${anim}|${timeSec}|${portraitBs.sunIntensity}|${portraitBs.ambientIntensity}|${portraitBs.gamma}|${portraitBs.sunAzimuth}|${portraitBs.sunElevation}|${portraitBs.sharpen}`;
+  const cacheKey = `${px}|${yawDeg}|${anim}|${timeSec}|${portraitBs.sunIntensity}|${portraitBs.ambientIntensity}|${portraitBs.gamma}|${portraitBs.sunAzimuth}|${portraitBs.sunElevation}|${portraitBs.sharpen}|${portraitBs.shareSkyVis ? 1 : 0}`;
 
   let sub = PORTRAIT_DATA_URL_CACHE.get(character);
   if (!sub) {

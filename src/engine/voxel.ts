@@ -4175,6 +4175,469 @@ function traceOccRayDDA(
   return false;
 }
 
+// ---------------------------------------------------------------- shared bake lighting
+// The face-lighting computation below used to exist as two near-identical copies
+// (collectVoxelFaces + rasterizeVoxelBakeToCanvas) plus a third copy of the
+// ground-shadow finish. All bake paths now share these helpers so a lighting fix
+// can no longer land in one copy and silently diverge in the other.
+//
+// Per-voxel sky-visibility (AO) cache — "1x hitung untuk 8 kamera":
+// skyVis depends ONLY on model-space geometry (part pose at timeSec) + aoRays.
+// Under a rigid yaw rotation the hemisphere integral above a face does not change,
+// so it is computed once in model space (yaw = 0, where model space == world
+// space) and reused by all 8 bake cameras. The key sun ray is still traced per
+// direction (1 ray/face, cheap, and genuinely direction-dependent because the
+// sun is fixed in world space while the model rotates). VoxelCharacter objects
+// are treated as immutable after first bake: edits produce a new object
+// (applyVoxelPatch deep-copies), matching the existing collapseCharCache and
+// previewBakeCacheRef WeakMap precedent in this codebase.
+
+/** 3D occupancy grid (1-voxel bitset + 4x4x4 brick skip bits) for AO / sun rays. */
+interface LightingGrid {
+  occBits: Uint32Array | null;
+  brickBits: Uint32Array | null;
+  bMinX: number;
+  bMinY: number;
+  bMinZ: number;
+  gSx: number;
+  gSy: number;
+  gSz: number;
+  gRowStride: number;
+  gLayerStride: number;
+  bRowStride: number;
+  bLayerStride: number;
+  wMinX: number;
+  wMaxX: number;
+  wMinY: number;
+  wMaxY: number;
+  wMinZ: number;
+  wMaxZ: number;
+}
+
+/**
+ * Tight world-space AABB from part corners + 1-voxel occupancy bitset for
+ * cross-part AO & sun-ray self-shadowing. The grid is built from `prepared`
+ * transforms, so callers pass the pose they need (yaw = 0 for the model-space
+ * skyVis reference pass, the bake yaw for sun rays). Returns occBits null when
+ * the grid would exceed 16M voxels (callers then skip all rays, as before).
+ */
+function buildLightingGrid(
+  prepared: WorldPartTransform[],
+  isVoxel: (ch: string) => boolean,
+): LightingGrid {
+  let wMinX = Infinity, wMaxX = -Infinity;
+  let wMinY = Infinity, wMaxY = -Infinity;
+  let wMinZ = Infinity, wMaxZ = -Infinity;
+  for (const { part, M, T, ox0, oy0, oz0 } of prepared) {
+    const [sx, sy, sz] = part.size;
+    for (const dx of [0, sx - 1]) {
+      for (const dy of [0, sy - 1]) {
+        for (const dz of [0, sz - 1]) {
+          const wx = ox0 + dx, wy = oy0 + dy, wz = oz0 + dz;
+          const cx = M[0] * wx + M[1] * wy + M[2] * wz + T[0];
+          const cy = M[3] * wx + M[4] * wy + M[5] * wz + T[1];
+          const cz = M[6] * wx + M[7] * wy + M[8] * wz + T[2];
+          if (cx < wMinX) wMinX = cx; if (cx > wMaxX) wMaxX = cx;
+          if (cy < wMinY) wMinY = cy; if (cy > wMaxY) wMaxY = cy;
+          if (cz < wMinZ) wMinZ = cz; if (cz > wMaxZ) wMaxZ = cz;
+        }
+      }
+    }
+  }
+  const bMinX = Math.floor(wMinX) - 2;
+  const bMinY = Math.floor(wMinY) - 2;
+  const bMinZ = Math.floor(wMinZ) - 2;
+  const gSx = Math.max(4, Math.ceil(wMaxX) - bMinX + 3);
+  const gSy = Math.max(4, Math.ceil(wMaxY) - bMinY + 3);
+  const gSz = Math.max(4, Math.ceil(wMaxZ) - bMinZ + 3);
+  const totalGridVoxels = gSx * gSy * gSz;
+  const occBits = prepared.length && Number.isFinite(wMinX) && totalGridVoxels <= 16_000_000
+    ? ensureAoBits(totalGridVoxels)
+    : null;
+  const gRowStride = gSx;
+  const gLayerStride = gSx * gSz;
+  const bSx = (gSx + 3) >>> 2;
+  const bSy = (gSy + 3) >>> 2;
+  const bSz = (gSz + 3) >>> 2;
+  const bRowStride = bSx;
+  const bLayerStride = bSx * bSz;
+  const brickBits = occBits ? ensureBrickBits(bSx * bSy * bSz) : null;
+
+  if (occBits) {
+    for (let pi = 0; pi < prepared.length; pi++) {
+      const { part, M, T, ox0, oy0, oz0 } = prepared[pi];
+      const [sx, sy, sz] = part.size;
+      const layers = part.layers ?? [];
+      for (let y = 0; y < sy; y++) {
+        const layer = layers[y] ?? '';
+        if (!layer) continue;
+        const wy = oy0 + y;
+        for (let z = 0; z < sz; z++) {
+          const rowOff = z * sx;
+          const wz = oz0 + z;
+          for (let x = 0; x < sx; x++) {
+            const ch = layer[rowOff + x];
+            if (!isVoxel(ch)) continue;
+            const wx = ox0 + x;
+            const cx = M[0] * wx + M[1] * wy + M[2] * wz + T[0];
+            const cy = M[3] * wx + M[4] * wy + M[5] * wz + T[1];
+            const cz = M[6] * wx + M[7] * wy + M[8] * wz + T[2];
+            const ix = Math.floor(cx) - bMinX;
+            const iy = Math.floor(cy) - bMinY;
+            const iz = Math.floor(cz) - bMinZ;
+            if (ix >= 0 && ix < gSx && iy >= 0 && iy < gSy && iz >= 0 && iz < gSz) {
+              const bi = iy * gLayerStride + iz * gRowStride + ix;
+              occBits[bi >>> 5] |= 1 << (bi & 31);
+              if (brickBits) {
+                const kbi = (iy >>> 2) * bLayerStride + (iz >>> 2) * bRowStride + (ix >>> 2);
+                brickBits[kbi >>> 5] |= 1 << (kbi & 31);
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+  return {
+    occBits, brickBits,
+    bMinX, bMinY, bMinZ, gSx, gSy, gSz,
+    gRowStride, gLayerStride, bRowStride, bLayerStride,
+    wMinX, wMaxX, wMinY, wMaxY, wMinZ, wMaxZ,
+  };
+}
+
+/** World XZ extent of the ground-shadow grid, padded for the sun slant. */
+function groundShadowGeometry(
+  wMinX: number, wMinZ: number, wMaxX: number, wMaxZ: number, wMaxY: number,
+  sun: V3,
+): { gBaseX: number; gBaseZ: number; gmW: number; gmD: number } {
+  const sunHorizSlope = Math.hypot(sun[0], sun[2]) / Math.max(0.25, sun[1]);
+  const gmPad = Math.min(120, Math.max(20, Math.ceil(Math.max(0, wMaxY) * Math.max(0.65, sunHorizSlope)) + 14));
+  const gBaseX = Math.floor(wMinX) - gmPad;
+  const gBaseZ = Math.floor(wMinZ) - gmPad;
+  const gmW = Math.max(8, Math.ceil(wMaxX) - gBaseX + gmPad + 2);
+  const gmD = Math.max(8, Math.ceil(wMaxZ) - gBaseZ + gmPad + 2);
+  return { gBaseX, gBaseZ, gmW, gmD };
+}
+
+/**
+ * Raytrace the ground shadow into `groundBuf` (1 sun ray + aoRays sky-dome rays
+ * per ground cell — dome lights stay here by design, see Task 1), clear shadow
+ * under solid ground voxels (contact AO), and extract the tight alpha map.
+ * Returns undefined when there is no shadow to draw. Behaviour is identical
+ * to the two inline copies this replaces.
+ */
+function finishGroundShadowMap(
+  grid: LightingGrid,
+  groundBuf: Float32Array | null,
+  gBaseX: number, gBaseZ: number, gmW: number, gmD: number,
+  bs: VoxelBakeSettings,
+): GroundShadowMap | undefined {
+  if (!groundBuf || !grid.occBits || !grid.brickBits) return undefined;
+  traceGroundShadowGrid(
+    grid.occBits, grid.brickBits,
+    grid.bMinX, grid.bMinY, grid.bMinZ, grid.gSx, grid.gSy, grid.gSz,
+    grid.gRowStride, grid.gLayerStride, grid.bRowStride, grid.bLayerStride,
+    groundBuf, gBaseX, gBaseZ, gmW, gmD, grid.wMaxY, bs,
+  );
+  const occBits = grid.occBits;
+  const iy0 = 0 - grid.bMinY;
+  const iy1 = 1 - grid.bMinY;
+  if (iy0 >= 0 && iy1 < grid.gSy) {
+    const off0 = iy0 * grid.gLayerStride;
+    const off1 = iy1 * grid.gLayerStride;
+    for (let gz = 0; gz < gmD; gz++) {
+      const iz = gBaseZ + gz - grid.bMinZ;
+      if (iz < 1 || iz >= grid.gSz - 1) continue;
+      const row = gz * gmW;
+      const zOff0 = off0 + iz * grid.gRowStride;
+      const zOff1 = off1 + iz * grid.gRowStride;
+      for (let gx = 0; gx < gmW; gx++) {
+        if (!groundBuf[row + gx]) continue;
+        const ix = gBaseX + gx - grid.bMinX;
+        if (ix < 1 || ix >= grid.gSx - 1) continue;
+        const b0 = zOff0 + ix;
+        const b1 = zOff1 + ix;
+        if (
+          (occBits[b0 >>> 5] & (1 << (b0 & 31))) !== 0 &&
+          (occBits[b1 >>> 5] & (1 << (b1 & 31))) !== 0 &&
+          (occBits[(b0 - 1) >>> 5] & (1 << ((b0 - 1) & 31))) !== 0 &&
+          (occBits[(b0 + 1) >>> 5] & (1 << ((b0 + 1) & 31))) !== 0 &&
+          (occBits[(b0 - grid.gRowStride) >>> 5] & (1 << ((b0 - grid.gRowStride) & 31))) !== 0 &&
+          (occBits[(b0 + grid.gRowStride) >>> 5] & (1 << ((b0 + grid.gRowStride) & 31))) !== 0
+        ) {
+          groundBuf[row + gx] = 0;
+        }
+      }
+    }
+  }
+  // Crisp unblurred voxel ground shadow (no box blur)
+  let sMinX = gmW, sMaxX = -1, sMinZ = gmD, sMaxZ = -1;
+  const MAX_ALPHA = GROUND_SHADOW_MAX_ALPHA;
+  for (let gz = 0; gz < gmD; gz++) {
+    const row = gz * gmW;
+    for (let gx = 0; gx < gmW; gx++) {
+      if (groundBuf[row + gx] * MAX_ALPHA >= 0.012) {
+        if (gx < sMinX) sMinX = gx;
+        if (gx > sMaxX) sMaxX = gx;
+        if (gz < sMinZ) sMinZ = gz;
+        if (gz > sMaxZ) sMaxZ = gz;
+      }
+    }
+  }
+  if (sMaxX < sMinX || sMaxZ < sMinZ) return undefined;
+  const sw = sMaxX - sMinX + 1;
+  const sd = sMaxZ - sMinZ + 1;
+  const baseX = gBaseX + sMinX;
+  const baseZ = gBaseZ + sMinZ;
+  const alpha = new Uint8Array(sw * sd);
+  for (let z = 0; z < sd; z++) {
+    const srcRow = (sMinZ + z) * gmW + sMinX;
+    const dstRow = z * sw;
+    for (let x = 0; x < sw; x++) {
+      const v = Math.min(1, groundBuf[srcRow + x]);
+      alpha[dstRow + x] = Math.min(255, Math.round(v * MAX_ALPHA * 255));
+    }
+  }
+  return { baseX, baseZ, w: sw, d: sd, alpha };
+}
+
+/** Per-face lighting result shared by the face-list and rasterizer bake paths. */
+interface FaceLight {
+  skyVis: number;
+  sunVis: number;
+  /** Clamped MagicaVoxel-style shade (0.06..1.45) before tone multipliers. */
+  shade: number;
+  /** 'w' warm sunlit, 'n' neutral, 'c' cool/shadowed. */
+  tone: 'w' | 'n' | 'c';
+}
+
+interface FaceLightCtx {
+  grid: LightingGrid;
+  sun: V3;
+  bs: VoxelBakeSettings;
+}
+
+/**
+ * THE single face-lighting computation for all bake paths: sky-dome AO rays +
+ * 1 key-sun ray + MagicaVoxel-style shade & tone. Pass `skyVisCached` (from the
+ * per-voxel cache) to skip the dome rays; pass undefined to trace them (used
+ * by the cache builder itself and as a defensive fallback on cache miss).
+ * Pass `traceSun: false` in the model-space reference pass — the sun ray is
+ * genuinely direction-dependent and is always traced per bake direction.
+ * Writes into `out` (caller-provided scratch) to keep the hot face loop
+ * allocation-free. Light-emitting voxels never call this: their colour does
+ * not use skyVis/sunVis at all (callers branch on char.lights first).
+ */
+function computeFaceLight(
+  ctx: FaceLightCtx,
+  out: FaceLight,
+  rx0: number, ry0: number, rz0: number,
+  wnY: number,
+  activeDomes: V3[],
+  nDotSun: number,
+  cy: number,
+  skyVisCached: number | undefined,
+  traceSun: boolean,
+): FaceLight {
+  const { grid, sun, bs } = ctx;
+  let skyVis = 1.0;
+  let sunVis = nDotSun > 0.06 ? 1.0 : 0.0;
+  if (grid.occBits && grid.brickBits) {
+    if (skyVisCached !== undefined) {
+      skyVis = skyVisCached;
+    } else if (activeDomes.length > 0) {
+      let open = 0;
+      for (let di = 0; di < activeDomes.length; di++) {
+        const dl = activeDomes[di];
+        if (
+          !traceOccRayDDA(
+            grid.occBits, grid.brickBits,
+            grid.bMinX, grid.bMinY, grid.bMinZ, grid.gSx, grid.gSy, grid.gSz,
+            grid.gRowStride, grid.gLayerStride, grid.bRowStride, grid.bLayerStride,
+            rx0, ry0, rz0, dl[0], dl[1], dl[2], 9.0,
+          )
+        ) {
+          open++;
+        }
+      }
+      skyVis = open / activeDomes.length;
+    }
+    if (traceSun && sunVis > 0 && bs.sunIntensity > 0.01) {
+      if (
+        traceOccRayDDA(
+          grid.occBits, grid.brickBits,
+          grid.bMinX, grid.bMinY, grid.bMinZ, grid.gSx, grid.gSy, grid.gSz,
+          grid.gRowStride, grid.gLayerStride, grid.bRowStride, grid.bLayerStride,
+          rx0, ry0, rz0, sun[0], sun[1], sun[2], 48.0,
+        )
+      ) {
+        sunVis = 0.0;
+      }
+    }
+  }
+  const baseGroundBounce = wnY <= 0.45 && cy <= 2.5 ? ((2.5 - Math.max(0, cy)) / 2.5) * 0.06 : 0;
+  // MagicaVoxel-style lighting: cool sky-dome ambient + warm directional key sun.
+  const ambient = (0.12 + 0.44 * skyVis) * bs.ambientIntensity;
+  const sunAdd = (nDotSun > 0 ? (wnY > 0.45 ? 0.44 : 0.50) * nDotSun * sunVis : 0) * bs.sunIntensity;
+  const rawShade = ambient * (1 - baseGroundBounce) + sunAdd;
+  out.skyVis = skyVis;
+  out.sunVis = sunVis;
+  out.shade = Math.max(0.06, Math.min(1.45, rawShade));
+  out.tone = sunVis < 0.5 || nDotSun <= 0.02 || skyVis < 0.68 ? 'c' : nDotSun > 0.18 ? 'w' : 'n';
+  return out;
+}
+
+/**
+ * Per-(voxel, face) sky visibility in model space (yaw = 0 reference pose).
+ * Dense layout: index ((partBase[pi] + voxelIdx) * 5 + faceDefIdx), value
+ * round(skyVis * 254); 255 = not computed (face never visited by the builder,
+ * e.g. a light voxel — callers fall back to tracing, exactly like before).
+ */
+interface SkyVisCache {
+  data: Uint8Array;
+  partBase: number[];
+  totalVoxels: number;
+}
+
+const skyVisCacheByChar = new WeakMap<VoxelCharacter, Map<string, SkyVisCache>>();
+const SKY_VIS_CACHE_MAX_ENTRIES = 32;
+const SKY_VIS_CACHE_MAX_VOXELS = 8_000_000;
+
+/** Cache key: geometry is the char object itself (immutable after first bake),
+ *  pose is (anim, timeSec), dome set is aoRays. Sun/gamma/sharpen/ambient are
+ *  deliberately NOT in the key: skyVis does not depend on them. */
+function skyVisCacheKey(anim: string, timeSec: number, aoRays: number): string {
+  return `${anim}|${String(timeSec)}|${aoRays}`;
+}
+
+function getOrBuildSkyVisCache(
+  char: VoxelCharacter,
+  anim: string,
+  timeSec: number,
+  bs: VoxelBakeSettings,
+): SkyVisCache | null {
+  if (!bs.shareSkyVis) return null; // OFF: skip the cache entirely — dome rays are traced per direction, exactly like before the cache.
+  if (bs.aoRays <= 0) return null; // skyVis is uniformly 1.0; no rays needed anywhere.
+  let perChar = skyVisCacheByChar.get(char);
+  if (!perChar) {
+    perChar = new Map<string, SkyVisCache>();
+    skyVisCacheByChar.set(char, perChar);
+  }
+  const key = skyVisCacheKey(anim, timeSec, bs.aoRays);
+  const hit = perChar.get(key);
+  if (hit) return hit;
+  const built = buildSkyVisCache(char, anim, timeSec, bs);
+  if (!built) return null;
+  if (perChar.size >= SKY_VIS_CACHE_MAX_ENTRIES) {
+    const oldest = perChar.keys().next().value;
+    if (oldest !== undefined) perChar.delete(oldest);
+  }
+  perChar.set(key, built);
+  return built;
+}
+
+/**
+ * Reference pass: trace the sky-dome rays ONCE per (pose, aoRays) at yaw = 0,
+ * where model space == world space, and store skyVis per (part, voxel, face).
+ * All 8 bake directions then reuse these values instead of re-tracing.
+ * Visits the same faces the direction passes emit (same adjacency + interior
+ * tests, but no camera VIEW filter — every surface face is visible from some
+ * direction). Light voxels are skipped: their colour never uses skyVis.
+ */
+function buildSkyVisCache(
+  char: VoxelCharacter,
+  anim: string,
+  timeSec: number,
+  bs: VoxelBakeSettings,
+): SkyVisCache | null {
+  const prepared = resolveWorldPartTransforms(char, anim, timeSec, 0);
+  if (!prepared.length) return null;
+  let totalVoxels = 0;
+  const partBase: number[] = [];
+  for (const { part } of prepared) {
+    partBase.push(totalVoxels);
+    totalVoxels += part.size[0] * part.size[1] * part.size[2];
+  }
+  if (totalVoxels <= 0 || totalVoxels > SKY_VIS_CACHE_MAX_VOXELS) return null;
+  const validHex: Record<string, boolean> = {};
+  for (const [k, hex] of Object.entries(char.palette ?? {})) {
+    if (k !== '0' && isHex(hex)) validHex[k] = true;
+  }
+  const grid = buildLightingGrid(prepared, (ch) => ch !== '' && ch !== '0' && validHex[ch] === true);
+  const data = new Uint8Array(totalVoxels * 5);
+  data.fill(255);
+  if (!grid.occBits || !grid.brickBits) {
+    // Grid too large for rays: skyVis is uniformly 1.0 (same as the old code,
+    // which skipped all rays without a grid). Store all-ones so callers still
+    // skip dome rays for this pose.
+    data.fill(254);
+    return { data, partBase, totalVoxels };
+  }
+  const domeLights = getDomeLights(bs.aoRays);
+  const sun = getSunVectorFromBake(bs);
+  const ctx: FaceLightCtx = { grid, sun, bs };
+  const fl: FaceLight = { skyVis: 1, sunVis: 1, shade: 1, tone: 'n' };
+  const lightDefs = char.lights;
+  for (let pi = 0; pi < prepared.length; pi++) {
+    const { part, M, T, ox0, oy0, oz0 } = prepared[pi];
+    const [sx, sy, sz] = part.size;
+    const layers = part.layers ?? [];
+    for (let y = 0; y < sy; y++) {
+      const layer = layers[y] ?? '';
+      if (!layer) continue;
+      const layerDown = y > 0 ? (layers[y - 1] ?? '') : '';
+      const layerUp = y < sy - 1 ? (layers[y + 1] ?? '') : '';
+      const interiorY = y > 0 && y < sy - 1;
+      const wy = oy0 + y;
+      for (let z = 0; z < sz; z++) {
+        const rowOff = z * sx;
+        const interiorYZ = interiorY && z > 0 && z < sz - 1;
+        const wz = oz0 + z;
+        for (let x = 0; x < sx; x++) {
+          const idx = rowOff + x;
+          const ch = layer[idx];
+          if (!ch || ch === '0' || !validHex[ch]) continue;
+          if (lightDefs?.[ch]) continue;
+          if (interiorYZ && x > 0 && x < sx - 1) {
+            const cL = layer[idx - 1], cR = layer[idx + 1];
+            const cB = layer[idx - sx], cF = layer[idx + sx];
+            const cD = layerDown[idx], cU = layerUp[idx];
+            if (
+              cL && cL !== '0' && cR && cR !== '0' &&
+              cB && cB !== '0' && cF && cF !== '0' &&
+              cD && cD !== '0' && cU && cU !== '0'
+            ) continue;
+          }
+          const wx = ox0 + x;
+          const cx = M[0] * wx + M[1] * wy + M[2] * wz + T[0];
+          const cy = M[3] * wx + M[4] * wy + M[5] * wz + T[1];
+          const cz = M[6] * wx + M[7] * wy + M[8] * wz + T[2];
+          const vBase = (partBase[pi] + (y * sz + z) * sx + x) * 5;
+          for (let fi = 0; fi < FACE_DEFS.length; fi++) {
+            const face = FACE_DEFS[fi];
+            const nx = x + face.d[0], ny = y + face.d[1], nz = z + face.d[2];
+            if (nx >= 0 && nx < sx && ny >= 0 && ny < sy && nz >= 0 && nz < sz) {
+              const adjLayer = face.d[1] === 1 ? layerUp : face.d[1] === -1 ? layerDown : layer;
+              const adjCh = adjLayer[nz * sx + nx];
+              if (adjCh && adjCh !== '0' && validHex[adjCh]) continue;
+            }
+            const wn = applyMat(M, face.n);
+            const activeDomes = domeLights.filter((dl) => dot3(wn, dl) > 0.06);
+            computeFaceLight(
+              ctx, fl,
+              cx + wn[0] * 1.06, cy + wn[1] * 1.06, cz + wn[2] * 1.06,
+              wn[1], activeDomes, dot3(wn, sun), cy, undefined, false,
+            );
+            data[vBase + fi] = Math.max(0, Math.min(254, Math.round(fl.skyVis * 254)));
+          }
+        }
+      }
+    }
+  }
+  return { data, partBase, totalVoxels };
+}
+
 /**
  * Simulate a white ground plane (y = 0.05, normal [0, 1, 0]) under the exact same
  * 6-ray DDA lighting equation as voxel faces, then convert light loss (1 - shade/litRef)
@@ -4378,116 +4841,41 @@ export function collectVoxelFaces(
   }
 
   const prepared = resolveWorldPartTransforms(char, anim, timeSec, yawDeg);
-  let wMinX = Infinity, wMaxX = -Infinity;
-  let wMinY = Infinity, wMaxY = -Infinity;
-  let wMinZ = Infinity, wMaxZ = -Infinity;
-
-  for (const { part, M, T, ox0, oy0, oz0 } of prepared) {
-    const [sx, sy, sz] = part.size;
-
-    // Tight world-space AABB from part corners for the 3D AO/shadow occupancy grid
-    for (const dx of [0, sx - 1]) {
-      for (const dy of [0, sy - 1]) {
-        for (const dz of [0, sz - 1]) {
-          const wx = ox0 + dx, wy = oy0 + dy, wz = oz0 + dz;
-          const cx = M[0] * wx + M[1] * wy + M[2] * wz + T[0];
-          const cy = M[3] * wx + M[4] * wy + M[5] * wz + T[1];
-          const cz = M[6] * wx + M[7] * wy + M[8] * wz + T[2];
-          if (cx < wMinX) wMinX = cx; if (cx > wMaxX) wMaxX = cx;
-          if (cy < wMinY) wMinY = cy; if (cy > wMaxY) wMaxY = cy;
-          if (cz < wMinZ) wMinZ = cz; if (cz > wMaxZ) wMaxZ = cz;
-        }
-      }
-    }
-  }
-
-  if (!prepared.length || !Number.isFinite(wMinX)) {
+  if (!prepared.length) {
     return { faces, minX, maxX, minY, maxY };
   }
 
-  // Build 1-voxel 3D occupancy bitset for cross-part AO & sun-ray self-shadowing
-  const bMinX = Math.floor(wMinX) - 2;
-  const bMinY = Math.floor(wMinY) - 2;
-  const bMinZ = Math.floor(wMinZ) - 2;
-  const gSx = Math.max(4, Math.ceil(wMaxX) - bMinX + 3);
-  const gSy = Math.max(4, Math.ceil(wMaxY) - bMinY + 3);
-  const gSz = Math.max(4, Math.ceil(wMaxZ) - bMinZ + 3);
-  const totalGridVoxels = gSx * gSy * gSz;
-  const useGrid = totalGridVoxels <= 16_000_000;
-  const occBits = useGrid ? ensureAoBits(totalGridVoxels) : null;
-  const gRowStride = gSx;
-  const gLayerStride = gSx * gSz;
-  const bSx = (gSx + 3) >>> 2;
-  const bSy = (gSy + 3) >>> 2;
-  const bSz = (gSz + 3) >>> 2;
-  const bRowStride = bSx;
-  const bLayerStride = bSx * bSz;
-  const brickBits = occBits ? ensureBrickBits(bSx * bSy * bSz) : null;
+  // Sky-dome AO for this pose, computed once in model space and shared by all
+  // 8 bake cameras (null when shareSkyVis is off, aoRays is 0, or the pose is too large to cache).
+  // NOTE: this MUST run BEFORE buildLightingGrid below. Both grids share the
+  // module-level occupancy buffers (ensureAoBits/ensureBrickBits), so building
+  // the reference grid here would refill — and destroy — the direction grid
+  // if it were built first. Order: reference grid (built + fully consumed
+  // inside the cache build), then the direction grid.
+  const skyCache = getOrBuildSkyVisCache(char, anim, timeSec, bs);
 
-  const isOcc = (cx: number, cy: number, cz: number): boolean => {
-    if (!occBits) return false;
-    const ix = Math.round(cx) - bMinX;
-    if (ix < 0 || ix >= gSx) return false;
-    const iy = Math.round(cy) - bMinY;
-    if (iy < 0 || iy >= gSy) return false;
-    const iz = Math.round(cz) - bMinZ;
-    if (iz < 0 || iz >= gSz) return false;
-    const bi = iy * gLayerStride + iz * gRowStride + ix;
-    return (occBits[bi >>> 5] & (1 << (bi & 31))) !== 0;
-  };
+  // Shared 3D occupancy grid (tight AABB + 1-voxel bitset) for cross-part AO
+  // & sun-ray self-shadowing.
+  const grid = buildLightingGrid(prepared, (ch) => ch !== '' && ch !== '0' && validHex[ch] !== undefined);
+
+  if (!Number.isFinite(grid.wMinX)) {
+    return { faces, minX, maxX, minY, maxY };
+  }
 
   const sun = getSunVectorFromBake(bs);
-  const sunHorizSlope = Math.hypot(sun[0], sun[2]) / Math.max(0.25, sun[1]);
   const wantGroundShadow = Boolean(collectOpts?.collectGroundShadow);
-  const gmPad = Math.min(120, Math.max(20, Math.ceil(Math.max(0, wMaxY) * Math.max(0.65, sunHorizSlope)) + 14));
-  const gBaseX = Math.floor(wMinX) - gmPad;
-  const gBaseZ = Math.floor(wMinZ) - gmPad;
-  const gmW = Math.max(8, Math.ceil(wMaxX) - gBaseX + gmPad + 2);
-  const gmD = Math.max(8, Math.ceil(wMaxZ) - gBaseZ + gmPad + 2);
+  const { gBaseX, gBaseZ, gmW, gmD } = groundShadowGeometry(grid.wMinX, grid.wMinZ, grid.wMaxX, grid.wMaxZ, grid.wMaxY, sun);
   const shadowBufs = wantGroundShadow && gmW * gmD <= 2_500_000 ? ensureShadowBufs(gmW * gmD) : null;
   const groundBuf = shadowBufs?.buf ?? null;
 
-  if (occBits) {
-    for (let pi = 0; pi < prepared.length; pi++) {
-      const { part, M, T, ox0, oy0, oz0 } = prepared[pi];
-      const [sx, sy, sz] = part.size;
-      const layers = part.layers ?? [];
-      for (let y = 0; y < sy; y++) {
-        const layer = layers[y] ?? '';
-        if (!layer) continue;
-        const wy = oy0 + y;
-        for (let z = 0; z < sz; z++) {
-          const rowOff = z * sx;
-          const wz = oz0 + z;
-          for (let x = 0; x < sx; x++) {
-            const ch = layer[rowOff + x];
-            if (!ch || ch === '0' || !validHex[ch]) continue;
-            const wx = ox0 + x;
-            const cx = M[0] * wx + M[1] * wy + M[2] * wz + T[0];
-            const cy = M[3] * wx + M[4] * wy + M[5] * wz + T[1];
-            const cz = M[6] * wx + M[7] * wy + M[8] * wz + T[2];
-            const ix = Math.floor(cx) - bMinX;
-            const iy = Math.floor(cy) - bMinY;
-            const iz = Math.floor(cz) - bMinZ;
-            if (ix >= 0 && ix < gSx && iy >= 0 && iy < gSy && iz >= 0 && iz < gSz) {
-              const bi = iy * gLayerStride + iz * gRowStride + ix;
-              occBits[bi >>> 5] |= 1 << (bi & 31);
-              if (brickBits) {
-                const kbi = (iy >>> 2) * bLayerStride + (iz >>> 2) * bRowStride + (ix >>> 2);
-                brickBits[kbi >>> 5] |= 1 << (kbi & 31);
-              }
-            }
-          }
-        }
-      }
-    }
-  }
+  const lightCtx: FaceLightCtx = { grid, sun, bs };
+  const fl: FaceLight = { skyVis: 1, sunVis: 1, shade: 1, tone: 'n' };
 
   for (let pi = 0; pi < prepared.length; pi++) {
     const { part, M, T, ox0, oy0, oz0 } = prepared[pi];
     const [sx, sy, sz] = part.size;
 
-    const vis = FACE_DEFS.flatMap((face) => {
+    const vis = FACE_DEFS.flatMap((face, faceIdx) => {
       const wn = applyMat(M, face.n);
       const nDot = dot3(wn, VIEW);
       if (nDot <= 0.01) return [];
@@ -4496,7 +4884,7 @@ export function collectVoxelFaces(
       const cOff = face.c.map((c) => projectIso(applyMat(M, c))) as [number, number][];
       const nDotSun = dot3(wn, sun);
       const activeDomes = domeLights.filter((dl) => dot3(wn, dl) > 0.06);
-      return [{ d: face.d, wn, wu, wv, nDotSun, activeDomes, depthBias: nDot * 0.5, cOff }];
+      return [{ d: face.d, faceIdx, wn, wu, wv, nDotSun, activeDomes, depthBias: nDot * 0.5, cOff }];
     });
     if (!vis.length) continue;
 
@@ -4548,47 +4936,6 @@ export function collectVoxelFaces(
               if (adjCh && adjCh !== '0' && validHex[adjCh]) continue;
             }
 
-            // 6-light ray tracing on surface: 5 sky-dome rays (0.15 each = 0.75) + 1 key sun (0.25/0.50); floor 0.25
-            let skyVis = 1.0;
-            let sunVis = vf.nDotSun > 0.06 ? 1.0 : 0.0;
-            if (occBits && brickBits) {
-              const rx0 = cx + vf.wn[0] * 1.06;
-              const ry0 = cy + vf.wn[1] * 1.06;
-              const rz0 = cz + vf.wn[2] * 1.06;
-
-              const domes = vf.activeDomes;
-              if (domes.length > 0) {
-                let open = 0;
-                for (let di = 0; di < domes.length; di++) {
-                  const dl = domes[di];
-                  if (
-                    !traceOccRayDDA(
-                      occBits, brickBits,
-                      bMinX, bMinY, bMinZ, gSx, gSy, gSz,
-                      gRowStride, gLayerStride, bRowStride, bLayerStride,
-                      rx0, ry0, rz0, dl[0], dl[1], dl[2], 9.0,
-                    )
-                  ) {
-                    open++;
-                  }
-                }
-                skyVis = open / domes.length;
-              }
-
-              if (sunVis > 0 && bs.sunIntensity > 0.01) {
-                if (
-                  traceOccRayDDA(
-                    occBits, brickBits,
-                    bMinX, bMinY, bMinZ, gSx, gSy, gSz,
-                    gRowStride, gLayerStride, bRowStride, bLayerStride,
-                    rx0, ry0, rz0, sun[0], sun[1], sun[2], 48.0,
-                  )
-                ) {
-                  sunVis = 0.0;
-                }
-              }
-            }
-
             const light = lightDefs?.[ch];
             let faceColor: string;
             if (light) {
@@ -4597,14 +4944,21 @@ export function collectVoxelFaces(
                 ? shadeColor(validHex[ch], light.glow ?? 1.45, 'w', bs.gamma)
                 : shadeColor(validHex[ch], 0.22, 'c', bs.gamma);
             } else {
-              const baseGroundBounce = vf.wn[1] <= 0.45 && cy <= 2.5 ? ((2.5 - Math.max(0, cy)) / 2.5) * 0.06 : 0;
-              // MagicaVoxel-style lighting: cool sky-dome ambient + warm directional key sun.
-              const ambient = (0.12 + 0.44 * skyVis) * bs.ambientIntensity;
-              const sunAdd = (vf.nDotSun > 0 ? (vf.wn[1] > 0.45 ? 0.44 : 0.50) * vf.nDotSun * sunVis : 0) * bs.sunIntensity;
-              const rawShade = ambient * (1 - baseGroundBounce) + sunAdd;
-              const finalShade = Math.max(0.06, Math.min(1.45, rawShade));
-              const tone: 'w' | 'n' | 'c' = sunVis < 0.5 || vf.nDotSun <= 0.02 || skyVis < 0.68 ? 'c' : vf.nDotSun > 0.18 ? 'w' : 'n';
-              faceColor = shadeColor(validHex[ch], finalShade, tone, bs.gamma);
+              // Sky-dome AO from the per-voxel cache (computed once in model
+              // space, shared by all 8 cameras); only the key-sun ray is
+              // traced per direction. On cache miss the dome rays are traced
+              // here exactly as before (defensive fallback).
+              let skyVisCached: number | undefined;
+              if (skyCache) {
+                const v = skyCache.data[(skyCache.partBase[pi] + (y * sz + z) * sx + x) * 5 + vf.faceIdx];
+                if (v !== 255) skyVisCached = v / 254;
+              }
+              computeFaceLight(
+                lightCtx, fl,
+                cx + vf.wn[0] * 1.06, cy + vf.wn[1] * 1.06, cz + vf.wn[2] * 1.06,
+                vf.wn[1], vf.activeDomes, vf.nDotSun, cy, skyVisCached, true,
+              );
+              faceColor = shadeColor(validHex[ch], fl.shade, fl.tone, bs.gamma);
             }
 
             const co = vf.cOff;
@@ -4634,78 +4988,14 @@ export function collectVoxelFaces(
   // Raytrace ground shadow & contact AO (1 sun ray + 5 sky-dome rays per ground cell)
   let groundShadow: GroundShadowMap | undefined;
   if (groundBuf && shadowBufs) {
-    if (occBits && brickBits) {
-      traceGroundShadowGrid(
-        occBits, brickBits,
-        bMinX, bMinY, bMinZ, gSx, gSy, gSz,
-        gRowStride, gLayerStride, bRowStride, bLayerStride,
-        groundBuf, gBaseX, gBaseZ, gmW, gmD, wMaxY, bs,
-      );
-    }
-    if (occBits) {
-      const iy0 = 0 - bMinY;
-      const iy1 = 1 - bMinY;
-      if (iy0 >= 0 && iy1 < gSy) {
-        const off0 = iy0 * gLayerStride;
-        const off1 = iy1 * gLayerStride;
-        for (let gz = 0; gz < gmD; gz++) {
-          const iz = gBaseZ + gz - bMinZ;
-          if (iz < 1 || iz >= gSz - 1) continue;
-          const row = gz * gmW;
-          const zOff0 = off0 + iz * gRowStride;
-          const zOff1 = off1 + iz * gRowStride;
-          for (let gx = 0; gx < gmW; gx++) {
-            if (!groundBuf[row + gx]) continue;
-            const ix = gBaseX + gx - bMinX;
-            if (ix < 1 || ix >= gSx - 1) continue;
-            const b0 = zOff0 + ix;
-            const b1 = zOff1 + ix;
-            if (
-              (occBits[b0 >>> 5] & (1 << (b0 & 31))) !== 0 &&
-              (occBits[b1 >>> 5] & (1 << (b1 & 31))) !== 0 &&
-              (occBits[(b0 - 1) >>> 5] & (1 << ((b0 - 1) & 31))) !== 0 &&
-              (occBits[(b0 + 1) >>> 5] & (1 << ((b0 + 1) & 31))) !== 0 &&
-              (occBits[(b0 - gRowStride) >>> 5] & (1 << ((b0 - gRowStride) & 31))) !== 0 &&
-              (occBits[(b0 + gRowStride) >>> 5] & (1 << ((b0 + gRowStride) & 31))) !== 0
-            ) {
-              groundBuf[row + gx] = 0;
-            }
-          }
-        }
-      }
-    }
-
-    // Crisp unblurred voxel ground shadow (no box blur)
-
-    let sMinX = gmW, sMaxX = -1, sMinZ = gmD, sMaxZ = -1;
-    const MAX_ALPHA = GROUND_SHADOW_MAX_ALPHA;
-    for (let gz = 0; gz < gmD; gz++) {
-      const row = gz * gmW;
-      for (let gx = 0; gx < gmW; gx++) {
-        if (groundBuf[row + gx] * MAX_ALPHA >= 0.012) {
-          if (gx < sMinX) sMinX = gx;
-          if (gx > sMaxX) sMaxX = gx;
-          if (gz < sMinZ) sMinZ = gz;
-          if (gz > sMaxZ) sMaxZ = gz;
-        }
-      }
-    }
-    if (sMaxX >= sMinX && sMaxZ >= sMinZ) {
-      const sw = sMaxX - sMinX + 1;
-      const sd = sMaxZ - sMinZ + 1;
-      const baseX = gBaseX + sMinX;
-      const baseZ = gBaseZ + sMinZ;
-      const alpha = new Uint8Array(sw * sd);
-      for (let z = 0; z < sd; z++) {
-        const srcRow = (sMinZ + z) * gmW + sMinX;
-        const dstRow = z * sw;
-        const wz = baseZ + z;
-        for (let x = 0; x < sw; x++) {
-          const v = Math.min(1, groundBuf[srcRow + x]);
-          const ab = Math.min(255, Math.round(v * MAX_ALPHA * 255));
-          alpha[dstRow + x] = ab;
-          if (ab >= 3) {
-            const wx = baseX + x;
+    groundShadow = finishGroundShadowMap(grid, groundBuf, gBaseX, gBaseZ, gmW, gmD, bs);
+    if (groundShadow) {
+      // Extend the face bounds with the shadow extents (alpha >= 3 only).
+      for (let z = 0; z < groundShadow.d; z++) {
+        const wz = groundShadow.baseZ + z;
+        for (let x = 0; x < groundShadow.w; x++) {
+          if (groundShadow.alpha[z * groundShadow.w + x] >= 3) {
+            const wx = groundShadow.baseX + x;
             const spx = wx - wz;
             const spy = (wx + wz) * 0.5;
             if (spx - 1.2 < minX) minX = spx - 1.2;
@@ -4715,7 +5005,6 @@ export function collectVoxelFaces(
           }
         }
       }
-      groundShadow = { baseX, baseZ, w: sw, d: sd, alpha };
     }
   }
 
@@ -5044,94 +5333,35 @@ function rasterizeVoxelBakeToCanvas(
   }
 
   const prepared = resolveWorldPartTransforms(char, anim, timeSec, yawDeg);
-  let wMinX = Infinity, wMaxX = -Infinity, wMinY = Infinity, wMaxY = -Infinity, wMinZ = Infinity, wMaxZ = -Infinity;
+  if (!prepared.length) return;
 
-  for (const { part, M, T, ox0, oy0, oz0 } of prepared) {
-    const [sx, sy, sz] = part.size;
-    for (const dx of [0, sx - 1]) {
-      for (const dy of [0, sy - 1]) {
-        for (const dz of [0, sz - 1]) {
-          const wx = ox0 + dx, wy = oy0 + dy, wz = oz0 + dz;
-          const cx = M[0] * wx + M[1] * wy + M[2] * wz + T[0];
-          const cy = M[3] * wx + M[4] * wy + M[5] * wz + T[1];
-          const cz = M[6] * wx + M[7] * wy + M[8] * wz + T[2];
-          if (cx < wMinX) wMinX = cx; if (cx > wMaxX) wMaxX = cx;
-          if (cy < wMinY) wMinY = cy; if (cy > wMaxY) wMaxY = cy;
-          if (cz < wMinZ) wMinZ = cz; if (cz > wMaxZ) wMaxZ = cz;
-        }
-      }
-    }
-  }
-  if (!prepared.length || !Number.isFinite(wMinX)) return;
+  // Sky-dome AO for this pose, computed once in model space and shared by all
+  // 8 bake cameras (null when shareSkyVis is off, aoRays is 0, or the pose is too large to cache).
+  // NOTE: this MUST run BEFORE buildLightingGrid below — both grids share the
+  // module-level occupancy buffers, so building the reference grid here would
+  // refill (and destroy) a direction grid built first.
+  const skyCache = getOrBuildSkyVisCache(char, anim, timeSec, bs);
 
-  const bMinX = Math.floor(wMinX) - 2, bMinY = Math.floor(wMinY) - 2, bMinZ = Math.floor(wMinZ) - 2;
-  const gSx = Math.max(4, Math.ceil(wMaxX) - bMinX + 3);
-  const gSy = Math.max(4, Math.ceil(wMaxY) - bMinY + 3);
-  const gSz = Math.max(4, Math.ceil(wMaxZ) - bMinZ + 3);
-  const totalGridVoxels = gSx * gSy * gSz;
-  const occBits = totalGridVoxels <= 16_000_000 ? ensureAoBits(totalGridVoxels) : null;
-  const gRowStride = gSx;
-  const gLayerStride = gSx * gSz;
-  const bSx = (gSx + 3) >>> 2;
-  const bSy = (gSy + 3) >>> 2;
-  const bSz = (gSz + 3) >>> 2;
-  const bRowStride = bSx;
-  const bLayerStride = bSx * bSz;
-  const brickBits = occBits ? ensureBrickBits(bSx * bSy * bSz) : null;
+  // Shared 3D occupancy grid (tight AABB + 1-voxel bitset) for cross-part AO
+  // & sun-ray self-shadowing.
+  const grid = buildLightingGrid(prepared, (ch) => ch !== '' && palR[ch] !== undefined);
+  if (!Number.isFinite(grid.wMinX)) return;
 
   const sun = getSunVectorFromBake(bs);
-  const sunHorizSlope = Math.hypot(sun[0], sun[2]) / Math.max(0.25, sun[1]);
   const wantGroundShadow = Boolean(shadowMaskCanvas);
-  const gmPad = Math.min(120, Math.max(20, Math.ceil(Math.max(0, wMaxY) * Math.max(0.65, sunHorizSlope)) + 14));
-  const gBaseX = Math.floor(wMinX) - gmPad;
-  const gBaseZ = Math.floor(wMinZ) - gmPad;
-  const gmW = Math.max(8, Math.ceil(wMaxX) - gBaseX + gmPad + 2);
-  const gmD = Math.max(8, Math.ceil(wMaxZ) - gBaseZ + gmPad + 2);
+  const { gBaseX, gBaseZ, gmW, gmD } = groundShadowGeometry(grid.wMinX, grid.wMinZ, grid.wMaxX, grid.wMaxZ, grid.wMaxY, sun);
   const shadowBufs = wantGroundShadow && gmW * gmD <= 2_500_000 ? ensureShadowBufs(gmW * gmD) : null;
   const groundBuf = shadowBufs?.buf ?? null;
 
-  if (occBits) {
-    for (let pi = 0; pi < prepared.length; pi++) {
-      const { part, M, T, ox0, oy0, oz0 } = prepared[pi];
-      const [sx, sy, sz] = part.size;
-      const layers = part.layers ?? [];
-      for (let y = 0; y < sy; y++) {
-        const layer = layers[y] ?? '';
-        if (!layer) continue;
-        const wy = oy0 + y;
-        for (let z = 0; z < sz; z++) {
-          const rowOff = z * sx;
-          const wz = oz0 + z;
-          for (let x = 0; x < sx; x++) {
-            const ch = layer[rowOff + x];
-            if (!ch || palR[ch] === undefined) continue;
-            const wx = ox0 + x;
-            const cx = M[0] * wx + M[1] * wy + M[2] * wz + T[0];
-            const cy = M[3] * wx + M[4] * wy + M[5] * wz + T[1];
-            const cz = M[6] * wx + M[7] * wy + M[8] * wz + T[2];
-            const ix = Math.floor(cx) - bMinX;
-            const iy = Math.floor(cy) - bMinY;
-            const iz = Math.floor(cz) - bMinZ;
-            if (ix >= 0 && ix < gSx && iy >= 0 && iy < gSy && iz >= 0 && iz < gSz) {
-              const bi = iy * gLayerStride + iz * gRowStride + ix;
-              occBits[bi >>> 5] |= 1 << (bi & 31);
-              if (brickBits) {
-                const kbi = (iy >>> 2) * bLayerStride + (iz >>> 2) * bRowStride + (ix >>> 2);
-                brickBits[kbi >>> 5] |= 1 << (kbi & 31);
-              }
-            }
-          }
-        }
-      }
-    }
-  }
+  const lightCtx: FaceLightCtx = { grid, sun, bs };
+  const fl: FaceLight = { skyVis: 1, sunVis: 1, shade: 1, tone: 'n' };
 
   const { zBuf, rgba32 } = ensureRasterBufs(W * H);
 
   for (let pi = 0; pi < prepared.length; pi++) {
     const { part, M, T, ox0, oy0, oz0 } = prepared[pi];
     const [sx, sy, sz] = part.size;
-    const vis = FACE_DEFS.flatMap((face) => {
+    const vis = FACE_DEFS.flatMap((face, faceIdx) => {
       const wn = applyMat(M, face.n);
       const nDot = dot3(wn, VIEW);
       if (nDot <= 0.01) return [];
@@ -5153,6 +5383,7 @@ function rasterizeVoxelBakeToCanvas(
       const dx3 = u0x - u3x, dy3 = u0y - u3y;
       return [{
         d: face.d,
+        faceIdx,
         wn,
         nDotSun: dot3(wn, sun),
         activeDomes: domeLights.filter((dl) => dot3(wn, dl) > 0.06),
@@ -5214,44 +5445,6 @@ function rasterizeVoxelBakeToCanvas(
               if (adjCh && palR[adjCh] !== undefined) continue;
             }
 
-            let skyVis = 1.0;
-            let sunVis = vf.nDotSun > 0.06 ? 1.0 : 0.0;
-            if (occBits && brickBits) {
-              const rx0 = cx + vf.wn[0] * 1.06;
-              const ry0 = cy + vf.wn[1] * 1.06;
-              const rz0 = cz + vf.wn[2] * 1.06;
-              const domes = vf.activeDomes;
-              if (domes.length > 0) {
-                let open = 0;
-                for (let di = 0; di < domes.length; di++) {
-                  const dl = domes[di];
-                  if (
-                    !traceOccRayDDA(
-                      occBits, brickBits,
-                      bMinX, bMinY, bMinZ, gSx, gSy, gSz,
-                      gRowStride, gLayerStride, bRowStride, bLayerStride,
-                      rx0, ry0, rz0, dl[0], dl[1], dl[2], 9.0,
-                    )
-                  ) {
-                    open++;
-                  }
-                }
-                skyVis = open / domes.length;
-              }
-              if (sunVis > 0 && bs.sunIntensity > 0.01) {
-                if (
-                  traceOccRayDDA(
-                    occBits, brickBits,
-                    bMinX, bMinY, bMinZ, gSx, gSy, gSz,
-                    gRowStride, gLayerStride, bRowStride, bLayerStride,
-                    rx0, ry0, rz0, sun[0], sun[1], sun[2], 48.0,
-                  )
-                ) {
-                  sunVis = 0.0;
-                }
-              }
-            }
-
             const light = lightDefs?.[ch];
             let r: number, g: number, b: number;
             if (light) {
@@ -5261,13 +5454,22 @@ function rasterizeVoxelBakeToCanvas(
               g = Math.min(255, Math.max(0, Math.round(baseG * mult)));
               b = Math.min(255, Math.max(0, Math.round(baseB * mult)));
             } else {
-              const baseGroundBounce = vf.wn[1] <= 0.45 && cy <= 2.5 ? ((2.5 - Math.max(0, cy)) / 2.5) * 0.06 : 0;
-              // MagicaVoxel-style lighting: cool sky-dome ambient + warm directional key sun.
-              const ambient = (0.12 + 0.44 * skyVis) * bs.ambientIntensity;
-              const sunAdd = (vf.nDotSun > 0 ? (vf.wn[1] > 0.45 ? 0.44 : 0.50) * vf.nDotSun * sunVis : 0) * bs.sunIntensity;
-              const rawShade = ambient * (1 - baseGroundBounce) + sunAdd;
-              const q = Math.round(Math.max(0.06, Math.min(1.45, rawShade)) * 40) / 40;
-              const warm = !(sunVis < 0.5 || vf.nDotSun <= 0.02 || skyVis < 0.68);
+              // Sky-dome AO from the per-voxel cache (computed once in model
+              // space, shared by all 8 cameras); only the key-sun ray is
+              // traced per direction. On cache miss the dome rays are traced
+              // here exactly as before (defensive fallback).
+              let skyVisCached: number | undefined;
+              if (skyCache) {
+                const v = skyCache.data[(skyCache.partBase[pi] + (y * sz + z) * sx + x) * 5 + vf.faceIdx];
+                if (v !== 255) skyVisCached = v / 254;
+              }
+              computeFaceLight(
+                lightCtx, fl,
+                cx + vf.wn[0] * 1.06, cy + vf.wn[1] * 1.06, cz + vf.wn[2] * 1.06,
+                vf.wn[1], vf.activeDomes, vf.nDotSun, cy, skyVisCached, true,
+              );
+              const q = Math.round(fl.shade * 40) / 40;
+              const warm = fl.tone !== 'c';
               const tr = !warm ? 0.90 : vf.nDotSun > 0.18 ? 1.04 : 1.0;
               const tg = !warm ? 0.95 : vf.nDotSun > 0.18 ? 1.01 : 1.0;
               const tb = !warm ? 1.07 : vf.nDotSun > 0.18 ? 0.95 : 1.0;
@@ -5319,68 +5521,8 @@ function rasterizeVoxelBakeToCanvas(
 
   // Raytrace ground shadow & contact AO first, then blit Z-buffered voxel image on top
   if (groundBuf && shadowBufs && shadowMaskCanvas) {
-    if (occBits && brickBits) {
-      traceGroundShadowGrid(
-        occBits, brickBits,
-        bMinX, bMinY, bMinZ, gSx, gSy, gSz,
-        gRowStride, gLayerStride, bRowStride, bLayerStride,
-        groundBuf, gBaseX, gBaseZ, gmW, gmD, wMaxY, bs,
-      );
-    }
-    if (occBits) {
-      const iy0 = 0 - bMinY, iy1 = 1 - bMinY;
-      if (iy0 >= 0 && iy1 < gSy) {
-        const off0 = iy0 * gLayerStride, off1 = iy1 * gLayerStride;
-        for (let gz = 0; gz < gmD; gz++) {
-          const iz = gBaseZ + gz - bMinZ;
-          if (iz < 1 || iz >= gSz - 1) continue;
-          const row = gz * gmW;
-          const zOff0 = off0 + iz * gRowStride, zOff1 = off1 + iz * gRowStride;
-          for (let gx = 0; gx < gmW; gx++) {
-            if (!groundBuf[row + gx]) continue;
-            const ix = gBaseX + gx - bMinX;
-            if (ix < 1 || ix >= gSx - 1) continue;
-            const b0 = zOff0 + ix, b1 = zOff1 + ix;
-            if (
-              (occBits[b0 >>> 5] & (1 << (b0 & 31))) !== 0 &&
-              (occBits[b1 >>> 5] & (1 << (b1 & 31))) !== 0 &&
-              (occBits[(b0 - 1) >>> 5] & (1 << ((b0 - 1) & 31))) !== 0 &&
-              (occBits[(b0 + 1) >>> 5] & (1 << ((b0 + 1) & 31))) !== 0 &&
-              (occBits[(b0 - gRowStride) >>> 5] & (1 << ((b0 - gRowStride) & 31))) !== 0 &&
-              (occBits[(b0 + gRowStride) >>> 5] & (1 << ((b0 + gRowStride) & 31))) !== 0
-            ) {
-              groundBuf[row + gx] = 0;
-            }
-          }
-        }
-      }
-    }
-    // Crisp unblurred voxel ground shadow (no box blur)
-
-    let sMinX = gmW, sMaxX = -1, sMinZ = gmD, sMaxZ = -1;
-    const MAX_ALPHA = GROUND_SHADOW_MAX_ALPHA;
-    for (let gz = 0; gz < gmD; gz++) {
-      const row = gz * gmW;
-      for (let gx = 0; gx < gmW; gx++) {
-        if (groundBuf[row + gx] * MAX_ALPHA >= 0.012) {
-          if (gx < sMinX) sMinX = gx;
-          if (gx > sMaxX) sMaxX = gx;
-          if (gz < sMinZ) sMinZ = gz;
-          if (gz > sMaxZ) sMaxZ = gz;
-        }
-      }
-    }
-    if (sMaxX >= sMinX && sMaxZ >= sMinZ) {
-      const sw = sMaxX - sMinX + 1, sd = sMaxZ - sMinZ + 1;
-      const alpha = new Uint8Array(sw * sd);
-      for (let z = 0; z < sd; z++) {
-        const srcRow = (sMinZ + z) * gmW + sMinX, dstRow = z * sw;
-        for (let x = 0; x < sw; x++) {
-          alpha[dstRow + x] = Math.min(255, Math.round(Math.min(1, groundBuf[srcRow + x]) * MAX_ALPHA * 255));
-        }
-      }
-      drawBlurredGroundShadow(ctx, { baseX: gBaseX + sMinX, baseZ: gBaseZ + sMinZ, w: sw, d: sd, alpha }, shadowMaskCanvas, s, originX, groundY, bs.gamma);
-    }
+    const gs = finishGroundShadowMap(grid, groundBuf, gBaseX, gBaseZ, gmW, gmD, bs);
+    if (gs) drawBlurredGroundShadow(ctx, gs, shadowMaskCanvas, s, originX, groundY, bs.gamma);
   }
 
   // Blit Z-buffered voxel image cleanly on top of blurred shadow

@@ -1852,6 +1852,12 @@ export class WebGL25DRenderer {
     // 2b. Draw Clean Thin Tactical Trajectory Lines (static gl.LINES)
     const lineCount = Math.min(MAX_LINES, lines.length);
     if (lineCount > 0) {
+      // These tactical lines carry their own alpha and are authored for plain
+      // alpha blending. They must NOT inherit the additive blend left over from
+      // particles/projectiles of the previous frame — over the Balance Lab's
+      // white studio floor additive lines simply vanish (white + color = white).
+      gl.blendEquation(gl.FUNC_ADD);
+      gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
       for (let i = 0; i < lineCount; i++) {
         const ln = lines[i];
         const base = i * 12;

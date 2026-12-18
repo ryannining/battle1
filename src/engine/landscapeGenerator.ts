@@ -281,7 +281,7 @@ export function buildContinuousLandscape(map: FortressMapData): ContinuousLandsc
   }
 
   const townBounds: FortressBounds[] =
-    map.townBounds && map.townBounds.length > 0
+    map.townBounds
       ? map.townBounds
       : [
           {

@@ -90,7 +90,7 @@ const LEGACY_LIBRARY_KEY = 'tk_voxel_library_v1';
 
 /** Settings that change baked shading/post for every asset (cached sheets go stale). */
 const LIGHTING_KEYS = [
-  'sunIntensity', 'ambientIntensity', 'aoRays', 'maxSupersample',
+  'sunIntensity', 'ambientIntensity', 'aoRays', 'shareSkyVis', 'maxSupersample',
   'sharpen', 'gamma', 'sunAzimuth', 'sunElevation',
 ] as const;
 
@@ -441,7 +441,7 @@ export function VoxelGeneratorView({ lang, onBack, initialThemeId, initialTab, o
     const modeTag = showBreachedPreview
       ? `b:${collapseKind}:${bakeSettings.ruinHeightRatio},${bakeSettings.wallRuinHeightRatio},${bakeSettings.ruinSpread},${bakeSettings.ruinScorch}`
       : 'i';
-    const cacheKey = `${modeTag}|${targetAnim}|${dir8}|${useShadow ? 1 : 0}|${cols}|${bakeSettings.sunIntensity},${bakeSettings.ambientIntensity},${bakeSettings.aoRays},${bakeSettings.maxSupersample},${bakeSettings.sharpen ? 1 : 0},${bakeSettings.gamma},${bakeSettings.sunAzimuth},${bakeSettings.sunElevation}`;
+    const cacheKey = `${modeTag}|${targetAnim}|${dir8}|${useShadow ? 1 : 0}|${cols}|${bakeSettings.sunIntensity},${bakeSettings.ambientIntensity},${bakeSettings.aoRays},${bakeSettings.shareSkyVis ? 1 : 0},${bakeSettings.maxSupersample},${bakeSettings.sharpen ? 1 : 0},${bakeSettings.gamma},${bakeSettings.sunAzimuth},${bakeSettings.sunElevation}`;
     let charMap = previewBakeCacheRef.current.get(previewSource);
     const hit = charMap?.get(cacheKey);
     if (hit) return hit;
@@ -1480,6 +1480,21 @@ export function VoxelGeneratorView({ lang, onBack, initialThemeId, initialTab, o
                       onChange={(e) => updateBakeSetting('aoRays', Number(e.target.value))}
                       className="w-full h-3 accent-[#D4A13E]"
                     />
+                  </label>
+
+                  <label className="flex items-start gap-1 text-[#D6C5AA] cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={bakeSettings.shareSkyVis}
+                      onChange={(e) => updateBakeSetting('shareSkyVis', e.target.checked)}
+                      className="accent-[#D4A13E] mt-0.5"
+                    />
+                    <span>
+                      {L('Cache AO (1× untuk 8 arah)', 'Cache AO (1× for 8 directions)')}
+                      <span className="block text-[10px] text-[#9C8B74]">
+                        {L('Mati = hitung ulang ray AO per arah seperti dulu (lebih lambat, hasil sama).', 'Off = re-trace AO rays per direction like before (slower, same result).')}
+                      </span>
+                    </span>
                   </label>
 
                   <label className="block">

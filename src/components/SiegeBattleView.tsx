@@ -77,7 +77,7 @@ import {
 } from '../engine/siegeEngine';
 import { buildPixelSpriteAtlas, type PixelSpriteAtlas } from '../engine/spriteAtlas';
 import { characterFootprintVoxels } from '../engine/voxel';
-import { applyThemeUnitStats } from '../engine/siegeEngine';
+import { applyThemeUnitStats, unitSpacingFromVoxelBbox } from '../engine/siegeEngine';
 import {
   DEFAULT_ZBUFFER_EFFECTS,
   sampleHeightAt,
@@ -241,7 +241,7 @@ function loadSavedRenderSettings(): SavedRenderSettings {
   }
 }
 
-const RECRUIT_ICONS: Record<UnitTypeId, LucideIcon> = {
+export const RECRUIT_ICONS: Record<UnitTypeId, LucideIcon> = {
   spearman: Swords,
   shieldman: Shield,
   halberdier: Axe,
@@ -647,6 +647,29 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
         themeTerrainPaletteRef.current = resolveThemeTerrainPalette(data);
         themeEntriesRef.current = (data?.entries ?? []) as typeof themeEntriesRef.current;
         themeUnitStatsRef.current = (data?.unitStats ?? null) as typeof themeUnitStatsRef.current;
+        applyThemeUnitStats(themeUnitStatsRef.current);
+        if (simRef.current) {
+          simRef.current.unitSpacing = Object.fromEntries(
+            (data?.entries ?? []).flatMap((e) => {
+              const gs = e.gameSlot;
+              if (!gs || (gs.kind !== 'unit' && gs.kind !== 'siege') || !gs.id || !e.character) {
+                return [];
+              }
+              return [[gs.id, unitSpacingFromVoxelBbox(characterFootprintVoxels(e.character))] as const];
+            }),
+          );
+          // Existing squads were spawned before the async theme fetch; rescale
+          // their HP to the theme override now that it is applied.
+          for (const s of simRef.current.soldiers) {
+            if (!s.alive) continue;
+            const nextMax = UNIT_DEFINITIONS[s.unitType].stats.hp;
+            if (s.maxHp !== nextMax) {
+              const ratio = s.maxHp > 0 ? s.hp / s.maxHp : 1;
+              s.maxHp = nextMax;
+              s.hp = Math.max(1, Math.min(nextMax, nextMax * ratio));
+            }
+          }
+        }
         soundFX.setThemeAudio(data?.music ?? null, data?.sfx ?? null, activeThemeKey);
         if (data?.music?.battle && !soundFX.musicMuted && !soundFX.muted) {
           soundFX.playMusic(

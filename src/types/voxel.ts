@@ -105,6 +105,8 @@ export interface VoxelBakeSettings {
   ambientIntensity: number;
   /** Number of sky-dome AO hemisphere rays per surface face (0..16, default 5). */
   aoRays: number;
+  /** Reuse per-voxel sky-dome AO across all 8 bake directions (default true). OFF re-traces the dome rays per direction, exactly like before the cache. */
+  shareSkyVis: boolean;
   /** Max supersampling factor before downsample (1 = 1:1 game resolution / fastest, 2..4 = AA, default 3). */
   maxSupersample: number;
   /** Apply alpha-safe 3x3 unsharp sharpen kernel before downsampling (when supersample > 1). */
@@ -129,6 +131,7 @@ export const DEFAULT_VOXEL_BAKE_SETTINGS: VoxelBakeSettings = {
   sunIntensity: 1.0,
   ambientIntensity: 1.0,
   aoRays: 5,
+  shareSkyVis: true,
   maxSupersample: 3,
   sharpen: false,
   gamma: 1.0,
@@ -149,6 +152,7 @@ export function normalizeVoxelBakeSettings(raw?: Partial<VoxelBakeSettings> | nu
     sunIntensity: Math.round(clamp(raw?.sunIntensity, DEFAULT_VOXEL_BAKE_SETTINGS.sunIntensity, 0, 2) * 100) / 100,
     ambientIntensity: Math.round(clamp(raw?.ambientIntensity, DEFAULT_VOXEL_BAKE_SETTINGS.ambientIntensity, 0, 2) * 100) / 100,
     aoRays: Math.round(clamp(raw?.aoRays, DEFAULT_VOXEL_BAKE_SETTINGS.aoRays, 0, 16)),
+    shareSkyVis: typeof raw?.shareSkyVis === 'boolean' ? raw.shareSkyVis : DEFAULT_VOXEL_BAKE_SETTINGS.shareSkyVis,
     maxSupersample: Math.round(clamp(raw?.maxSupersample, DEFAULT_VOXEL_BAKE_SETTINGS.maxSupersample, 1, 4)),
     sharpen: typeof raw?.sharpen === 'boolean' ? raw.sharpen : DEFAULT_VOXEL_BAKE_SETTINGS.sharpen,
     gamma: Math.round(clamp(raw?.gamma, DEFAULT_VOXEL_BAKE_SETTINGS.gamma, 0.5, 2.2) * 100) / 100,
@@ -175,6 +179,7 @@ export function bakeSettingsEqual(a?: Partial<VoxelBakeSettings> | null, b?: Par
     na.sunIntensity === nb.sunIntensity &&
     na.ambientIntensity === nb.ambientIntensity &&
     na.aoRays === nb.aoRays &&
+    na.shareSkyVis === nb.shareSkyVis &&
     na.maxSupersample === nb.maxSupersample &&
     na.sharpen === nb.sharpen &&
     na.gamma === nb.gamma &&
