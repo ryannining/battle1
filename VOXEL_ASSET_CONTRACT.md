@@ -204,6 +204,7 @@ Jika AI menghasilkan banyak aset sekaligus dalam 1 proses, kembalikan **RAW JSON
      - Lapisi warna dari bawah ke atas: daun bayangan gelap di bagian bawah, badan mid-tone berundak, dan pucuk daun terang tipis di puncak.
      - Untuk **Pinus/Konifer**: buat **rak jarum bertingkat meruncing** (berundak seperti payung/piramida bergerigi), bukan bola. Untuk **Palem/Kurma**: buat **pelepah melengkung menjari (`line`)** yang terkulai, bukan bola.
 4. **Lahan penghasil barang / sumber daya (`structure.resource_field`) WAJIB rata tanah (`y=0..2` untuk batas rendah, TIDAK boleh bertingkat/terasering tinggi seperti kue balok!)**: terrain game datar, jadi buat **outline asimetris / organik agak acak** sesuai era tema (petak sawah/ladang, galian tambang/ekstraktor, ladang panel surya, atau kilang) agar menyatu alami ke tanah.
+   - **JANGAN membuat beberapa basin/kolam `ellip` besar** (hasilnya terlihat seperti 4 bola/polkadot dan pernah ditolak user). Untuk sawah: susun **petak-petak rectilinear** dengan pematang/tanggul, saluran irigasi kecil, dan siluet tepi **bertangga/asimetris**; variasikan petak (genangan + bibit muda, hijau subur, menguning, tunggul/jerami) serta tambahkan saung, orang-orangan, dan tumpukan jerami.
 
 ---
 
@@ -251,7 +252,14 @@ Rig standar infanteri (`y = 0..20`, `offset[1] + size[1] <= 20`):
 | `wall.perimeter_v` | `structure:wall_v` | **`[32, 74, 164]`** | **`[-16, 0, -82]`** | **Z** (`/`) | Identik 100% dengan `wall.perimeter_h` namun diputar memanjang di **sumbu Z** (parapet di tepi X) |
 | `wall.corner_bastion` | `structure:wall_corner` | **`[104, 78, 104]`** | **`[-24, 0, -24]`** | **L (+X & +Z)** | Menara sudut `[0..47, 0..77, 0..47]` + sayap `+X` (`x=24..103, z=8..39`) + sayap `+Z` (`x=8..39, z=24..103`) |
 | `wall.barricade` | `structure:palisade` | **`[128, 54, 22]`** | **`[-64, 0, -11]`** | **X** (`\`) | Barikade/pancang/karung pasir pertahanan sepanjang X |
-| `structure.main_gate` | `structure:gatehouse` | **`[276, 168, 70]`** | **`[-138, 0, -35]`** | **X** | **Wajib 27,6m lebar** agar mengunci rapat ke tembok 164-voxel: sayap kiri/kanan, menara kembar + terowongan jalan (`y<=52`), pintu ganda, & pos komando atas sesuai tema. **Pecah jadi beberapa part (`<=200` per sumbu)**: total bentang X `-138..+138` |
+| `structure.main_gate` | `structure:gatehouse` | **`[276, 168, 70]`** | **`[-138, 0, -35]`** | **X** | **Wajib 27,6m lebar** agar mengunci rapat ke tembok 164-voxel: sayap kiri/kanan, menara kembar + terowongan jalan (`y<=52`), pintu ganda, & pos komando atas sesuai tema. **Bukaan jalan bersih WAJIB ≥100 voxel** (2× lebar minimum lama 50) dari lantai sampai ±`y=50`; badan gerbang ≥`128` lebar (dinding ±14 kiri/kanan) dan **bastion digeser keluar** agar tidak menyempitkan bukaan; **pintu SELALU terbuka** dan masuk relung dinding, tidak boleh menutup jalur. **Pecah jadi beberapa part (`<=200` per sumbu)**: total bentang X `-138..+138` |
+
+> **Catatan bukaan Gerbang Utama (WAJIB — hasil uji lapangan):** pasukan berbaris keluar benteng butuh jalur yang benar-benar lega. Bukaan 50 voxel masih terasa sempit; pakai **≥100 voxel bersih**. Contoh susunan yang sudah lolos validasi & bbox tetap `276×168×70`:
+> - `gateBody` `[128, 62, 70]` offset `[-64, 0, -35]`; ukir bukaan lokal `x=14..113` (= world `-50..49`, **100 lebar**), lengkung bertangga sampai `y=49`.
+> - `bastionL` `[-99, 0, -35]`, `bastionR` `[51, 0, -35]` (ukuran tetap `48×138×70`) supaya menara tidak masuk ke jalur.
+> - `upperHQ` `[100, 108, 60]` offset `[-50, 60, -30]` tepat di atas bukaan; sayap `wingL/wingR` tetap di `±138`.
+> - Pintu `[3, 44, 20]` offset `[-54, 0, 14]` & `[51, 0, 14]`, **direses ke relung dinding** (bukaan tetap 100), track `idle` pintu statis `[0,0,0]`.
+> - Lantai jalan boleh di `y=0` (batu/paving) agar jalur terlihat jelas; jangan menaruh daun pintu di tengah bukaan.
 
 ### D. Bangunan & Infrastruktur (`kind: "structure"`, `defaultDir8: [0,2,4,6]`, Animasi WAJIB: `idle`)
 | `registryId` | `gameSlot` | Ukuran Target `[sx,sy,sz]` | `offset` Target | `maxH` | Panduan Bentuk Non-Kotak (Sesuaikan Gaya dengan Tema!) |
@@ -690,7 +698,7 @@ Tab **Image** di **Tema & Template Studio** mengubah spritesheet 2×4 (depan/sam
 ## 9. Checklist Anti-Gagal Sebelum Menyatakan Selesai
 - [ ] Total `entries.length === 45` dan **semua** lolos `validateCharacter` dengan `errors.length === 0`; `height` boleh melebihi `def.maxHeight` untuk titan/raksasa/mount besar.
 - [ ] `wall.perimeter_h` ukuran **`[164, 74, 32]`** (sumbu X), `wall.perimeter_v` ukuran **`[32, 74, 164]`** (sumbu Z), `wall.corner_bastion` **`[104, 78, 104]`**, `wall.barricade` **`[128, 54, 22]`**.
-- [ ] `structure.main_gate` lebar **`276`** (`[-138..+138]`) — **dipecah menjadi beberapa part karena `maxPartSize` prop = 200** (mis. 2 sayap + 2 bastion + badan gerbang; bentang total X 276), `structure.bridge` panjang **`200`** (sumbu X), `structure.resource_field` luas **`172×172`**, `structure.defense_tower` **`~100×160×100`**.
+- [ ] `structure.main_gate` lebar **`276`** (`[-138..+138]`) — **dipecah menjadi beberapa part karena `maxPartSize` prop = 200** (mis. 2 sayap + 2 bastion + badan gerbang; bentang total X 276). **Bukaan jalan bersih ≥`100` voxel**, bastion digeser keluar agar tidak menyempitkan jalur, dan **pintu selalu terbuka/direses ke dinding** (tidak menutup jalan). `structure.bridge` panjang **`200`** (sumbu X), `structure.resource_field` luas **`172×172`** (petak sawah rectilinear, bukan basin `ellip`), `structure.defense_tower` **`~100×160×100`**.
 - [ ] Flora (`prop.flora.*`) berupa rumpun 3–5 tanaman/pohon bercabang **tanpa** piringan tanah hijau solid di bawahnya.
 - [ ] Semua karakter (normal `y <= 20`; titan/raksasa boleh lebih) & kavaleri (`y <= 24`) punya **`idle`, `walk`, `attack`, `death`** (`walk` wajib menggerakkan kaki/tangan); semua `siege` punya **`idle`, `attack`**; semua `tree` punya **`idle`** bergerak.
 - [ ] Sertakan `factions` (3 faksi + komandan + `voxelSlot`/`voxelCharacter`) agar pilihan faksi & potret aktor memakai voxel tema, bukan default Tiga Kerajaan.
