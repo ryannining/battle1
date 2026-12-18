@@ -61,6 +61,78 @@ export interface ThemeTerrainPalette {
   hazeDay?: string;
 }
 
+
+/** Optional per-theme UI chrome colours (panels/buttons/text) applied as CSS variables. */
+export interface ThemeUiTheme {
+  background?: string;
+  panel?: string;
+  panelDeep?: string;
+  inset?: string;
+  border?: string;
+  accent?: string;
+  accentText?: string;
+  text?: string;
+  textDim?: string;
+}
+
+export interface ThemeUnitStatsEntry {
+  hp?: number; attack?: number; defense?: number; speed?: number; range?: number;
+  siegeDamage?: number; soldiersPerSquad?: number; ammo?: number; turnRadius?: number; footprint?: number;
+}
+export type ThemeUnitStats = Partial<Record<string, ThemeUnitStatsEntry>>;
+
+export const DEFAULT_UI_THEME: Required<ThemeUiTheme> = {
+  background: '#1d1712',
+  panel: '#35261b',
+  panelDeep: '#241911',
+  inset: '#1a120c',
+  border: '#7a5c38',
+  accent: '#b8822c',
+  accentText: '#1a120c',
+  text: '#ede0c8',
+  textDim: '#b6a489',
+};
+
+const HEX = /^#[0-9a-f]{6}$/i;
+
+export function resolveThemeUiTheme(raw?: ThemeUiTheme | null): Required<ThemeUiTheme> {
+  const out = { ...DEFAULT_UI_THEME };
+  if (!raw || typeof raw !== 'object') return out;
+  for (const key of Object.keys(DEFAULT_UI_THEME) as (keyof ThemeUiTheme)[]) {
+    const v = raw[key];
+    if (typeof v === 'string' && HEX.test(v)) out[key] = v;
+  }
+  return out;
+}
+
+/** Push theme chrome colours to :root so index.css imperial-* classes pick them up. */
+export function applyThemeUiTheme(raw?: ThemeUiTheme | null, palette?: ThemeTerrainPalette | null): void {
+  if (typeof document === 'undefined') return;
+  // Fallback: derive chrome from the theme's terrain palette when uiTheme is absent.
+  const derived: ThemeUiTheme = palette
+    ? {
+        background: palette.soilRich,
+        panel: palette.soilDry,
+        panelDeep: palette.cliffStone,
+        inset: palette.soilRich,
+        border: palette.roadDirt,
+        accent: palette.grassPrimary,
+        textDim: palette.stonePaver,
+      }
+    : {};
+  const ui = resolveThemeUiTheme({ ...derived, ...(raw ?? {}) });
+  const root = document.documentElement.style;
+  root.setProperty('--ui-bg', ui.background);
+  root.setProperty('--ui-panel', ui.panel);
+  root.setProperty('--ui-panel-deep', ui.panelDeep);
+  root.setProperty('--ui-inset', ui.inset);
+  root.setProperty('--ui-border', ui.border);
+  root.setProperty('--ui-accent', ui.accent);
+  root.setProperty('--ui-accent-text', ui.accentText);
+  root.setProperty('--ui-text', ui.text);
+  root.setProperty('--ui-text-dim', ui.textDim);
+}
+
 export interface VoxelThemeData {
   id: string;
   name: string;
@@ -73,6 +145,8 @@ export interface VoxelThemeData {
   sfx?: ThemeSfxPack;
   factions?: ThemeFactionActor[];
   terrainPalette?: ThemeTerrainPalette;
+  uiTheme?: ThemeUiTheme;
+  unitStats?: ThemeUnitStats;
   builtinOnly?: boolean;
 }
 
@@ -160,6 +234,30 @@ export interface VoxelThemeListResponse {
   themes: VoxelThemeSummary[];
 }
 
+/**
+ * Static hosting fallback (launch build): when the Express server is absent
+ * (plain static hosting), theme data is served from bundled files under
+ * `voxel-themes/` next to index.html. Paths are relative to the page, so
+ * subpath hosting (GitHub Pages, ...) keeps working.
+ */
+const STATIC_THEME_DIR = 'voxel-themes';
+
+export function staticThemeUrl(file: string): string {
+  const base = typeof document !== 'undefined' ? document.baseURI : './';
+  return new URL(`${STATIC_THEME_DIR}/${file}`, base).toString();
+}
+
+async function fetchStaticThemeJson<T>(file: string): Promise<T> {
+  const res = await fetch(staticThemeUrl(file), { cache: 'no-store' });
+  if (!res.ok) throw new Error(`Static theme ${file}: HTTP ${res.status}`);
+  return (await res.json()) as T;
+}
+
+/** Bundled-theme manifest shipped with the static launch build. */
+async function fetchStaticThemeList(): Promise<VoxelThemeListResponse> {
+  return fetchStaticThemeJson<VoxelThemeListResponse>('index.json');
+}
+
 export function slugifyThemeId(name: string): string {
   return name
     .trim()
@@ -170,26 +268,55 @@ export function slugifyThemeId(name: string): string {
 }
 
 export async function listServerVoxelThemes(): Promise<VoxelThemeListResponse> {
-  const res = await fetch('/api/voxel-themes');
-  if (!res.ok) throw new Error(`HTTP ${res.status}`);
-  return (await res.json()) as VoxelThemeListResponse;
+  try {
+    const res = await fetch('/api/voxel-themes');
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    return (await res.json()) as VoxelThemeListResponse;
+  } catch (err) {
+    // Static launch build: fall back to the bundled theme manifest.
+    try {
+      return await fetchStaticThemeList();
+    } catch {
+      throw err;
+    }
+  }
 }
 
 export async function fetchActiveServerVoxelTheme(): Promise<{ activeThemeId: string; theme: VoxelThemeData }> {
-  const res = await fetch('/api/voxel-themes/active');
-  if (!res.ok) throw new Error(`HTTP ${res.status}`);
-  return (await res.json()) as { activeThemeId: string; theme: VoxelThemeData };
+  try {
+    const res = await fetch('/api/voxel-themes/active');
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    return (await res.json()) as { activeThemeId: string; theme: VoxelThemeData };
+  } catch (err) {
+    // Static launch build: manifest tells us the bundled active theme.
+    try {
+      const list = await fetchStaticThemeList();
+      const theme = await fetchStaticThemeJson<VoxelThemeData>(`${list.activeThemeId}.json`);
+      return { activeThemeId: list.activeThemeId, theme };
+    } catch {
+      throw err;
+    }
+  }
 }
 
 export async function fetchServerVoxelTheme(id: string): Promise<VoxelThemeData> {
-  const res = await fetch(`/api/voxel-themes/${encodeURIComponent(id)}`);
-  if (!res.ok) throw new Error(`HTTP ${res.status}`);
-  return (await res.json()) as VoxelThemeData;
+  try {
+    const res = await fetch(`/api/voxel-themes/${encodeURIComponent(id)}`);
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    return (await res.json()) as VoxelThemeData;
+  } catch (err) {
+    // Static launch build: fall back to the bundled theme file.
+    try {
+      return await fetchStaticThemeJson<VoxelThemeData>(`${encodeURIComponent(id)}.json`);
+    } catch {
+      throw err;
+    }
+  }
 }
 
 export async function saveServerVoxelTheme(
   id: string,
-  payload: { name: string; entries: VoxelLibraryEntry[]; textConfig?: VoxelThemeTextConfig; projectiles?: VoxelThemeData['projectiles']; bakeSettings?: VoxelBakeSettings; music?: ThemeMusicPack; sfx?: ThemeSfxPack; factions?: ThemeFactionActor[]; terrainPalette?: ThemeTerrainPalette; activate?: boolean },
+  payload: { name: string; entries: VoxelLibraryEntry[]; textConfig?: VoxelThemeTextConfig; projectiles?: VoxelThemeData['projectiles']; bakeSettings?: VoxelBakeSettings; music?: ThemeMusicPack; sfx?: ThemeSfxPack; factions?: ThemeFactionActor[]; terrainPalette?: ThemeTerrainPalette; uiTheme?: ThemeUiTheme; unitStats?: ThemeUnitStats; activate?: boolean },
 ): Promise<{ ok: boolean; id: string; name: string; updatedAt: number; entryCount: number }> {
   const res = await fetch(`/api/voxel-themes/${encodeURIComponent(id)}`, {
     method: 'PUT',
@@ -271,7 +398,7 @@ export async function saveServerVoxelThemeBakeSettings(
 
 export async function saveServerVoxelThemeAtlas(
   id: string,
-  payload: { manifest: unknown; pngDataUrl: string; activate?: boolean },
+  payload: { manifest: unknown; pngDataUrl: string; depthDataUrl?: string; activate?: boolean },
 ): Promise<{ ok: boolean; id: string; bytes: number }> {
   const res = await fetch(`/api/voxel-themes/${encodeURIComponent(id)}/atlas`, {
     method: 'PUT',

@@ -2790,6 +2790,20 @@ export function buildStructureSample(variant: StructureSampleVariant): VoxelChar
 }
 
 /** Build the canonical specimen for a static theme-registry ID (ALL assets strictly 1:1 10cm voxel scale). */
+/** Horizontal footprint of a voxel character in voxel units (rest-pose AABB). */
+export function characterFootprintVoxels(ch: VoxelCharacter | null | undefined): number {
+  if (!ch?.parts) return 8;
+  let minX = Infinity, maxX = -Infinity, minZ = Infinity, maxZ = -Infinity;
+  for (const p of Object.values(ch.parts)) {
+    const [sx, , sz] = p.size ?? [1, 1, 1];
+    const [ox, , oz] = p.offset ?? [0, 0, 0];
+    minX = Math.min(minX, ox); maxX = Math.max(maxX, ox + sx);
+    minZ = Math.min(minZ, oz); maxZ = Math.max(maxZ, oz + sz);
+  }
+  if (!Number.isFinite(minX)) return 8;
+  return Math.max(4, Math.max(maxX - minX, maxZ - minZ));
+}
+
 export function buildAssetById(registryId: string): VoxelCharacter | null {
   switch (resolveRegistryId(registryId) ?? registryId) {
     case 'char.melee': return buildSampleCharacter('spearman');
@@ -6404,7 +6418,7 @@ export interface ThemeAtlasManifest {
   themeUpdatedAt?: number;
   bakeSettings?: VoxelBakeSettings;
   registryIds: string[];
-  rects: Record<string, { x: number; y: number; w: number; h: number; anchorX: number; anchorY: number }>;
+  rects: Record<string, { x: number; y: number; w: number; h: number; anchorX: number; anchorY: number; ppv?: number }>;
 }
 
 /**
@@ -6430,7 +6444,7 @@ export async function bakeDefaultThemeAtlas(
   bakeSettings?: Partial<VoxelBakeSettings>,
   themeUpdatedAt?: number,
   opts?: BakeAtlasOptions,
-): Promise<{ canvas: HTMLCanvasElement; manifest: ThemeAtlasManifest; stats: BakeAtlasStats }> {
+): Promise<{ canvas: HTMLCanvasElement; depthCanvas: HTMLCanvasElement | null; manifest: ThemeAtlasManifest; stats: BakeAtlasStats }> {
   const bs = normalizeVoxelBakeSettings(bakeSettings);
   const requestedPpv = Math.max(0.4, ppv);
   const SIZE = requestedPpv >= 0.6 ? 4096 : 2048;
@@ -6452,7 +6466,12 @@ export async function bakeDefaultThemeAtlas(
     wantGroundShadow: boolean;
     rubbleChar: VoxelCharacter | null;
     isStruct: boolean;
+    /** Buildings/walls bake at half resolution to save atlas space; units stay 1:1. */
+    bakeScale: number;
   }
+
+  const bakeScaleFor = (def: (typeof VOXEL_ASSET_REGISTRY)[number]): number =>
+    def.gameSlot.kind === 'structure' || def.kind === 'wall' ? 0.5 : 1;
 
   const preps: AssetPrep[] = [];
   for (let i = 0; i < VOXEL_ASSET_REGISTRY.length; i++) {
@@ -6463,11 +6482,12 @@ export async function bakeDefaultThemeAtlas(
     const anims = Object.keys(char.animations ?? {});
     if (anims.length === 0) anims.push('idle');
     const hasBlink = Boolean(char.lights && Object.values(char.lights).some((l) => Boolean(l?.blink)));
+    // 8-dir ring + doubled frames: units get 4 frames/clip, flora 8-frame wind sway.
     const framesPerClip =
       def.kind === 'character' || def.kind === 'siege' || def.id.startsWith('fauna.')
-        ? 2
-        : def.kind === 'tree' || hasBlink
-          ? 4
+        ? 4
+        : def.kind === 'tree'
+          ? 8
           : 1;
     const isStruct = def.gameSlot.kind === 'structure';
     const isArtillery = def.id === 'siege.heavy_artillery' || def.id === 'siege.direct_artillery';
@@ -6475,7 +6495,7 @@ export async function bakeDefaultThemeAtlas(
       isStruct || isArtillery
         ? collapseVoxelCharacter(char, { kind: getCollapseKindForRegistryId(def.id), bakeSettings: bs })
         : null;
-    preps.push({ def, char, anims, framesPerClip, wantGroundShadow, rubbleChar, isStruct });
+    preps.push({ def, char, anims, framesPerClip, wantGroundShadow, rubbleChar, isStruct, bakeScale: bakeScaleFor(def) });
   }
 
   // Fast bounds pre-pass (~60ms) + Best-Fit Decreasing Height Shelf simulation to auto-fit ppv inside 4096×4024
@@ -6483,6 +6503,7 @@ export async function bakeDefaultThemeAtlas(
     rawW: number;
     rawH: number;
     variants: { scale: number; count: number }[];
+    bakeScale: number;
   }
   const measureModel = (char: VoxelCharacter, angles: number[], anims: string[], fpc: number, shadowOn: boolean) => {
     let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
@@ -6533,7 +6554,7 @@ export async function bakeDefaultThemeAtlas(
     }
     const variants: { scale: number; count: number }[] = [];
     for (const sc of seen.values()) variants.push({ scale: sc, count: 1 });
-    measured.push({ rawW: m.rawW, rawH: m.rawH, variants });
+    measured.push({ rawW: m.rawW, rawH: m.rawH, variants, bakeScale: p.bakeScale });
 
     if (p.rubbleChar) {
       const rm = measureModel(p.rubbleChar, p.def.defaultDir8, ['idle'], 1, true);
@@ -6541,15 +6562,16 @@ export async function bakeDefaultThemeAtlas(
       for (const mg of mapFramesToGameKeys(rm.frames, p.def.gameSlot)) {
         rSeen.add(`${mg.srcKey}|${mg.flipX ? 'f' : 'n'}|${mg.scale ?? 1}`);
       }
-      measured.push({ rawW: rm.rawW, rawH: rm.rawH, variants: Array.from(rSeen).map(() => ({ scale: 1, count: 1 })) });
+      measured.push({ rawW: rm.rawW, rawH: rm.rawH, variants: Array.from(rSeen).map(() => ({ scale: 1, count: 1 })), bakeScale: p.bakeScale });
     }
   }
 
   const fitsBestShelf = (testPpv: number): boolean => {
     const boxes: { w: number; h: number }[] = [];
     for (const ms of measured) {
-      const cw = Math.max(1, Math.ceil(ms.rawW * testPpv) + 4);
-      const ch = Math.max(1, Math.ceil(ms.rawH * testPpv) + 4);
+      const ppv = testPpv * ms.bakeScale;
+      const cw = Math.max(1, Math.ceil(ms.rawW * ppv) + 4);
+      const ch = Math.max(1, Math.ceil(ms.rawH * ppv) + 4);
       for (const v of ms.variants) {
         boxes.push({ w: Math.max(1, Math.round(cw * v.scale)), h: Math.max(1, Math.round(ch * v.scale)) });
       }
@@ -6584,8 +6606,17 @@ export async function bakeDefaultThemeAtlas(
   ctx.imageSmoothingEnabled = bs.maxSupersample > 1;
   if (bs.maxSupersample > 1) ctx.imageSmoothingQuality = 'high';
 
+  // Parallel per-pixel depth atlas, same layout as the color atlas, so the
+  // renderer can occlude correctly inside tall sprites (walls/gatehouse).
+  // Only complete when every block was freshly baked: cached sheets carry no depth.
+  const depthCanvas = document.createElement('canvas');
+  depthCanvas.width = SIZE; depthCanvas.height = SIZE;
+  const depthCtx = depthCanvas.getContext('2d')!;
+  depthCtx.imageSmoothingEnabled = false;
+
   interface PackBlock {
     sheet: CanvasImageSource;
+    depthSheet?: CanvasImageSource | null;
     frame: BakeManifestFrame;
     flipX?: boolean;
     dw: number;
@@ -6593,6 +6624,7 @@ export async function bakeDefaultThemeAtlas(
     ax: number;
     ay: number;
     destKeys: string[];
+    ppv: number;
   }
   const blocks: PackBlock[] = [];
   const registryIds: string[] = [];
@@ -6604,7 +6636,7 @@ export async function bakeDefaultThemeAtlas(
   const loadOrBake = async (
     key: string,
     run: () => BakeResult,
-  ): Promise<{ canvas: HTMLCanvasElement | ImageBitmap; frames: BakeManifestFrame[] }> => {
+  ): Promise<{ canvas: HTMLCanvasElement | ImageBitmap; depthCanvas?: HTMLCanvasElement; frames: BakeManifestFrame[] }> => {
     if (!opts?.fullBake) {
       const hit = await loadBakeSheet(key);
       if (hit) {
@@ -6615,10 +6647,10 @@ export async function bakeDefaultThemeAtlas(
     const baked = run();
     stats.baked++;
     await storeBakeSheet(key, baked.canvas, baked.manifest.frames);
-    return { canvas: baked.canvas, frames: baked.manifest.frames };
+    return { canvas: baked.canvas, depthCanvas: baked.depthCanvas, frames: baked.manifest.frames };
   };
 
-  const collectSheet = (sheetCanvas: CanvasImageSource, mapped: MappedGameFrame[]) => {
+  const collectSheet = (sheetCanvas: CanvasImageSource, mapped: MappedGameFrame[], assetPpv: number, depthSheet?: CanvasImageSource | null) => {
     const byVariant = new Map<string, PackBlock>();
     for (const m of mapped) {
       const vk = `${m.srcKey}|${m.flipX ? 'f' : 'n'}|${m.scale ?? 1}`;
@@ -6627,6 +6659,7 @@ export async function bakeDefaultThemeAtlas(
         const scale = m.scale ?? 1;
         blk = {
           sheet: sheetCanvas,
+          depthSheet,
           frame: m.frame,
           flipX: m.flipX,
           dw: Math.max(1, Math.round(m.frame.w * scale)),
@@ -6634,6 +6667,7 @@ export async function bakeDefaultThemeAtlas(
           ax: m.flipX ? Math.round((1 - m.frame.anchorX) * 10000) / 10000 : m.frame.anchorX,
           ay: m.frame.anchorY,
           destKeys: [],
+          ppv: assetPpv,
         };
         byVariant.set(vk, blk);
         blocks.push(blk);
@@ -6645,6 +6679,7 @@ export async function bakeDefaultThemeAtlas(
   for (let i = 0; i < preps.length; i++) {
     const p = preps[i];
     onProgress?.(i, preps.length, p.def.id);
+    const assetPpv = effectivePpv * p.bakeScale;
     const baked = await loadOrBake(
       bakeSheetKey({
         registryId: p.def.id,
@@ -6653,19 +6688,19 @@ export async function bakeDefaultThemeAtlas(
         anims: p.anims,
         framesPerClip: p.framesPerClip,
         groundShadow: p.wantGroundShadow,
-        ppv: effectivePpv,
+        ppv: assetPpv,
         cacheScope: opts?.cacheScope,
       }),
       () => bakeSpritesheetNative(p.char, {
         angles: p.def.defaultDir8,
         anims: p.anims,
         framesPerClip: p.framesPerClip,
-        pxPerVoxel: effectivePpv,
+        pxPerVoxel: assetPpv,
         groundShadow: p.wantGroundShadow,
         bakeSettings: bs,
       }),
     );
-    collectSheet(baked.canvas, mapFramesToGameKeys(baked.frames, p.def.gameSlot));
+    collectSheet(baked.canvas, mapFramesToGameKeys(baked.frames, p.def.gameSlot), assetPpv, baked.depthCanvas);
 
     if (p.rubbleChar) {
       const rubbleBaked = await loadOrBake(
@@ -6676,7 +6711,7 @@ export async function bakeDefaultThemeAtlas(
           anims: ['idle'],
           framesPerClip: 1,
           groundShadow: true,
-          ppv: effectivePpv,
+          ppv: assetPpv,
           cacheScope: opts?.cacheScope,
           tag: `rubble|${ruinTag}`,
         }),
@@ -6684,7 +6719,7 @@ export async function bakeDefaultThemeAtlas(
           angles: p.def.defaultDir8,
           anims: ['idle'],
           framesPerClip: 1,
-          pxPerVoxel: effectivePpv,
+          pxPerVoxel: assetPpv,
           groundShadow: true,
           bakeSettings: bs,
         }),
@@ -6695,7 +6730,7 @@ export async function bakeDefaultThemeAtlas(
           ? m.destKey.replace(/_0$/, '_breached')
           : m.destKey.replace(/_(idle|attack)_\d+$/, '_breached'),
       }));
-      collectSheet(rubbleBaked.canvas, rubbleMapped);
+      collectSheet(rubbleBaked.canvas, rubbleMapped, assetPpv, rubbleBaked.depthCanvas);
     }
     registryIds.push(p.def.id);
     if (i % 4 === 3) await new Promise<void>((r) => setTimeout(r, 0));
@@ -6706,6 +6741,7 @@ export async function bakeDefaultThemeAtlas(
   const rects: ThemeAtlasManifest['rects'] = {};
   const shelves: { y: number; h: number; cx: number }[] = [];
   let nextY = PAD;
+  let depthComplete = true;
 
   for (const blk of blocks) {
     let best: { y: number; h: number; cx: number } | null = null;
@@ -6738,14 +6774,32 @@ export async function bakeDefaultThemeAtlas(
     } else {
       ctx.drawImage(blk.sheet, blk.frame.x, blk.frame.y, blk.frame.w, blk.frame.h, px, py, blk.dw, blk.dh);
     }
+    // Same rect, same transform into the depth atlas (never smoothed: depth
+    // values must stay exact per pixel).
+    if (blk.depthSheet) {
+      if (blk.flipX) {
+        depthCtx.save();
+        depthCtx.translate(px + blk.dw, py);
+        depthCtx.scale(-1, 1);
+        depthCtx.drawImage(blk.depthSheet, blk.frame.x, blk.frame.y, blk.frame.w, blk.frame.h, 0, 0, blk.dw, blk.dh);
+        depthCtx.restore();
+      } else {
+        depthCtx.drawImage(blk.depthSheet, blk.frame.x, blk.frame.y, blk.frame.w, blk.frame.h, px, py, blk.dw, blk.dh);
+      }
+    } else {
+      depthComplete = false;
+    }
     for (const dk of blk.destKeys) {
-      rects[dk] = { x: px, y: py, w: blk.dw, h: blk.dh, anchorX: blk.ax, anchorY: blk.ay };
+      rects[dk] = { x: px, y: py, w: blk.dw, h: blk.dh, anchorX: blk.ax, anchorY: blk.ay, ppv: blk.ppv };
     }
   }
 
   onProgress?.(preps.length, preps.length, 'done');
   return {
     canvas,
+    // Null unless every block was freshly baked: cached sheets carry no depth,
+    // so a partial depth atlas would misalign and must not be shipped.
+    depthCanvas: depthComplete ? depthCanvas : null,
     stats,
     manifest: {
       schemaVersion: 10,
@@ -6791,19 +6845,19 @@ export function mapFramesToGameKeys(
     const dir2 = frames.filter((f) => dir8Of(f) === 2 && f.anim === 'idle');
     const idleA = dir0.length ? dir0 : frames.filter((f) => f.anim === 'idle');
     const idleB = dir2.length ? dir2 : idleA;
-    const pick4 = (arr: BakeManifestFrame[]) =>
-      [0, 1, 2, 3].map((idx) => {
-        if (arr.length >= 4) return arr[Math.floor((idx * arr.length) / 4)] ?? arr[0];
+    const pick8 = (arr: BakeManifestFrame[]) =>
+      [0, 1, 2, 3, 4, 5, 6, 7].map((idx) => {
+        if (arr.length >= 8) return arr[Math.floor((idx * arr.length) / 8)] ?? arr[0];
         return arr[idx % Math.max(1, arr.length)] ?? frames[0];
       });
-    const framesA = pick4(idleA);
-    const framesB = pick4(idleB);
+    const framesA = pick8(idleA);
+    const framesB = pick8(idleB);
     // Rotate 3D tree (dir8=0 vs dir8=2) without flipX so sun lighting & ground shadow stay consistent!
     push(`tree_${slot.variant}`, framesA[0], false, 0.85);
     push(`tree_${slot.variant + 4}`, framesB[0], false, 0.85);
     push(`tree_${slot.variant + 8}`, framesA[0], false, 1.15);
     push(`tree_${slot.variant + 12}`, framesB[0], false, 1.15);
-    for (let f = 0; f < 4; f++) {
+    for (let f = 0; f < 8; f++) {
       push(`tree_${slot.variant}_${f}`, framesA[f], false, 0.85);
       push(`tree_${slot.variant + 4}_${f}`, framesB[f], false, 0.85);
       push(`tree_${slot.variant + 8}_${f}`, framesA[f], false, 1.15);
@@ -6812,30 +6866,33 @@ export function mapFramesToGameKeys(
   } else if (slot.kind === 'scatter') {
     push(`scatter_${slot.id}`, find(0, 'idle', 0) ?? frames[0]);
     if (slot.id.startsWith('fauna_')) {
-      for (const a of [0, 1, 2, 3] as VoxelAngleId[]) {
-        for (const f of [0, 1]) {
-          push(`scatter_${slot.id}_${a}_${f}`, findGame(a, 'idle', f) ?? find(0, 'idle', f) ?? frames[0]);
+      for (let a8 = 0; a8 < 8; a8++) {
+        const a = (VOXEL_8_ANGLES[a8]?.gameAngle ?? 0) as VoxelAngleId;
+        for (let f = 0; f < 4; f++) {
+          push(`scatter_${slot.id}_${a8}_${f}`, find(a8, 'idle', f) ?? findGame(a, 'idle', f) ?? frames[0]);
         }
       }
     }
   } else if (slot.kind === 'siege') {
     const isMedicSlot = slot.id === 'field_medic' || slot.id === 'siege_tower';
-    for (const a of [0, 1, 2, 3] as VoxelAngleId[]) {
+    for (let a8 = 0; a8 < 8; a8++) {
+      const a = (VOXEL_8_ANGLES[a8]?.gameAngle ?? 0) as VoxelAngleId;
       for (const anim of ['idle', 'attack'] as const) {
-        for (const fIdx of [0, 1]) {
+        for (let fIdx = 0; fIdx < 4; fIdx++) {
           // field_medic slot prefers 'walk' clip for its moving 'idle' frames if authored.
-          const frame = (isMedicSlot && anim === 'idle' ? findGame(a, 'walk', fIdx) : undefined)
+          const frame = (isMedicSlot && anim === 'idle' ? find(a8, 'walk', fIdx) : undefined)
+            ?? find(a8, anim, fIdx)
             ?? findGame(a, anim, fIdx)
             ?? findGame(a, 'idle', 0)
             ?? frames.find((x) => x.angle === a)
             ?? frames[0];
-          push(`${slot.id}_${a}_${anim}_${fIdx}`, frame);
+          push(`${slot.id}_${a8}_${anim}_${fIdx}`, frame);
         }
       }
       if (isMedicSlot) {
-        for (const fIdx of [0, 1]) {
-          const dFrame = findGame(a, 'death', fIdx);
-          if (dFrame) push(`${slot.id}_${a}_death_${fIdx}`, dFrame);
+        for (let fIdx = 0; fIdx < 4; fIdx++) {
+          const dFrame = find(a8, 'death', fIdx) ?? findGame(a, 'death', fIdx);
+          if (dFrame) push(`${slot.id}_${a8}_death_${fIdx}`, dFrame);
         }
       }
     }
@@ -6865,13 +6922,14 @@ export function mapFramesToGameKeys(
     }
   } else {
     for (const side of ['attacker', 'defender'] as const) {
-      for (const a of [0, 1, 2, 3] as VoxelAngleId[]) {
+      for (let a8 = 0; a8 < 8; a8++) {
+        const a = (VOXEL_8_ANGLES[a8]?.gameAngle ?? 0) as VoxelAngleId;
         for (const anim of ['idle', 'rest', 'attack', 'death'] as const) {
-          for (const fIdx of [0, 1]) {
+          for (let fIdx = 0; fIdx < 4; fIdx++) {
             // Game convention: anim 'idle' = marching/combat stride, 'rest' = standing still!
             const srcAnim = anim === 'idle' ? 'walk' : anim === 'rest' ? 'idle' : anim;
-            const frame = findGame(a, srcAnim, fIdx) ?? findGame(a, 'idle', 0) ?? frames.find((x) => x.angle === a) ?? frames[0];
-            push(`${slot.id}_${side}_${a}_${anim}_${fIdx}`, frame);
+            const frame = find(a8, srcAnim, fIdx) ?? findGame(a, srcAnim, fIdx) ?? findGame(a, 'idle', 0) ?? frames.find((x) => x.angle === a) ?? frames[0];
+            push(`${slot.id}_${side}_${a8}_${anim}_${fIdx}`, frame);
           }
         }
       }

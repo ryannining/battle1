@@ -2,6 +2,7 @@ import {
   normalizeUnitTypeId,
   type BattleThemeId,
   type FacingAngle,
+  type FacingAngle8,
   type FactionSide,
   type StructureType,
   type UnitAnimState,
@@ -31,7 +32,7 @@ import {
   resolveGameSlot,
   resolveRegistryId,
 } from '../data/voxelAssetRegistry';
-import { readLocalThemeBakeSettings, saveServerVoxelThemeAtlas } from '../lib/voxelThemes';
+import { readLocalThemeBakeSettings, saveServerVoxelThemeAtlas, staticThemeUrl } from '../lib/voxelThemes';
 
 // 1 voxel = 1 atlas texel so 400% zoom (1px -> 4px world) renders every 20-voxel soldier at native 20px!
 // At default 100% zoom, worldScale = 0.25 maps 20 texels -> 5px on screen.
@@ -75,7 +76,7 @@ export interface PixelSpriteAtlas {
   getUnitSprite: (
     unitType: UnitTypeId,
     side: FactionSide,
-    angle: FacingAngle,
+    angle: FacingAngle8,
     anim: UnitAnimState,
     frame: number,
   ) => AtlasSpriteRect;
@@ -286,7 +287,9 @@ export function buildPixelSpriteAtlas(): PixelSpriteAtlas {
         }
         const aKey: UnitAnimState = anim === 'attack' ? 'attack' : 'idle';
         return (
+          rects.get(`${canonical}_${angle}_${aKey}_${frame % 4}`) ??
           rects.get(`${canonical}_${angle}_${aKey}_${frame % 2}`) ??
+          rects.get(`${legacySlot}_${angle}_${aKey}_${frame % 4}`) ??
           rects.get(`${legacySlot}_${angle}_${aKey}_${frame % 2}`) ??
           fallback
         );
@@ -304,7 +307,14 @@ export function buildPixelSpriteAtlas(): PixelSpriteAtlas {
           ? canonical
           : 'spearman';
       const spriteSide = side === 'attacker' ? 'attacker' : 'defender';
-      return rects.get(`${mappedType}_${spriteSide}_${angle}_${anim}_${frame % 2}`) ?? fallback;
+      const fallbackAngles = [angle, [0, 0, 1, 1, 3, 2, 2, 0][angle] ?? 0];
+      for (const a of fallbackAngles) {
+        const hit =
+          rects.get(`${mappedType}_${spriteSide}_${a}_${anim}_${frame % 4}`) ??
+          rects.get(`${mappedType}_${spriteSide}_${a}_${anim}_${frame % 2}`);
+        if (hit) return hit;
+      }
+      return fallback;
     },
     getStructureSprite(type, angle, breached, frame = 0) {
       if (breached) {
@@ -323,14 +333,16 @@ export function buildPixelSpriteAtlas(): PixelSpriteAtlas {
       );
     },
     getTreeSprite(variant, flip = false, sizeTier: 0 | 1 = 0, frame = 0) {
-      const f = ((Math.floor(frame) % 4) + 4) % 4;
+      const f8 = ((Math.floor(frame) % 8) + 8) % 8;
+      const f = f8 % 4;
       const v6 = Math.abs(variant) % 6;
       if (v6 >= 4) {
-        const hit6 = rects.get(`tree_${v6}_${f}`) ?? rects.get(`tree_${v6}`);
+        const hit6 = rects.get(`tree_${v6}_${f8}`) ?? rects.get(`tree_${v6}_${f}`) ?? rects.get(`tree_${v6}`);
         if (hit6) return hit6;
       }
       const idx = (Math.abs(variant) % 4) + (flip ? 4 : 0) + (sizeTier === 1 ? 8 : 0);
       return (
+        rects.get(`tree_${idx}_${f8}`) ??
         rects.get(`tree_${idx}_${f}`) ??
         rects.get(`tree_${idx}`) ??
         rects.get(`tree_${Math.abs(variant) % 4}_${f}`) ??
@@ -339,7 +351,21 @@ export function buildPixelSpriteAtlas(): PixelSpriteAtlas {
       );
     },
     getScatterSprite(id) {
-      return rects.get(`scatter_${id}`) ?? null;
+      const hit = rects.get(`scatter_${id}`);
+      if (hit) return hit;
+      // Legacy/prebaked atlases only carry 4 angles x 2 frames.
+      const m = /^(.*)_([0-7])_([0-3])$/.exec(id);
+      if (m) {
+        const a8 = Number(m[2]);
+        const gameAngle = [0, 0, 1, 1, 3, 2, 2, 0][a8] ?? 0;
+        return (
+          rects.get(`scatter_${m[1]}_${gameAngle}_${Number(m[3]) % 2}`) ??
+          rects.get(`scatter_${m[1]}_${gameAngle}_0`) ??
+          rects.get(`scatter_${m[1]}`) ??
+          null
+        );
+      }
+      return null;
     },
     getBannerSprite(side, frame) {
       const spriteSide = side === 'attacker' ? 'attacker' : 'defender';
@@ -407,6 +433,7 @@ export function buildPixelSpriteAtlas(): PixelSpriteAtlas {
         pngUrl: string,
         expectedUpdatedAt?: number,
         expectedBakeSettings?: VoxelBakeSettings,
+        depthUrl?: string,
       ): Promise<boolean> => {
         try {
           const res = await fetch(manUrl, { cache: 'no-store' });
@@ -416,8 +443,9 @@ export function buildPixelSpriteAtlas(): PixelSpriteAtlas {
             size?: number;
             ppv?: number;
             themeUpdatedAt?: number;
+            depthThemeUpdatedAt?: number;
             bakeSettings?: Partial<VoxelBakeSettings>;
-            rects?: Record<string, { x: number; y: number; w: number; h: number; anchorX: number; anchorY: number }>;
+            rects?: Record<string, { x: number; y: number; w: number; h: number; anchorX: number; anchorY: number; ppv?: number }>;
           };
           if (man?.schemaVersion !== 10 || !man.rects || (man.size ?? 0) > width) return false;
           if (expectedUpdatedAt !== undefined && expectedUpdatedAt > 0 && man.themeUpdatedAt !== expectedUpdatedAt) {
@@ -434,10 +462,29 @@ export function buildPixelSpriteAtlas(): PixelSpriteAtlas {
           });
           ctx.imageSmoothingEnabled = false;
           ctx.drawImage(img, 0, 0);
-          const worldScale = WORLD_RENDER_PPV / (man.ppv || 1);
+          // Optional per-pixel depth atlas: restores true occlusion inside tall
+          // sprites (walls/gatehouse) instead of the flat-depth fallback.
+          // The marker must match this manifest's themeUpdatedAt, otherwise a
+          // depth file baked from an older atlas layout would misalign.
+          if (depthUrl && man.depthThemeUpdatedAt === man.themeUpdatedAt && (man.themeUpdatedAt ?? 0) > 0) {
+            try {
+              const dImg = await new Promise<HTMLImageElement>((resolve, reject) => {
+                const im = new Image();
+                im.onload = () => resolve(im);
+                im.onerror = reject;
+                im.src = depthUrl;
+              });
+              depthCtx.imageSmoothingEnabled = false;
+              depthCtx.drawImage(dImg, 0, 0);
+            } catch {
+              // Depth stays blank; sprites fall back to flat depth.
+            }
+          }
           let maxBottom = 0;
           for (const [key, r] of Object.entries(man.rects)) {
             maxBottom = Math.max(maxBottom, r.y + r.h);
+            // Buildings may be baked at half ppv; their world size must still match full-res units.
+            const worldScale = WORLD_RENDER_PPV / (r.ppv || man.ppv || 1);
             registerRect(
               key,
               r.x,
@@ -631,37 +678,50 @@ export function buildPixelSpriteAtlas(): PixelSpriteAtlas {
           let themeUpdatedAt = 0;
           let serverEntries: VoxelLibraryEntry[] = [];
           let themeBakeSettings: VoxelBakeSettings = normalizeVoxelBakeSettings(readLocalThemeBakeSettings(activeThemeId));
+          type ThemePayload = {
+            activeThemeId?: string;
+            theme?: {
+              id?: string;
+              updatedAt?: number;
+              entries?: VoxelLibraryEntry[];
+              bakeSettings?: Partial<VoxelBakeSettings>;
+              textConfig?: { bakeSettings?: Partial<VoxelBakeSettings> };
+            };
+            id?: string;
+            updatedAt?: number;
+            entries?: VoxelLibraryEntry[];
+            bakeSettings?: Partial<VoxelBakeSettings>;
+            textConfig?: { bakeSettings?: Partial<VoxelBakeSettings> };
+          };
+          const applyThemePayload = (data: ThemePayload): void => {
+            const payload = data.theme ?? data;
+            activeThemeId = data.activeThemeId ?? payload.id ?? activeThemeId;
+            themeUpdatedAt = typeof payload.updatedAt === 'number' ? payload.updatedAt : 0;
+            if (Array.isArray(payload.entries)) serverEntries = payload.entries;
+            themeBakeSettings = normalizeVoxelBakeSettings(
+              payload.bakeSettings ?? payload.textConfig?.bakeSettings ?? readLocalThemeBakeSettings(activeThemeId),
+            );
+          };
           try {
             const url = themeId
               ? `/api/voxel-themes/${encodeURIComponent(themeId)}`
               : '/api/voxel-themes/active';
             const res = await fetch(url, { cache: 'no-store' });
             if (res.ok) {
-              const data = (await res.json()) as {
-                activeThemeId?: string;
-                theme?: {
-                  id?: string;
-                  updatedAt?: number;
-                  entries?: VoxelLibraryEntry[];
-                  bakeSettings?: Partial<VoxelBakeSettings>;
-                  textConfig?: { bakeSettings?: Partial<VoxelBakeSettings> };
-                };
-                id?: string;
-                updatedAt?: number;
-                entries?: VoxelLibraryEntry[];
-                bakeSettings?: Partial<VoxelBakeSettings>;
-                textConfig?: { bakeSettings?: Partial<VoxelBakeSettings> };
-              };
-              const payload = data.theme ?? data;
-              activeThemeId = data.activeThemeId ?? payload.id ?? activeThemeId;
-              themeUpdatedAt = typeof payload.updatedAt === 'number' ? payload.updatedAt : 0;
-              if (Array.isArray(payload.entries)) serverEntries = payload.entries;
-              themeBakeSettings = normalizeVoxelBakeSettings(
-                payload.bakeSettings ?? payload.textConfig?.bakeSettings ?? readLocalThemeBakeSettings(activeThemeId),
-              );
+              applyThemePayload((await res.json()) as ThemePayload);
+            } else {
+              throw new Error(`HTTP ${res.status}`);
             }
           } catch {
-            // Static offline hosting fallback
+            // Static offline hosting fallback: bundled theme file next to index.html.
+            try {
+              const res = await fetch(staticThemeUrl(`${activeThemeId}.json`), { cache: 'no-store' });
+              if (res.ok) {
+                applyThemePayload((await res.json()) as ThemePayload);
+              }
+            } catch {
+              // No static theme either: continue with builtin bake.
+            }
           }
 
           const isMarsBattle = battleTheme === 'wars_on_mars';
@@ -801,6 +861,7 @@ export function buildPixelSpriteAtlas(): PixelSpriteAtlas {
               `/api/voxel-themes/${encodeURIComponent(activeThemeId)}/atlas.png`,
               themeUpdatedAt,
               themeBakeSettings,
+              `/api/voxel-themes/${encodeURIComponent(activeThemeId)}/atlas.depth.png`,
             );
             if (serverPrebaked) {
               loadInfo = { themeId: activeThemeId, serverEntries: serverEntries.length, source: 'server_prebaked' };
@@ -811,114 +872,22 @@ export function buildPixelSpriteAtlas(): PixelSpriteAtlas {
               onReady();
               return;
             }
-          }
-
-          // 2) Try static pre-baked default atlas if activeThemeId === 'default' and no custom overrides (Three Kingdoms only)
-          if (!isMarsBattle && !isGrandKingdomBattle && activeThemeId === 'default' && serverEntries.length === 0) {
+            // 2) Static launch build: bundled pre-baked atlas next to index.html.
+            //    The launch build ships a matched theme+atlas pair, so the
+            //    updatedAt / bake-settings freshness checks are skipped here
+            //    (the bundled atlas was baked from this exact theme revision;
+            //    bakeSettings were verified identical at build time).
             const staticPrebaked = await applyPrebakedAtlas(
-              '/voxel-default-atlas.json',
-              '/voxel-default-atlas.png',
+              staticThemeUrl(`${activeThemeId}.atlas.json`),
+              staticThemeUrl(`${activeThemeId}.atlas.png`),
               undefined,
-              themeBakeSettings,
+              undefined,
+              staticThemeUrl(`${activeThemeId}.atlas.depth.png`),
             );
             if (staticPrebaked) {
-              loadInfo = { themeId: activeThemeId, serverEntries: 0, source: 'static_prebaked' };
+              loadInfo = { themeId: activeThemeId, serverEntries: serverEntries.length, source: 'static_prebaked' };
               bakeVoxelBannerFrames();
-              // Re-bake Rice Paddy & moat-bordering walls/bridges (without huge cast shadow boxes in the water)
-              for (const regId of [
-                'structure.resource_field',
-                'wall.perimeter_h',
-                'wall.perimeter_v',
-                'wall.corner_bastion',
-                'structure.bridge',
-                'structure.defense_tower',
-                'structure.main_gate',
-                'fauna.critter_small',
-                'fauna.herbivore_med',
-                'fauna.bird_small',
-                'fx.fire',
-                'fx.smoke',
-                'siege.direct_artillery',
-                'support.field_medic',
-              ] as const) {
-                const ch = buildAssetById(regId);
-                const def = VOXEL_REGISTRY_BY_ID[regId];
-                if (ch && def) {
-                  const wantGroundShadow = !regId.startsWith('fx.');
-                  const isSiegeRebake = regId.startsWith('siege.') || regId.startsWith('support.');
-                  const isFaunaRebake = regId.startsWith('fauna.');
-                  const anims = Object.keys(ch.animations ?? {});
-                  if (anims.length === 0) anims.push('idle');
-                  const baked = bakeSpritesheetNative(ch, {
-                    angles: def.defaultDir8,
-                    anims,
-                    framesPerClip: isSiegeRebake || isFaunaRebake ? 2 : 1,
-                    pxPerVoxel: BAKE_PPV_DEFAULT,
-                    groundShadow: wantGroundShadow,
-                    bakeSettings: themeBakeSettings,
-                  });
-                  const extraSiege: MappedGameFrame[] = [];
-                  if (regId === 'siege.direct_artillery') {
-                    extraSiege.push(
-                      ...buildBreachedMappedFrames(ch, def.gameSlot, def.id, def.defaultDir8, BAKE_PPV_DEFAULT).frames,
-                    );
-                  } else if (regId === 'support.field_medic') {
-                    for (const fr of baked.manifest.frames) {
-                      if (fr.anim === 'death') {
-                        extraSiege.push({
-                          srcKey: fr.key,
-                          destKey: `field_medic_${fr.angle}_death_${fr.frame}`,
-                          frame: fr,
-                        });
-                      }
-                    }
-                  }
-                  applyVoxelEntry(
-                    {
-                      id: `builtin_${regId}`,
-                      name: def.label.en,
-                      at: 0,
-                      character: ch,
-                      registryId: def.id,
-                      gameSlot: def.gameSlot,
-                      assetKind: 'prop',
-                      manifest: baked.manifest,
-                    },
-                    baked.canvas,
-                    extraSiege,
-                  );
-                }
-              }
-              // Re-bake chunky scorched rubble variants for buildings, walls & heavy artillery over prebaked atlas
-              backfillMissingBreachedSprites(true);
-              // Bake any newly added builtin registry units (e.g. char.special_ranged) missing from the prebaked atlas
-              if (!rects.has('laser_rifle_attacker_0_idle_0')) {
-                const laserCh = buildAssetById('char.special_ranged');
-                const laserDef = VOXEL_REGISTRY_BY_ID['char.special_ranged'];
-                if (laserCh && laserDef) {
-                  const baked = bakeSpritesheetNative(laserCh, {
-                    angles: laserDef.defaultDir8,
-                    anims: Object.keys(laserCh.animations ?? {}),
-                    framesPerClip: 2,
-                    pxPerVoxel: BAKE_PPV_DEFAULT,
-                    groundShadow: true,
-                    bakeSettings: themeBakeSettings,
-                  });
-                  applyVoxelEntry(
-                    {
-                      id: 'builtin_char.laser_rifle',
-                      name: 'Laser Rifleman (Default)',
-                      at: 0,
-                      character: laserCh,
-                      registryId: laserDef.id,
-                      gameSlot: laserDef.gameSlot,
-                      assetKind: 'character',
-                      manifest: baked.manifest,
-                    },
-                    baked.canvas,
-                  );
-                }
-              }
+              backfillMissingBreachedSprites(false);
               atlasObj.version += 1;
               report(1, 'prebaked');
               onReady();
@@ -996,9 +965,9 @@ export function buildPixelSpriteAtlas(): PixelSpriteAtlas {
                     anims,
                     framesPerClip:
                       def?.kind === 'character' || def?.kind === 'siege' || (canonicalRegId ?? '').startsWith('fauna.')
-                        ? 2
-                        : def?.kind === 'tree' || hasBlink
-                          ? 4
+                        ? 4
+                        : def?.kind === 'tree'
+                          ? 8
                           : 1,
                     pxPerVoxel: BAKE_PPV_DEFAULT,
                     groundShadow: wantGroundShadow,
@@ -1067,10 +1036,12 @@ export function buildPixelSpriteAtlas(): PixelSpriteAtlas {
                 size: width,
                 ppv: VOXEL_ATLAS_PPV,
                 themeUpdatedAt,
+                depthThemeUpdatedAt: themeUpdatedAt,
                 bakeSettings: themeBakeSettings,
                 rects: rectsObj,
               },
               pngDataUrl: canvas.toDataURL('image/png'),
+              depthDataUrl: depthCanvas.toDataURL('image/png'),
             }).catch(() => {
               /* optional server cache save */
             });

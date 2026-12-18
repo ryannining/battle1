@@ -72,6 +72,7 @@ import {
   fetchServerVoxelTheme,
   listServerVoxelThemes,
   readLocalThemeBakeSettings,
+  applyThemeUiTheme,
   readLocalThemeTextConfig,
   saveServerVoxelTheme,
   saveServerVoxelThemeAtlas,
@@ -905,6 +906,7 @@ export function VoxelGeneratorView({ lang, onBack, initialThemeId, initialTab, o
       setThemeMusic(data.music);
       setThemeSfx(data.sfx);
       setThemeFactions(data.factions);
+      applyThemeUiTheme(data.uiTheme, data.terrainPalette);
       soundFX.setThemeAudio(data.music ?? null, data.sfx ?? null, themeId);
       setPlayingMusicSlot(null);
       setBakeSettings(normalizeVoxelBakeSettings(data.bakeSettings ?? data.textConfig?.bakeSettings ?? readLocalThemeBakeSettings(themeId)));
@@ -936,6 +938,7 @@ export function VoxelGeneratorView({ lang, onBack, initialThemeId, initialTab, o
       setThemeMusic(data.music);
       setThemeSfx(data.sfx);
       setThemeFactions(data.factions);
+      applyThemeUiTheme(data.uiTheme, data.terrainPalette);
       soundFX.setThemeAudio(data.music ?? null, data.sfx ?? null, target);
       setPlayingMusicSlot(null);
       setBakeSettings(normalizeVoxelBakeSettings(data.bakeSettings ?? data.textConfig?.bakeSettings ?? readLocalThemeBakeSettings(target)));
@@ -1121,7 +1124,7 @@ export function VoxelGeneratorView({ lang, onBack, initialThemeId, initialTab, o
       } catch (err) {
         console.warn('[bake] gagal menyimpan bakeSettings sebelum bake atlas:', err);
       }
-      const { canvas, manifest, stats } = await bakeDefaultThemeAtlas(
+      const { canvas, depthCanvas, manifest, stats } = await bakeDefaultThemeAtlas(
         1.0,
         library,
         (done, total, id) => {
@@ -1136,13 +1139,16 @@ export function VoxelGeneratorView({ lang, onBack, initialThemeId, initialTab, o
         : lightingBaseline;
       setLightingBaseline(nextBaseline);
       const pngDataUrl = canvas.toDataURL('image/png');
+      const depthDataUrl = depthCanvas ? depthCanvas.toDataURL('image/png') : undefined;
       if (alsoDownloadLocal) {
         download(pngDataUrl, `${selectedThemeId}-atlas.png`);
+        if (depthDataUrl) download(depthDataUrl, `${selectedThemeId}-atlas.depth.png`);
         downloadText(JSON.stringify(manifest, null, 2), `${selectedThemeId}-atlas.json`);
       } else {
         await saveServerVoxelThemeAtlas(selectedThemeId, {
           manifest,
           pngDataUrl,
+          depthDataUrl,
           activate: true,
         });
         await refreshServerThemes(selectedThemeId);

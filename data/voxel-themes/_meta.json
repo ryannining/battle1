@@ -1,3 +1,18 @@
 {
-  "activeThemeId": "desert_warfare_20c"
+  "activeThemeId": "perang_majapahit",
+  "defaultBakeSettings": {
+    "sunIntensity": 1.35,
+    "ambientIntensity": 1.05,
+    "aoRays": 10,
+    "maxSupersample": 1,
+    "sharpen": true,
+    "gamma": 1.9,
+    "sunAzimuth": 318,
+    "sunElevation": 28,
+    "ruinHeightRatio": 0.42,
+    "wallRuinHeightRatio": 0.2,
+    "ruinSpread": 0.1,
+    "ruinScorch": 0.5
+  },
+  "defaultUpdatedAt": 1797516859110
 }

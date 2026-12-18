@@ -83,13 +83,14 @@ function resolveThemePath(id: string): string | null {
   return resolved;
 }
 
-function resolveThemeAtlasPaths(id: string): { jsonPath: string; pngPath: string } | null {
+function resolveThemeAtlasPaths(id: string): { jsonPath: string; pngPath: string; depthPath: string } | null {
   const safeId = sanitizeThemeId(id);
   if (!safeId) return null;
   const jsonPath = path.resolve(THEMES_DIR, `${safeId}.atlas.json`);
   const pngPath = path.resolve(THEMES_DIR, `${safeId}.atlas.png`);
-  if (!jsonPath.startsWith(THEMES_DIR + path.sep) || !pngPath.startsWith(THEMES_DIR + path.sep)) return null;
-  return { jsonPath, pngPath };
+  const depthPath = path.resolve(THEMES_DIR, `${safeId}.atlas.depth.png`);
+  if (!jsonPath.startsWith(THEMES_DIR + path.sep) || !pngPath.startsWith(THEMES_DIR + path.sep) || !depthPath.startsWith(THEMES_DIR + path.sep)) return null;
+  return { jsonPath, pngPath, depthPath };
 }
 
 interface StoredThemeMeta {
@@ -110,6 +111,8 @@ interface StoredThemePayload {
   sfx?: Record<string, unknown>;
   factions?: unknown[];
   terrainPalette?: Record<string, unknown>;
+  uiTheme?: Record<string, unknown>;
+  unitStats?: Record<string, unknown>;
 }
 
 async function ensureThemesDir() {
@@ -166,6 +169,8 @@ async function readThemeFile(id: string): Promise<StoredThemePayload | null> {
       ...(parsed.sfx && typeof parsed.sfx === 'object' ? { sfx: parsed.sfx } : {}),
       ...(Array.isArray(parsed.factions) ? { factions: parsed.factions } : {}),
       ...(parsed.terrainPalette && typeof parsed.terrainPalette === 'object' ? { terrainPalette: parsed.terrainPalette } : {}),
+      ...(parsed.uiTheme && typeof parsed.uiTheme === 'object' ? { uiTheme: parsed.uiTheme } : {}),
+      ...(parsed.unitStats && typeof parsed.unitStats === 'object' ? { unitStats: parsed.unitStats } : {}),
     };
   } catch {
     return null;
@@ -266,15 +271,18 @@ async function startServer() {
           atlasStatusReason?: 'missing' | 'outdated_schema' | 'theme_modified' | 'bake_settings_changed';
         }
       >();
-      const defAtlas = await inspectAtlas('default', meta.defaultUpdatedAt ?? 0, meta.defaultBakeSettings);
-      map.set('default', {
-        id: 'default',
-        name: 'Default',
-        updatedAt: meta.defaultUpdatedAt ?? 0,
-        entryCount: 36,
-        builtin: true,
-        ...defAtlas,
-      });
+      const defaultFile = await readThemeFile('default');
+      if (!defaultFile) {
+        const defAtlas = await inspectAtlas('default', meta.defaultUpdatedAt ?? 0, meta.defaultBakeSettings);
+        map.set('default', {
+          id: 'default',
+          name: 'Default',
+          updatedAt: meta.defaultUpdatedAt ?? 0,
+          entryCount: 36,
+          builtin: true,
+          ...defAtlas,
+        });
+      }
       for (const f of files) {
         if (!f.endsWith('.json') || f === '_meta.json' || f.endsWith('.atlas.json')) continue;
         const id = sanitizeThemeId(f.slice(0, -5));
@@ -361,7 +369,7 @@ async function startServer() {
     const id = sanitizeThemeId(req.params.id);
     const filePath = id ? resolveThemePath(id) : null;
     if (!id || !filePath) return res.status(400).json({ error: 'Invalid theme id (use letters, numbers, - or _)' });
-    const body = (req.body ?? {}) as { name?: unknown; entries?: unknown; textConfig?: unknown; projectiles?: unknown; bakeSettings?: unknown; music?: unknown; sfx?: unknown; factions?: unknown; terrainPalette?: unknown; activate?: unknown };
+    const body = (req.body ?? {}) as { name?: unknown; entries?: unknown; textConfig?: unknown; projectiles?: unknown; bakeSettings?: unknown; music?: unknown; sfx?: unknown; factions?: unknown; terrainPalette?: unknown; uiTheme?: unknown; unitStats?: unknown; activate?: unknown };
     if (!Array.isArray(body.entries) || body.entries.length > 300) {
       return res.status(400).json({ error: 'entries must be an array (max 300)' });
     }
@@ -395,6 +403,14 @@ async function startServer() {
       body.terrainPalette && typeof body.terrainPalette === 'object' && !Array.isArray(body.terrainPalette)
         ? (body.terrainPalette as Record<string, unknown>)
         : existing?.terrainPalette;
+    const nextUiTheme =
+      body.uiTheme && typeof body.uiTheme === 'object' && !Array.isArray(body.uiTheme)
+        ? (body.uiTheme as Record<string, unknown>)
+        : existing?.uiTheme;
+    const nextUnitStats =
+      body.unitStats && typeof body.unitStats === 'object' && !Array.isArray(body.unitStats)
+        ? (body.unitStats as Record<string, unknown>)
+        : existing?.unitStats;
     const payload: StoredThemePayload = {
       id,
       name: typeof body.name === 'string' && body.name.trim() ? body.name.trim().slice(0, 64) : id,
@@ -407,6 +423,8 @@ async function startServer() {
       ...(nextSfx ? { sfx: nextSfx } : {}),
       ...(nextFactions && nextFactions.length > 0 ? { factions: nextFactions } : {}),
       ...(nextTerrainPalette ? { terrainPalette: nextTerrainPalette } : {}),
+      ...(nextUiTheme ? { uiTheme: nextUiTheme } : {}),
+      ...(nextUnitStats ? { unitStats: nextUnitStats } : {}),
     };
     try {
       await ensureThemesDir();
@@ -459,7 +477,8 @@ async function startServer() {
       return res.status(400).json({ error: 'bakeSettings must be an object' });
     }
     const bs = body.bakeSettings as Record<string, unknown>;
-    if (id === 'default') {
+    const existingDefault = id === 'default' ? await readThemeFile('default') : null;
+    if (id === 'default' && !existingDefault) {
       const meta = await readThemeMeta();
       const now = Date.now();
       await writeThemeMeta({ activeThemeId: meta.activeThemeId, defaultBakeSettings: bs, defaultUpdatedAt: now });
@@ -517,11 +536,23 @@ async function startServer() {
     }
   });
 
+  app.get('/api/voxel-themes/:id/atlas.depth.png', async (req, res) => {
+    const id = sanitizeThemeId(req.params.id);
+    const atlasPaths = id ? resolveThemeAtlasPaths(id) : null;
+    if (!id || !atlasPaths) return res.status(400).json({ error: 'Invalid theme id' });
+    try {
+      const buf = await fs.readFile(atlasPaths.depthPath);
+      return res.type('image/png').send(buf);
+    } catch {
+      return res.status(404).json({ error: 'Baked atlas depth PNG not found' });
+    }
+  });
+
   app.put('/api/voxel-themes/:id/atlas', async (req, res) => {
     const id = sanitizeThemeId(req.params.id);
     const atlasPaths = id ? resolveThemeAtlasPaths(id) : null;
     if (!id || !atlasPaths) return res.status(400).json({ error: 'Invalid theme id' });
-    const body = (req.body ?? {}) as { manifest?: unknown; pngDataUrl?: unknown; activate?: unknown };
+    const body = (req.body ?? {}) as { manifest?: unknown; pngDataUrl?: unknown; depthDataUrl?: unknown; activate?: unknown };
     if (!body.manifest || typeof body.manifest !== 'object' || typeof body.pngDataUrl !== 'string') {
       return res.status(400).json({ error: 'manifest and pngDataUrl required' });
     }
@@ -537,11 +568,25 @@ async function startServer() {
     if (pngBuf.length === 0 || pngBuf.length > 30 * 1024 * 1024) {
       return res.status(400).json({ error: 'PNG atlas size out of allowed bounds' });
     }
+    // Optional per-pixel depth atlas. A save without depth must drop any
+    // previously stored depth file + marker: a depth PNG baked from an older
+    // atlas layout would misalign against the new color atlas.
+    let depthBuf: Buffer | null = null;
+    if (body.depthDataUrl !== undefined) {
+      if (typeof body.depthDataUrl !== 'string' || !body.depthDataUrl.startsWith(prefix)) {
+        return res.status(400).json({ error: 'depthDataUrl must be a base64 PNG data URL' });
+      }
+      depthBuf = Buffer.from(body.depthDataUrl.slice(prefix.length), 'base64');
+      if (depthBuf.length === 0 || depthBuf.length > 30 * 1024 * 1024) {
+        return res.status(400).json({ error: 'Depth PNG atlas size out of allowed bounds' });
+      }
+    }
     try {
       await ensureThemesDir();
       // Keep theme JSON & atlas manifest synchronized so prebaked atlas is accepted immediately at game start
       let stampedUpdatedAt = typeof m.themeUpdatedAt === 'number' ? m.themeUpdatedAt : 0;
-      if (id === 'default') {
+      const defaultFile = id === 'default' ? await readThemeFile('default') : null;
+      if (id === 'default' && !defaultFile) {
         const meta = await readThemeMeta();
         if (m.bakeSettings && typeof m.bakeSettings === 'object' && !Array.isArray(m.bakeSettings)) {
           const nextUpdatedAt = meta.defaultUpdatedAt ?? Date.now();
@@ -570,7 +615,14 @@ async function startServer() {
           }
         }
       }
-      const nextManifest = { ...m, themeUpdatedAt: stampedUpdatedAt };
+      const nextManifest: Record<string, unknown> = { ...m, themeUpdatedAt: stampedUpdatedAt };
+      if (depthBuf) {
+        nextManifest.depthThemeUpdatedAt = stampedUpdatedAt;
+        await fs.writeFile(atlasPaths.depthPath, depthBuf);
+      } else {
+        delete nextManifest.depthThemeUpdatedAt;
+        await fs.unlink(atlasPaths.depthPath).catch(() => {});
+      }
       await fs.writeFile(atlasPaths.pngPath, pngBuf);
       await fs.writeFile(atlasPaths.jsonPath, JSON.stringify(nextManifest), 'utf8');
       if (body.activate === true) {
@@ -596,6 +648,7 @@ async function startServer() {
     if (atlasPaths) {
       await fs.unlink(atlasPaths.jsonPath).catch(() => {});
       await fs.unlink(atlasPaths.pngPath).catch(() => {});
+      await fs.unlink(atlasPaths.depthPath).catch(() => {});
     }
     const meta = await readThemeMeta();
     if (meta.activeThemeId === id) {
