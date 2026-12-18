@@ -92,13 +92,16 @@ export interface ZBufferEffects {
   debugZBuffer: boolean;
 }
 
+// Launch default (17 Des 2026, pilihan Ryan): hanya fake voxel + diorama
+// (depthOfField) + SSR yang aktif. Efek lain dimatikan secara default;
+// pengguna tetap bisa menyalakannya manual dari menu grafik.
 export const DEFAULT_ZBUFFER_EFFECTS: ZBufferEffects = {
   enabled: true,
-  xraySilhouette: true,
-  softParticles: true,
-  dynamicGlow: true,
-  ssao: true,
-  depthHaze: true,
+  xraySilhouette: false,
+  softParticles: false,
+  dynamicGlow: false,
+  ssao: false,
+  depthHaze: false,
   depthOfField: true,
   ssr: true,
   debugZBuffer: false,

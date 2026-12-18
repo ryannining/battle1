@@ -25,6 +25,8 @@ export const UNIT_DEFINITIONS: Record<UnitTypeId, UnitDefinition> = {
       siegeDamage: 4,
       soldiersPerSquad: 180,
       spriteSize: 4,
+      turnRadius: 0,
+      footprint: 0.45,
     },
   },
   shieldman: {
@@ -42,6 +44,8 @@ export const UNIT_DEFINITIONS: Record<UnitTypeId, UnitDefinition> = {
       siegeDamage: 5,
       soldiersPerSquad: 160,
       spriteSize: 4,
+      turnRadius: 0,
+      footprint: 0.5,
     },
   },
   halberdier: {
@@ -59,6 +63,8 @@ export const UNIT_DEFINITIONS: Record<UnitTypeId, UnitDefinition> = {
       siegeDamage: 6,
       soldiersPerSquad: 150,
       spriteSize: 4,
+      turnRadius: 0,
+      footprint: 0.5,
     },
     requiredTech: 'mil_2',
   },
@@ -77,6 +83,8 @@ export const UNIT_DEFINITIONS: Record<UnitTypeId, UnitDefinition> = {
       siegeDamage: 2,
       soldiersPerSquad: 160,
       spriteSize: 4,
+      turnRadius: 0,
+      footprint: 0.45,
       ammo: 30,
     },
     projectile: {
@@ -105,6 +113,8 @@ export const UNIT_DEFINITIONS: Record<UnitTypeId, UnitDefinition> = {
       siegeDamage: 3,
       soldiersPerSquad: 140,
       spriteSize: 4,
+      turnRadius: 0,
+      footprint: 0.45,
       ammo: 30,
     },
     projectile: {
@@ -134,6 +144,8 @@ export const UNIT_DEFINITIONS: Record<UnitTypeId, UnitDefinition> = {
       siegeDamage: 12,
       soldiersPerSquad: 130,
       spriteSize: 4,
+      turnRadius: 0,
+      footprint: 0.45,
       ammo: 30,
     },
     projectile: {
@@ -164,6 +176,8 @@ export const UNIT_DEFINITIONS: Record<UnitTypeId, UnitDefinition> = {
       siegeDamage: 8,
       soldiersPerSquad: 140,
       spriteSize: 4,
+      turnRadius: 0,
+      footprint: 0.45,
       ammo: 36,
     },
     projectile: {
@@ -191,6 +205,8 @@ export const UNIT_DEFINITIONS: Record<UnitTypeId, UnitDefinition> = {
       siegeDamage: 6,
       soldiersPerSquad: 90,
       spriteSize: 5,
+      turnRadius: 10,
+      footprint: 3.0,
     },
   },
   horse_archer: {
@@ -208,6 +224,8 @@ export const UNIT_DEFINITIONS: Record<UnitTypeId, UnitDefinition> = {
       siegeDamage: 2,
       soldiersPerSquad: 85,
       spriteSize: 5,
+      turnRadius: 4,
+      footprint: 1.3,
       ammo: 24,
     },
     projectile: {
@@ -237,6 +255,8 @@ export const UNIT_DEFINITIONS: Record<UnitTypeId, UnitDefinition> = {
       siegeDamage: 105,
       soldiersPerSquad: 6,
       spriteSize: 5,
+      turnRadius: 6,
+      footprint: 2.4,
     },
     projectile: {
       shape: 'ball',
@@ -266,6 +286,8 @@ export const UNIT_DEFINITIONS: Record<UnitTypeId, UnitDefinition> = {
       siegeDamage: 0,
       soldiersPerSquad: 16,
       spriteSize: 4,
+      turnRadius: 0,
+      footprint: 0.45,
     },
   },
   direct_artillery: {
@@ -275,14 +297,16 @@ export const UNIT_DEFINITIONS: Record<UnitTypeId, UnitDefinition> = {
     category: 'siege',
     cost: { gold: 1600, grain: 450, iron: 480, timber: 1100, horses: 0 },
     stats: {
-      hp: 215,
-      attack: 115,
+      hp: 200,
+      attack: 80,
       defense: 12,
       speed: 15,
       range: 235,
-      siegeDamage: 65,
+      siegeDamage: 45,
       soldiersPerSquad: 6,
       spriteSize: 5,
+      turnRadius: 5,
+      footprint: 1.8,
     },
     projectile: {
       shape: 'line',

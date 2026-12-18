@@ -31,6 +31,8 @@ export interface FortressBounds {
 export type LanguageMode = 'bilingual' | 'id' | 'en';
 
 export type FacingAngle = 0 | 1 | 2 | 3; // 0: SE (↘), 1: SW (↙), 2: NE (↗), 3: NW (↖)
+/** 8-direction ring: even = FacingAngle centers, odd = interpolated S/W/N/E. */
+export type FacingAngle8 = 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7;
 export type UnitAnimState = 'idle' | 'rest' | 'attack' | 'death';
 
 export type TerrainType =
@@ -231,6 +233,10 @@ export interface UnitDefinition {
     siegeDamage: number;
     soldiersPerSquad: number;
     spriteSize: number;
+    /** Minimum turning radius in meters (0 = instant/humanoid; tanks ~10). */
+    turnRadius: number;
+    /** Physical footprint diameter in meters, used for spacing/collision (infantry ~0.45, tank ~3). */
+    footprint: number;
     /** Ranged ammo count (arrows/bolts). When depleted, the unit fights hand-to-hand. */
     ammo?: number;
   };

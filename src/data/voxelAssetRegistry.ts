@@ -10,7 +10,7 @@ import type { BilingualText } from '../types/game';
  * are transparently mapped via `VOXEL_REGISTRY_ALIASES` for backward compatibility.
  *
  * Kinds & animation contract (1 voxel = 10cm for ALL kinds — heights are physical):
- * - character: idle/walk/attack/death required, maxHeight 20 (cavalry 24), 8-dir bake (game uses even dirs)
+ * - character/siege/fauna: 8-dir bake ring, 4 frames/clip (game renders 8 facing).
  * - tree:      idle (4-frame wind sway) required, maxHeight 96 (~5-9.6m multi-tree groves), game slot = animated tree grove variant
  * - grass:     idle (sway) required, maxHeight 8, scatter slot
  * - rock:      idle optional/static, maxHeight 16, scatter slot
@@ -24,7 +24,7 @@ export interface VoxelAssetDef {
   gameSlot: VoxelGameSlot;
   requiredAnims: string[];
   maxHeight: number;
-  /** Bake direction ring defaults: all 8 for character/tree; even dirs (game angles) for structures/walls. */
+  /** Bake direction ring: all 8 for moving units/fauna; structures/walls stay 4; flora/scatter stay billboard. */
   defaultDir8: number[];
   note?: string;
 }
@@ -46,9 +46,9 @@ export const VOXEL_ASSET_REGISTRY: VoxelAssetDef[] = [
   { id: 'char.mobile_skirmisher', kind: 'character', label: { en: 'Mobile Skirmisher', id: 'Skirmisher Cepat' }, gameSlot: { kind: 'unit', id: 'horse_archer' }, requiredAnims: CHAR_ANIMS, maxHeight: 24, defaultDir8: ALL8, note: 'Fast mobile ranged skirmisher matching era: beast scout, mounted skirmisher, armed buggy/bike, or hover skirmisher (maxHeight 24).' },
 
   // ---- Heavy Support & Artillery Engines (generic tactical roles) ----
-  { id: 'siege.heavy_artillery', kind: 'siege', label: { en: 'Heavy Artillery', id: 'Artileri Berat' }, gameSlot: { kind: 'siege', id: 'heavy_artillery' }, requiredAnims: ['idle', 'attack'], maxHeight: 96, defaultDir8: EVEN4, note: 'Long-range indirect bombardment artillery matching theme (e.g. counterweight catapult/manjanik, field howitzer/mortar, or plasma artillery). Barrels/arms oriented toward +Z.' },
-  { id: 'siege.direct_artillery', kind: 'siege', label: { en: 'Direct Artillery', id: 'Artileri Tembak Lurus' }, gameSlot: { kind: 'siege', id: 'direct_artillery' }, requiredAnims: ['idle', 'attack'], maxHeight: 40, defaultDir8: EVEN4, note: 'Medium-long range direct-fire anti-armor & anti-wall heavy weapon matching theme (e.g. heavy ballista, anti-tank field cannon, or railgun). Barrel/bolt aimed +Z.' },
-  { id: 'support.field_medic', kind: 'siege', label: { en: 'Field Medic', id: 'Unit Medis' }, gameSlot: { kind: 'siege', id: 'field_medic' }, requiredAnims: ['idle', 'attack', 'death'], maxHeight: 24, defaultDir8: EVEN4, note: 'IMPORTANT: Backline humanoid support healer (~20 voxels tall, 16/squad, NOT a vehicle or building!). Carries medical satchel/cross/glowing heal device (include idle, walk, attack=heal, death).' },
+  { id: 'siege.heavy_artillery', kind: 'siege', label: { en: 'Heavy Artillery', id: 'Artileri Berat' }, gameSlot: { kind: 'siege', id: 'heavy_artillery' }, requiredAnims: ['idle', 'attack'], maxHeight: 96, defaultDir8: ALL8, note: 'Long-range indirect bombardment artillery matching theme (e.g. counterweight catapult/manjanik, field howitzer/mortar, or plasma artillery). Barrels/arms oriented toward +Z.' },
+  { id: 'siege.direct_artillery', kind: 'siege', label: { en: 'Direct Artillery', id: 'Artileri Tembak Lurus' }, gameSlot: { kind: 'siege', id: 'direct_artillery' }, requiredAnims: ['idle', 'attack'], maxHeight: 40, defaultDir8: ALL8, note: 'Medium-long range direct-fire anti-armor & anti-wall heavy weapon matching theme (e.g. heavy ballista, anti-tank field cannon, or railgun). Barrel/bolt aimed +Z.' },
+  { id: 'support.field_medic', kind: 'siege', label: { en: 'Field Medic', id: 'Unit Medis' }, gameSlot: { kind: 'siege', id: 'field_medic' }, requiredAnims: ['idle', 'attack', 'death'], maxHeight: 24, defaultDir8: ALL8, note: 'IMPORTANT: Backline humanoid support healer (~20 voxels tall, 16/squad, NOT a vehicle or building!). Carries medical satchel/cross/glowing heal device (include idle, walk, attack=heal, death).' },
 
   // ---- Flora -> multi-stem vegetation grove sprites (4-frame wind sway + flip & sizeTier) ----
   { id: 'prop.flora.tall', kind: 'tree', label: { en: 'Flora Grove 1 (Tall)', id: 'Rumpun Flora 1 (Tinggi)' }, gameSlot: { kind: 'tree', variant: 0 }, requiredAnims: ['idle'], maxHeight: 96, defaultDir8: [0, 2], note: 'Multi-tree grove: 3-5 varied tall trees (~48x48, heights 32-64), gnarled trunks + jagged tiered foliage shelves (NEVER smooth lollipop balls, NO solid green disc).' },
@@ -64,11 +64,11 @@ export const VOXEL_ASSET_REGISTRY: VoxelAssetDef[] = [
   { id: 'prop.rock.small', kind: 'rock', label: { en: 'Small Rock', id: 'Batu Kecil' }, gameSlot: { kind: 'scatter', id: 'rock_small' }, requiredAnims: [], maxHeight: 8, defaultDir8: [0] },
   { id: 'prop.rock.cluster', kind: 'rock', label: { en: 'Rock Cluster', id: 'Gugusan Batu' }, gameSlot: { kind: 'scatter', id: 'rock_cluster' }, requiredAnims: [], maxHeight: 12, defaultDir8: [0] },
   { id: 'prop.rock.boulder', kind: 'rock', label: { en: 'Boulder', id: 'Batu Besar' }, gameSlot: { kind: 'scatter', id: 'rock_boulder' }, requiredAnims: [], maxHeight: 18, defaultDir8: [0] },
-  { id: 'fauna.ambient_ground', kind: 'rock', label: { en: 'Ambient Ground Creature', id: 'Makhluk Darat' }, gameSlot: { kind: 'scatter', id: 'fauna_crawler' }, requiredAnims: [], maxHeight: 12, defaultDir8: EVEN4, note: 'Small ground fauna/scout unit matching era (trilobite/scorpion, war hound, desert beetle, or cyber crawler).' },
-  { id: 'fauna.aerial_scout', kind: 'rock', label: { en: 'Aerial Scout / Creature', id: 'Pengintai Udara' }, gameSlot: { kind: 'scatter', id: 'fauna_drone' }, requiredAnims: [], maxHeight: 16, defaultDir8: EVEN4, note: 'Flying fauna/scout matching era (pterosaur/falcon, hawk, recon UAV, or hover drone).' },
-  { id: 'fauna.critter_small', kind: 'rock', label: { en: 'Small Ground Fauna', id: 'Fauna Kecil' }, gameSlot: { kind: 'scatter', id: 'fauna_lizard' }, requiredAnims: [], maxHeight: 8, defaultDir8: EVEN4 },
-  { id: 'fauna.herbivore_med', kind: 'rock', label: { en: 'Medium Wild Fauna', id: 'Fauna Sedang' }, gameSlot: { kind: 'scatter', id: 'fauna_deer' }, requiredAnims: [], maxHeight: 16, defaultDir8: EVEN4 },
-  { id: 'fauna.bird_small', kind: 'rock', label: { en: 'Small Wild Bird', id: 'Burung Liar' }, gameSlot: { kind: 'scatter', id: 'fauna_junglefowl' }, requiredAnims: [], maxHeight: 10, defaultDir8: EVEN4 },
+  { id: 'fauna.ambient_ground', kind: 'rock', label: { en: 'Ambient Ground Creature', id: 'Makhluk Darat' }, gameSlot: { kind: 'scatter', id: 'fauna_crawler' }, requiredAnims: [], maxHeight: 12, defaultDir8: ALL8, note: 'Small ground fauna/scout unit matching era (trilobite/scorpion, war hound, desert beetle, or cyber crawler).' },
+  { id: 'fauna.aerial_scout', kind: 'rock', label: { en: 'Aerial Scout / Creature', id: 'Pengintai Udara' }, gameSlot: { kind: 'scatter', id: 'fauna_drone' }, requiredAnims: [], maxHeight: 16, defaultDir8: ALL8, note: 'Flying fauna/scout matching era (pterosaur/falcon, hawk, recon UAV, or hover drone).' },
+  { id: 'fauna.critter_small', kind: 'rock', label: { en: 'Small Ground Fauna', id: 'Fauna Kecil' }, gameSlot: { kind: 'scatter', id: 'fauna_lizard' }, requiredAnims: [], maxHeight: 8, defaultDir8: ALL8 },
+  { id: 'fauna.herbivore_med', kind: 'rock', label: { en: 'Medium Wild Fauna', id: 'Fauna Sedang' }, gameSlot: { kind: 'scatter', id: 'fauna_deer' }, requiredAnims: [], maxHeight: 16, defaultDir8: ALL8 },
+  { id: 'fauna.bird_small', kind: 'rock', label: { en: 'Small Wild Bird', id: 'Burung Liar' }, gameSlot: { kind: 'scatter', id: 'fauna_junglefowl' }, requiredAnims: [], maxHeight: 10, defaultDir8: ALL8 },
   { id: 'fx.fire', kind: 'rock', label: { en: 'Voxel Fire', id: 'Api Voxel' }, gameSlot: { kind: 'scatter', id: 'fx_fire' }, requiredAnims: [], maxHeight: 12, defaultDir8: [0] },
   { id: 'fx.smoke', kind: 'rock', label: { en: 'Voxel Smoke', id: 'Asap Voxel' }, gameSlot: { kind: 'scatter', id: 'fx_smoke' }, requiredAnims: [], maxHeight: 10, defaultDir8: [0] },
 

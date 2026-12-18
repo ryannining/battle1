@@ -710,12 +710,13 @@ export function derivePlacedStructuresFromMap(map: FortressMapData): PlacedStruc
   add('watchtower', 448, 288, 1);
   add('watchtower', 448, 512, 1);
 
-  // Bridges over moat & western river
-  add('bridge', 422, 400, 0);
-  add('bridge', 656, 132, 1);
-  add('bridge', 656, 644, 1);
-  add('bridge', 165, 392, 0);
-  add('bridge', 555, 860, 1);
+  // No auto-placed bridges (17 Des 2026, pilihan Ryan): battle maps get their
+  // structures from fortress templates (which no longer include bridges either).
+  // Bridges can still be placed manually in the Fortress Editor, and the
+  // structure.bridge voxel asset still exists. Note: moat/river are visual
+  // splines only — movement is blocked by structure colliders + forest, never
+  // by water — so troops can still cross; gate road anchors fall back to
+  // outside the moat (see hasManualBridge in skirmishGenerator).
 
   // Inner Citadel Concentric Walls (x: 576..768, y: 256..480)
   // Gatehouse at x=672 spans ~624..720, so wall_h at 608 and 736 connect flush into its wings
