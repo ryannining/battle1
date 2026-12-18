@@ -535,13 +535,14 @@ void main() {
     ground = mix(ground, finalWater, waterAlpha);
   }
 
-  // Flat off-white studio mode for Isometric Fortress Template Editor
+  // Flat studio mode: 1 = off-white (Fortress Editor), 2 = warm gray-brown (Balance Lab)
   if (uWhiteStudio > 0.5) {
-    vec3 stCol = vec3(0.955, 0.96, 0.968);
-    if (insideFortress) stCol = vec3(0.915, 0.93, 0.955);
+    bool brownGray = uWhiteStudio > 1.5;
+    vec3 stCol = brownGray ? vec3(0.40, 0.36, 0.31) : vec3(0.955, 0.96, 0.968);
+    if (insideFortress) stCol = brownGray ? vec3(0.44, 0.40, 0.35) : vec3(0.915, 0.93, 0.955);
     vec2 gUv = abs(fract(hitPos / 32.0 - 0.5) - 0.5) * 32.0;
     float gLine = 1.0 - smoothstep(0.45, 0.95, min(gUv.x, gUv.y));
-    stCol = mix(stCol, vec3(0.82, 0.85, 0.90), gLine * 0.55);
+    stCol = mix(stCol, brownGray ? vec3(0.31, 0.28, 0.24) : vec3(0.82, 0.85, 0.90), gLine * 0.55);
     if (uTownCount > 0) {
       vec4 tb = uTownBounds[0];
       float edgeDist = abs(max(max(tb.x - hitPos.x, hitPos.x - tb.z), max(tb.y - hitPos.y, hitPos.y - tb.w)));
@@ -1408,6 +1409,8 @@ export class WebGL25DRenderer {
     terrainDetail?: boolean;
     voxelTerrain?: boolean;
     whiteStudio?: boolean;
+    /** Warm gray-brown studio floor (Balance Lab) — whiteStudio must also be on. */
+    studioBrownGray?: boolean;
     bakeSettings?: Partial<VoxelBakeSettings>;
     projectileBlend?: ProjectileBlendMode;
     zEffects?: ZBufferEffects;
@@ -1432,6 +1435,7 @@ export class WebGL25DRenderer {
       terrainDetail = true,
       voxelTerrain = true,
       whiteStudio = false,
+      studioBrownGray = false,
       bakeSettings,
       projectileBlend = 'additive',
       zEffects = DEFAULT_ZBUFFER_EFFECTS,
@@ -1572,7 +1576,9 @@ export class WebGL25DRenderer {
     gl.uniform1i(this.uLoc(this.terrainProg, 'uTorchCount'), count);
     gl.uniform4fv(this.uLoc(this.terrainProg, 'uTownBounds[0]'), this.townBounds);
     gl.uniform1i(this.uLoc(this.terrainProg, 'uTownCount'), this.townCount);
-    gl.uniform1f(this.uLoc(this.terrainProg, 'uWhiteStudio'), whiteStudio ? 1.0 : 0.0);
+    // uWhiteStudio: 0 = normal terrain, 1 = off-white studio (Fortress Editor),
+    // 2 = warm gray-brown studio (Balance Lab).
+    gl.uniform1f(this.uLoc(this.terrainProg, 'uWhiteStudio'), whiteStudio ? (studioBrownGray ? 2.0 : 1.0) : 0.0);
     gl.drawArrays(gl.TRIANGLES, 0, this.terrainVertexCount);
     gl.enable(gl.BLEND);
 

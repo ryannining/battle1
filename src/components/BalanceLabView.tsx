@@ -565,6 +565,7 @@ export const BalanceLabView: React.FC<BalanceLabViewProps> = ({
             terrainDetail: false,
             voxelTerrain: false,
             whiteStudio: true,
+            studioBrownGray: true,
             bakeSettings: themeBakeSettingsRef.current,
             zEffects: LAB_ZEFFECTS,
             torchesWorld,
