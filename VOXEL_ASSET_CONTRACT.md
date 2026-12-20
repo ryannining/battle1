@@ -724,3 +724,33 @@ Tab **Image** di **Tema & Template Studio** mengubah spritesheet 2×4 (depan/sam
 - [ ] Jika tema menyertakan `music` / `sfx`, pastikan memakai slot & instrumen valid (`plucked`, `flute`, `taiko`, `synth_lead`, dll.), semua 4 slot `music` + 8 slot `sfx` terisi bila diminta, dan uji putar sebentar di panel **Musik & SFX Tema** pada **Tema Viewer**. Referensi: `battle1-audio/samurai_sengoku.audio.json`.
 - [ ] Beri tahu user untuk klik **"Bake ke Server (Inkremental)"** di **Tema Viewer** (atau **"Full Bake"** setelah mengubah lighting/post) agar atlas sprite di game ter-update.
 
+---
+
+## 11. Tool Preview & Tips Artistik (dipakai pada tema Romance 3 Kingdom)
+
+**Tool preview voxel:** [`scripts/render-voxel-theme-preview.py`](file:///home/ryan/git/game/battle1/scripts/render-voxel-theme-preview.py) membaca JSON tema hasil compile lalu merender PNG isometrik / depan / samping. Ini cara tercepat melihat atap bocor, bukaan gerbang tertutup, atau kanopi datar sebelum bake.
+
+```bash
+# semua struktur & wall, isometrik
+python3 scripts/render-voxel-theme-preview.py --theme romance_3_kingdom --view iso --scale 3
+# aset tertentu, tiga sudut
+python3 scripts/render-voxel-theme-preview.py --theme romance_3_kingdom \
+  structure.main_gate structure.command_hq --view all --scale 3
+# pakai path JSON langsung
+python3 scripts/render-voxel-theme-preview.py data/voxel-themes/romance_3_kingdom.json \
+  wall.perimeter_h --view front --out-dir /tmp/voxel-previews
+```
+
+Butuh Pillow (`python3 -m pip install pillow`). Output default `/tmp/voxel-previews/<view>_<registry.id>.png`. Isometrik memakai urutan pelukis `(x+z, y)`; front memakai `z` terdekat; side memakai `x` terdekat.
+
+**Tips atap Tionghoa yang jauh lebih hidup:**
+1. **Atap melengkung cekung, bukan limas lurus.** Untuk tiap lapis `t=0..h-1`, hitung `u=t/(h-1)` dan inset `f=1-(1-u)^2`. Insets `ix=round(maxIx*f)`, `iz=round(maxIz*f)`. Hasilnya eave lebar dan landai di bawah, lalu menajam ke ridge di atas. Ridge hanya selebar 3 voxel; jangan biarkan puncak menjadi pelat datar lebar.
+2. **Pertahankan overhang dan tekuk sudut.** Eave 6–10 voxel lebih lebar dari badan bangunan, lalu tambah “tanduk” diagonal di 4 sudut: `(x0±k, yBase+ceil(k*0.72), z0±k)` dengan warna `N`/`4`. Ini yang membuat atap langsung terasa istana Tiongkok.
+3. **Pola genteng adalah garis turun, bukan garis horizontal.** Di sisi depan/belakang pakai modulo `x % 5` (`0=M` gelap, `1=n` highlight, sisanya `L`); di sisi kiri/kanan pakai `z % 5`. Ridge dan ujung tanduk pakai emas `N`/`3`, eave bawah pakai `M`.
+4. **Atap bertingkat (double eave) butuh lubang tengah.** Untuk `roofSkirt`, interpolasi dari eave luar ke hole bangunan atas, isi hanya cincin di luar hole, lalu beri trim emas di bibir hole. Jangan isi penuh—nanti bangunan atas tertimbun atap.
+5. **Kanopi/awning/tenda: isi bidang penuh, jangan hanya tepi.** Kesalahan umum: hanya mewarnai perimeter lalu frame kayu menimpa seluruh kain → terlihat seperti rangka kosong. Isi semua `(x,z)` dengan permukaan miring (`y = yBase - round(t*2)`), beri underside `M`, dan valance menggantung hanya di eave depan. Untuk tenda, warna utama krem `J`/`y`; garis merah `2` hanya sebagai rusuk radial dari puncak ke sudut, bukan cincin konsentris.
+6. **Bbox kontrak bersifat eksklusif.** `offset + size` adalah batas atas eksklusif. Grid inklusif `[-50..50]` menghasilkan size 101 dan max 51—sering meleset +1. Selalu assert `max === target.max` setelah compile. Untuk aset dengan footprint nominal, tulis `clipAsset(raw, min, max)` yang memotong layer per part; ini menjaga bbox tetap rapi tanpa membongkar desain.
+7. **Perbaiki bukaan dari voxel, lalu cek dari depan.** Render `--view front` untuk gerbang: pastikan area tengah benar-benar `'0'` dan tidak ada part lain di bawah `y=52` yang menutup jalur. Daun pintu boleh besar dan merah, tetapi harus berada di luar `x=-50..49` dan masuk relung `z`.
+8. **Warna atap biru-keabuan lebih membaca “tile Tiongkok” daripada hijau.** Contoh palette yang dipakai: `L #34536B`, `M #1E3445`, `n #547B93`, ridge `N #D8A830`, plaster `J #E8DCC0`, kolom `1 #A81E1E`. Palet per aset boleh berbeda; jangan ubah palette global flora/unit jika tidak perlu.
+9. **Selesaikan dengan bake.** Setelah JSON valid, minta user klik **"Bake ke Server (Inkremental)"** / **"Full Bake"**, lalu uji unit berbaris melewati gerbang dan melihat bangunan dari 4 arah di game.
+

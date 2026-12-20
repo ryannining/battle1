@@ -1,11 +1,13 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowLeft,
+  CircleDot,
   Clock,
   Maximize,
-  Pause,
   Play,
   RotateCcw,
+  Settings,
+  SlidersHorizontal,
   Square,
   Swords,
   Trophy,
@@ -20,6 +22,7 @@ import { buildPixelSpriteAtlas, type PixelSpriteAtlas } from '../engine/spriteAt
 import {
   BALANCE_LAB_MAX_SQUADS_PER_SIDE,
   MAX_SOLDIERS_PER_SIDE,
+  applySquadFormation,
   applyThemeUnitStats,
   buildWebGLFrameData,
   createBalanceLabSimulation,
@@ -35,26 +38,45 @@ import {
   type SiegeSimulation,
 } from '../engine/siegeEngine';
 import {
+  DEFAULT_ZBUFFER_EFFECTS,
   WebGL25DRenderer,
   sampleHeightAt,
   worldToIso25D,
   type ZBufferEffects,
 } from '../engine/webgl25d';
 import { soundFX } from '../lib/audio';
+import { loadSavedRenderSettings, saveRenderSettings } from '../lib/renderSettings';
 import {
   applyThemeUiTheme,
   fetchServerVoxelTheme,
   listServerVoxelThemes,
+  normalizeThemeTerrainPalette,
   readLocalThemeBakeSettings,
+  readLocalThemeImpactFx,
+  readLocalThemeTerrainPalette,
   readLocalThemeTextConfig,
+  readLocalThemeUiTheme,
+  readLocalThemeUnitStats,
   resolveThemeTerrainPalette,
+  saveServerVoxelThemeBalance,
   type ThemeTerrainPalette,
+  type ThemeUnitStats,
   type VoxelThemeData,
   type VoxelThemeSummary,
   type VoxelThemeTextConfig,
 } from '../lib/voxelThemes';
-import type { BattleThemeId, FactionSide, LanguageMode, UnitTypeId } from '../types/game';
+import type {
+  BattleThemeId,
+  FactionSide,
+  LanguageMode,
+  RenderResolutionScale,
+  UnitImpactFxSpec,
+  UnitProjectileSpec,
+  UnitTypeId,
+} from '../types/game';
 import { normalizeVoxelBakeSettings, type VoxelBakeSettings } from '../types/voxel';
+import BalanceTuningModal, { type BalanceTuningDraft } from './BalanceTuningModal';
+import GraphicsSettingsPanel, { type GraphicsPerfStats } from './GraphicsSettingsPanel';
 import { RECRUIT_ICONS } from './SiegeBattleView';
 
 interface BalanceLabViewProps {
@@ -81,21 +103,6 @@ const FIXED_DT = 1 / 60;
 const MAX_SPEED_BUDGET_MS = 25;
 const MAX_SPEED_STEPS = 360;
 
-// --- Fastest-possible renderer preset (Ryan, 18 Des 2026) ---
-// Half-resolution pixelated output, no Z-buffer GFX passes at all.
-const RENDER_SCALE = 0.5;
-const LAB_ZEFFECTS: ZBufferEffects = {
-  enabled: false,
-  xraySilhouette: false,
-  softParticles: false,
-  dynamicGlow: false,
-  ssao: false,
-  depthHaze: false,
-  depthOfField: false,
-  ssr: false,
-  debugZBuffer: false,
-};
-
 const LEFT_COLOR = '#C0392B';
 const RIGHT_COLOR = '#2563EB';
 const LEFT_LABEL_COLOR = '#F07A65';
@@ -116,6 +123,11 @@ interface LabHudState {
   ended: boolean;
   attackerSquads: LabRosterEntry[];
   defenderSquads: LabRosterEntry[];
+}
+
+/** Army setup captured when "Mulai Serang" is pressed, restored by Restart. */
+interface LabBattleSnapshot {
+  squads: { side: FactionSide; unitType: UnitTypeId }[];
 }
 
 const EMPTY_HUD: LabHudState = {
@@ -165,15 +177,45 @@ export const BalanceLabView: React.FC<BalanceLabViewProps> = ({
   const [loadPhase, setLoadPhase] = useState<'fetching' | 'atlas' | 'ready' | 'error'>('fetching');
   const [atlasProgress, setAtlasProgress] = useState<number>(0);
   const [atlasLabel, setAtlasLabel] = useState<string>('');
+  const [atlasWarning, setAtlasWarning] = useState<string>('');
   const [loadingError, setLoadingError] = useState<string | null>(null);
 
   // --- Battle / controls state ---
   const [hud, setHud] = useState<LabHudState>(EMPTY_HUD);
   const [paused, setPaused] = useState<boolean>(false);
-  const [speed, setSpeed] = useState<SpeedSetting>(1);
+  /** Ryan 19 Des: DEBUG — tampilkan lingkaran radius fisik (collision footprint) tiap unit. */
+  const [showFootprint, setShowFootprint] = useState<boolean>(false);
+  const showFootprintRef = useRef(false);
+  useEffect(() => {
+    showFootprintRef.current = showFootprint;
+  }, [showFootprint]);
+  const [speed, setSpeed] = useState<SpeedSetting>(8);
   const [reportOpen, setReportOpen] = useState<boolean>(false);
+  const [tuningOpen, setTuningOpen] = useState<boolean>(false);
+  const [tuningFocusUnit, setTuningFocusUnit] = useState<UnitTypeId | undefined>(undefined);
+  const [themeUnitStats, setThemeUnitStats] = useState<ThemeUnitStats>({});
+  const [themeProjectiles, setThemeProjectiles] = useState<Partial<Record<string, Partial<UnitProjectileSpec>>>>({});
+  const [themeImpactFx, setThemeImpactFx] = useState<Partial<Record<string, UnitImpactFxSpec>>>({});
   const [notice, setNotice] = useState<string | null>(null);
   const [zoomPct, setZoomPct] = useState<number>(55);
+  const [settingsOpen, setSettingsOpen] = useState<boolean>(false);
+  const [savedRenderSettings] = useState(() => loadSavedRenderSettings());
+  const [resScale, setResScale] = useState<RenderResolutionScale>(savedRenderSettings.resScale ?? 1);
+  const [bilinearFilter, setBilinearFilter] = useState<boolean>(savedRenderSettings.bilinearFilter ?? true);
+  const [terrainDetail, setTerrainDetail] = useState<boolean>(savedRenderSettings.terrainDetail ?? false);
+  const [voxelTerrain, setVoxelTerrain] = useState<boolean>(savedRenderSettings.voxelTerrain ?? true);
+  const [zEffects, setZEffects] = useState<ZBufferEffects>(() => ({
+    ...DEFAULT_ZBUFFER_EFFECTS,
+    ...(savedRenderSettings.zEffects ?? {}),
+  }));
+  const [perfStats, setPerfStats] = useState<GraphicsPerfStats>({
+    fps: 60,
+    frameMs: 16.6,
+    simMs: 1,
+    renderMs: 2,
+    sprites: 0,
+    history: [],
+  });
 
   // --- Refs mirroring runtime state for the render loop ---
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -182,12 +224,31 @@ export const BalanceLabView: React.FC<BalanceLabViewProps> = ({
   const atlasReadyRef = useRef<boolean>(false);
   const rendererRef = useRef<WebGL25DRenderer | null>(null);
   const simRef = useRef<SiegeSimulation | null>(null);
+  const themeUnitStatsRef = useRef<ThemeUnitStats>({});
   const themeBakeSettingsRef = useRef<VoxelBakeSettings>(normalizeVoxelBakeSettings(undefined));
   const themeTerrainPaletteRef = useRef<ThemeTerrainPalette | undefined>(undefined);
+  const themeTextConfigRef = useRef<VoxelThemeTextConfig>({});
+  const themeProjectilesRef = useRef<Partial<Record<string, Partial<UnitProjectileSpec>>>>({});
+  const themeImpactFxRef = useRef<Partial<Record<string, UnitImpactFxSpec>>>({});
+  const startSnapshotRef = useRef<LabBattleSnapshot | null>(null);
+  const autoOpenedEndRef = useRef<boolean>(false);
+  const tuningDraftRef = useRef<BalanceTuningDraft | null>(null);
+  const settingsOpenRef = useRef<boolean>(false);
+  settingsOpenRef.current = settingsOpen;
+  const resScaleRef = useRef<RenderResolutionScale>(resScale);
+  resScaleRef.current = resScale;
+  const bilinearFilterRef = useRef<boolean>(bilinearFilter);
+  bilinearFilterRef.current = bilinearFilter;
+  const terrainDetailRef = useRef<boolean>(terrainDetail);
+  terrainDetailRef.current = terrainDetail;
+  const voxelTerrainRef = useRef<boolean>(voxelTerrain);
+  voxelTerrainRef.current = voxelTerrain;
+  const zEffectsRef = useRef<ZBufferEffects>(zEffects);
+  zEffectsRef.current = zEffects;
   const camRef = useRef<{ x: number; y: number }>({ x: -600, y: 0 });
   const zoomRef = useRef<number>(0.55);
   const pausedRef = useRef<boolean>(false);
-  const speedRef = useRef<SpeedSetting>(1);
+  const speedRef = useRef<SpeedSetting>(8);
   const simAccRef = useRef<number>(0);
   const noticeTimerRef = useRef<number | null>(null);
   const pointersRef = useRef<Map<number, { x: number; y: number }>>(new Map());
@@ -204,6 +265,14 @@ export const BalanceLabView: React.FC<BalanceLabViewProps> = ({
     anchorIsoX: number;
     anchorIsoY: number;
   } | null>(null);
+
+  useEffect(() => {
+    saveRenderSettings({ resScale, bilinearFilter, terrainDetail, voxelTerrain, zEffects });
+  }, [resScale, bilinearFilter, terrainDetail, voxelTerrain, zEffects]);
+
+  useEffect(() => {
+    rendererRef.current?.setBilinearFiltering(bilinearFilter);
+  }, [bilinearFilter]);
 
   const ready = loadPhase === 'ready' && atlasReadyRef.current;
 
@@ -328,6 +397,10 @@ export const BalanceLabView: React.FC<BalanceLabViewProps> = ({
     pausedRef.current = false;
     setPaused(false);
     setReportOpen(false);
+    setTuningOpen(false);
+    autoOpenedEndRef.current = false;
+    startSnapshotRef.current = null;
+    tuningDraftRef.current = null;
     setHud(EMPTY_HUD);
     setAtlasProgress(0);
     setAtlasLabel('');
@@ -357,8 +430,16 @@ export const BalanceLabView: React.FC<BalanceLabViewProps> = ({
       const nextThemeName = data.name || labThemeId;
       setLabBattleTheme(nextBattleTheme);
       setThemeName(nextThemeName);
-      applyThemeUiTheme(data.uiTheme, data.terrainPalette);
-      themeTerrainPaletteRef.current = resolveThemeTerrainPalette(data);
+      // Palet tanah: override lokal (hasil Simpan di Voxel Generator, termasuk
+      // slider detailContrast) menang atas palet server — pola merge sama
+      // dengan FortressEditorView & SiegeBattleView.
+      const serverPalette = resolveThemeTerrainPalette(data);
+      const localPalette = readLocalThemeTerrainPalette(labThemeId);
+      const mergedPalette = localPalette
+        ? normalizeThemeTerrainPalette({ ...(serverPalette ?? {}), ...localPalette })
+        : serverPalette;
+      applyThemeUiTheme(readLocalThemeUiTheme(labThemeId) ?? data.uiTheme, mergedPalette);
+      themeTerrainPaletteRef.current = mergedPalette;
       themeBakeSettingsRef.current = normalizeVoxelBakeSettings(data.bakeSettings);
       const localBake = readLocalThemeBakeSettings(labThemeId);
       if (localBake) {
@@ -369,14 +450,28 @@ export const BalanceLabView: React.FC<BalanceLabViewProps> = ({
         });
       }
 
-      // Reset to baseline + apply this theme's overrides BEFORE creating/spawning any squads.
-      applyThemeUnitStats(data.unitStats ?? null);
+      // Reset to baseline + apply this theme's overrides (server + local fallback) BEFORE spawning any squads.
+      const localUnitStats = readLocalThemeUnitStats(labThemeId);
+      const mergedUnitStats: ThemeUnitStats = {
+        ...(data.unitStats ?? {}),
+        ...(localUnitStats ?? {}),
+      };
+      themeUnitStatsRef.current = mergedUnitStats;
+      setThemeUnitStats(mergedUnitStats);
+      applyThemeUnitStats(mergedUnitStats);
 
       const local = readLocalThemeTextConfig(labThemeId);
+      const localImp = readLocalThemeImpactFx(labThemeId);
       const mergedProjectiles = {
         ...(data.projectiles ?? {}),
         ...(data.textConfig?.projectiles ?? {}),
         ...(local?.projectiles ?? {}),
+      };
+      const mergedImpactFx = {
+        ...(data.impactFx ?? {}),
+        ...(data.textConfig?.impactFx ?? {}),
+        ...(local?.impactFx ?? {}),
+        ...(localImp ?? {}),
       };
       const merged: VoxelThemeTextConfig = {
         ...(data.textConfig ?? {}),
@@ -384,8 +479,14 @@ export const BalanceLabView: React.FC<BalanceLabViewProps> = ({
         buffs: { ...(data.textConfig?.buffs ?? {}), ...(local?.buffs ?? {}) },
         units: { ...(data.textConfig?.units ?? {}), ...(local?.units ?? {}) },
         ...(Object.keys(mergedProjectiles).length > 0 ? { projectiles: mergedProjectiles } : {}),
+        ...(Object.keys(mergedImpactFx).length > 0 ? { impactFx: mergedImpactFx } : {}),
       };
+      themeTextConfigRef.current = merged;
+      themeProjectilesRef.current = mergedProjectiles;
+      themeImpactFxRef.current = mergedImpactFx;
       setThemeTextConfig(merged);
+      setThemeProjectiles(mergedProjectiles);
+      setThemeImpactFx(mergedImpactFx);
 
       // Voxel bbox × 1.2 maps to world-unit spacing (1 voxel = 0.1 m, 1 world unit = 0.3 m).
       const unitSpacing = Object.fromEntries(
@@ -408,6 +509,7 @@ export const BalanceLabView: React.FC<BalanceLabViewProps> = ({
       });
       sim.themeTextConfig = merged;
       sim.unitProjectiles = merged.projectiles;
+      sim.unitImpactFx = merged.impactFx;
       sim.speedMultiplier = 1;
       sim.paused = false;
       simRef.current = sim;
@@ -438,17 +540,27 @@ export const BalanceLabView: React.FC<BalanceLabViewProps> = ({
         return;
       }
       rendererRef.current = renderer;
-      renderer.setBilinearFiltering(false);
+      renderer.setBilinearFiltering(bilinearFilterRef.current);
       fitView();
       setLoadPhase('atlas');
 
+      setAtlasWarning('');
       atlas.loadNanoBananaSheets(
         () => {
           if (cancelled || rendererRef.current !== renderer) return;
           renderer!.refreshAtlas(atlas);
-          renderer!.setBilinearFiltering(false);
+          renderer!.setBilinearFiltering(bilinearFilterRef.current);
           atlasReadyRef.current = true;
           setLoadPhase('ready');
+          const info = atlas.getLoadInfo();
+          if (info.staleReason) {
+            setAtlasWarning(
+              T(
+                `Peringatan: Atlas tema "${info.themeId}" belum dibake ulang (${info.staleReason}) — memakai file atlas yang ada.`,
+                `Warning: Atlas for "${info.themeId}" is outdated (${info.staleReason}) — using existing atlas file.`,
+              ),
+            );
+          }
           fitView();
           syncHud(sim);
           soundFX.playHorn();
@@ -460,6 +572,14 @@ export const BalanceLabView: React.FC<BalanceLabViewProps> = ({
           if (label) setAtlasLabel(label);
         },
         nextBattleTheme,
+        {
+          allowBake: false,
+          onError: (msg) => {
+            if (cancelled) return;
+            setLoadingError(msg);
+            setLoadPhase('error');
+          },
+        },
       );
     })();
 
@@ -480,6 +600,11 @@ export const BalanceLabView: React.FC<BalanceLabViewProps> = ({
     let animId = 0;
     let lastTime = performance.now();
     let hudAcc = 0;
+    let perfAcc = 0;
+    let perfFrames = 0;
+    let perfSimMs = 0;
+    let perfRenderMs = 0;
+    let perfSprites = 0;
 
     const frame = (now: number) => {
       const realDt = Math.min(0.05, Math.max(0, (now - lastTime) / 1000));
@@ -489,19 +614,25 @@ export const BalanceLabView: React.FC<BalanceLabViewProps> = ({
       const renderer = rendererRef.current;
       const atlas = atlasRef.current;
       const canvas = canvasRef.current;
+      const frameStart = performance.now();
+      let simMs = 0;
+      let renderMs = 0;
+      let frameSprites = 0;
 
       if (sim && renderer && atlas && canvas && atlasReadyRef.current) {
-        // The sandbox never stops on its own: an auto-decided winner is just a
-        // label. Only pause or a manual "Akhiri" freezes the simulation. The sim
-        // also ticks from the moment the lab opens (before any squads exist).
+        // The battle ends automatically as soon as one army is wiped out;
+        // sandboxStopped is set by the simulation step. Pause ("Spasi") still
+        // works while the run is live.
         if (sim.sandboxStopped !== true && !pausedRef.current) {
           const curSpeed = speedRef.current;
+          const simT0 = performance.now();
           if (curSpeed === 'max') {
             const t0 = performance.now();
             let steps = 0;
             while (steps < MAX_SPEED_STEPS && performance.now() - t0 < MAX_SPEED_BUDGET_MS) {
               stepSiegeSimulation(sim, FIXED_DT);
               steps++;
+              if (Boolean(sim.sandboxStopped)) break;
             }
           } else {
             simAccRef.current = Math.min(0.75, simAccRef.current + realDt * curSpeed);
@@ -510,18 +641,32 @@ export const BalanceLabView: React.FC<BalanceLabViewProps> = ({
               stepSiegeSimulation(sim, FIXED_DT);
               simAccRef.current -= FIXED_DT;
               steps++;
+              if (Boolean(sim.sandboxStopped)) break;
             }
+          }
+          simMs = performance.now() - simT0;
+        }
+
+        sim.debugFootprint = showFootprintRef.current;
+        if (sim.sandboxStarted && sim.sandboxStopped === true && !autoOpenedEndRef.current) {
+          // Auto-finish: open the report on top of the Tuning & FX panel so the
+          // result can be inspected and replayed immediately.
+          autoOpenedEndRef.current = true;
+          hudAcc = 0;
+          syncHud(sim);
+          setReportOpen(true);
+          setTuningOpen(true);
+        } else {
+          hudAcc += realDt;
+          if (hudAcc >= 0.18) {
+            hudAcc = 0;
+            syncHud(sim);
           }
         }
 
-        hudAcc += realDt;
-        if (hudAcc >= 0.18) {
-          hudAcc = 0;
-          syncHud(sim);
-        }
-
-        const w = Math.max(1, Math.floor(canvas.clientWidth * RENDER_SCALE));
-        const h = Math.max(1, Math.floor(canvas.clientHeight * RENDER_SCALE));
+        const rScale = resScaleRef.current;
+        const w = Math.max(1, Math.floor(canvas.clientWidth * rScale));
+        const h = Math.max(1, Math.floor(canvas.clientHeight * rScale));
         if (w > 0 && h > 0) {
           if (canvas.width !== w || canvas.height !== h) {
             canvas.width = w;
@@ -536,11 +681,11 @@ export const BalanceLabView: React.FC<BalanceLabViewProps> = ({
             sim.fogDirty = false;
           }
 
-          // zoomRef is in CSS-px world scale; the backing store is half-size, so
-          // hand the renderer the scaled zoom to keep the visual scale identical
-          // while rasterizing at 0.5x (upscaled pixelated by CSS).
-          const zoom = zoomRef.current * RENDER_SCALE;
-          const { sprites, rects, lines, projLines, torchesWorld } = buildWebGLFrameData(
+          // zoomRef is in CSS-px world scale; the backing store may be at a
+          // different resolution, so scale the zoom to keep visual scale intact.
+          const zoom = zoomRef.current * rScale;
+          const renderT0 = performance.now();
+          const { shadows, sprites, rects, lines, projLines, torchesWorld } = buildWebGLFrameData(
             sim,
             atlas,
             camRef.current.x,
@@ -550,6 +695,7 @@ export const BalanceLabView: React.FC<BalanceLabViewProps> = ({
             false,
             zoom,
           );
+          frameSprites = sprites.length;
 
           renderer.renderFrame({
             viewportW: w,
@@ -562,19 +708,45 @@ export const BalanceLabView: React.FC<BalanceLabViewProps> = ({
             timeOfDay: sim.timeOfDay,
             marsTheme: sim.battleTheme === 'wars_on_mars',
             terrainPalette: themeTerrainPaletteRef.current,
-            terrainDetail: false,
-            voxelTerrain: false,
+            terrainDetail: terrainDetailRef.current,
+            voxelTerrain: voxelTerrainRef.current,
             whiteStudio: true,
             studioBrownGray: true,
             bakeSettings: themeBakeSettingsRef.current,
-            zEffects: LAB_ZEFFECTS,
+            zEffects: zEffectsRef.current,
             torchesWorld,
+            shadows,
             sprites,
             rects,
             lines,
             projLines,
           });
+          renderMs = performance.now() - renderT0;
         }
+      }
+
+      const frameMs = performance.now() - frameStart;
+      perfAcc += realDt;
+      perfFrames += 1;
+      perfSimMs += simMs;
+      perfRenderMs += renderMs;
+      perfSprites = frameSprites;
+      if (perfAcc >= 0.5) {
+        const fps = Math.round(perfFrames / perfAcc);
+        const avgSim = perfFrames > 0 ? perfSimMs / perfFrames : 0;
+        const avgRender = perfFrames > 0 ? perfRenderMs / perfFrames : 0;
+        setPerfStats((prev) => ({
+          fps,
+          frameMs: Math.round(frameMs * 10) / 10,
+          simMs: Math.round(avgSim * 10) / 10,
+          renderMs: Math.round(avgRender * 10) / 10,
+          sprites: perfSprites,
+          history: [...prev.history, fps].slice(-32),
+        }));
+        perfAcc = 0;
+        perfFrames = 0;
+        perfSimMs = 0;
+        perfRenderMs = 0;
       }
 
       animId = requestAnimationFrame(frame);
@@ -633,6 +805,7 @@ export const BalanceLabView: React.FC<BalanceLabViewProps> = ({
         });
       } else if (e.key === 'Escape') {
         setReportOpen(false);
+        setTuningOpen(false);
       }
     };
     window.addEventListener('keydown', onKey);
@@ -748,13 +921,6 @@ export const BalanceLabView: React.FC<BalanceLabViewProps> = ({
     soundFX.playClick();
   };
 
-  const togglePause = () => {
-    const next = !paused;
-    pausedRef.current = next;
-    setPaused(next);
-    soundFX.playClick();
-  };
-
   const handleRecruit = (side: FactionSide, unitType: UnitTypeId) => {
     const sim = simRef.current;
     if (!sim || loadPhase !== 'ready' || sim.sandboxStarted || sim.sandboxEndedAt != null) return;
@@ -787,25 +953,83 @@ export const BalanceLabView: React.FC<BalanceLabViewProps> = ({
       showNotice(T('Rekrut regu di kedua sisi terlebih dahulu.', 'Recruit squads on both sides first.'));
       return;
     }
+    // Snapshot the army setup so Restart can rebuild this exact battle after
+    // tuning A/B comparisons.
+    startSnapshotRef.current = {
+      squads: sim.squads.map((q) => ({ side: q.side, unitType: q.unitType })),
+    };
+    autoOpenedEndRef.current = false;
     simAccRef.current = 0;
     syncHud(sim);
   };
 
-  // Manual "Akhiri": freeze the run and declare the winner by survivors. This
-  // is the ONLY way the battle stops besides Reset — the sim never ends itself.
+  // Manual "Akhiri": freeze the run and declare the winner by survivors. The
+  // battle also finishes automatically when one side is wiped out.
   const handleEnd = () => {
     const sim = simRef.current;
     if (!sim || loadPhase !== 'ready' || !sim.sandboxStarted || sim.sandboxStopped) return;
     endBalanceLabBattle(sim);
     simAccRef.current = 0;
+    autoOpenedEndRef.current = true;
     syncHud(sim);
     setReportOpen(true);
+    setTuningOpen(true);
     soundFX.playClick();
+  };
+
+  const applyTuningDraft = (draft: BalanceTuningDraft) => {
+    tuningDraftRef.current = draft;
+    themeUnitStatsRef.current = draft.unitStats;
+    themeTextConfigRef.current = draft.textConfig;
+    themeProjectilesRef.current = draft.projectiles;
+    themeImpactFxRef.current = draft.impactFx;
+    setThemeUnitStats(draft.unitStats);
+    setThemeTextConfig(draft.textConfig);
+    setThemeProjectiles(draft.projectiles);
+    setThemeImpactFx(draft.impactFx);
+    applyThemeUnitStats(draft.unitStats);
+    const sim = simRef.current;
+    if (sim) {
+      sim.themeTextConfig = draft.textConfig;
+      sim.unitProjectiles = draft.projectiles;
+      sim.unitImpactFx = draft.impactFx;
+      if (!sim.sandboxStarted) {
+        for (const q of sim.squads) applySquadFormation(sim, q.id, q.formation);
+        for (const s of sim.soldiers) {
+          if (!s.alive) continue;
+          const nextStats = UNIT_DEFINITIONS[s.unitType].stats;
+          if (s.maxHp !== nextStats.hp) {
+            const ratio = s.maxHp > 0 ? s.hp / s.maxHp : 1;
+            s.maxHp = nextStats.hp;
+            s.hp = Math.max(1, Math.min(nextStats.hp, nextStats.hp * ratio));
+          }
+          if (nextStats.ammo != null) s.arrowsLeft = nextStats.ammo;
+        }
+      }
+      syncHud(sim);
+    }
+    showNotice(T('Perubahan stat & efek diterapkan ke simulasi.', 'Stat & FX changes applied to simulation.'));
+  };
+
+  const saveTuningDraft = async (draft: BalanceTuningDraft) => {
+    applyTuningDraft(draft);
+    try {
+      await saveServerVoxelThemeBalance(labThemeId, draft);
+      showNotice(T('Stat, harga, SFX & efek dampak tersimpan ke tema.', 'Stats, prices, SFX & impact FX saved to theme.'));
+    } catch (err) {
+      showNotice(
+        T(
+          `Disimpan lokal (server gagal: ${err instanceof Error ? err.message : String(err)})`,
+          `Saved locally (server error: ${err instanceof Error ? err.message : String(err)})`,
+        ),
+      );
+    }
   };
 
   const handleReset = () => {
     const sim = simRef.current;
     if (!sim || loadPhase !== 'ready') return;
+    applyThemeUnitStats(themeUnitStatsRef.current);
     const spacing = { ...(sim.unitSpacing ?? {}) };
     const next = createBalanceLabSimulation({
       playerColor: LEFT_COLOR,
@@ -815,8 +1039,9 @@ export const BalanceLabView: React.FC<BalanceLabViewProps> = ({
       weather: sim.weather,
       timeOfDay: sim.timeOfDay,
     });
-    next.themeTextConfig = sim.themeTextConfig ?? {};
-    next.unitProjectiles = sim.unitProjectiles;
+    next.themeTextConfig = themeTextConfigRef.current;
+    next.unitProjectiles = themeProjectilesRef.current;
+    next.unitImpactFx = themeImpactFxRef.current;
     next.speedMultiplier = 1;
     next.paused = false;
     simRef.current = next;
@@ -824,9 +1049,65 @@ export const BalanceLabView: React.FC<BalanceLabViewProps> = ({
     simAccRef.current = 0;
     pausedRef.current = false;
     setPaused(false);
+    autoOpenedEndRef.current = false;
+    startSnapshotRef.current = null;
+    tuningDraftRef.current = null;
     setReportOpen(false);
+    setTuningOpen(false);
     syncHud(next);
     soundFX.playClick();
+  };
+
+  /** Rebuild the exact army setup captured at "Mulai Serang" and start it immediately. */
+  const replayFromSnapshot = () => {
+    const sim = simRef.current;
+    const snap = startSnapshotRef.current;
+    if (!sim || loadPhase !== 'ready' || !snap || snap.squads.length === 0) return;
+    // Pull in the latest tuning draft (unit stats, projectiles, impact FX, SFX)
+    // before spawning so A/B replays use the new values.
+    const draft = tuningDraftRef.current;
+    if (draft) {
+      themeUnitStatsRef.current = draft.unitStats;
+      themeTextConfigRef.current = draft.textConfig;
+      themeProjectilesRef.current = draft.projectiles;
+      themeImpactFxRef.current = draft.impactFx;
+      setThemeUnitStats(draft.unitStats);
+      setThemeTextConfig(draft.textConfig);
+      setThemeProjectiles(draft.projectiles);
+      setThemeImpactFx(draft.impactFx);
+    }
+    applyThemeUnitStats(themeUnitStatsRef.current);
+    const spacing = { ...(sim.unitSpacing ?? {}) };
+    const next = createBalanceLabSimulation({
+      playerColor: LEFT_COLOR,
+      enemyColor: RIGHT_COLOR,
+      battleTheme: sim.battleTheme,
+      unitSpacing: spacing,
+      weather: sim.weather,
+      timeOfDay: sim.timeOfDay,
+    });
+    next.themeTextConfig = themeTextConfigRef.current;
+    next.unitProjectiles = themeProjectilesRef.current;
+    next.unitImpactFx = themeImpactFxRef.current;
+    for (const sq of snap.squads) spawnBalanceLabSquad(next, sq.side, sq.unitType);
+    orderBalanceLabAttack(next);
+    next.speedMultiplier = 1;
+    next.paused = false;
+    simRef.current = next;
+    rendererRef.current?.uploadLandscape(next.landscape);
+    simAccRef.current = 0;
+    pausedRef.current = false;
+    setPaused(false);
+    autoOpenedEndRef.current = false;
+    setReportOpen(false);
+    setTuningOpen(false);
+    syncHud(next);
+    soundFX.playClick();
+  };
+
+  const handleRestart = () => {
+    if (startSnapshotRef.current) replayFromSnapshot();
+    else handleReset();
   };
 
   // --- Derived HUD values ---
@@ -864,8 +1145,7 @@ export const BalanceLabView: React.FC<BalanceLabViewProps> = ({
   } else if (!ready) {
     statusLabel = T('Memuat...', 'Loading...');
   } else if (battleDecided) {
-    // Winner is just a label — the simulation keeps running until "Akhiri"/Reset.
-    statusLabel = winnerLabel + (battleStopped ? ` · ${T('Dihentikan', 'Stopped')}` : '');
+    statusLabel = winnerLabel;
     statusTone = 'decided';
   } else if (battleStopped) {
     statusLabel = T('Dihentikan', 'Stopped');
@@ -1100,7 +1380,8 @@ export const BalanceLabView: React.FC<BalanceLabViewProps> = ({
                   <th className="text-right font-semibold py-1 px-1">{T('Hilang', 'Loss')}</th>
                   <th className="text-right font-semibold py-1 px-1">{T('Bunuh', 'Kills')}</th>
                   <th className="text-right font-semibold py-1 px-1">{T('Dmg', 'Dmg')}</th>
-                  <th className="text-right font-semibold py-1 pl-1">{T('Sembuh', 'Heal')}</th>
+                  <th className="text-right font-semibold py-1 px-1">{T('Sembuh', 'Heal')}</th>
+                  <th className="text-right font-semibold py-1 pl-1">{T('Atur', 'Tune')}</th>
                 </tr>
               </thead>
               <tbody>
@@ -1132,8 +1413,22 @@ export const BalanceLabView: React.FC<BalanceLabViewProps> = ({
                       <td className="py-1 px-1 text-right font-mono-num tabular-nums text-[#EDE0C8]">
                         {Math.round(u.damageDealt)}
                       </td>
-                      <td className="py-1 pl-1 text-right font-mono-num tabular-nums text-[#8EE6A4]">
+                      <td className="py-1 px-1 text-right font-mono-num tabular-nums text-[#8EE6A4]">
                         {Math.round(u.healingDone)}
+                      </td>
+                      <td className="py-1 pl-1 text-right">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setTuningFocusUnit(u.unitType);
+                            setTuningOpen(true);
+                            soundFX.playClick();
+                          }}
+                          className="imperial-btn px-1.5 py-0.5 text-[9.5px] rounded-sm text-[#E6BA64]"
+                          title={T('Sesuaikan power, harga, atau efek unit ini', 'Tune power, price, or FX for this unit')}
+                        >
+                          {T('Atur', 'Tune')}
+                        </button>
                       </td>
                     </tr>
                   );
@@ -1155,9 +1450,10 @@ export const BalanceLabView: React.FC<BalanceLabViewProps> = ({
                   <td className="py-1 px-1 text-right font-mono-num tabular-nums text-[#EDE0C8]">
                     {Math.round(total.dmg)}
                   </td>
-                  <td className="py-1 pl-1 text-right font-mono-num tabular-nums text-[#8EE6A4]">
+                  <td className="py-1 px-1 text-right font-mono-num tabular-nums text-[#8EE6A4]">
                     {Math.round(total.heal)}
                   </td>
+                  <td />
                 </tr>
               </tbody>
             </table>
@@ -1244,15 +1540,16 @@ export const BalanceLabView: React.FC<BalanceLabViewProps> = ({
 
           <button
             type="button"
-            onClick={togglePause}
+            onClick={handleRestart}
             disabled={!ready}
-            className={`imperial-btn px-2.5 py-1.5 text-xs rounded-sm flex items-center gap-1.5 disabled:opacity-40 ${
-              paused ? 'text-[#F5C56B] border-[#D4A13E]/60' : ''
-            }`}
-            title={T('Jeda / lanjut (Spasi)', 'Pause / resume (Space)')}
+            className="imperial-btn px-2.5 py-1.5 text-xs rounded-sm flex items-center gap-1.5 disabled:opacity-40"
+            title={T(
+              'Ulangi perang dengan susunan pasukan yang sama (menerapkan tuning terbaru)',
+              'Replay the battle with the same army setup (applies latest tuning)',
+            )}
           >
-            {paused ? <Play className="w-3.5 h-3.5" /> : <Pause className="w-3.5 h-3.5" />}
-            <span>{paused ? T('Lanjut', 'Resume') : T('Jeda', 'Pause')}</span>
+            <RotateCcw className="w-3.5 h-3.5" />
+            <span>{T('Restart', 'Restart')}</span>
           </button>
 
           <button
@@ -1276,8 +1573,8 @@ export const BalanceLabView: React.FC<BalanceLabViewProps> = ({
               onClick={handleEnd}
               className="imperial-btn px-2.5 py-1.5 text-xs rounded-sm flex items-center gap-1.5 text-[#F5DFAD]"
               title={T(
-                'Hentikan simulasi & catat pemenang (sisa pasukan terbanyak). Simulasi tidak pernah berhenti sendiri.',
-                'Stop the simulation & record the winner (most survivors). The sim never stops by itself.',
+                'Hentikan simulasi sekarang & catat pemenang (sisa pasukan terbanyak).',
+                'Stop the simulation now & record the winner (most survivors).',
               )}
             >
               <Square className="w-3.5 h-3.5 text-[#E8705C]" />
@@ -1299,6 +1596,56 @@ export const BalanceLabView: React.FC<BalanceLabViewProps> = ({
               <span>{T('Laporan', 'Report')}</span>
             </button>
           )}
+
+          <button
+            type="button"
+            onClick={() => {
+              setTuningFocusUnit(undefined);
+              setTuningOpen(true);
+              soundFX.playClick();
+            }}
+            disabled={!ready}
+            className="imperial-btn px-2.5 py-1.5 text-xs rounded-sm flex items-center gap-1.5 text-[#F5DFAD] disabled:opacity-40"
+            title={T('Atur Power %, harga Gold/Goods, detail stat, proyektil & efek dampak', 'Tune unit power %, prices, detail stats, projectiles & impact FX')}
+          >
+            <SlidersHorizontal className="w-3.5 h-3.5 text-[#E6BA64]" />
+            <span>{T('Tuning & FX', 'Tuning & FX')}</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              setShowFootprint((v) => !v);
+              soundFX.playClick();
+            }}
+            disabled={!ready}
+            className={`imperial-btn px-2.5 py-1.5 text-xs rounded-sm flex items-center gap-1.5 disabled:opacity-40 ${
+              showFootprint ? 'text-[#F5C56B] border-[#D4A13E]/60' : ''
+            }`}
+            title={T(
+              'Tampilkan lingkaran radius fisik (collision footprint) tiap unit — debug jarak serang & dorongan fisika',
+              'Show each unit’s physical collision-radius circle — debug attack range & physics push',
+            )}
+          >
+            <CircleDot className="w-3.5 h-3.5" />
+            <span>{T('Radius Fisik', 'Phys. Radius')}</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              setSettingsOpen((v) => !v);
+              soundFX.playClick();
+            }}
+            disabled={!ready}
+            className={`imperial-btn px-2.5 py-1.5 text-xs rounded-sm flex items-center gap-1.5 disabled:opacity-40 ${
+              settingsOpen ? 'text-[#F5C56B] border-[#D4A13E]/60' : ''
+            }`}
+            title={T('Pengaturan grafik & efek', 'Graphics & effects settings')}
+          >
+            <Settings className="w-3.5 h-3.5" />
+            <span>{T('Setting Render', 'Render Settings')}</span>
+          </button>
 
           <button
             type="button"
@@ -1330,9 +1677,27 @@ export const BalanceLabView: React.FC<BalanceLabViewProps> = ({
             onPointerUp={handlePointerEnd}
             onPointerCancel={handlePointerEnd}
             onContextMenu={(e) => e.preventDefault()}
-            style={{ imageRendering: 'pixelated' }}
+            style={{ imageRendering: bilinearFilter ? 'auto' : 'pixelated' }}
             className="absolute inset-0 w-full h-full block touch-none cursor-grab active:cursor-grabbing"
           />
+
+          {settingsOpen && (
+            <GraphicsSettingsPanel
+              lang={lang}
+              resScale={resScale}
+              onResScale={setResScale}
+              bilinearFilter={bilinearFilter}
+              onBilinearFilter={setBilinearFilter}
+              voxelTerrain={voxelTerrain}
+              onVoxelTerrain={setVoxelTerrain}
+              terrainDetail={terrainDetail}
+              onTerrainDetail={setTerrainDetail}
+              zEffects={zEffects}
+              onZEffects={(updater) => setZEffects((prev) => updater(prev))}
+              perfStats={perfStats}
+              onClose={() => setSettingsOpen(false)}
+            />
+          )}
 
           {/* Loading / error overlay */}
           {!ready && (
@@ -1343,13 +1708,22 @@ export const BalanceLabView: React.FC<BalanceLabViewProps> = ({
                     {T('Gagal memuat tema', 'Failed to load theme')}
                   </div>
                   <div className="text-xs text-[#C7B497] break-words">{loadingError}</div>
-                  <button
-                    type="button"
-                    onClick={() => setReloadNonce((n) => n + 1)}
-                    className="imperial-btn-primary px-4 py-1.5 text-xs rounded-sm font-bold"
-                  >
-                    {T('Coba Lagi', 'Retry')}
-                  </button>
+                  <div className="flex items-center justify-center gap-2">
+                    <button
+                      type="button"
+                      onClick={onBack}
+                      className="imperial-btn px-3 py-1.5 text-xs rounded-sm"
+                    >
+                      {T('Kembali', 'Back')}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setReloadNonce((n) => n + 1)}
+                      className="imperial-btn-primary px-4 py-1.5 text-xs rounded-sm font-bold"
+                    >
+                      {T('Coba Lagi', 'Retry')}
+                    </button>
+                  </div>
                 </div>
               ) : (
                 <div className="imperial-panel rounded-sm px-5 py-4 max-w-sm w-full text-center space-y-2">
@@ -1406,6 +1780,18 @@ export const BalanceLabView: React.FC<BalanceLabViewProps> = ({
                 <span className="text-[#F5C56B] font-bold">· {T('JEDA', 'PAUSED')}</span>
               )}
             </div>
+            {atlasWarning && (
+              <div className="pointer-events-auto flex items-center gap-2 px-2.5 py-1 rounded-sm border border-[#966824] bg-[#26190B]/95 text-[10px] text-[#F5D08A] shadow">
+                <span>{atlasWarning}</span>
+                <button
+                  type="button"
+                  onClick={() => setAtlasWarning('')}
+                  className="text-[#E6BA64] hover:text-white font-bold px-1"
+                >
+                  ✕
+                </button>
+              </div>
+            )}
             {ready && (
               <div className="imperial-panel/80 rounded-sm px-2 py-0.5 text-[10px] bg-black/35 text-[#C7B497] flex items-center gap-2">
                 <span>
@@ -1469,105 +1855,158 @@ export const BalanceLabView: React.FC<BalanceLabViewProps> = ({
         {sidePanel('defender')}
       </div>
 
-      {/* Battle report modal */}
-      {report && reportOpen && (
+      {/* Combined battle report (top) + Tuning & FX panel (bottom) overlay */}
+      {(reportOpen || tuningOpen) && (
         <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-2 sm:p-3"
           onClick={(e) => {
-            if (e.target === e.currentTarget) setReportOpen(false);
+            if (e.target === e.currentTarget) {
+              setReportOpen(false);
+              setTuningOpen(false);
+            }
           }}
         >
-          <div className="imperial-panel w-full max-w-5xl max-h-[90vh] overflow-y-auto rounded-sm p-5 space-y-4">
-            <div className="flex items-start justify-between gap-3 border-b border-[#47331F] pb-3">
-              <div className="flex items-center gap-2.5 min-w-0">
-                <div className="w-9 h-9 rounded-sm imperial-inset flex items-center justify-center shrink-0">
-                  <Trophy className="w-5 h-5 text-[#E6BA64]" />
+          <div
+            className={`imperial-panel w-full max-w-[1180px] flex flex-col rounded-sm shadow-2xl border border-[#8C6A3F] overflow-hidden ${
+              tuningOpen ? 'h-[calc(100dvh-16px)] max-h-[920px]' : 'max-h-[86dvh]'
+            }`}
+          >
+            {report && reportOpen && (
+              <div className="shrink-0 max-h-[44%] overflow-y-auto p-3 space-y-2.5 border-b border-[#594126] bg-[#17110b]">
+                <div className="flex items-start justify-between gap-3 border-b border-[#47331F] pb-2">
+                  <div className="flex items-center gap-2 min-w-0">
+                    <div className="w-8 h-8 rounded-sm imperial-inset flex items-center justify-center shrink-0">
+                      <Trophy className="w-4 h-4 text-[#E6BA64]" />
+                    </div>
+                    <div className="min-w-0">
+                      <h2 className="font-display text-base font-bold text-[#F5DFAD] truncate leading-tight">
+                        {winnerLabel}
+                      </h2>
+                      <div className="text-[10.5px] text-[#B6A489] truncate">
+                        {themeName} · {T('Laporan Balance Lab', 'Balance Lab Report')}
+                      </div>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setReportOpen(false);
+                      soundFX.playClick();
+                    }}
+                    className="imperial-btn w-7 h-7 rounded-sm flex items-center justify-center shrink-0"
+                    title={T('Tutup laporan', 'Close report')}
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
                 </div>
-                <div className="min-w-0">
-                  <h2 className="font-display text-lg font-bold text-[#F5DFAD] truncate">
-                    {winnerLabel}
-                  </h2>
-                  <div className="text-[11px] text-[#B6A489] truncate">
-                    {themeName} · {T('Laporan Balance Lab', 'Balance Lab Report')}
+
+                <div className="grid grid-cols-2 lg:grid-cols-4 gap-2">
+                  <div className="imperial-inset rounded-sm px-2.5 py-1.5">
+                    <div className="text-[9px] uppercase tracking-wide text-[#9E8B70]">
+                      {T('Durasi', 'Duration')}
+                    </div>
+                    <div className="text-[13px] font-bold font-mono-num tabular-nums text-[#F5DFAD]">
+                      {formatDuration(report.durationSec)}
+                    </div>
+                  </div>
+                  <div className="imperial-inset rounded-sm px-2.5 py-1.5">
+                    <div className="text-[9px] uppercase tracking-wide text-[#9E8B70]">
+                      {T('Darah Pertama', 'First Blood')}
+                    </div>
+                    <div className="text-[13px] font-bold font-mono-num tabular-nums text-[#F5DFAD]">
+                      {report.firstBloodSec != null ? `${report.firstBloodSec.toFixed(1)}s` : '—'}
+                    </div>
+                  </div>
+                  <div className="imperial-inset rounded-sm px-2.5 py-1.5">
+                    <div className="text-[9px] uppercase tracking-wide text-[#9E8B70]">
+                      {T('Kiri (Hidup/Turun)', 'Left (Alive/Spawn)')}
+                    </div>
+                    <div className="text-[13px] font-bold font-mono-num tabular-nums" style={{ color: LEFT_LABEL_COLOR }}>
+                      {report.attackerAlive}/{report.attackerSpawned}
+                      <span className="text-[10px] text-[#B6A489] font-normal ml-1">
+                        · {T('Hilang', 'Loss')} {report.attackerLosses}
+                      </span>
+                    </div>
+                  </div>
+                  <div className="imperial-inset rounded-sm px-2.5 py-1.5">
+                    <div className="text-[9px] uppercase tracking-wide text-[#9E8B70]">
+                      {T('Kanan (Hidup/Turun)', 'Right (Alive/Spawn)')}
+                    </div>
+                    <div className="text-[13px] font-bold font-mono-num tabular-nums" style={{ color: RIGHT_LABEL_COLOR }}>
+                      {report.defenderAlive}/{report.defenderSpawned}
+                      <span className="text-[10px] text-[#B6A489] font-normal ml-1">
+                        · {T('Hilang', 'Loss')} {report.defenderLosses}
+                      </span>
+                    </div>
                   </div>
                 </div>
-              </div>
-              <button
-                type="button"
-                onClick={() => setReportOpen(false)}
-                className="imperial-btn w-8 h-8 rounded-sm flex items-center justify-center shrink-0"
-                title={T('Tutup', 'Close')}
-              >
-                <X className="w-4 h-4" />
-              </button>
-            </div>
 
-            <div className="grid grid-cols-2 lg:grid-cols-4 gap-2">
-              <div className="imperial-inset rounded-sm p-2.5">
-                <div className="text-[9.5px] uppercase tracking-wide text-[#9E8B70]">
-                  {T('Durasi', 'Duration')}
+                <div className="grid grid-cols-1 xl:grid-cols-2 gap-2.5">
+                  {renderReportTable('attacker', report.units)}
+                  {renderReportTable('defender', report.units)}
                 </div>
-                <div className="text-sm font-bold font-mono-num tabular-nums text-[#F5DFAD]">
-                  {formatDuration(report.durationSec)}
-                </div>
-              </div>
-              <div className="imperial-inset rounded-sm p-2.5">
-                <div className="text-[9.5px] uppercase tracking-wide text-[#9E8B70]">
-                  {T('Darah Pertama', 'First Blood')}
-                </div>
-                <div className="text-sm font-bold font-mono-num tabular-nums text-[#F5DFAD]">
-                  {report.firstBloodSec != null ? `${report.firstBloodSec.toFixed(1)}s` : '—'}
-                </div>
-              </div>
-              <div className="imperial-inset rounded-sm p-2.5">
-                <div className="text-[9.5px] uppercase tracking-wide text-[#9E8B70]">
-                  {T('Kiri (Hidup/Turun)', 'Left (Alive/Spawn)')}
-                </div>
-                <div className="text-sm font-bold font-mono-num tabular-nums" style={{ color: LEFT_LABEL_COLOR }}>
-                  {report.attackerAlive}/{report.attackerSpawned}
-                  <span className="text-[11px] text-[#B6A489] font-normal ml-1">
-                    · {T('Hilang', 'Loss')} {report.attackerLosses}
-                  </span>
-                </div>
-              </div>
-              <div className="imperial-inset rounded-sm p-2.5">
-                <div className="text-[9.5px] uppercase tracking-wide text-[#9E8B70]">
-                  {T('Kanan (Hidup/Turun)', 'Right (Alive/Spawn)')}
-                </div>
-                <div className="text-sm font-bold font-mono-num tabular-nums" style={{ color: RIGHT_LABEL_COLOR }}>
-                  {report.defenderAlive}/{report.defenderSpawned}
-                  <span className="text-[11px] text-[#B6A489] font-normal ml-1">
-                    · {T('Hilang', 'Loss')} {report.defenderLosses}
-                  </span>
-                </div>
-              </div>
-            </div>
 
-            <div className="grid grid-cols-1 xl:grid-cols-2 gap-3">
-              {renderReportTable('attacker', report.units)}
-              {renderReportTable('defender', report.units)}
-            </div>
+                <div className="flex items-center justify-end gap-2 pt-1 border-t border-[#47331F] flex-wrap">
+                  {!tuningOpen && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setTuningFocusUnit(undefined);
+                        setTuningOpen(true);
+                        soundFX.playClick();
+                      }}
+                      className="imperial-btn px-3 py-1.5 text-[11px] rounded-sm flex items-center gap-1.5 text-[#E6BA64]"
+                    >
+                      <SlidersHorizontal className="w-3.5 h-3.5" />
+                      <span>{T('Buka Tuning & FX', 'Open Tuning & FX')}</span>
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={handleReset}
+                    className="imperial-btn px-3 py-1.5 text-[11px] rounded-sm flex items-center gap-1.5"
+                  >
+                    <RotateCcw className="w-3.5 h-3.5" />
+                    <span>{T('Reset & Pasukan Baru', 'Reset & New Army')}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={replayFromSnapshot}
+                    disabled={!startSnapshotRef.current}
+                    className="imperial-btn-primary px-3.5 py-1.5 text-[11px] rounded-sm font-bold flex items-center gap-1.5 disabled:opacity-40"
+                    title={T(
+                      'Ulangi perang yang barusan terjadi dengan setup sama & tuning terbaru',
+                      'Replay the last battle with the same setup & latest tuning',
+                    )}
+                  >
+                    <RotateCcw className="w-3.5 h-3.5" />
+                    <span>{T('Restart Perang (Setup Sama)', 'Restart Battle (Same Setup)')}</span>
+                  </button>
+                </div>
+              </div>
+            )}
 
-            <div className="flex items-center justify-end gap-2 pt-1 border-t border-[#47331F] flex-wrap">
-              <button
-                type="button"
-                onClick={() => setReportOpen(false)}
-                className="imperial-btn px-3.5 py-1.5 text-xs rounded-sm"
-              >
-                {T('Tutup', 'Close')}
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setReportOpen(false);
-                  handleReset();
+            {tuningOpen && (
+              <BalanceTuningModal
+                themeId={labThemeId}
+                themeName={themeName}
+                battleTheme={labBattleTheme}
+                lang={lang}
+                catalog={catalog}
+                initialUnitStats={themeUnitStats}
+                initialTextConfig={themeTextConfig}
+                initialProjectiles={themeProjectiles}
+                initialImpactFx={themeImpactFx}
+                initialUnitType={tuningFocusUnit}
+                embedded
+                onDraftChange={(draft) => {
+                  tuningDraftRef.current = draft;
                 }}
-                className="imperial-btn-primary px-4 py-1.5 text-xs rounded-sm font-bold flex items-center gap-1.5"
-              >
-                <RotateCcw className="w-3.5 h-3.5" />
-                <span>{T('Reset & Battle Baru', 'Reset & New Battle')}</span>
-              </button>
-            </div>
+                onApplyLive={applyTuningDraft}
+                onSaveToTheme={saveTuningDraft}
+                onClose={() => setTuningOpen(false)}
+              />
+            )}
           </div>
         </div>
       )}

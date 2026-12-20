@@ -1,7 +1,9 @@
 {
   "id": "perang_majapahit",
   "name": "Perang Majapahit",
-  "updatedAt": 1797582373624,
+  "updatedAt": 1797700772539,
+  "assetsUpdatedAt": 1797700759568,
+  "entriesHash": "6ca26a8f3b404f1cc5e1755631bcf5f5c2d44fa3",
   "entries": [
     {
       "id": "perang_majapahit_char_melee",
@@ -24568,11 +24570,12 @@
     }
   },
   "bakeSettings": {
-    "sunIntensity": 1.8,
-    "ambientIntensity": 1.5,
-    "aoRays": 16,
-    "maxSupersample": 3,
-    "sharpen": true,
+    "sunIntensity": 1.4,
+    "ambientIntensity": 1.25,
+    "aoRays": 0,
+    "shareSkyVis": true,
+    "maxSupersample": 2,
+    "sharpen": false,
     "gamma": 0.8,
     "sunAzimuth": 280,
     "sunElevation": 44,
@@ -24580,6 +24583,23 @@
     "wallRuinHeightRatio": 0.24,
     "ruinSpread": 0.18,
     "ruinScorch": 0.32
+  },
+  "ptBakeSettings": {
+    "aoMode": "ray",
+    "shadowMode": "dome",
+    "maxDomeDist": 15,
+    "softShadows": false,
+    "sunSoftness": 0,
+    "giBounces": 1,
+    "giStrength": 0.2,
+    "emissiveGI": true,
+    "specularStrength": 0.3,
+    "groundBounceStrength": 100,
+    "denoise": false,
+    "toneMap": "aces",
+    "aaFilter": "lanczos",
+    "renderer": "webgl2",
+    "voxelScale": 1
   },
   "music": {
     "menu": {
@@ -26409,16 +26429,17 @@
     }
   ],
   "terrainPalette": {
-    "soilDry": "#8A6A3E",
-    "soilRich": "#6B4A2A",
-    "grassPrimary": "#3F8A3E",
-    "grassSecondary": "#5FA646",
-    "roadDirt": "#B08A56",
-    "stonePaver": "#A99B84",
-    "cliffStone": "#6F6658",
-    "waterShallow": "#3FA8A0",
-    "waterDeep": "#1B5F73",
-    "hazeDay": "#CFE3C2"
+    "soilDry": "#8a6a3e",
+    "soilRich": "#69411c",
+    "grassPrimary": "#1b601a",
+    "grassSecondary": "#3f8a24",
+    "roadDirt": "#b08a56",
+    "stonePaver": "#a99b84",
+    "cliffStone": "#6f6658",
+    "waterShallow": "#3fa8a0",
+    "waterDeep": "#1b5f73",
+    "hazeDay": "#cfe3c2",
+    "detailContrast": 0.5
   },
   "uiTheme": {
     "background": "#17110b",

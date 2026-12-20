@@ -51,6 +51,11 @@ class SoundEngine {
   private lastGruntMs = 0;
   private lastDeathMs = 0;
   private lastSiegeDestroyMs = 0;
+  private lastVolleyMs = 0;
+  private lastPlasmaMs = 0;
+  private lastSiegeHitMs = 0;
+  /** Ryan 19 Des: jendela berjalan start voice SFX tempur (anggaran global). */
+  private voiceStarts: number[] = [];
   private _muted = false;
   private _musicMuted = false;
   private themeMusic: Partial<Record<ThemeMusicSlot, SnesMidiSong>> = {};
@@ -196,6 +201,21 @@ class SoundEngine {
     this.midi.setMuted(this._muted || val);
   }
 
+  /**
+   * Ryan 19 Des: battle intense bisa memicu puluhan play() per detik; tiap
+   * play membuat 3-15 node WebAudio sehingga graph audio overload dan suara
+   * TERSENDAT (dropout). Semua SFX pertempuran melewati anggaran global ini
+   * (≈26 voice/dtk); horn/drum/click (suara perintah/UI yang jarang) bebas.
+   */
+  private admitVoice(maxPerSec = 26): boolean {
+    const now = performance.now();
+    const arr = this.voiceStarts;
+    while (arr.length > 0 && now - arr[0] > 1000) arr.shift();
+    if (arr.length >= maxPerSec) return false;
+    arr.push(now);
+    return true;
+  }
+
   private ensureContext(allowMutedSfx = false): AudioContext | null {
     if (!allowMutedSfx && this._muted) return null;
     if (!this.ctx && typeof window !== 'undefined') {
@@ -329,6 +349,10 @@ class SoundEngine {
   }
 
   public playSiegeImpact() {
+    if (!this.admitVoice()) return;
+    const sMs = performance.now();
+    if (sMs - this.lastSiegeHitMs < 90) return;
+    this.lastSiegeHitMs = sMs;
     if (this.playThemeSfxPatch('heavyArtillery', 1.0, 0)) return;
     const ctx = this.ensureContext();
     if (!ctx) return;
@@ -369,6 +393,10 @@ class SoundEngine {
   }
 
   public playVolley() {
+    if (!this.admitVoice()) return;
+    const vMs = performance.now();
+    if (vMs - this.lastVolleyMs < 55) return;
+    this.lastVolleyMs = vMs;
     if (this.playThemeSfxPatch('ranged', 0.9, (Math.random() - 0.5) * 1.1)) return;
     const ctx = this.ensureContext();
     if (!ctx) return;
@@ -397,6 +425,7 @@ class SoundEngine {
   }
 
   public playLaserRifle(intensity = 1.0) {
+    if (!this.admitVoice()) return;
     const ms = performance.now();
     if (ms - this.lastLaserMs < 48 + Math.random() * 28) return;
     this.lastLaserMs = ms;
@@ -448,6 +477,7 @@ class SoundEngine {
   }
 
   public playLaserImpact(intensity = 1.0) {
+    if (!this.admitVoice()) return;
     const ctx = this.ensureContext();
     if (!ctx) return;
     const ms = performance.now();
@@ -475,6 +505,10 @@ class SoundEngine {
   }
 
   public playPlasmaBlast() {
+    if (!this.admitVoice()) return;
+    const pMs = performance.now();
+    if (pMs - this.lastPlasmaMs < 70) return;
+    this.lastPlasmaMs = pMs;
     if (this.playThemeSfxPatch('heavyArtillery', 1.0, 0)) return;
     const ctx = this.ensureContext();
     if (!ctx) return;
@@ -501,6 +535,7 @@ class SoundEngine {
   }
 
   public playSwordClash(intensity = 1.0) {
+    if (!this.admitVoice()) return;
     const ms = performance.now();
     const minGap = 65 + Math.random() * 45;
     if (ms - this.lastClashMs < minGap) return;
@@ -569,6 +604,7 @@ class SoundEngine {
   }
 
   public playBattleShout(kind: 'clash' | 'charge' | 'victory' = 'clash', intensity = 1.0) {
+    if (!this.admitVoice()) return;
     const ctx = this.ensureContext();
     if (!ctx) return;
     const ms = performance.now();
@@ -653,6 +689,7 @@ class SoundEngine {
   }
 
   public playHitGrunt(intensity = 1.0) {
+    if (!this.admitVoice()) return;
     const ctx = this.ensureContext();
     if (!ctx) return;
     const ms = performance.now();
@@ -703,6 +740,7 @@ class SoundEngine {
   }
 
   public playDeathCry(intensity = 1.0) {
+    if (!this.admitVoice()) return;
     const ctx = this.ensureContext();
     if (!ctx) return;
     const ms = performance.now();
@@ -753,6 +791,7 @@ class SoundEngine {
   }
 
   public playSiegeCollapse() {
+    if (!this.admitVoice()) return;
     const ms = performance.now();
     if (ms - this.lastSiegeDestroyMs < 240) return;
     this.lastSiegeDestroyMs = ms;

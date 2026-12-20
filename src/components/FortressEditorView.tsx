@@ -5,6 +5,7 @@ import {
   Droplets,
   Eraser,
   Grid,
+  Palette,
   Play,
   RotateCcw,
   RotateCw,
@@ -17,7 +18,9 @@ import {
 import { buildContinuousLandscape } from '../engine/landscapeGenerator';
 import { generateSkirmishMap, randomSeedCode } from '../engine/skirmishGenerator';
 import { buildPixelSpriteAtlas, type PixelSpriteAtlas } from '../engine/spriteAtlas';
+import { TerrainPaletteEditor } from './TerrainPaletteEditor';
 import {
+  DEFAULT_ZBUFFER_EFFECTS,
   sampleHeightAt,
   screenIsoToWorld,
   WebGL25DRenderer,
@@ -33,9 +36,18 @@ import {
   saveFortressTemplate,
 } from '../lib/fortressTemplates';
 import {
+  DEFAULT_TERRAIN_PALETTE,
   fetchServerVoxelTheme,
+  normalizeThemeTerrainPalette,
   readLocalThemeBakeSettings,
+  readLocalThemeTerrainPalette,
   readLocalThemeTextConfig,
+  resolveThemeTerrainPalette,
+  saveServerVoxelThemeBakeSettings,
+  terrainPaletteEquals,
+  writeLocalThemeTerrainPalette,
+  type ThemeTerrainPalette,
+  type ThemeTerrainPaletteKey,
   type VoxelThemeTextConfig,
 } from '../lib/voxelThemes';
 import type {
@@ -181,6 +193,19 @@ export const FortressEditorView: React.FC<FortressEditorViewProps> = ({
   const [themeTextConfig, setThemeTextConfig] = useState<VoxelThemeTextConfig>(
     () => readLocalThemeTextConfig(voxelThemeId ?? 'default') ?? {},
   );
+  const themePaletteId = voxelThemeId ?? 'default';
+  const buildInitialTerrainPalette = (): Required<ThemeTerrainPalette> => {
+    const base = normalizeThemeTerrainPalette(
+      resolveThemeTerrainPalette({ id: themePaletteId, name: themePaletteId }),
+    );
+    const local = readLocalThemeTerrainPalette(themePaletteId);
+    return local ? normalizeThemeTerrainPalette({ ...base, ...local }) : base;
+  };
+  const [themeTerrainPalette, setThemeTerrainPalette] = useState<Required<ThemeTerrainPalette>>(buildInitialTerrainPalette);
+  const [savedTerrainPalette, setSavedTerrainPalette] = useState<Required<ThemeTerrainPalette>>(buildInitialTerrainPalette);
+  const [paletteSaving, setPaletteSaving] = useState(false);
+  const themeTerrainPaletteRef = useRef<ThemeTerrainPalette>(themeTerrainPalette);
+  themeTerrainPaletteRef.current = themeTerrainPalette;
 
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const topDownRef = useRef<HTMLCanvasElement | null>(null);
@@ -241,7 +266,7 @@ export const FortressEditorView: React.FC<FortressEditorViewProps> = ({
   const recenterCamera = () => {
     const z = zoomRef.current;
     const rect = canvasRef.current?.getBoundingClientRect();
-    const cw = rect?.width ?? window.innerWidth - 256;
+    const cw = rect?.width ?? window.innerWidth - 288;
     const ch = rect?.height ?? window.innerHeight - 60;
     const center = worldToIso25D(STUDIO_CENTER, STUDIO_CENTER, 8);
     camRef.current = { x: center.x - cw / (2 * z), y: center.y - ch / (2 * z) };
@@ -252,7 +277,7 @@ export const FortressEditorView: React.FC<FortressEditorViewProps> = ({
     zoomRef.current = z;
     setZoomPct(150);
     const center = worldToIso25D(STUDIO_CENTER, STUDIO_CENTER, 8);
-    camRef.current = { x: center.x - (window.innerWidth - 260) / (2 * z), y: center.y - (window.innerHeight - 60) / (2 * z) };
+    camRef.current = { x: center.x - (window.innerWidth - 292) / (2 * z), y: center.y - (window.innerHeight - 60) / (2 * z) };
   }, []);
 
   useEffect(() => {
@@ -395,14 +420,30 @@ export const FortressEditorView: React.FC<FortressEditorViewProps> = ({
         themeBakeSettingsRef.current = normalizeVoxelBakeSettings(
           data.bakeSettings ?? data.textConfig?.bakeSettings ?? readLocalThemeBakeSettings(activeThemeKey),
         );
+        const serverPalette = normalizeThemeTerrainPalette(
+          resolveThemeTerrainPalette({ id: activeThemeKey, name: data.name ?? activeThemeKey, terrainPalette: data.terrainPalette }),
+        );
+        const localPalette = readLocalThemeTerrainPalette(activeThemeKey);
+        const nextPalette = localPalette
+          ? normalizeThemeTerrainPalette({ ...serverPalette, ...localPalette })
+          : serverPalette;
+        themeTerrainPaletteRef.current = nextPalette;
+        setThemeTerrainPalette(nextPalette);
+        setSavedTerrainPalette(serverPalette);
       })
       .catch(() => {});
 
-    curAtlas.loadNanoBananaSheets(() => {
-      renderer.refreshAtlas(curAtlas);
-      atlasReadyRef.current = true;
-      setAtlasReady(true);
-    }, voxelThemeId, (p) => setAtlasProgress(p));
+    curAtlas.loadNanoBananaSheets(
+      () => {
+        renderer.refreshAtlas(curAtlas);
+        atlasReadyRef.current = true;
+        setAtlasReady(true);
+      },
+      voxelThemeId,
+      (p) => setAtlasProgress(p),
+      undefined,
+      { allowBake: true },
+    );
 
     let animId = 0;
     const render = (now: number) => {
@@ -410,9 +451,10 @@ export const FortressEditorView: React.FC<FortressEditorViewProps> = ({
         animId = requestAnimationFrame(render);
         return;
       }
-      const w = canvas.clientWidth;
-      const h = canvas.clientHeight;
-      if (w === 0 || h === 0) {
+      const dpr = Math.min(2, window.devicePixelRatio || 1);
+      const w = Math.max(1, Math.floor(canvas.clientWidth * dpr));
+      const h = Math.max(1, Math.floor(canvas.clientHeight * dpr));
+      if (canvas.clientWidth === 0 || canvas.clientHeight === 0) {
         animId = requestAnimationFrame(render);
         return;
       }
@@ -420,10 +462,12 @@ export const FortressEditorView: React.FC<FortressEditorViewProps> = ({
         canvas.width = w;
         canvas.height = h;
       }
-      const zoom = zoomRef.current;
+      const zoom = zoomRef.current * dpr;
       const atlas = atlasRef.current!;
       const landscape = landscapeRef.current;
       const sprites: SpriteDrawItem[] = [];
+      const shadows: SpriteDrawItem[] = [];
+      const useSepShadows = atlas.hasSeparatedShadows();
       const rects: { x: number; y: number; w: number; h: number; r: number; g: number; b: number; a: number }[] = [];
       const lines: { x0: number; y0: number; x1: number; y1: number; r: number; g: number; b: number; a: number }[] = [];
 
@@ -451,6 +495,27 @@ export const FortressEditorView: React.FC<FortressEditorViewProps> = ({
           tintA: 1,
           emissive: 0,
         });
+        if (useSepShadows && st.type !== 'bridge' && st.type !== 'rice_paddy') {
+          const sr = atlas.getGroundShadowSprite(`struct_${st.type}_${st.angle}`);
+          if (sr) {
+            shadows.push({
+              sortY: iso.y,
+              x: iso.x - sr.w * sr.anchorX,
+              y: iso.y - sr.h * sr.anchorY,
+              w: sr.w,
+              h: sr.h,
+              u0: sr.u0,
+              v0: sr.v0,
+              u1: sr.u1,
+              v1: sr.v1,
+              tintR: 1,
+              tintG: 1,
+              tintB: 1,
+              tintA: 1,
+              emissive: 0,
+            });
+          }
+        }
       }
 
       // Draw crisp East/Right (+X) front facing guide arrow on flat white studio
@@ -536,8 +601,11 @@ export const FortressEditorView: React.FC<FortressEditorViewProps> = ({
         whiteStudio: true,
         terrainDetail: false,
         voxelTerrain: false,
+        terrainPalette: themeTerrainPaletteRef.current,
         bakeSettings: themeBakeSettingsRef.current,
+        zEffects: { ...DEFAULT_ZBUFFER_EFFECTS, depthOfField: false, ssr: false },
         torchesWorld: [],
+        shadows,
         sprites,
         rects,
         lines,
@@ -647,6 +715,52 @@ export const FortressEditorView: React.FC<FortressEditorViewProps> = ({
           : `Template "${stored.name}" tersimpan!`,
     );
     soundFX.playHorn();
+  };
+
+  const updateTerrainPaletteColor = (key: ThemeTerrainPaletteKey, hex: string) => {
+    setThemeTerrainPalette((prev) => {
+      const next = normalizeThemeTerrainPalette({ ...prev, [key]: hex });
+      writeLocalThemeTerrainPalette(themePaletteId, next);
+      return next;
+    });
+  };
+
+  const resetTerrainPalette = () => {
+    const next = normalizeThemeTerrainPalette(DEFAULT_TERRAIN_PALETTE);
+    writeLocalThemeTerrainPalette(themePaletteId, next);
+    setThemeTerrainPalette(next);
+  };
+
+  const paletteDirty = !terrainPaletteEquals(themeTerrainPalette, savedTerrainPalette);
+
+  const saveTerrainPaletteToTheme = async () => {
+    setPaletteSaving(true);
+    try {
+      const normalized = normalizeThemeTerrainPalette(themeTerrainPalette);
+      const bake = normalizeVoxelBakeSettings(themeBakeSettingsRef.current);
+      const saved = await saveServerVoxelThemeBakeSettings(themePaletteId, bake, {
+        terrainPalette: normalized,
+      });
+      writeLocalThemeTerrainPalette(themePaletteId, normalized);
+      setThemeTerrainPalette(normalized);
+      setSavedTerrainPalette(normalized);
+      setStatusMsg(
+        saved.usedTextFallback
+          ? lang === 'en'
+            ? 'Palette saved locally (theme server route unavailable).'
+            : 'Palet tersimpan lokal (rute server tema tidak tersedia).'
+          : lang === 'en'
+            ? `Palette saved to theme "${themeLabel}"!`
+            : `Palet tersimpan ke tema "${themeLabel}"!`,
+      );
+      soundFX.playHorn();
+    } catch (err) {
+      setStatusMsg(
+        `${lang === 'en' ? 'Failed to save palette' : 'Gagal menyimpan palet'}: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    } finally {
+      setPaletteSaving(false);
+    }
   };
 
   const handleSaveTemplate = () => {
@@ -845,7 +959,7 @@ export const FortressEditorView: React.FC<FortressEditorViewProps> = ({
 
       <div className="relative flex-1 flex overflow-hidden">
         {/* Left Palette */}
-        <aside className="z-10 w-64 imperial-panel border-y-0 border-l-0 p-2.5 overflow-y-auto space-y-3">
+        <aside className="z-10 w-72 imperial-panel border-y-0 border-l-0 p-2.5 overflow-y-auto space-y-3">
           <div className="bg-[#261B11] border border-[#8B5E2A] p-2 rounded-sm space-y-1 text-[11px]">
             <div className="font-bold text-[#F5C56B] flex items-center gap-1">
               <ArrowRight className="w-3.5 h-3.5" />
@@ -856,6 +970,36 @@ export const FortressEditorView: React.FC<FortressEditorViewProps> = ({
                 ? 'Design your fortress facing RIGHT (+X). When dropped on a procedural map, the engine auto-rotates (0°/90°/180°/270°) to face the map center!'
                 : 'Desain pintu gerbang utama menghadap KANAN (+X). Saat ditaruh di peta acak, game otomatis merotasi 4 arah agar menghadap tengah peta!'}
             </p>
+          </div>
+
+          <div className="pt-2 border-t border-[#47331F] space-y-1.5">
+            <div className="text-xs font-bold text-[#E6BA64] flex items-center gap-1">
+              <Palette className="w-3.5 h-3.5" />
+              <span>{lang === 'en' ? 'Terrain Palette' : 'Palet Tanah'}</span>
+            </div>
+            <TerrainPaletteEditor
+              compact
+              palette={themeTerrainPalette}
+              onChange={updateTerrainPaletteColor}
+              onReset={resetTerrainPalette}
+              lang={lang}
+            />
+            <button
+              type="button"
+              onClick={() => void saveTerrainPaletteToTheme()}
+              disabled={paletteSaving}
+              className={`w-full imperial-btn-primary px-2 py-1 text-[11px] rounded-sm flex items-center justify-center gap-1.5 disabled:opacity-50 font-bold ${
+                paletteDirty ? 'animate-pulse ring-2 ring-[#F5C56B]/80 shadow-[0_0_12px_rgba(245,197,107,0.65)]' : ''
+              }`}
+              title={paletteDirty ? (lang === 'en' ? 'Unsaved palette changes' : 'Perubahan palet belum disimpan') : undefined}
+            >
+              <Save className={`w-3.5 h-3.5 ${paletteDirty ? 'animate-pulse' : ''}`} />
+              <span>
+                {paletteSaving
+                  ? lang === 'en' ? 'Saving…' : 'Menyimpan…'
+                  : `${lang === 'en' ? 'Save Palette to Theme' : 'Simpan Palet ke Tema'} (${themeLabel})`}
+              </span>
+            </button>
           </div>
 
           <div>

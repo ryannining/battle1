@@ -1,7 +1,9 @@
 {
   "id": "default",
   "name": "Perang Prasejarah",
-  "updatedAt": 1797517624629,
+  "updatedAt": 1797700623997,
+  "assetsUpdatedAt": 1797700622815,
+  "entriesHash": "b20d66f76617462d77e18985fc3fb3c97f6244f1",
   "entries": [
     {
       "id": "default_char_melee",
@@ -26701,15 +26703,33 @@
     "sunIntensity": 1.65,
     "ambientIntensity": 1.2,
     "aoRays": 0,
-    "maxSupersample": 1,
-    "sharpen": true,
+    "shareSkyVis": true,
+    "maxSupersample": 2,
+    "sharpen": false,
     "gamma": 1,
-    "sunAzimuth": 65,
+    "sunAzimuth": 125,
     "sunElevation": 44,
     "ruinHeightRatio": 0.42,
     "wallRuinHeightRatio": 0.2,
     "ruinSpread": 0.1,
     "ruinScorch": 0.5
+  },
+  "ptBakeSettings": {
+    "aoMode": "ray",
+    "shadowMode": "dome",
+    "maxDomeDist": 5,
+    "softShadows": false,
+    "sunSoftness": 0,
+    "giBounces": 1,
+    "giStrength": 0.2,
+    "emissiveGI": true,
+    "specularStrength": 0.3,
+    "groundBounceStrength": 100,
+    "denoise": false,
+    "toneMap": "aces",
+    "aaFilter": "lanczos",
+    "renderer": "webgl2",
+    "voxelScale": 1
   },
   "music": {
     "menu": {
@@ -27389,26 +27409,27 @@
     }
   ],
   "terrainPalette": {
-    "soilDry": "#A98B5E",
-    "soilRich": "#8C6B43",
-    "grassPrimary": "#6E7A48",
-    "grassSecondary": "#8A9558",
-    "roadDirt": "#9C7B52",
-    "stonePaver": "#8C7A5E",
-    "cliffStone": "#6E5A40",
-    "waterShallow": "#5F8C86",
-    "waterDeep": "#2F5A5A",
-    "hazeDay": "#D8C08A"
+    "soilDry": "#55442b",
+    "soilRich": "#708d44",
+    "grassPrimary": "#5e7024",
+    "grassSecondary": "#8ca423",
+    "roadDirt": "#9c7b52",
+    "stonePaver": "#8c7a5e",
+    "cliffStone": "#6e5a40",
+    "waterShallow": "#55827c",
+    "waterDeep": "#2f5a5a",
+    "hazeDay": "#d8c08a",
+    "detailContrast": 0.6
   },
   "uiTheme": {
-    "background": "#17120c",
-    "panel": "#3a2a1b",
-    "panelDeep": "#241a11",
-    "inset": "#150f0a",
-    "border": "#8a6a3f",
-    "accent": "#c08a36",
-    "accentText": "#140f0a",
-    "text": "#f0e2c8",
-    "textDim": "#b7a486"
+    "background": "#241d0f",
+    "panel": "#3d311a",
+    "panelDeep": "#2b2212",
+    "inset": "#191409",
+    "border": "#856b34",
+    "accent": "#eab844",
+    "accentText": "#1c1403",
+    "text": "#f5eedb",
+    "textDim": "#bfb291"
   }
 }

@@ -4,11 +4,13 @@ import {
   Bomb,
   Castle,
   Crosshair,
+  Circle,
+  Download,
   HeartPulse,
   PawPrint,
   Target,
+  Clapperboard,
   ChevronDown,
-  ChevronUp,
   ChevronLeft,
   ChevronRight,
   CloudRain,
@@ -17,6 +19,7 @@ import {
   FastForward,
   Flag,
   Flame,
+  Home,
   Moon,
   Package,
   Pause,
@@ -25,11 +28,15 @@ import {
   Route,
   Settings,
   Shield,
+  Sprout,
+  Store,
   Sun,
   Sunrise,
   Sunset,
   Swords,
   Users,
+  Square,
+  Upload,
   Wind,
   Zap,
   ZoomIn,
@@ -39,11 +46,17 @@ import {
 import {
   fetchServerVoxelTheme,
   applyThemeUiTheme,
+  normalizeThemeTerrainPalette,
   readLocalThemeBakeSettings,
+  readLocalThemeImpactFx,
+  readLocalThemeTerrainPalette,
   readLocalThemeTextConfig,
+  readLocalThemeUiTheme,
+  readLocalThemeUnitStats,
   resolveThemeTerrainPalette,
   saveServerVoxelThemeTextConfig,
   type ThemeTerrainPalette,
+  type ThemeUnitStats,
   type VoxelThemeTextConfig,
 } from '../lib/voxelThemes';
 import { normalizeVoxelBakeSettings, type VoxelBakeSettings } from '../types/voxel';
@@ -53,9 +66,14 @@ import {
   activateTacticalBuff,
   buildWebGLFrameData,
   cancelProductionQueueItem,
+  canPlaceCityStructure,
+  CITY_BUILD_CAP,
+  CITY_BUILD_CATALOG,
+  CITY_BUILD_RADIUS,
   clearSquadSelection,
   clickRepairStructure,
   createInitialSiegeSimulation,
+  getCityBuildCost,
   getFaction,
   getRecruitCatalog,
   getSquadConditionSnapshot,
@@ -63,6 +81,7 @@ import {
   isPlayerTeam,
   launchRallyWave,
   MAX_SOLDIERS_PER_SIDE,
+  placeCityStructure,
   promoteSquadToAttack,
   recruitSkirmishSquad,
   sampleFogAt,
@@ -76,8 +95,22 @@ import {
   type SquadRole,
 } from '../engine/siegeEngine';
 import { buildPixelSpriteAtlas, type PixelSpriteAtlas } from '../engine/spriteAtlas';
+import {
+  BATTLE_REPLAY_MAX_LOCALSTORAGE_BYTES,
+  BattleRecorder,
+  downloadReplayFile,
+  estimateReplayBytes,
+  formatReplayBytes,
+  formatReplayTime,
+  parseReplayBytes,
+  replayDownloadName,
+  replayMinutesThatFit,
+  saveReplaySmart,
+  type BattleReplay,
+} from '../engine/battleReplay';
+import { saveReplayToIndexedDB } from '../engine/replayStore';
 import { characterFootprintVoxels } from '../engine/voxel';
-import { applyThemeUnitStats, unitSpacingFromVoxelBbox } from '../engine/siegeEngine';
+import { applySquadFormation, applyThemeUnitStats, unitSpacingFromVoxelBbox } from '../engine/siegeEngine';
 import {
   DEFAULT_ZBUFFER_EFFECTS,
   sampleHeightAt,
@@ -90,7 +123,9 @@ import { soundFX } from '../lib/audio';
 import { resolveThemeActorVoxel } from '../lib/voxelPortrait';
 import type {
   BattleThemeId,
+  CityBuildType,
   FactionSide,
+  FacingAngle,
   FortressMapData,
   LanguageMode,
   Officer,
@@ -319,6 +354,7 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
   const playerSide: FactionSide = 'attacker';
   const mainCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const minimapRef = useRef<HTMLCanvasElement | null>(null);
+  const minimapBgRef = useRef<{ key: string; canvas: HTMLCanvasElement } | null>(null);
   const atlasCanvasPreviewRef = useRef<HTMLCanvasElement | null>(null);
 
   const simRef = useRef<SiegeSimulation | null>(null);
@@ -328,6 +364,8 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
   const [atlasReady, setAtlasReady] = useState<boolean>(false);
   const [atlasProgress, setAtlasProgress] = useState<number>(0);
   const [atlasLoadLabel, setAtlasLoadLabel] = useState<string>('');
+  const [atlasError, setAtlasError] = useState<string>('');
+  const [atlasWarning, setAtlasWarning] = useState<string>('');
   const rendererRef = useRef<WebGL25DRenderer | null>(null);
   const camRef = useRef<{ x: number; y: number }>({ x: 0, y: 0 });
   const zoomRef = useRef<number>(1);
@@ -371,6 +409,13 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
   const keysRef = useRef<Set<string>>(new Set());
 
   const [recruitRole, setRecruitRole] = useState<SquadRole>('attack');
+  const [drawerTab, setDrawerTab] = useState<'recruit' | 'build'>('recruit');
+  const [buildMode, setBuildMode] = useState<CityBuildType | null>(null);
+  const buildModeRef = useRef<CityBuildType | null>(null);
+  buildModeRef.current = buildMode;
+  // Rotation for the building ghost/placement, cycled with "R" (0..3 = 0°/90°/180°/270°).
+  const buildRotationRef = useRef<FacingAngle>(0);
+  const buildHoverWorldRef = useRef<{ wx: number; wy: number } | null>(null);
   const [placingRallyFlag, setPlacingRallyFlag] = useState(false);
   const placingRallyFlagRef = useRef(false);
   placingRallyFlagRef.current = placingRallyFlag;
@@ -439,9 +484,30 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
       eliminated: boolean;
       isPlayer: boolean;
     }[],
+    cityBuilds: {
+      house: { gold: 260, grain: 160, count: 0, atCap: false },
+      rice_paddy: { gold: 300, grain: 120, count: 0, atCap: false },
+      market: { gold: 360, grain: 260, count: 0, atCap: false },
+    } as Record<CityBuildType, { gold: number; grain: number; count: number; atCap: boolean }>,
   });
 
   const [muted, setMuted] = useState(soundFX.muted);
+  // --- Mode Rekam (battlevid) ---
+  // Perekam hidup di ref supaya frame loop 60fps tidak memicu re-render;
+  // UI-nya (REC + durasi + jumlah snapshot) di-update tiap 0.2 dtk lewat
+  // blok hudSync di bawah. Replay TIDAK menyimpan seluruh SiegeSimulation
+  // (ada Float32Array trail/fog) — hanya snapshot ringan (lihat
+  // src/engine/battleReplay.ts). Renderer / bayangan tidak disentuh.
+  const recorderRef = useRef<BattleRecorder | null>(null);
+  const lastReplayRef = useRef<BattleReplay | null>(null);
+  const replayFileInputRef = useRef<HTMLInputElement | null>(null);
+  const [recState, setRecState] = useState({
+    active: false,
+    snapshots: 0,
+    duration: 0,
+    bytes: 0,
+    savedNote: '',
+  });
   const [musicMuted, setMusicMuted] = useState(soundFX.musicMuted);
   const prevWinnerRef = useRef<FactionSide | null>(null);
   const [showTrajectories, setShowTrajectories] = useState(true);
@@ -468,7 +534,7 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
     history: number[];
   }>({ fps: 60, frameMs: 16.6, simMs: 1.0, renderMs: 2.0, sprites: 0, history: [] });
   const [savedRenderSettings] = useState<SavedRenderSettings>(() => loadSavedRenderSettings());
-  const [resScale, setResScale] = useState<RenderResolutionScale>(savedRenderSettings.resScale ?? 0.5);
+  const [resScale, setResScale] = useState<RenderResolutionScale>(savedRenderSettings.resScale ?? 1);
   const resScaleRef = useRef<RenderResolutionScale>(resScale);
   resScaleRef.current = resScale;
   const [bilinearFilter, setBilinearFilter] = useState<boolean>(savedRenderSettings.bilinearFilter ?? true);
@@ -506,10 +572,6 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
   const [commandDrawerOpen, setCommandDrawerOpen] = useState<boolean>(
     () => typeof window === 'undefined' || window.innerWidth > 640,
   );
-  // Top bar expand/collapse: on narrow phones the header row is wider than
-  // the screen, so the speed controls live in an expandable second row that
-  // shares the same sim.speedMultiplier state as the toolbar buttons.
-  const [topBarExpanded, setTopBarExpanded] = useState<boolean>(false);
   // Exit confirmation: "Menu" pauses the battle and asks before leaving.
   const [showExitConfirm, setShowExitConfirm] = useState(false);
   const exitConfirmPrevPausedRef = useRef<boolean>(false);
@@ -535,12 +597,114 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
   const [actionNotice, setActionNotice] = useState<string | null>(null);
   const selectedSquadIdRef = useRef<string | null>(null);
   const themeEntriesRef = useRef<{ gameSlot?: { kind?: string; id?: string }; character?: unknown }[]>([]);
-  const themeUnitStatsRef = useRef<Record<string, Record<string, number>> | null>(null);
+  const themeUnitStatsRef = useRef<ThemeUnitStats | null>(null);
   const [selectedSquad, setSelectedSquad] = useState<SquadConditionSnapshot | null>(null);
 
   const showNotice = (msg: string) => {
     setActionNotice(msg);
     setTimeout(() => setActionNotice((prev) => (prev === msg ? null : prev)), 2800);
+  };
+
+  // --- Mode Rekam (battlevid) ---
+  const startRecording = () => {
+    const sim = simRef.current;
+    if (!sim || recorderRef.current) return;
+    const rec = new BattleRecorder();
+    // Tema yang dipakai game SAAT INI (prop voxelThemeId = App.activeVoxelThemeId,
+    // tema atlas/palet/audio yang sedang di-render) — disimpan ke header replay
+    // supaya battlevid tidak perlu menebak dari tema aktif server yang bisa
+    // berubah (PC lain main Mars sementara PC ini main Majapahit).
+    rec.start(sim, map.id, voxelThemeId ?? 'default');
+    recorderRef.current = rec;
+    lastReplayRef.current = null;
+    setRecState({ active: true, snapshots: rec.snapshotCount, duration: 0, bytes: 0, savedNote: '' });
+    showNotice(lang === 'id' ? 'Merekam battle untuk battlevid…' : 'Recording battle for battlevid…');
+  };
+
+  const stopRecording = () => {
+    const rec = recorderRef.current;
+    if (!rec) return;
+    recorderRef.current = null;
+    const replay = rec.stop();
+    if (!replay) return;
+    lastReplayRef.current = replay;
+    // Format v2 + IndexedDB (lihat battleReplay.ts / replayStore.ts):
+    // tersimpan di IndexedDB (kapasitas ratusan MB) — buka di /battlevid
+    // tab yang sama, tanpa Pilih file. Kalau IndexedDB tidak bisa dipakai,
+    // otomatis Unduh file gzip + pesan jelas.
+    void (async () => {
+      const saved = await saveReplaySmart(replay);
+      setRecState({
+        active: false,
+        snapshots: replay.snapshots.length,
+        duration: replay.header.duration,
+        bytes: saved.bytes,
+        savedNote: saved.message,
+      });
+      showNotice(
+        lang === 'id'
+          ? saved.message
+          : saved.outcome === 'saved'
+            ? 'Recording v2 saved to IndexedDB (' + formatReplayBytes(saved.bytes) + ' gzipped). Open it at /battlevid.'
+            : 'Replay is ' +
+              formatReplayBytes(saved.bytes) +
+              ' — IndexedDB unavailable, the file has been downloaded, keep that file.',
+      );
+    })();
+    // Sementara menunggu IndexedDB: tampilkan dulu ukuran + durasi.
+    setRecState({
+      active: false,
+      snapshots: replay.snapshots.length,
+      duration: replay.header.duration,
+      bytes: estimateReplayBytes(replay),
+      savedNote: lang === 'id' ? 'Menyimpan replay v2 ke IndexedDB…' : 'Saving replay v2 to IndexedDB…',
+    });
+  };
+
+  const downloadLastReplay = () => {
+    const replay = lastReplayRef.current;
+    if (!replay) {
+      showNotice(lang === 'id' ? 'Belum ada rekaman — tekan REC dulu.' : 'No recording yet — press REC first.');
+      return;
+    }
+    void downloadReplayFile(replay, replayDownloadName(replay));
+  };
+
+  // Buka battlevid (satu origin, port 3000 — /battlevid): replay yang
+  // tersimpan di IndexedDB langsung muncul di daftar sana.
+  const openBattlevid = () => {
+    window.open('/battlevid', '_blank');
+  };
+
+  const handleReplayFilePicked = (file: File | undefined) => {
+    if (!file) return;
+    void file
+      .arrayBuffer()
+      .then((buf) => parseReplayBytes(new Uint8Array(buf)))
+      .then(async (parsed) => {
+        if (!parsed.ok) {
+          showNotice('File replay tidak valid: ' + parsed.error);
+          return;
+        }
+        lastReplayRef.current = parsed.replay;
+        const bytes = estimateReplayBytes(parsed.replay);
+        // File sudah ada di tangan — tidak perlu diunduh lagi; simpan ke
+        // IndexedDB supaya bisa dibuka lagi di /battlevid tanpa Pilih file.
+        const saved = await saveReplayToIndexedDB(parsed.replay);
+        const savedNote = saved.ok
+          ? 'Replay dimuat & tersimpan di IndexedDB — buka di /battlevid.'
+          : 'Replay dimuat dari file (IndexedDB tidak bisa dipakai: ' + (saved.error ?? '?') + ' — tetap pakai file ini).';
+        setRecState((prev) => ({
+          ...prev,
+          snapshots: parsed.replay.snapshots.length,
+          duration: parsed.replay.header.duration,
+          bytes,
+          savedNote,
+        }));
+        showNotice(
+          'Replay dimuat: ' + formatReplayTime(parsed.replay.header.duration) + ' · ' + parsed.replay.snapshots.length + ' snapshot.',
+        );
+      });
   };
 
   const applyZoom = (nextZoom: number, anchorClientX?: number, anchorClientY?: number) => {
@@ -574,6 +738,9 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
   };
 
   const initBattle = () => {
+    // Restart membuang sim lama: hentikan rekaman yang sedang jalan supaya
+    // replay tidak tercampur dua battle (waktu balik ke 0).
+    if (recorderRef.current) stopRecording();
     // Restart must reproduce a fresh load exactly. The theme is fetched
     // async AFTER the sim is created, so on first load these refs are still
     // empty and the sim uses base stats + footprint-fallback spacing. On
@@ -625,10 +792,30 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
 
     const targetTheme = `${voxelThemeId ?? 'default'}:${battleTheme}`;
     const activeThemeKey = voxelThemeId ?? 'default';
+    const localInitialStats = readLocalThemeUnitStats(activeThemeKey);
+    if (localInitialStats) {
+      themeUnitStatsRef.current = localInitialStats;
+      applyThemeUnitStats(themeUnitStatsRef.current);
+      for (const s of sim.soldiers) {
+        if (!s.alive) continue;
+        const nextMax = UNIT_DEFINITIONS[s.unitType].stats.hp;
+        if (s.maxHp !== nextMax) {
+          s.maxHp = nextMax;
+          s.hp = nextMax;
+        }
+      }
+    }
+    const localInitialImpact = readLocalThemeImpactFx(activeThemeKey);
     const localInitial = readLocalThemeTextConfig(activeThemeKey);
     if (localInitial) {
       sim.themeTextConfig = localInitial;
       if (localInitial.projectiles) sim.unitProjectiles = localInitial.projectiles;
+      if (localInitial.formationDensity != null) {
+        for (const q of sim.squads) applySquadFormation(sim, q.id, q.formation);
+      }
+    }
+    if (localInitialImpact || localInitial?.impactFx) {
+      sim.unitImpactFx = { ...(localInitial?.impactFx ?? {}), ...(localInitialImpact ?? {}) };
     }
     setThemeTextConfig(localInitial ?? {});
     setThemeDisplayName(activeThemeKey);
@@ -640,13 +827,27 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
     setThemeActorVoxel(undefined);
     void fetchServerVoxelTheme(activeThemeKey)
       .then((data) => {
-        applyThemeUiTheme(data?.uiTheme, data?.terrainPalette);
+        // Palet tanah: override lokal (hasil Simpan di Voxel Generator, termasuk
+        // slider detailContrast "Variasi Tekstur Detail") menang atas palet
+        // server — pola merge sama dengan FortressEditorView & bakeSettings.
+        const serverPalette = resolveThemeTerrainPalette(data);
+        const localPalette = readLocalThemeTerrainPalette(activeThemeKey);
+        const mergedPalette = localPalette
+          ? normalizeThemeTerrainPalette({ ...(serverPalette ?? {}), ...localPalette })
+          : serverPalette;
+        applyThemeUiTheme(readLocalThemeUiTheme(activeThemeKey) ?? data?.uiTheme, mergedPalette);
+        const localBake = readLocalThemeBakeSettings(activeThemeKey);
+        const serverBake = data?.bakeSettings ?? data?.textConfig?.bakeSettings;
         themeBakeSettingsRef.current = normalizeVoxelBakeSettings(
-          data?.bakeSettings ?? data?.textConfig?.bakeSettings ?? readLocalThemeBakeSettings(activeThemeKey),
+          localBake ? { ...(serverBake ?? {}), ...localBake } : serverBake,
         );
-        themeTerrainPaletteRef.current = resolveThemeTerrainPalette(data);
+        themeTerrainPaletteRef.current = mergedPalette;
         themeEntriesRef.current = (data?.entries ?? []) as typeof themeEntriesRef.current;
-        themeUnitStatsRef.current = (data?.unitStats ?? null) as typeof themeUnitStatsRef.current;
+        const mergedStats = {
+          ...((data?.unitStats ?? {}) as Record<string, unknown>),
+          ...((readLocalThemeUnitStats(activeThemeKey) ?? {}) as Record<string, unknown>),
+        };
+        themeUnitStatsRef.current = (Object.keys(mergedStats).length > 0 ? mergedStats : null) as typeof themeUnitStatsRef.current;
         applyThemeUnitStats(themeUnitStatsRef.current);
         if (simRef.current) {
           simRef.current.unitSpacing = Object.fromEntries(
@@ -688,10 +889,17 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
         }
         if (data?.name && activeThemeKey !== 'default') setThemeDisplayName(data.name);
         const local = readLocalThemeTextConfig(activeThemeKey);
+        const localImp = readLocalThemeImpactFx(activeThemeKey);
         const mergedProjectiles = {
           ...(data?.projectiles ?? {}),
           ...(data?.textConfig?.projectiles ?? {}),
           ...(local?.projectiles ?? {}),
+        };
+        const mergedImpactFx = {
+          ...(data?.impactFx ?? {}),
+          ...(data?.textConfig?.impactFx ?? {}),
+          ...(local?.impactFx ?? {}),
+          ...(localImp ?? {}),
         };
         const merged: VoxelThemeTextConfig = {
           ...(data?.textConfig ?? {}),
@@ -699,11 +907,16 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
           buffs: { ...(data?.textConfig?.buffs ?? {}), ...(local?.buffs ?? {}) },
           units: { ...(data?.textConfig?.units ?? {}), ...(local?.units ?? {}) },
           ...(Object.keys(mergedProjectiles).length > 0 ? { projectiles: mergedProjectiles } : {}),
+          ...(Object.keys(mergedImpactFx).length > 0 ? { impactFx: mergedImpactFx } : {}),
         };
         setThemeTextConfig(merged);
         if (simRef.current) {
           simRef.current.themeTextConfig = merged;
           simRef.current.unitProjectiles = merged.projectiles;
+          simRef.current.unitImpactFx = merged.impactFx;
+          if (merged.formationDensity != null) {
+            for (const q of simRef.current.squads) applySquadFormation(simRef.current, q.id, q.formation);
+          }
         }
       })
       .catch(() => {});
@@ -728,17 +941,38 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
       }
       if (needAtlasLoad) {
         const curAtlas = atlasRef.current;
-        curAtlas.loadNanoBananaSheets(() => {
-          rendererRef.current?.refreshAtlas(curAtlas);
-          rendererRef.current?.setBilinearFiltering(bilinearFilterRef.current);
-          loadedThemeRef.current = targetTheme;
-          atlasReadyRef.current = true;
-          setAtlasReady(true);
-          soundFX.playHorn();
-        }, voxelThemeId, (p, label) => {
-          setAtlasProgress(p);
-          if (label) setAtlasLoadLabel(label);
-        }, battleTheme);
+        setAtlasError('');
+        setAtlasWarning('');
+        curAtlas.loadNanoBananaSheets(
+          () => {
+            rendererRef.current?.refreshAtlas(curAtlas);
+            rendererRef.current?.setBilinearFiltering(bilinearFilterRef.current);
+            loadedThemeRef.current = targetTheme;
+            atlasReadyRef.current = true;
+            setAtlasReady(true);
+            const info = curAtlas.getLoadInfo();
+            if (info.staleReason) {
+              setAtlasWarning(
+                lang === 'en'
+                  ? `Theme "${info.themeId}" was modified after last bake — using existing atlas (${info.staleReason}).`
+                  : `Peringatan: Tema "${info.themeId}" ada perubahan setelah bake (${info.staleReason}) — memakai file atlas yang ada.`,
+              );
+            }
+            soundFX.playHorn();
+          },
+          voxelThemeId,
+          (p, label) => {
+            setAtlasProgress(p);
+            if (label) setAtlasLoadLabel(label);
+          },
+          battleTheme,
+          {
+            allowBake: false,
+            onError: (msg) => {
+              setAtlasError(msg);
+            },
+          },
+        );
       } else {
         rendererRef.current.refreshAtlas(atlasRef.current);
         rendererRef.current.setBilinearFiltering(bilinearFilterRef.current);
@@ -759,6 +993,15 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
 
   useEffect(() => {
     return () => {
+      // Keluar battle saat merekam: simpan replay apa adanya ke IndexedDB
+      // (best-effort — unmount tidak menunggu async; unduh otomatis di sini
+      // sering diblokir browser, jadi tidak diunduh).
+      if (recorderRef.current) {
+        const replay = recorderRef.current.stop();
+        if (replay) {
+          void saveReplayToIndexedDB(replay);
+        }
+      }
       soundFX.stopMusic();
       rendererRef.current?.dispose();
       rendererRef.current = null;
@@ -801,8 +1044,17 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
           }
           return next;
         });
+      } else if (lower === 'r' && buildModeRef.current) {
+        e.preventDefault();
+        buildRotationRef.current = (((buildRotationRef.current + 1) % 4) as FacingAngle);
+        showNotice(
+          lang === 'en'
+            ? `Rotation ${buildRotationRef.current * 90}°`
+            : `Rotasi ${buildRotationRef.current * 90}°`,
+        );
       } else if (e.key === 'Escape') {
         setPlacingRallyFlag(false);
+        setBuildMode(null);
       }
     };
     const onUp = (e: KeyboardEvent) => keysRef.current.delete(e.key.toLowerCase());
@@ -840,6 +1092,8 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
       if (sim && renderer && atlas && canvas && atlasReadyRef.current) {
         const tSim0 = performance.now();
         stepSiegeSimulation(sim, dt);
+        // Mode Rekam: snapshot ~10/dtk (clock = sim.timeAccumulator).
+        if (recorderRef.current) recorderRef.current.maybeSnapshot(sim);
         const simElapsed = performance.now() - tSim0;
 
         const w = Math.floor(canvas.clientWidth);
@@ -864,7 +1118,7 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
 
           const tRen0 = performance.now();
           const renderZoom = zoom * rScale;
-          const { sprites, rects, lines, projLines, torchesWorld } = buildWebGLFrameData(
+          const { shadows, sprites, rects, lines, projLines, torchesWorld } = buildWebGLFrameData(
             sim,
             atlas,
             camRef.current.x,
@@ -874,6 +1128,66 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
             showTrajectoriesRef.current,
             renderZoom,
           );
+
+          const activeBuildType = buildModeRef.current;
+          if (activeBuildType) {
+            const pTown = getFaction(sim, playerSide).town;
+            const ringSegs = 36;
+            const ringPulse = 0.52 + 0.18 * Math.sin(sim.timeAccumulator * 3.5);
+            let prevSx = 0;
+            let prevSy = 0;
+            for (let i = 0; i <= ringSegs; i++) {
+              const ang = (i / ringSegs) * Math.PI * 2;
+              const wx = pTown.centerX + Math.cos(ang) * CITY_BUILD_RADIUS;
+              const wy = pTown.centerY + Math.sin(ang) * CITY_BUILD_RADIUS;
+              const pt = worldToIso25D(wx, wy, sampleHeightAt(sim.landscape, wx, wy));
+              const sx = (pt.x - camRef.current.x) * renderZoom;
+              const sy = (pt.y - camRef.current.y) * renderZoom;
+              if (i > 0) {
+                lines.push({
+                  x0: prevSx,
+                  y0: prevSy,
+                  x1: sx,
+                  y1: sy,
+                  r: 0.96,
+                  g: 0.80,
+                  b: 0.36,
+                  a: ringPulse,
+                });
+              }
+              prevSx = sx;
+              prevSy = sy;
+            }
+            const hover = buildHoverWorldRef.current;
+            if (hover) {
+              const valid = canPlaceCityStructure(sim, playerSide, activeBuildType, hover.wx, hover.wy);
+              const cost = getCityBuildCost(sim, playerSide, activeBuildType);
+              const econ = sim.playerEconomy;
+              const affordable = econ.gold >= cost.gold && econ.grain >= cost.grain && !cost.atCap;
+              const ok = valid.ok && affordable;
+              const r = atlas.getStructureSprite(activeBuildType, buildRotationRef.current, false, 0);
+              const gh = sampleHeightAt(sim.landscape, hover.wx, hover.wy);
+              const gIso = worldToIso25D(hover.wx, hover.wy, gh);
+              sprites.push({
+                sortY: gIso.y + 40,
+                depth: gIso.y + gh * 1.70 + (activeBuildType === 'rice_paddy' ? -4 : 4),
+                x: gIso.x - r.w * r.anchorX,
+                y: gIso.y - r.h * r.anchorY,
+                w: r.w,
+                h: r.h,
+                u0: r.u0,
+                v0: r.v0,
+                u1: r.u1,
+                v1: r.v1,
+                tintR: ok ? 0.48 : 1.0,
+                tintG: ok ? 1.0 : 0.34,
+                tintB: ok ? 0.56 : 0.30,
+                tintA: 0.72,
+                emissive: ok ? 0.25 : 0.2,
+                floor: activeBuildType === 'rice_paddy',
+              });
+            }
+          }
 
           renderer.renderFrame({
             viewportW: cw,
@@ -891,6 +1205,7 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
             bakeSettings: themeBakeSettingsRef.current,
             zEffects: zEffectsRef.current,
             torchesWorld,
+            shadows,
             sprites,
             rects,
             lines,
@@ -936,24 +1251,36 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
             const mw = mini.width;
             const mh = mini.height;
             const tPal = themeTerrainPaletteRef.current;
-            mctx.fillStyle = tPal?.soilRich ?? '#2E271C';
-            mctx.fillRect(0, 0, mw, mh);
-
             const hs = sim.landscape.heightSize;
-            const sx = mw / hs;
-            const sy = mh / hs;
-            for (let y = 0; y < hs; y += 2) {
-              for (let x = 0; x < hs; x += 2) {
-                const mIdx = (y * hs + x) * 4;
-                if (sim.landscape.terrainMasks[mIdx] > 55) {
-                  mctx.fillStyle = tPal?.waterDeep ?? '#3A748A';
-                  mctx.fillRect(x * sx, y * sy, Math.ceil(sx * 2), Math.ceil(sy * 2));
-                } else if (sim.landscape.terrainMasks[mIdx + 1] > 75) {
-                  mctx.fillStyle = tPal?.roadDirt ?? '#8F8064';
-                  mctx.fillRect(x * sx, y * sy, Math.ceil(sx * 2), Math.ceil(sy * 2));
+            const bgKey = `${sim.map.id}|${mw}x${mh}|${tPal?.soilRich ?? ''}|${tPal?.waterDeep ?? ''}|${tPal?.roadDirt ?? ''}`;
+            let cachedBg = minimapBgRef.current;
+            if (!cachedBg || cachedBg.key !== bgKey) {
+              const bgCanvas = cachedBg?.canvas ?? document.createElement('canvas');
+              bgCanvas.width = mw;
+              bgCanvas.height = mh;
+              const bctx = bgCanvas.getContext('2d');
+              if (bctx) {
+                bctx.fillStyle = tPal?.soilRich ?? '#2E271C';
+                bctx.fillRect(0, 0, mw, mh);
+                const sx = mw / hs;
+                const sy = mh / hs;
+                for (let y = 0; y < hs; y += 2) {
+                  for (let x = 0; x < hs; x += 2) {
+                    const mIdx = (y * hs + x) * 4;
+                    if (sim.landscape.terrainMasks[mIdx] > 55) {
+                      bctx.fillStyle = tPal?.waterDeep ?? '#3A748A';
+                      bctx.fillRect(x * sx, y * sy, Math.ceil(sx * 2), Math.ceil(sy * 2));
+                    } else if (sim.landscape.terrainMasks[mIdx + 1] > 75) {
+                      bctx.fillStyle = tPal?.roadDirt ?? '#8F8064';
+                      bctx.fillRect(x * sx, y * sy, Math.ceil(sx * 2), Math.ceil(sy * 2));
+                    }
+                  }
                 }
               }
+              cachedBg = { key: bgKey, canvas: bgCanvas };
+              minimapBgRef.current = cachedBg;
             }
+            mctx.drawImage(cachedBg.canvas, 0, 0);
 
             const ws = sim.landscape.worldSize;
             mctx.lineWidth = 1.5;
@@ -1007,6 +1334,14 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
         hudSyncAcc += dt;
         if (hudSyncAcc >= 0.2) {
           hudSyncAcc = 0;
+          const rec = recorderRef.current;
+          if (rec) {
+            setRecState((prev) =>
+              prev.active
+                ? { ...prev, snapshots: rec.snapshotCount, duration: rec.durationSec, bytes: rec.approxBytes }
+                : prev,
+            );
+          }
           const countsBySq = new Map<string, number>();
           for (const s of sim.soldiers) {
             if (s.alive) countsBySq.set(s.squadId, (countsBySq.get(s.squadId) ?? 0) + 1);
@@ -1073,6 +1408,11 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
               eliminated: f.eliminated,
               isPlayer: f.isPlayer,
             })),
+            cityBuilds: {
+              house: getCityBuildCost(sim, playerSide, 'house'),
+              rice_paddy: getCityBuildCost(sim, playerSide, 'rice_paddy'),
+              market: getCityBuildCost(sim, playerSide, 'market'),
+            },
           });
           setBuffCooldowns((prev) => ({
             fire: Math.max(0, prev.fire - 0.2),
@@ -1115,6 +1455,14 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
   };
 
   const handleCanvasMouseMove = (e: React.MouseEvent<HTMLCanvasElement>) => {
+    if (buildModeRef.current && simRef.current) {
+      const rect = mainCanvasRef.current?.getBoundingClientRect();
+      if (rect) {
+        const ix = camRef.current.x + (e.clientX - rect.left) / zoomRef.current;
+        const iy = camRef.current.y + (e.clientY - rect.top) / zoomRef.current;
+        buildHoverWorldRef.current = screenIsoToWorld(simRef.current.landscape, ix, iy);
+      }
+    }
     if (!dragRef.current.active) return;
     const dx = e.clientX - dragRef.current.startX;
     const dy = e.clientY - dragRef.current.startY;
@@ -1144,7 +1492,7 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
 
   // Shared tap logic (mouse click + single-finger touch tap): rally flag, squad
   // select, quick repair, or deselect. Extracted so touch can reuse it.
-  const handleCanvasTap = (clientX: number, clientY: number) => {
+  const handleCanvasTap = (clientX: number, clientY: number, keepBuildMode = false) => {
     const sim = simRef.current;
     if (!sim) return;
     const rect = mainCanvasRef.current?.getBoundingClientRect();
@@ -1152,6 +1500,36 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
     const ix = camRef.current.x + (clientX - rect.left) / zoomRef.current;
     const iy = camRef.current.y + (clientY - rect.top) / zoomRef.current;
     const { wx, wy } = screenIsoToWorld(sim.landscape, ix, iy);
+
+    if (buildModeRef.current) {
+      const bType = buildModeRef.current;
+      const res = placeCityStructure(sim, playerSide, bType, wx, wy, buildRotationRef.current);
+      if (res.ok) {
+        setHudState((h) => ({
+          ...h,
+          gold: Math.floor(sim.playerEconomy.gold),
+          grain: Math.floor(sim.playerEconomy.grain),
+          cityBuilds: {
+            house: getCityBuildCost(sim, playerSide, 'house'),
+            rice_paddy: getCityBuildCost(sim, playerSide, 'rice_paddy'),
+            market: getCityBuildCost(sim, playerSide, 'market'),
+          },
+        }));
+        if (!keepBuildMode) setBuildMode(null);
+      } else {
+        const msgMap: Record<string, string> = {
+          radius: lang === 'en' ? 'Must build near your town center!' : 'Harus dibangun di dekat pusat kota sendiri!',
+          water: lang === 'en' ? 'Cannot build on water or moat!' : 'Tidak bisa dibangun di air atau parit!',
+          forest: lang === 'en' ? 'Cannot build inside dense forest!' : 'Tidak bisa dibangun di dalam hutan lebat!',
+          overlap: lang === 'en' ? 'Too close to another building!' : 'Terlalu dekat dengan bangunan lain!',
+          bounds: lang === 'en' ? 'Too close to map edge!' : 'Terlalu dekat dengan tepi peta!',
+          cap: lang === 'en' ? 'Maximum extra buildings reached!' : 'Batas maksimal bangunan tambahan tercapai!',
+          funds: lang === 'en' ? 'Not enough Money or Goods!' : 'Uang atau Goods tidak cukup!',
+        };
+        showNotice(msgMap[res.reason ?? ''] || (lang === 'en' ? 'Invalid location!' : 'Lokasi tidak valid!'));
+      }
+      return;
+    }
 
     if (placingRallyFlagRef.current) {
       setPlayerRallyPoint(sim, wx, wy);
@@ -1237,7 +1615,7 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
     const wasMoved = dragRef.current.moved;
     dragRef.current.active = false;
     if (!wasActive || wasMoved || e.button !== 0) return;
-    handleCanvasTap(e.clientX, e.clientY);
+    handleCanvasTap(e.clientX, e.clientY, e.shiftKey);
   };
 
   // --- Touch controls (mobile): 1 finger drag = pan map, tap = command, 2 fingers = pinch zoom ---
@@ -1430,6 +1808,13 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
 
   const handleCanvasContextMenu = (e: React.MouseEvent<HTMLCanvasElement>) => {
     e.preventDefault();
+    if (buildModeRef.current) {
+      setBuildMode(null);
+      return;
+    }
+    if (placingRallyFlagRef.current) {
+      setPlacingRallyFlag(false);
+    }
   };
 
   // "Menu" asks first: pause the battle while the dialog is open, restore the
@@ -1799,36 +2184,60 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
       {/* Unified Voxel Pack Loading Barrier — zero mid-game asset swapping */}
       {!atlasReady && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-[#18130E]">
-          <div className="imperial-panel px-7 py-5 rounded-sm text-center space-y-2 max-w-sm border border-[#D4A13E]">
-            <div className="w-8 h-8 mx-auto rounded-full border-2 border-[#E6BA64] border-t-transparent animate-spin" />
-            <h2 className="font-display text-base font-bold text-[#F5DFAD]">
-              {lang === 'en' ? 'Preparing Voxel Battlefield…' : 'Menyiapkan 1 Paket Aset Voxel…'}
-            </h2>
-            <p className="text-xs text-[#B6A489]">
-              {lang === 'en'
-                ? 'Loading the complete 4096×4096 voxel atlas (100%–400% native zoom ready).'
-                : 'Memuat 1 atlas voxel utuh 4096×4096 sebelum pertempuran dimulai.'}
-            </p>
-            {atlasLoadLabel === 'bake' && (
-              <p className="text-[11px] px-2.5 py-1.5 rounded-sm border border-[#966824] bg-[#26190B] text-[#F5C56B]">
+          {atlasError ? (
+            <div className="imperial-panel px-7 py-5 rounded-sm text-center space-y-3 max-w-md border border-[#E6BA64]">
+              <h2 className="font-display text-base font-bold text-[#F5C56B]">
+                {lang === 'en' ? 'Theme Atlas Not Ready' : 'Atlas Tema Belum Dibake'}
+              </h2>
+              <p className="text-xs text-[#D6C5AA] leading-relaxed">{atlasError}</p>
+              <button
+                type="button"
+                onClick={() => onExitBattle(null)}
+                className="imperial-btn-primary px-4 py-1.5 text-xs rounded-sm font-bold"
+              >
+                {lang === 'en' ? 'Back to Menu' : 'Kembali ke Menu'}
+              </button>
+            </div>
+          ) : (
+            <div className="imperial-panel px-7 py-5 rounded-sm text-center space-y-2 max-w-sm border border-[#D4A13E]">
+              <div className="w-8 h-8 mx-auto rounded-full border-2 border-[#E6BA64] border-t-transparent animate-spin" />
+              <h2 className="font-display text-base font-bold text-[#F5DFAD]">
+                {lang === 'en' ? 'Preparing Voxel Battlefield…' : 'Menyiapkan 1 Paket Aset Voxel…'}
+              </h2>
+              <p className="text-xs text-[#B6A489]">
                 {lang === 'en'
-                  ? 'Warning: Pre-baked server atlas missing/outdated — auto-baking in browser.'
-                  : 'Peringatan: Atlas server belum dibake / ada perubahan — sedang auto-bake di browser.'}
+                  ? 'Loading the complete 4096×4096 voxel atlas (100%–400% native zoom ready).'
+                  : 'Memuat 1 atlas voxel utuh 4096×4096 sebelum pertempuran dimulai.'}
               </p>
-            )}
-            <div className="space-y-1">
-              <div className="h-1.5 w-48 mx-auto rounded-full bg-[#3c2f1e] overflow-hidden">
-                <div
-                  className="h-full bg-[#E6BA64] transition-[width] duration-150 ease-out"
-                  style={{ width: `${Math.round(atlasProgress * 100)}%` }}
-                />
-              </div>
-              <div className="text-[10px] font-mono-num tabular-nums text-[#D8C08A]">
-                {Math.round(atlasProgress * 100)}% ·{' '}
-                {lang === 'en' ? 'baking assets' : 'membakar aset'}
+              <div className="space-y-1">
+                <div className="h-1.5 w-48 mx-auto rounded-full bg-[#3c2f1e] overflow-hidden">
+                  <div
+                    className="h-full bg-[#E6BA64] transition-[width] duration-150 ease-out"
+                    style={{ width: `${Math.round(atlasProgress * 100)}%` }}
+                  />
+                </div>
+                <div className="text-[10px] font-mono-num tabular-nums text-[#D8C08A]">
+                  {Math.round(atlasProgress * 100)}% ·{' '}
+                  {atlasLoadLabel || (lang === 'en' ? 'loading prebaked atlas' : 'memuat atlas server')}
+                </div>
               </div>
             </div>
-          </div>
+          )}
+        </div>
+      )}
+
+      {/* Stale Atlas Non-Blocking Warning */}
+      {atlasWarning && atlasReady && (
+        <div className="fixed top-[56px] right-3 z-30 flex items-center gap-2 px-3 py-1.5 rounded-sm border border-[#966824] bg-[#26190B]/95 text-[11px] text-[#F5D08A] max-w-md shadow">
+          <span className="flex-1">{atlasWarning}</span>
+          <button
+            type="button"
+            onClick={() => setAtlasWarning('')}
+            className="text-[#E6BA64] hover:text-white font-bold px-1"
+            aria-label="Tutup peringatan"
+          >
+            ✕
+          </button>
         </div>
       )}
 
@@ -1971,19 +2380,6 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
               </div>
             </div>
           )}
-
-          {/* Top-bar expand toggle: lives at the far left of the header (next
-              to the own-status box) because the right-side toolbar cluster
-              overflows off-screen on narrow phones. Tap to reveal speed. */}
-          <button
-            onClick={() => setTopBarExpanded((v) => !v)}
-            className="imperial-btn p-1.5 rounded-sm shrink-0"
-            title={lang === 'en' ? 'Show / hide speed controls' : 'Tampilkan / sembunyikan kecepatan'}
-            aria-expanded={topBarExpanded}
-            aria-label={lang === 'en' ? 'Expand top bar' : 'Buka panel atas'}
-          >
-            {topBarExpanded ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
-          </button>
 
           {/* Compact economy strip (small screens only): gold / grain / civ / morale in one row.
               Desktop keeps the wider readouts below (md/lg/xl breakpoints). */}
@@ -2258,6 +2654,70 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
           >
             {hudState.paused ? <Play className="w-3.5 h-3.5" /> : <Pause className="w-3.5 h-3.5" />}
           </button>
+          {/* Rekam battlevid: toggle REC + unduh/muat file replay */}
+          <button
+            onClick={() => (recState.active ? stopRecording() : startRecording())}
+            className={`px-2 py-1 text-[11px] font-bold rounded-sm whitespace-nowrap flex items-center gap-1 ${
+              recState.active ? 'bg-[#B3261E] text-white' : 'imperial-btn'
+            }`}
+            title={
+              recState.active
+                ? 'Berhenti merekam — format v2, ' +
+                  formatReplayBytes(recState.bytes) +
+                  ' (' +
+                  Math.round(recState.duration > 0 ? recState.bytes / recState.duration : 0) +
+                  ' B/dtk; ' +
+                  replayMinutesThatFit(
+                    recState.duration > 0 ? recState.bytes / recState.duration : 0,
+                    BATTLE_REPLAY_MAX_LOCALSTORAGE_BYTES,
+                  ) +
+                  ' mnt muat di localStorage lama, IndexedDB jauh lebih besar). Tersimpan ke IndexedDB, buka di /battlevid.'
+                : 'Rekam battle untuk battlevid (format v2, tersimpan ke IndexedDB)'
+            }
+          >
+            {recState.active ? <Square className="w-3 h-3" /> : <Circle className="w-3 h-3" />}
+            REC{recState.active ? ' ' + formatReplayTime(recState.duration) + ' · ' + formatReplayBytes(recState.bytes) : ''}
+          </button>
+          <button
+            onClick={downloadLastReplay}
+            disabled={!lastReplayRef.current}
+            className="imperial-btn p-1.5 rounded-sm disabled:opacity-35"
+            title="Unduh file replay (.battlereplay.json)"
+          >
+            <Download className="w-3.5 h-3.5" />
+          </button>
+          <button
+            onClick={() => replayFileInputRef.current?.click()}
+            className="imperial-btn p-1.5 rounded-sm"
+            title="Muat file replay (.battlereplay.json)"
+          >
+            <Upload className="w-3.5 h-3.5" />
+          </button>
+          <input
+            ref={replayFileInputRef}
+            type="file"
+            accept=".battlereplay.json,.json,application/json"
+            className="hidden"
+            onChange={(e) => {
+              handleReplayFilePicked(e.target.files?.[0]);
+              e.target.value = '';
+            }}
+          />
+          <button
+            onClick={openBattlevid}
+            className="imperial-btn p-1.5 rounded-sm"
+            title="Buka battlevid (/battlevid) — replay tersimpan di IndexedDB langsung muncul di sana"
+          >
+            <Clapperboard className="w-3.5 h-3.5" />
+          </button>
+          {!recState.active && recState.savedNote ? (
+            <span
+              className="text-[11px] text-[#D4A13E] whitespace-nowrap max-w-[220px] overflow-hidden text-ellipsis"
+              title={recState.savedNote}
+            >
+              {recState.savedNote}
+            </span>
+          ) : null}
           {([1, 2, 3] as const).map((spd) => (
             <button
               key={spd}
@@ -2288,36 +2748,14 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
           </button>
         </div>
         </div>
-        {topBarExpanded && (
-          <div className="flex items-center gap-2 px-3 pb-2 pt-1.5 border-t border-[#47331F]">
-            <span className="text-[11px] font-bold text-[#D6C5AA] shrink-0">
-              {lang === 'en' ? 'Speed:' : 'Kecepatan:'}
-            </span>
-            {([1, 2, 3] as const).map((spd) => (
-              <button
-                key={spd}
-                onClick={() => {
-                  if (simRef.current) simRef.current.speedMultiplier = spd;
-                }}
-                className={`px-3 py-1 text-xs font-mono-num rounded-sm ${
-                  hudState.speed === spd ? 'imperial-btn-primary' : 'imperial-btn'
-                }`}
-              >
-                {spd}×
-              </button>
-            ))}
-          </div>
-        )}
       </header>
       {/* Floating production queue — moved out of the recruit sheet so it
           stays visible even with the sheet closed. Circles reuse
           QueueUnitPortrait; tap cancels training (refund). Sits below the
-          top bar and shifts down when the top bar is expanded. */}
+          top bar. */}
       {hudState.productionQueue.length > 0 && (
         <div
-          className={`absolute z-30 right-2 pointer-events-auto imperial-panel rounded-sm px-2 py-1.5 space-y-1 max-w-[calc(100vw-16px)] ${
-            topBarExpanded ? 'top-[104px]' : 'top-[56px]'
-          }`}
+          className="absolute z-30 right-2 top-[56px] pointer-events-auto imperial-panel rounded-sm px-2 py-1.5 space-y-1 max-w-[calc(100vw-16px)]"
         >
           <div className="flex items-center justify-between gap-2 text-[10px] text-[#B6A489]">
             <span className="font-display font-bold text-[#F5DFAD]">
@@ -2570,91 +3008,193 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
                 </button>
               </div>
 
-              {/* Unit Recruit Buttons (with Gold, Grain & Civilian Pop cost).
-                  Phones: compact 4-column cards (2 rows for all 8 units) so the
-                  whole sheet fits without scrolling; desktop keeps 2 columns. */}
-              <div className="grid grid-cols-2 gap-1 max-sm:grid-cols-4">
-                {recruitCatalog.map((opt) => {
-                  const hasBld = opt.requires === 'barracks' ? hudState.hasBarracks : hudState.hasForge;
-                  const enoughRes =
-                    hudState.gold >= opt.goldCost &&
-                    hudState.grain >= opt.grainCost &&
-                    hudState.civilianPop >= opt.popCost;
-                  const queuedSideCount = hudState.productionQueue.reduce(
-                    (acc, q) =>
-                      acc +
-                      (recruitCatalog.find((o) => o.unitType === q.unitType)?.count ?? 0),
-                    0,
-                  );
-                  const atTotalCap =
-                    hudState.attackerAlive + queuedSideCount + opt.count > MAX_SOLDIERS_PER_SIDE;
-                  const queuedCount = hudState.productionQueue.filter(
-                    (q) => q.unitType === opt.unitType,
-                  ).length;
-                  const disabled = !hasBld || !enoughRes || atTotalCap;
-                  const lackPop = hudState.civilianPop < opt.popCost;
-                  return (
-                    <button
-                      key={opt.unitType}
-                      disabled={disabled}
-                      onClick={() => handleRecruit(opt.unitType)}
-                      className={`imperial-btn px-1.5 py-1.5 rounded-sm text-left disabled:opacity-45 max-sm:px-1 max-sm:py-1 ${
-                        !hasBld ? 'border-[#8C2B22] bg-[#2D1412]/80' : ''
-                      }`}
-                      title={
-                        !hasBld
-                          ? opt.requires === 'barracks'
-                            ? 'Barak rusak! Perbaiki Barak agar produksi aktif lagi.'
-                            : 'Bengkel Senjata rusak! Perbaiki agar produksi unit berat aktif lagi.'
-                          : lackPop
-                            ? `Warga sipil kurang (butuh ${opt.popCost} warga).`
-                            : `${opt.label} (${opt.count} unit · ${opt.trainTime}d) · ${opt.goldCost} ${themeTextConfig.moneyLabel?.trim() || themeTextConfig.goldLabel?.trim() || (lang === 'en' ? 'Money' : 'Uang')} / ${opt.grainCost} ${themeTextConfig.goodsLabel?.trim() || themeTextConfig.grainLabel?.trim() || 'Goods'} / ${opt.popCost} Sipil`
-                      }
-                    >
-                      <div className="flex items-start justify-between gap-1 text-[11px] font-semibold text-[#F3E2C1] max-sm:text-[10px]">
-                        <span className="flex items-start gap-1 min-w-0">
-                          {React.createElement(RECRUIT_ICONS[opt.unitType] ?? Swords, {
-                            className: 'w-3.5 h-3.5 shrink-0 text-[#E6BA64] mt-px max-sm:w-3 max-sm:h-3',
-                          })}
-                          <span className="leading-tight whitespace-nowrap">{opt.shortLabel}</span>
-                        </span>
-                        <span className="max-sm:hidden">
-                          {!hasBld ? (
-                            <span className="text-[9px] font-bold text-[#FF8A7A]">MOGOK</span>
-                          ) : queuedCount > 0 ? (
-                            <span className="text-[10px] font-mono-num tabular-nums text-[#FFE484] font-bold">
-                              ×{queuedCount}
-                            </span>
-                          ) : (
-                            <span className="text-[10px] font-mono-num tabular-nums text-[#B6A489]">
-                              {opt.trainTime}s
-                            </span>
-                          )}
-                        </span>
-                      </div>
-                      <div className="flex items-center justify-between text-[9px] font-mono-num tabular-nums mt-0.5 gap-0.5">
-                        <span className="text-[#F0C665]">{opt.goldCost}$</span>
-                        <span className="text-[#99D17B]">{opt.grainCost}Gd</span>
-                        <span className={lackPop ? 'text-[#FF8A7A] font-bold' : 'text-[#D6C5AA]'}>
-                          {opt.popCost}P
-                        </span>
-                      </div>
-                      {/* Phones: train time / queued count / stalled state on its own
-                          row, since the compact 4-column card has no room beside the name. */}
-                      <div className="hidden max-sm:flex items-center justify-between text-[9px] font-mono-num tabular-nums mt-0.5">
-                        {!hasBld ? (
-                          <span className="font-bold text-[#FF8A7A]">MOGOK</span>
-                        ) : queuedCount > 0 ? (
-                          <span className="text-[#FFE484] font-bold">×{queuedCount}</span>
-                        ) : (
-                          <span className="text-[#B6A489]">{opt.trainTime}s</span>
-                        )}
-                        <span className="text-[#D6C5AA]">{opt.count}u</span>
-                      </div>
-                    </button>
-                  );
-                })}
+              {/* Mode Switch: Recruit Squads vs Build City */}
+              <div className="grid grid-cols-2 gap-1 bg-[#140E09] p-0.5 rounded-sm border border-[#4B3621]">
+                <button
+                  onClick={() => {
+                    setDrawerTab('recruit');
+                    setBuildMode(null);
+                    soundFX.playClick();
+                  }}
+                  className={`px-1.5 py-1 text-[10px] font-semibold rounded-sm flex items-center justify-center gap-1 transition-colors ${
+                    drawerTab === 'recruit'
+                      ? 'bg-[#3A2816] text-[#F5DFAD] border border-[#C6933A]'
+                      : 'text-[#B6A489] hover:text-[#F3E2C1]'
+                  }`}
+                >
+                  <Swords className="w-3 h-3" />
+                  <span>{lang === 'en' ? 'Recruit' : 'Rekrut Pasukan'}</span>
+                </button>
+                <button
+                  onClick={() => {
+                    setDrawerTab('build');
+                    setPlacingRallyFlag(false);
+                    soundFX.playClick();
+                  }}
+                  className={`px-1.5 py-1 text-[10px] font-semibold rounded-sm flex items-center justify-center gap-1 transition-colors ${
+                    drawerTab === 'build'
+                      ? 'bg-[#3A2816] text-[#F5DFAD] border border-[#C6933A]'
+                      : 'text-[#B6A489] hover:text-[#F3E2C1]'
+                  }`}
+                >
+                  <Home className="w-3 h-3" />
+                  <span>{lang === 'en' ? 'Build City' : 'Bangun Kota'}</span>
+                </button>
               </div>
+
+              {drawerTab === 'recruit' ? (
+                <div className="grid grid-cols-2 gap-1 max-sm:grid-cols-4">
+                  {recruitCatalog.map((opt) => {
+                    const hasBld = opt.requires === 'barracks' ? hudState.hasBarracks : hudState.hasForge;
+                    const enoughRes =
+                      hudState.gold >= opt.goldCost &&
+                      hudState.grain >= opt.grainCost &&
+                      hudState.civilianPop >= opt.popCost;
+                    const queuedSideCount = hudState.productionQueue.reduce(
+                      (acc, q) =>
+                        acc +
+                        (recruitCatalog.find((o) => o.unitType === q.unitType)?.count ?? 0),
+                      0,
+                    );
+                    const atTotalCap =
+                      hudState.attackerAlive + queuedSideCount + opt.count > MAX_SOLDIERS_PER_SIDE;
+                    const queuedCount = hudState.productionQueue.filter(
+                      (q) => q.unitType === opt.unitType,
+                    ).length;
+                    const disabled = !hasBld || !enoughRes || atTotalCap;
+                    const lackPop = hudState.civilianPop < opt.popCost;
+                    return (
+                      <button
+                        key={opt.unitType}
+                        disabled={disabled}
+                        onClick={() => handleRecruit(opt.unitType)}
+                        className={`imperial-btn px-1.5 py-1.5 rounded-sm text-left disabled:opacity-45 max-sm:px-1 max-sm:py-1 ${
+                          !hasBld ? 'border-[#8C2B22] bg-[#2D1412]/80' : ''
+                        }`}
+                        title={
+                          !hasBld
+                            ? opt.requires === 'barracks'
+                              ? 'Barak rusak! Perbaiki Barak agar produksi aktif lagi.'
+                              : 'Bengkel Senjata rusak! Perbaiki agar produksi unit berat aktif lagi.'
+                            : lackPop
+                              ? `Warga sipil kurang (butuh ${opt.popCost} warga).`
+                              : `${opt.label} (${opt.count} unit · ${opt.trainTime}d) · ${opt.goldCost} ${themeTextConfig.moneyLabel?.trim() || themeTextConfig.goldLabel?.trim() || (lang === 'en' ? 'Money' : 'Uang')} / ${opt.grainCost} ${themeTextConfig.goodsLabel?.trim() || themeTextConfig.grainLabel?.trim() || 'Goods'} / ${opt.popCost} Sipil`
+                        }
+                      >
+                        <div className="flex items-start justify-between gap-1 text-[11px] font-semibold text-[#F3E2C1] max-sm:text-[10px]">
+                          <span className="flex items-start gap-1 min-w-0">
+                            {React.createElement(RECRUIT_ICONS[opt.unitType] ?? Swords, {
+                              className: 'w-3.5 h-3.5 shrink-0 text-[#E6BA64] mt-px max-sm:w-3 max-sm:h-3',
+                            })}
+                            <span className="leading-tight whitespace-nowrap">{opt.shortLabel}</span>
+                          </span>
+                          <span className="max-sm:hidden">
+                            {!hasBld ? (
+                              <span className="text-[9px] font-bold text-[#FF8A7A]">MOGOK</span>
+                            ) : queuedCount > 0 ? (
+                              <span className="text-[10px] font-mono-num tabular-nums text-[#FFE484] font-bold">
+                                ×{queuedCount}
+                              </span>
+                            ) : (
+                              <span className="text-[10px] font-mono-num tabular-nums text-[#B6A489]">
+                                {opt.trainTime}s
+                              </span>
+                            )}
+                          </span>
+                        </div>
+                        <div className="flex items-center justify-between text-[9px] font-mono-num tabular-nums mt-0.5 gap-0.5">
+                          <span className="text-[#F0C665]">{opt.goldCost}$</span>
+                          <span className="text-[#99D17B]">{opt.grainCost}Gd</span>
+                          <span className={lackPop ? 'text-[#FF8A7A] font-bold' : 'text-[#D6C5AA]'}>
+                            {opt.popCost}P
+                          </span>
+                        </div>
+                        <div className="hidden max-sm:flex items-center justify-between text-[9px] font-mono-num tabular-nums mt-0.5">
+                          {!hasBld ? (
+                            <span className="font-bold text-[#FF8A7A]">MOGOK</span>
+                          ) : queuedCount > 0 ? (
+                            <span className="text-[#FFE484] font-bold">×{queuedCount}</span>
+                          ) : (
+                            <span className="text-[#B6A489]">{opt.trainTime}s</span>
+                          )}
+                          <span className="text-[#D6C5AA]">{opt.count}u</span>
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
+              ) : (
+                <div className="space-y-1">
+                  <div className="grid grid-cols-1 gap-1 max-sm:grid-cols-3">
+                    {CITY_BUILD_CATALOG.map((spec) => {
+                      const info = hudState.cityBuilds[spec.type];
+                      const active = buildMode === spec.type;
+                      const enough = hudState.gold >= info.gold && hudState.grain >= info.grain;
+                      const disabled = info.atCap || !enough;
+                      const Icon =
+                        spec.type === 'house' ? Home : spec.type === 'rice_paddy' ? Sprout : Store;
+                      return (
+                        <button
+                          key={spec.type}
+                          disabled={disabled && !active}
+                          onClick={() => {
+                            if (active) {
+                              setBuildMode(null);
+                            } else {
+                              setPlacingRallyFlag(false);
+                              setBuildMode(spec.type);
+                              showNotice(
+                                lang === 'en'
+                                  ? `Click inside town radius to build ${spec.labelEn} (Right-click / Esc cancel)`
+                                  : `Klik dalam radius kota untuk bangun ${spec.labelId} (Klik kanan / Esc batal)`,
+                              );
+                            }
+                            soundFX.playClick();
+                          }}
+                          className={`px-2 py-1.5 rounded-sm text-left transition-colors disabled:opacity-45 max-sm:px-1 max-sm:py-1 ${
+                            active
+                              ? 'bg-[#6B4A14] border border-[#FBBF24] text-[#FFF3C4]'
+                              : 'imperial-btn'
+                          }`}
+                          title={
+                            info.atCap
+                              ? lang === 'en'
+                                ? `Cap reached (${CITY_BUILD_CAP}/${CITY_BUILD_CAP})`
+                                : `Batas tercapai (${CITY_BUILD_CAP}/${CITY_BUILD_CAP})`
+                              : `${lang === 'en' ? spec.labelEn : spec.labelId} (${spec.buildDuration}s · HP ${spec.maxHp})`
+                          }
+                        >
+                          <div className="flex items-center justify-between gap-1 text-[11px] font-semibold text-[#F3E2C1] max-sm:text-[10px]">
+                            <span className="flex items-center gap-1 min-w-0">
+                              <Icon className="w-3.5 h-3.5 shrink-0 text-[#E6BA64] max-sm:w-3 max-sm:h-3" />
+                              <span className="truncate">{lang === 'en' ? spec.labelEn : spec.labelId}</span>
+                            </span>
+                            <span className="text-[9px] font-mono-num tabular-nums text-[#D6C5AA]">
+                              {info.count}/{CITY_BUILD_CAP}
+                            </span>
+                          </div>
+                          <div className="flex items-center justify-between text-[9px] font-mono-num tabular-nums mt-0.5 gap-1">
+                            <span className="text-[#F0C665]">{info.gold}$</span>
+                            <span className="text-[#99D17B]">{info.grain}Gd</span>
+                            <span className="text-[#B6D7A8] max-sm:hidden">
+                              {lang === 'en' ? spec.effectEn : spec.effectId}
+                            </span>
+                          </div>
+                        </button>
+                      );
+                    })}
+                  </div>
+                  <div className="text-[9px] text-[#B6A489] leading-tight text-center">
+                    {buildMode
+                      ? lang === 'en'
+                        ? 'Click map to place · R rotate · Shift+click keep · Right-click/Esc cancel'
+                        : 'Klik peta pasang · R putar · Shift+klik lanjut · Kanan/Esc batal'
+                      : lang === 'en'
+                        ? 'Progressive price · Bonus activates when complete'
+                        : 'Harga naik progresif · Bonus aktif setelah selesai'}
+                  </div>
+                </div>
+              )}
 
 
             </div>
@@ -3143,6 +3683,7 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
             if (simRef.current) {
               simRef.current.themeTextConfig = nextConfig;
               simRef.current.unitProjectiles = nextConfig.projectiles;
+              for (const q of simRef.current.squads) applySquadFormation(simRef.current, q.id, q.formation);
             }
             await saveServerVoxelThemeTextConfig(voxelThemeId ?? 'default', nextConfig).catch(() => {});
             showNotice(lang === 'en' ? 'Theme texts & projectiles updated.' : 'Teks & proyektil tema diperbarui.');

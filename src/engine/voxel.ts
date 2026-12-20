@@ -5,12 +5,15 @@ import {
   GAME_TO_DIR8,
   VOXEL_8_ANGLES,
   VOXEL_ANGLES,
+  atlasPpvForSlot,
   getSunVectorFromBake,
   normalizeVoxelBakeSettings,
+  normalizeVoxelPTBakeSettings,
   type VoxelAnimClip,
   type VoxelAngleId,
   type VoxelAssetKind,
   type VoxelBakeSettings,
+  type VoxelPTBakeSettings,
   type VoxelCharacter,
   type VoxelChatMessage,
   type VoxelKeyframe,
@@ -21,6 +24,14 @@ import {
 } from '../types/voxel';
 import { VOXEL_ASSET_REGISTRY, resolveRegistryId } from '../data/voxelAssetRegistry';
 import { bakeSheetKey, loadBakeSheet, storeBakeSheet } from '../lib/bakeSheetCache';
+import type { ThemeTerrainPalette } from '../lib/voxelThemes';
+import {
+  createPTRenderer,
+  measurePTBakeBounds,
+  type PTFrame,
+  type PTRenderSettings,
+  type VoxelPTRenderer,
+} from './voxelPT';
 
 export const VOXEL_SYSTEM_PROMPT = `3D Voxel Character Architect (Three.js, Y-up, +X=left, +Z=front, y=0 ground, 1 voxel=0.1m, max y<=20).
 Output ONLY raw valid JSON (no markdown, no comments).
@@ -2794,11 +2805,31 @@ export function buildStructureSample(variant: StructureSampleVariant): VoxelChar
 export function characterFootprintVoxels(ch: VoxelCharacter | null | undefined): number {
   if (!ch?.parts) return 8;
   let minX = Infinity, maxX = -Infinity, minZ = Infinity, maxZ = -Infinity;
+  // Ryan 19 Des: hanya part yang MENYENTUH TANAH yang dihitung (alas z≈0).
+  // Part melayang — lengan lempar trebuchet, tiang bendera, sayap — dulu ikut
+  // menggembungkan bbox sehingga spacing & radius fisik mesin siege jauh lebih
+  // besar dari badannya yang terlihat; pasukan terdorong berdiri terlalu jauh.
+  let minOy = Infinity;
+  for (const p of Object.values(ch.parts)) {
+    const oy = p.offset?.[1] ?? 0;
+    if (oy < minOy) minOy = oy;
+  }
+  const baseTop = (Number.isFinite(minOy) ? minOy : 0) + 3; // pelat tanah ±30 cm di atas lantai terendah
   for (const p of Object.values(ch.parts)) {
     const [sx, , sz] = p.size ?? [1, 1, 1];
-    const [ox, , oz] = p.offset ?? [0, 0, 0];
+    const [ox, oy, oz] = p.offset ?? [0, 0, 0];
+    if (oy > baseTop) continue; // bagian udara: bukan alas, jangan dihitung
     minX = Math.min(minX, ox); maxX = Math.max(maxX, ox + sx);
     minZ = Math.min(minZ, oz); maxZ = Math.max(maxZ, oz + sz);
+  }
+  if (!Number.isFinite(minX)) {
+    // Tidak ada part di dekat tanah (unit melayang?) — pakai bbox penuh.
+    for (const p of Object.values(ch.parts)) {
+      const [sx, , sz] = p.size ?? [1, 1, 1];
+      const [ox, , oz] = p.offset ?? [0, 0, 0];
+      minX = Math.min(minX, ox); maxX = Math.max(maxX, ox + sx);
+      minZ = Math.min(minZ, oz); maxZ = Math.max(maxZ, oz + sz);
+    }
   }
   if (!Number.isFinite(minX)) return 8;
   return Math.max(4, Math.max(maxX - minX, maxZ - minZ));
@@ -4175,6 +4206,130 @@ function traceOccRayDDA(
   return false;
 }
 
+const ddaHitOut = { t: 0, ix: 0, iy: 0, iz: 0 };
+
+function traceOccRayDDAWithHit(
+  occBits: Uint32Array,
+  brickBits: Uint32Array,
+  bMinX: number, bMinY: number, bMinZ: number,
+  gSx: number, gSy: number, gSz: number,
+  gRowStride: number, gLayerStride: number,
+  bRowStride: number, bLayerStride: number,
+  rx0: number, ry0: number, rz0: number,
+  dx: number, dy: number, dz: number,
+  maxDist: number,
+): boolean {
+  const sx = rx0 - bMinX;
+  const sy = ry0 - bMinY;
+  const sz = rz0 - bMinZ;
+  let ix = Math.floor(sx);
+  let iy = Math.floor(sy);
+  let iz = Math.floor(sz);
+
+  const stepX = dx >= 0 ? 1 : -1;
+  const stepY = dy >= 0 ? 1 : -1;
+  const stepZ = dz >= 0 ? 1 : -1;
+  const invDx = Math.abs(dx) > 1e-6 ? 1 / Math.abs(dx) : 1e9;
+  const invDy = Math.abs(dy) > 1e-6 ? 1 / Math.abs(dy) : 1e9;
+  const invDz = Math.abs(dz) > 1e-6 ? 1 / Math.abs(dz) : 1e9;
+  let tMaxX = dx > 1e-6 ? (ix + 1 - sx) * invDx : dx < -1e-6 ? (sx - ix) * invDx : 1e9;
+  let tMaxY = dy > 1e-6 ? (iy + 1 - sy) * invDy : dy < -1e-6 ? (sy - iy) * invDy : 1e9;
+  let tMaxZ = dz > 1e-6 ? (iz + 1 - sz) * invDz : dz < -1e-6 ? (sz - iz) * invDz : 1e9;
+
+  let t = 0;
+  if (ix < 0 || ix >= gSx || iy < 0 || iy >= gSy || iz < 0 || iz >= gSz) {
+    const tx0 = dx > 1e-6 ? (0 - sx) / dx : dx < -1e-6 ? (gSx - sx) / dx : -1e9;
+    const tx1 = dx > 1e-6 ? (gSx - sx) / dx : dx < -1e-6 ? (0 - sx) / dx : 1e9;
+    const ty0 = dy > 1e-6 ? (0 - sy) / dy : dy < -1e-6 ? (gSy - sy) / dy : -1e9;
+    const ty1 = dy > 1e-6 ? (gSy - sy) / dy : dy < -1e-6 ? (0 - sy) / dy : 1e9;
+    const tz0 = dz > 1e-6 ? (0 - sz) / dz : dz < -1e-6 ? (gSz - sz) / dz : -1e9;
+    const tz1 = dz > 1e-6 ? (gSz - sz) / dz : dz < -1e-6 ? (0 - sz) / dz : 1e9;
+    const tEnter = Math.max(0, Math.min(tx0, tx1), Math.min(ty0, ty1), Math.min(tz0, tz1));
+    const tExit = Math.min(Math.max(tx0, tx1), Math.max(ty0, ty1), Math.max(tz0, tz1));
+    if (tEnter > tExit || tEnter > maxDist) return false;
+    t = tEnter + 1e-4;
+    ix = Math.floor(sx + dx * t);
+    iy = Math.floor(sy + dy * t);
+    iz = Math.floor(sz + dz * t);
+    tMaxX = dx > 1e-6 ? (ix + 1 - sx) * invDx : dx < -1e-6 ? (sx - ix) * invDx : 1e9;
+    tMaxY = dy > 1e-6 ? (iy + 1 - sy) * invDy : dy < -1e-6 ? (sy - iy) * invDy : 1e9;
+    tMaxZ = dz > 1e-6 ? (iz + 1 - sz) * invDz : dz < -1e-6 ? (sz - iz) * invDz : 1e9;
+  }
+
+  for (let iter = 0; iter < 160 && t <= maxDist; iter++) {
+    if (ix < 0 || ix >= gSx || iy < 0 || iy >= gSy || iz < 0 || iz >= gSz) return false;
+    const bx = ix >>> 2;
+    const by = iy >>> 2;
+    const bz = iz >>> 2;
+    const kbi = by * bLayerStride + bz * bRowStride + bx;
+    if ((brickBits[kbi >>> 5] & (1 << (kbi & 31))) === 0) {
+      const bxExit = dx > 1e-6 ? ((bx + 1) * 4 - sx) * invDx : dx < -1e-6 ? (sx - bx * 4) * invDx : 1e9;
+      const byExit = dy > 1e-6 ? ((by + 1) * 4 - sy) * invDy : dy < -1e-6 ? (sy - by * 4) * invDy : 1e9;
+      const bzExit = dz > 1e-6 ? ((bz + 1) * 4 - sz) * invDz : dz < -1e-6 ? (sz - bz * 4) * invDz : 1e9;
+      const nextT = Math.min(bxExit, byExit, bzExit) + 1e-4;
+      if (nextT > maxDist) return false;
+      t = nextT;
+      ix = Math.floor(sx + dx * t);
+      iy = Math.floor(sy + dy * t);
+      iz = Math.floor(sz + dz * t);
+      tMaxX = dx > 1e-6 ? (ix + 1 - sx) * invDx : dx < -1e-6 ? (sx - ix) * invDx : 1e9;
+      tMaxY = dy > 1e-6 ? (iy + 1 - sy) * invDy : dy < -1e-6 ? (sy - iy) * invDy : 1e9;
+      tMaxZ = dz > 1e-6 ? (iz + 1 - sz) * invDz : dz < -1e-6 ? (sz - iz) * invDz : 1e9;
+      continue;
+    }
+
+    const bi = iy * gLayerStride + iz * gRowStride + ix;
+    if ((occBits[bi >>> 5] & (1 << (bi & 31))) !== 0) {
+      ddaHitOut.t = t;
+      ddaHitOut.ix = ix;
+      ddaHitOut.iy = iy;
+      ddaHitOut.iz = iz;
+      return true;
+    }
+
+    if (tMaxX < tMaxY) {
+      if (tMaxX < tMaxZ) { t = tMaxX; ix += stepX; tMaxX += invDx; }
+      else { t = tMaxZ; iz += stepZ; tMaxZ += invDz; }
+    } else {
+      if (tMaxY < tMaxZ) { t = tMaxY; iy += stepY; tMaxY += invDy; }
+      else { t = tMaxZ; iz += stepZ; tMaxZ += invDz; }
+    }
+  }
+  return false;
+}
+
+function columnTopHeightByte(
+  occBits: Uint32Array,
+  brickBits: Uint32Array,
+  bMinY: number,
+  gSy: number,
+  gRowStride: number,
+  gLayerStride: number,
+  bRowStride: number,
+  bLayerStride: number,
+  ix: number,
+  iy: number,
+  iz: number,
+): number {
+  const bx = ix >>> 2;
+  const bz = iz >>> 2;
+  const maxBy = (gSy - 1) >>> 2;
+  const minBy = Math.max(0, iy >>> 2);
+  for (let by = maxBy; by >= minBy; by--) {
+    const kbi = by * bLayerStride + bz * bRowStride + bx;
+    if ((brickBits[kbi >>> 5] & (1 << (kbi & 31))) === 0) continue;
+    const yEnd = Math.min(gSy - 1, (by << 2) + 3);
+    const yStart = by === minBy ? Math.max(0, iy) : (by << 2);
+    for (let gy = yEnd; gy >= yStart; gy--) {
+      const bi = gy * gLayerStride + iz * gRowStride + ix;
+      if ((occBits[bi >>> 5] & (1 << (bi & 31))) !== 0) {
+        return Math.max(0, Math.min(255, Math.round(bMinY + gy + 1)));
+      }
+    }
+  }
+  return Math.max(0, Math.min(255, Math.round(bMinY + iy + 1)));
+}
+
 // ---------------------------------------------------------------- shared bake lighting
 // The face-lighting computation below used to exist as two near-identical copies
 // (collectVoxelFaces + rasterizeVoxelBakeToCanvas) plus a third copy of the
@@ -4332,13 +4487,16 @@ function finishGroundShadowMap(
   groundBuf: Float32Array | null,
   gBaseX: number, gBaseZ: number, gmW: number, gmD: number,
   bs: VoxelBakeSettings,
+  encodeHeightData = false,
 ): GroundShadowMap | undefined {
   if (!groundBuf || !grid.occBits || !grid.brickBits) return undefined;
+  const hBufs = encodeHeightData ? ensureShadowHeightBufs(gmW * gmD) : null;
   traceGroundShadowGrid(
     grid.occBits, grid.brickBits,
     grid.bMinX, grid.bMinY, grid.bMinZ, grid.gSx, grid.gSy, grid.gSz,
     grid.gRowStride, grid.gLayerStride, grid.bRowStride, grid.bLayerStride,
     groundBuf, gBaseX, gBaseZ, gmW, gmD, grid.wMaxY, bs,
+    hBufs?.topBuf, hBufs?.hitBuf,
   );
   const occBits = grid.occBits;
   const iy0 = 0 - grid.bMinY;
@@ -4391,15 +4549,21 @@ function finishGroundShadowMap(
   const baseX = gBaseX + sMinX;
   const baseZ = gBaseZ + sMinZ;
   const alpha = new Uint8Array(sw * sd);
+  const casterTopH = hBufs ? new Uint8Array(sw * sd) : undefined;
+  const rayHitH = hBufs ? new Uint8Array(sw * sd) : undefined;
   for (let z = 0; z < sd; z++) {
     const srcRow = (sMinZ + z) * gmW + sMinX;
     const dstRow = z * sw;
     for (let x = 0; x < sw; x++) {
       const v = Math.min(1, groundBuf[srcRow + x]);
       alpha[dstRow + x] = Math.min(255, Math.round(v * MAX_ALPHA * 255));
+      if (casterTopH && rayHitH && hBufs) {
+        casterTopH[dstRow + x] = hBufs.topBuf[srcRow + x];
+        rayHitH[dstRow + x] = hBufs.hitBuf[srcRow + x];
+      }
     }
   }
-  return { baseX, baseZ, w: sw, d: sd, alpha };
+  return { baseX, baseZ, w: sw, d: sd, alpha, casterTopH, rayHitH };
 }
 
 /** Per-face lighting result shared by the face-list and rasterizer bake paths. */
@@ -4655,6 +4819,8 @@ function traceGroundShadowGrid(
   gmW: number, gmD: number,
   maxY: number,
   bs: VoxelBakeSettings,
+  topHeightBuf?: Uint8Array,
+  hitHeightBuf?: Uint8Array,
 ): void {
   const sun = getSunVectorFromBake(bs);
   const sunMaxDist = Math.max(18, Math.min(125, maxY * (1.25 / Math.max(0.25, sun[1])) + 6));
@@ -4665,31 +4831,64 @@ function traceGroundShadowGrid(
   const sunTerm = 0.44 * sun[1] * sunMul;
   const litRef = Math.max(0.05, (0.12 + 0.44) * ambMul + sunTerm); // brightness of unoccluded white ground
   const invGamma = Math.abs(bs.gamma - 1) >= 0.005 ? 1 / Math.max(0.5, Math.min(2.2, bs.gamma)) : 1;
+  const trackHeights = Boolean(topHeightBuf && hitHeightBuf);
   for (let gz = 0; gz < gmD; gz++) {
     const wz = gBaseZ + gz + 0.5;
     const row = gz * gmW;
     for (let gx = 0; gx < gmW; gx++) {
       const wx = gBaseX + gx + 0.5;
-      const sunHit = sunMul > 0.01 && traceOccRayDDA(
-        occBits, brickBits,
-        bMinX, bMinY, bMinZ, gSx, gSy, gSz,
-        gRowStride, gLayerStride, bRowStride, bLayerStride,
-        wx, 0.05, wz, sun[0], sun[1], sun[2], sunMaxDist,
+      const sunHit = sunMul > 0.01 && (
+        trackHeights
+          ? traceOccRayDDAWithHit(
+              occBits, brickBits,
+              bMinX, bMinY, bMinZ, gSx, gSy, gSz,
+              gRowStride, gLayerStride, bRowStride, bLayerStride,
+              wx, 0.05, wz, sun[0], sun[1], sun[2], sunMaxDist,
+            )
+          : traceOccRayDDA(
+              occBits, brickBits,
+              bMinX, bMinY, bMinZ, gSx, gSy, gSz,
+              gRowStride, gLayerStride, bRowStride, bLayerStride,
+              wx, 0.05, wz, sun[0], sun[1], sun[2], sunMaxDist,
+            )
       );
+      let topH = 0;
+      let hitH = 0;
+      if (trackHeights && sunHit) {
+        topH = columnTopHeightByte(
+          occBits, brickBits, bMinY, gSy, gRowStride, gLayerStride, bRowStride, bLayerStride,
+          ddaHitOut.ix, ddaHitOut.iy, ddaHitOut.iz,
+        );
+        hitH = Math.max(0, Math.min(255, Math.round(0.05 + sun[1] * ddaHitOut.t)));
+      }
       let skyVis = 1.0;
       if (domeLen > 0) {
         let open = 0;
         for (let di = 0; di < domeLen; di++) {
           const dl = domeLights[di];
-          if (
-            !traceOccRayDDA(
-              occBits, brickBits,
-              bMinX, bMinY, bMinZ, gSx, gSy, gSz,
-              gRowStride, gLayerStride, bRowStride, bLayerStride,
-              wx, 0.05, wz, dl[0], dl[1], dl[2], 9.0,
-            )
-          ) {
+          const aoHit = trackHeights && !sunHit
+            ? traceOccRayDDAWithHit(
+                occBits, brickBits,
+                bMinX, bMinY, bMinZ, gSx, gSy, gSz,
+                gRowStride, gLayerStride, bRowStride, bLayerStride,
+                wx, 0.05, wz, dl[0], dl[1], dl[2], 9.0,
+              )
+            : traceOccRayDDA(
+                occBits, brickBits,
+                bMinX, bMinY, bMinZ, gSx, gSy, gSz,
+                gRowStride, gLayerStride, bRowStride, bLayerStride,
+                wx, 0.05, wz, dl[0], dl[1], dl[2], 9.0,
+              );
+          if (!aoHit) {
             open++;
+          } else if (trackHeights && !sunHit) {
+            const aoTop = columnTopHeightByte(
+              occBits, brickBits, bMinY, gSy, gRowStride, gLayerStride, bRowStride, bLayerStride,
+              ddaHitOut.ix, ddaHitOut.iy, ddaHitOut.iz,
+            );
+            if (aoTop > topH) topH = aoTop;
+            const aoHitH = Math.max(0, Math.min(255, Math.round(0.05 + dl[1] * ddaHitOut.t)));
+            if (aoHitH > hitH) hitH = aoHitH;
           }
         }
         skyVis = open / domeLen;
@@ -4699,13 +4898,21 @@ function traceGroundShadowGrid(
       const linearRatio = Math.max(0, Math.min(1, whiteGroundShade / litRef));
       const curvedRatio = invGamma !== 1 ? Math.pow(linearRatio, invGamma) : linearRatio;
       const shadowAlpha = Math.max(0, Math.min(1, 1 - curvedRatio));
-      if (shadowAlpha > 0.004) groundBuf[row + gx] = shadowAlpha;
+      if (shadowAlpha > 0.004) {
+        groundBuf[row + gx] = shadowAlpha;
+        if (topHeightBuf && hitHeightBuf) {
+          topHeightBuf[row + gx] = topH;
+          hitHeightBuf[row + gx] = hitH;
+        }
+      }
     }
   }
 }
 
 let sharedShadowA = new Float32Array(65536);
 let sharedShadowB = new Float32Array(65536);
+let sharedShadowTopH = new Uint8Array(65536);
+let sharedShadowHitH = new Uint8Array(65536);
 function ensureShadowBufs(cells: number): { buf: Float32Array; tmp: Float32Array } {
   if (sharedShadowA.length < cells) {
     sharedShadowA = new Float32Array(cells);
@@ -4713,6 +4920,15 @@ function ensureShadowBufs(cells: number): { buf: Float32Array; tmp: Float32Array
   }
   sharedShadowA.fill(0, 0, cells);
   return { buf: sharedShadowA, tmp: sharedShadowB };
+}
+function ensureShadowHeightBufs(cells: number): { topBuf: Uint8Array; hitBuf: Uint8Array } {
+  if (sharedShadowTopH.length < cells) {
+    sharedShadowTopH = new Uint8Array(cells);
+    sharedShadowHitH = new Uint8Array(cells);
+  }
+  sharedShadowTopH.fill(0, 0, cells);
+  sharedShadowHitH.fill(0, 0, cells);
+  return { topBuf: sharedShadowTopH, hitBuf: sharedShadowHitH };
 }
 
 let sharedZBuf = new Float32Array(65536);
@@ -4807,6 +5023,8 @@ export interface GroundShadowMap {
   w: number;
   d: number;
   alpha: Uint8Array;
+  casterTopH?: Uint8Array;
+  rayHitH?: Uint8Array;
 }
 
 export interface VoxelFace { pts: [number, number][]; depth: number; color: string }
@@ -5030,6 +5248,7 @@ function drawBlurredGroundShadow(
   originX: number,
   groundY: number,
   gamma = 1.0,
+  encodeHeightData = false,
 ): void {
   if (shadowMaskCanvas.width < gs.w) shadowMaskCanvas.width = gs.w;
   if (shadowMaskCanvas.height < gs.d) shadowMaskCanvas.height = gs.d;
@@ -5038,15 +5257,29 @@ function drawBlurredGroundShadow(
   const imgData = smCtx.createImageData(gs.w, gs.d);
   const data = imgData.data;
   const src = gs.alpha;
-  const gammaLut = getGammaLut(gamma);
-  const sr = gammaLut ? gammaLut[18] : 18;
-  const sg = gammaLut ? gammaLut[22] : 22;
-  const sb = gammaLut ? gammaLut[32] : 32;
-  for (let i = 0, j = 0; i < src.length; i++, j += 4) {
-    data[j] = sr;
-    data[j + 1] = sg;
-    data[j + 2] = sb;
-    data[j + 3] = src[i];
+  if (encodeHeightData && gs.casterTopH && gs.rayHitH) {
+    const topH = gs.casterTopH;
+    const hitH = gs.rayHitH;
+    for (let i = 0, j = 0; i < src.length; i++, j += 4) {
+      const a = src[i];
+      if (a > 0) {
+        data[j] = a;
+        data[j + 1] = topH[i];
+        data[j + 2] = hitH[i];
+        data[j + 3] = 255;
+      }
+    }
+  } else {
+    const gammaLut = getGammaLut(gamma);
+    const sr = gammaLut ? gammaLut[18] : 18;
+    const sg = gammaLut ? gammaLut[22] : 22;
+    const sb = gammaLut ? gammaLut[32] : 32;
+    for (let i = 0, j = 0; i < src.length; i++, j += 4) {
+      data[j] = sr;
+      data[j + 1] = sg;
+      data[j + 2] = sb;
+      data[j + 3] = src[i];
+    }
   }
   smCtx.putImageData(imgData, 0, 0);
   ctx.save();
@@ -5767,6 +6000,305 @@ export function bakeSpritesheetNative(
   }
   return { canvas: sheet, depthCanvas: depthSheet, manifest: { spriteSize: cellH, cellWidth: cellW, cellHeight: cellH, pxPerVoxel: ppv, cols, rows, frames } };
 }
+
+function measureGroundShadowBounds(
+  char: VoxelCharacter,
+  yawDeg: number,
+  anim: string,
+  timeSec: number,
+  bakeSettings?: Partial<VoxelBakeSettings>,
+): { minX: number; maxX: number; minY: number; maxY: number } {
+  const bs = normalizeVoxelBakeSettings(bakeSettings);
+  const sun = getSunVectorFromBake(bs);
+  const sunStepX = -(sun[0] / Math.max(0.25, sun[1]));
+  const sunStepZ = -(sun[2] / Math.max(0.25, sun[1]));
+  const validHex: Record<string, boolean> = {};
+  for (const [k, hex] of Object.entries(char.palette ?? {})) {
+    if (k !== '0' && isHex(hex)) validHex[k] = true;
+  }
+  let shMinX = Infinity, shMaxX = -Infinity, shMinZ = Infinity, shMaxZ = -Infinity;
+  const prepared = resolveWorldPartTransforms(char, anim, timeSec, yawDeg);
+  for (const { part, M, T, ox0, oy0, oz0 } of prepared) {
+    const [sx, sy, sz] = part.size;
+    const layers = part.layers ?? [];
+    for (let y = 0; y < sy; y++) {
+      const layer = layers[y] ?? '';
+      if (!layer) continue;
+      const wy = oy0 + y;
+      for (let z = 0; z < sz; z++) {
+        const rowOff = z * sx;
+        const wz = oz0 + z;
+        for (let x = 0; x < sx; x++) {
+          const ch = layer[rowOff + x];
+          if (!ch || !validHex[ch]) continue;
+          const wx = ox0 + x;
+          const cx = M[0] * wx + M[1] * wy + M[2] * wz + T[0];
+          const cy = M[3] * wx + M[4] * wy + M[5] * wz + T[1];
+          const cz = M[6] * wx + M[7] * wy + M[8] * wz + T[2];
+          if (cy >= 0.3) {
+            const reach = cy < 88 ? cy : 88;
+            const sGx = cx + reach * sunStepX;
+            const sGz = cz + reach * sunStepZ;
+            if (sGx < shMinX) shMinX = sGx; if (sGx > shMaxX) shMaxX = sGx;
+            if (sGz < shMinZ) shMinZ = sGz; if (sGz > shMaxZ) shMaxZ = sGz;
+          }
+          if (cy <= 32) {
+            if (cx < shMinX) shMinX = cx; if (cx > shMaxX) shMaxX = cx;
+            if (cz < shMinZ) shMinZ = cz; if (cz > shMaxZ) shMaxZ = cz;
+          }
+        }
+      }
+    }
+  }
+  if (!Number.isFinite(shMinX)) return { minX: Infinity, maxX: -Infinity, minY: Infinity, maxY: -Infinity };
+  const pad = 2;
+  let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+  for (const wx of [Math.floor(shMinX) - pad, Math.ceil(shMaxX) + pad]) {
+    for (const wz of [Math.floor(shMinZ) - pad, Math.ceil(shMaxZ) + pad]) {
+      const spx = wx - wz;
+      const spy = (wx + wz) * 0.5;
+      if (spx - 1.1 < minX) minX = spx - 1.1;
+      if (spx + 1.1 > maxX) maxX = spx + 1.1;
+      if (spy - 0.6 < minY) minY = spy - 0.6;
+      if (spy + 0.6 > maxY) maxY = spy + 0.6;
+    }
+  }
+  return { minX, maxX, minY, maxY };
+}
+
+/**
+ * Bake ONLY the flat ground shadow onto a compact alpha-mask spritesheet (1 frame per angle).
+ * Shadow pixels carry their opacity in alpha so the game Light Buffer can blend them with gl.MIN.
+ */
+export function bakeGroundShadowSheet(
+  char: VoxelCharacter,
+  opts: {
+    angles: number[];
+    pxPerVoxel?: number;
+    bakeSettings?: Partial<VoxelBakeSettings>;
+    /**
+     * Ryan 19 Des: encode data tinggi caster (rgb_z_v1) HANYA untuk bangunan & pohon.
+     * Pasukan/mesin siege/props kecil tidak perlu — bayangan mereka cukup menggelapkan
+     * tanah; tanpa data tinggi mereka tidak akan pernah menggelapkan sprite lain
+     * (sumber kedipan saat mesin siege berdiri di atas bayangannya sendiri).
+     * Default true = perilaku lama (mis. bake preview).
+     */
+    encodeShadowHeight?: boolean;
+  },
+): BakeResult {
+  const bs = normalizeVoxelBakeSettings(opts.bakeSettings);
+  const ppv = Math.max(0.2, opts.pxPerVoxel ?? 0.5);
+  const cols = 1;
+  const rows = Math.max(1, opts.angles.length);
+  const palValid: Record<string, boolean> = {};
+  for (const [k, hex] of Object.entries(char.palette ?? {})) {
+    if (k !== '0' && isHex(hex)) palValid[k] = true;
+  }
+
+  let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+  for (const dir8 of opts.angles) {
+    const angle = VOXEL_8_ANGLES.find((a) => a.id === dir8) ?? VOXEL_8_ANGLES[0];
+    const b = measureGroundShadowBounds(char, angle.yawDeg, 'idle', 0, bs);
+    if (!Number.isFinite(b.minX)) continue;
+    minX = Math.min(minX, b.minX); maxX = Math.max(maxX, b.maxX);
+    minY = Math.min(minY, b.minY); maxY = Math.max(maxY, b.maxY);
+  }
+  if (!Number.isFinite(minX)) { minX = -2; maxX = 2; minY = -1; maxY = 1; }
+  const PAD = 1;
+  const cellW = Math.max(1, Math.ceil((maxX - minX) * ppv) + PAD * 2);
+  const cellH = Math.max(1, Math.ceil((maxY - minY) * ppv) + PAD * 2);
+  const originX = PAD - minX * ppv;
+  const originY = PAD - minY * ppv;
+  const anchorX = Math.round((originX / cellW) * 10000) / 10000;
+  const anchorY = Math.round((originY / cellH) * 10000) / 10000;
+
+  const sheet = document.createElement('canvas');
+  sheet.width = cellW;
+  sheet.height = rows * cellH;
+  const sctx = sheet.getContext('2d')!;
+  sctx.imageSmoothingEnabled = false;
+
+  const cell = document.createElement('canvas');
+  cell.width = cellW;
+  cell.height = cellH;
+  const cctx = cell.getContext('2d')!;
+  cctx.imageSmoothingEnabled = false;
+
+  const shadowMaskCanvas = document.createElement('canvas');
+  const sun = getSunVectorFromBake(bs);
+  const frames: BakeManifestFrame[] = [];
+
+  for (let r = 0; r < opts.angles.length; r++) {
+    const angle = VOXEL_8_ANGLES.find((a) => a.id === opts.angles[r]) ?? VOXEL_8_ANGLES[0];
+    cctx.clearRect(0, 0, cellW, cellH);
+    const prepared = resolveWorldPartTransforms(char, 'idle', 0, angle.yawDeg);
+    if (prepared.length) {
+      const grid = buildLightingGrid(prepared, (ch) => ch !== '' && palValid[ch] === true);
+      if (Number.isFinite(grid.wMinX)) {
+        const { gBaseX, gBaseZ, gmW, gmD } = groundShadowGeometry(grid.wMinX, grid.wMinZ, grid.wMaxX, grid.wMaxZ, grid.wMaxY, sun);
+        const shadowBufs = gmW * gmD <= 2_500_000 ? ensureShadowBufs(gmW * gmD) : null;
+        if (shadowBufs) {
+          const gs = finishGroundShadowMap(grid, shadowBufs.buf, gBaseX, gBaseZ, gmW, gmD, bs, opts.encodeShadowHeight !== false);
+          if (gs) drawBlurredGroundShadow(cctx, gs, shadowMaskCanvas, ppv, originX, originY, 1.0, true);
+        }
+      }
+    }
+    const dy = r * cellH;
+    sctx.drawImage(cell, 0, dy);
+    frames.push({
+      key: `${angle.id}_idle_0`,
+      angle: angle.gameAngle,
+      angle8: angle.id,
+      anim: 'idle',
+      frame: 0,
+      x: 0,
+      y: dy,
+      w: cellW,
+      h: cellH,
+      anchorX,
+      anchorY,
+    });
+  }
+  return { canvas: sheet, manifest: { spriteSize: cellH, cellWidth: cellW, cellHeight: cellH, pxPerVoxel: ppv, cols, rows, frames } };
+}
+
+/**
+ * PT version of bakeSpritesheetNative: same sheet layout, manifest and
+ * anchors, but each cell is path-traced by the WebGL2 renderer instead of
+ * the CPU rasterizer. The shared frame is the union of the CPU bounds and
+ * the PT bounds (PT bounds from part corners + shadow spread can be ~1px
+ * looser), so the cell is never smaller than the CPU one. The PT renderer
+ * draws at the same screen position as the CPU rasterizer when
+ * originX = -minX*ppv and margin = PAD (G-buffer shader:
+ * sx = originX*SS + margin + px*Sc). Falls back to the CPU bake for the
+ * whole sheet if the PT renderer throws or loses its context mid-bake.
+ */
+export async function bakeSpritesheetNativePT(
+  char: VoxelCharacter,
+  opts: {
+    angles: number[];
+    anims: string[];
+    framesPerClip: number;
+    pxPerVoxel?: number;
+    groundShadow?: boolean;
+    groundShadowMode?: 'combined' | 'none' | 'shadowOnly';
+    bakeSettings?: Partial<VoxelBakeSettings>;
+    ptSettings?: Partial<VoxelPTBakeSettings>;
+    terrainPalette?: ThemeTerrainPalette;
+  },
+  ptRenderer: VoxelPTRenderer,
+): Promise<BakeResult> {
+  const bs = normalizeVoxelBakeSettings(opts.bakeSettings);
+  const pt = normalizeVoxelPTBakeSettings(opts.ptSettings);
+  const renderSettings: PTRenderSettings = { ...bs, ...pt, ...(opts.terrainPalette ? { terrainPalette: opts.terrainPalette } : {}) };
+  const ppv = Math.max(0.25, opts.pxPerVoxel ?? 1);
+  const cols = Math.max(1, opts.framesPerClip);
+  const rows = opts.angles.length * opts.anims.length;
+  const gMode: 'combined' | 'none' | 'shadowOnly' =
+    opts.groundShadowMode ?? (opts.groundShadow ? 'combined' : 'none');
+  const wantShadowBounds = gMode !== 'none';
+  interface Job { angleId: number; gameAngle: VoxelAngleId; yawDeg: number; anim: string; f: number; timeSec: number; row: number }
+  const jobs: Job[] = [];
+  let row = 0;
+  for (const dir8 of opts.angles) {
+    const angle = VOXEL_8_ANGLES.find((a) => a.id === dir8) ?? VOXEL_8_ANGLES[0];
+    for (const anim of opts.anims) {
+      const clip = char.animations?.[anim];
+      const dur = clip?.duration ?? 1;
+      for (let f = 0; f < cols; f++) {
+        const ratio = frameTimeRatio(anim, f, cols, clip);
+        jobs.push({ angleId: angle.id, gameAngle: angle.gameAngle, yawDeg: angle.yawDeg, anim, f, timeSec: ratio * dur, row });
+      }
+      row++;
+    }
+  }
+
+  try {
+    // Pass 1: union of CPU bounds + PT bounds across all jobs.
+    let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+    let minDepth = Infinity, maxDepth = -Infinity;
+    let gMinX = Infinity, gMaxX = -Infinity, gMinZ = Infinity, gMaxZ = -Infinity;
+    for (const job of jobs) {
+      const b = measureFastBakeBounds(char, job.yawDeg, job.anim, job.timeSec, wantShadowBounds, bs);
+      if (Number.isFinite(b.minX)) {
+        minX = Math.min(minX, b.minX); maxX = Math.max(maxX, b.maxX);
+        minY = Math.min(minY, b.minY); maxY = Math.max(maxY, b.maxY);
+      }
+      const pb = measurePTBakeBounds(char, job.yawDeg, job.anim, job.timeSec, wantShadowBounds, renderSettings);
+      minX = Math.min(minX, pb.minX); maxX = Math.max(maxX, pb.maxX);
+      minY = Math.min(minY, pb.minY); maxY = Math.max(maxY, pb.maxY);
+      minDepth = Math.min(minDepth, pb.minDepth); maxDepth = Math.max(maxDepth, pb.maxDepth);
+      gMinX = Math.min(gMinX, pb.groundMinX); gMaxX = Math.max(gMaxX, pb.groundMaxX);
+      gMinZ = Math.min(gMinZ, pb.groundMinZ); gMaxZ = Math.max(gMaxZ, pb.groundMaxZ);
+    }
+    if (!Number.isFinite(minX)) { minX = 0; maxX = 1; minY = -1; maxY = 0; }
+    if (!Number.isFinite(minDepth)) { minDepth = -1; maxDepth = 1; gMinX = 0; gMaxX = 1; gMinZ = 0; gMaxZ = 1; }
+    const PAD = 1;
+    const cellW = Math.max(1, Math.ceil((maxX - minX) * ppv) + PAD * 2);
+    const cellH = Math.max(1, Math.ceil((maxY - minY) * ppv) + PAD * 2);
+    const originX = PAD - minX * ppv;
+    const originY = PAD - minY * ppv;
+    const anchorX = Math.round((originX / cellW) * 10000) / 10000;
+    const anchorY = Math.round((originY / cellH) * 10000) / 10000;
+
+    const frames: BakeManifestFrame[] = [];
+    // GPU PT renderer handles clamping to MAX_TEXTURE_SIZE internally — do not apply the CPU 880px cap.
+    const SS = Math.max(1, Math.min(4, Math.round(bs.maxSupersample)));
+
+    const sheet = document.createElement('canvas');
+    sheet.width = cols * cellW;
+    sheet.height = Math.max(1, rows) * cellH;
+    const sctx = sheet.getContext('2d')!;
+    sctx.imageSmoothingEnabled = false;
+
+    const depthSheet = document.createElement('canvas');
+    depthSheet.width = sheet.width;
+    depthSheet.height = sheet.height;
+    const dsctx = depthSheet.getContext('2d')!;
+    dsctx.imageSmoothingEnabled = false;
+
+    const frameOverride: PTFrame = {
+      minX, maxX, minY, maxY, minDepth, maxDepth,
+      groundMinX: gMinX, groundMaxX: gMaxX, groundMinZ: gMinZ, groundMaxZ: gMaxZ,
+      fitScale: ppv,
+      originX: -minX * ppv,
+      groundY: -minY * ppv,
+      baseW: cellW,
+      baseH: cellH,
+      margin: PAD,
+    };
+
+    for (const job of jobs) {
+      const { output } = await ptRenderer.bake(char, {
+        yawDeg: job.yawDeg,
+        frame: job.f,
+        animName: job.anim,
+        viewW: cellW,
+        viewH: cellH,
+        settings: { ...renderSettings, maxSupersample: SS },
+        timeSec: job.timeSec,
+        frameOverride,
+        groundShadowMode: gMode,
+      });
+      const dx = job.f * cellW, dy = job.row * cellH;
+      sctx.drawImage(output.canvas1x, dx, dy);
+      if (output.depthCanvas) dsctx.drawImage(output.depthCanvas, dx, dy);
+      frames.push({ key: `${job.angleId}_${job.anim}_${fKey(job.f)}`, angle: job.gameAngle, angle8: job.angleId, anim: job.anim, frame: job.f, x: dx, y: dy, w: cellW, h: cellH, anchorX, anchorY });
+      if (ptRenderer.isContextLost) throw new Error('PT context lost during bake');
+    }
+    return {
+      canvas: sheet,
+      depthCanvas: gMode === 'shadowOnly' ? undefined : depthSheet,
+      manifest: { spriteSize: cellH, cellWidth: cellW, cellHeight: cellH, pxPerVoxel: ppv, cols, rows, frames },
+    };
+  } catch (e) {
+    console.warn('PT bake failed, falling back to CPU bake for this asset:', e);
+    return gMode === 'shadowOnly'
+      ? bakeGroundShadowSheet(char, { angles: opts.angles, pxPerVoxel: ppv, bakeSettings: bs })
+      : bakeSpritesheetNative(char, { ...opts, groundShadow: gMode === 'combined' });
+  }
+}
+
 function fKey(f: number): number { return f; }
 
 export type VoxelCollapseKind = 'building' | 'wall' | 'gate' | 'bridge' | 'field' | 'artillery';
@@ -6555,10 +7087,14 @@ export function collapseVoxelCharacter(
 
 export interface ThemeAtlasManifest {
   schemaVersion?: number;
+  shadowHeightEncoding?: 'rgb_z_v1';
   size: number;
   ppv: number;
   themeUpdatedAt?: number;
+  assetsUpdatedAt?: number;
+  entriesHash?: string;
   bakeSettings?: VoxelBakeSettings;
+  ptBakeSettings?: VoxelPTBakeSettings;
   registryIds: string[];
   rects: Record<string, { x: number; y: number; w: number; h: number; anchorX: number; anchorY: number; ppv?: number }>;
 }
@@ -6566,17 +7102,145 @@ export interface ThemeAtlasManifest {
 /**
  * Pre-bake ANY complete voxel theme (all 36 registry entries + overrides) into ONE 4096² atlas
  * at 1 voxel = 1 pixel (ppv = 1.0) so zooming up to 400% renders every voxel natively!
+ *
+ * ppv per kategori BUKAN hardcode (Ryan 20 Des 2026): 4 slider di jendela Tema &
+ * Benteng — Bangunan / Flora Fauna / Karakter / Bayangan — tersimpan di
+ * bakeSettings tema (ppvBuilding/ppvFlora/ppvCharacter/ppvShadow, default 1/1/2/0.5).
+ * Ukuran dunia TIDAK berubah: rect yang ppv-nya 2x lebih besar di atlas, tapi manifest
+ * menyimpan ppv itu per rect dan loader membagi worldScale dengan ppv itu (0.25/ppv).
+ * DULU (19-20 Des): auto-fit diam-diam menurunkan SEMUA non-unit ke 0.42 saat
+ * karakter naik ke 2x — bangunan jadi blurry. Sekarang TIDAK ADA auto-fit yang
+ * menurunkan ppv: kalau perkiraan packing tidak muat, bake memberi peringatan
+ * (console.warn) dan packing nyata akan gagal jujur "Atlas tema penuh" — ppv
+ * slider TIDAK PERNAH diubah diam-diam. Default 1/1/2/0.5 diukur dari manifest
+ * nyata: total luas Majapahit 89.0%, Default 93.1%, Moon 81.9%.
  */
+
+/** Texel atlas per voxel untuk karakter (unit). 2 = 2x lebih tajam saat zoom. */
+export const UNIT_ATLAS_PPV = 2; // Default slider Karakter (ppvCharacter); bake memakai bs.ppvCharacter, bukan konstanta ini langsung.
+
+/**
+ * Aset karakter = slot game `unit` (9 karakter: spearman, shieldman, halberdier,
+ * archer, crossbowman, fire_archer, laser_rifle, heavy_cavalry, horse_archer)
+ * + `siege` (heavy_artillery, direct_artillery, field_medic — semuanya unit
+ * yang bergerak/bertarung di game, bukan bangunan). Fauna (slot `scatter`),
+ * pohon, struktur, dinding, dan fx BUKAN karakter. Bayangan tanah (`gshadow_*`)
+ * TIDAK lewat sini sama sekali — mereka punya jalur + skala ppv sendiri yang
+ * rendah dan tidak boleh ikut dibesarkan.
+ */
+export function isUnitGameSlot(slot: VoxelGameSlot): boolean {
+  return slot.kind === 'unit' || slot.kind === 'siege';
+}
 export interface BakeAtlasOptions {
   /** Ignore the IndexedDB sheet cache and rebake everything (used after lighting changes). */
   fullBake?: boolean;
   /** Namespace for cached sheets, normally the theme id. */
   cacheScope?: string;
+  /** PT-only settings (localStorage in the editor). When renderer is 'webgl2'
+   *  and a PT renderer can be created, the atlas bakes via the path tracer. */
+  ptSettings?: Partial<VoxelPTBakeSettings>;
+  /** Theme terrain palette; PT ground bounce uses this colour (30% reflectance). */
+  terrainPalette?: ThemeTerrainPalette;
+  /** Optional AbortSignal to stop baking cleanly mid-run. */
+  signal?: AbortSignal;
+}
+
+// Lazily-created singleton PT renderer for the atlas bake path. Creation
+// failure (no WebGL2 / no float render target) falls back to the CPU bake.
+// A context-lost renderer is dropped so the next bake creates a fresh one.
+let ptRendererSingleton: VoxelPTRenderer | null = null;
+let ptRendererTried = false;
+function getPTRenderer(): VoxelPTRenderer | null {
+  if (ptRendererSingleton?.isContextLost) {
+    ptRendererSingleton = null;
+    ptRendererTried = false;
+  }
+  if (!ptRendererTried) {
+    ptRendererTried = true;
+    ptRendererSingleton = createPTRenderer();
+  }
+  return ptRendererSingleton;
+}
+
+export function getSharedPTRenderer(): VoxelPTRenderer | null {
+  return getPTRenderer();
 }
 
 export interface BakeAtlasStats {
   baked: number;
   cached: number;
+}
+
+export interface TrimmedFrameRect {
+  lx0: number;
+  ly0: number;
+  tw: number;
+  th: number;
+  anchorX: number;
+  anchorY: number;
+  empty: boolean;
+}
+
+let trimScratchCanvas: HTMLCanvasElement | null = null;
+let trimScratchCtx: CanvasRenderingContext2D | null = null;
+
+/**
+ * Measure the tight opaque bounding box of a frame sub-rect inside a sheet canvas/ImageBitmap,
+ * returning adjusted source-space crop offsets and exact foot anchor coordinates.
+ */
+export function trimCanvasFrameRect(
+  source: CanvasImageSource,
+  frame: { x: number; y: number; w: number; h: number; anchorX: number; anchorY: number },
+  alphaThreshold = 2,
+): TrimmedFrameRect {
+  const fw = Math.max(1, Math.round(frame.w));
+  const fh = Math.max(1, Math.round(frame.h));
+  if (!trimScratchCanvas || !trimScratchCtx) {
+    trimScratchCanvas = document.createElement('canvas');
+    trimScratchCtx = trimScratchCanvas.getContext('2d', { willReadFrequently: true });
+  }
+  const c = trimScratchCanvas;
+  const ctx = trimScratchCtx;
+  if (!ctx) {
+    return { lx0: 0, ly0: 0, tw: fw, th: fh, anchorX: frame.anchorX, anchorY: frame.anchorY, empty: false };
+  }
+  if (c.width < fw) c.width = fw;
+  if (c.height < fh) c.height = fh;
+  ctx.clearRect(0, 0, fw, fh);
+  ctx.imageSmoothingEnabled = false;
+  ctx.drawImage(source, frame.x, frame.y, fw, fh, 0, 0, fw, fh);
+  const data = ctx.getImageData(0, 0, fw, fh).data;
+  let minX = fw;
+  let minY = fh;
+  let maxX = -1;
+  let maxY = -1;
+  for (let y = 0; y < fh; y++) {
+    const rowOff = y * fw * 4;
+    for (let x = 0; x < fw; x++) {
+      if (data[rowOff + x * 4 + 3] > alphaThreshold) {
+        if (x < minX) minX = x;
+        if (x > maxX) maxX = x;
+        if (y < minY) minY = y;
+        if (y > maxY) maxY = y;
+      }
+    }
+  }
+  if (maxX < minX || maxY < minY) {
+    return { lx0: 0, ly0: 0, tw: 1, th: 1, anchorX: 0.5, anchorY: 0.5, empty: true };
+  }
+  const tw = maxX - minX + 1;
+  const th = maxY - minY + 1;
+  const origPxX = frame.anchorX * fw;
+  const origPxY = frame.anchorY * fh;
+  return {
+    lx0: minX,
+    ly0: minY,
+    tw,
+    th,
+    anchorX: Math.round(((origPxX - minX) / tw) * 10000) / 10000,
+    anchorY: Math.round(((origPxY - minY) / th) * 10000) / 10000,
+    empty: false,
+  };
 }
 
 export async function bakeDefaultThemeAtlas(
@@ -6587,10 +7251,18 @@ export async function bakeDefaultThemeAtlas(
   themeUpdatedAt?: number,
   opts?: BakeAtlasOptions,
 ): Promise<{ canvas: HTMLCanvasElement; depthCanvas: HTMLCanvasElement | null; manifest: ThemeAtlasManifest; stats: BakeAtlasStats }> {
+  const checkAborted = () => {
+    if (opts?.signal?.aborted) {
+      throw new DOMException('Atlas bake dibatalkan.', 'AbortError');
+    }
+  };
+  checkAborted();
+
   const bs = normalizeVoxelBakeSettings(bakeSettings);
+  const pt = normalizeVoxelPTBakeSettings(opts?.ptSettings);
   const requestedPpv = Math.max(0.4, ppv);
   const SIZE = requestedPpv >= 0.6 ? 4096 : 2048;
-  const PAD = 4;
+  const PAD = 2;
   const maxW = SIZE - PAD;
   const maxH = SIZE - 72;
 
@@ -6608,15 +7280,14 @@ export async function bakeDefaultThemeAtlas(
     wantGroundShadow: boolean;
     rubbleChar: VoxelCharacter | null;
     isStruct: boolean;
-    /** Buildings/walls bake at half resolution to save atlas space; units stay 1:1. */
-    bakeScale: number;
+    /** ppv absolut aset ini dari slider tema (Bangunan/Flora/Karakter) — BUKAN
+     *  effectivePpv * bakeScale. Tidak pernah diturunkan oleh auto-fit. */
+    categoryPpv: number;
   }
-
-  const bakeScaleFor = (def: (typeof VOXEL_ASSET_REGISTRY)[number]): number =>
-    def.gameSlot.kind === 'structure' || def.kind === 'wall' ? 0.5 : 1;
 
   const preps: AssetPrep[] = [];
   for (let i = 0; i < VOXEL_ASSET_REGISTRY.length; i++) {
+    checkAborted();
     const def = VOXEL_ASSET_REGISTRY[i];
     const char = overrideMap.get(def.id) ?? buildAssetById(def.id);
     if (!char) continue;
@@ -6637,18 +7308,38 @@ export async function bakeDefaultThemeAtlas(
       isStruct || isArtillery
         ? collapseVoxelCharacter(char, { kind: getCollapseKindForRegistryId(def.id), bakeSettings: bs })
         : null;
-    preps.push({ def, char, anims, framesPerClip, wantGroundShadow, rubbleChar, isStruct, bakeScale: bakeScaleFor(def) });
+    preps.push({ def, char, anims, framesPerClip, wantGroundShadow, rubbleChar, isStruct, categoryPpv: atlasPpvForSlot(bs, def.gameSlot, def.kind) });
   }
 
   // Fast bounds pre-pass (~60ms) + Best-Fit Decreasing Height Shelf simulation to auto-fit ppv inside 4096×4024
   interface MeasuredSheet {
     rawW: number;
     rawH: number;
-    variants: { scale: number; count: number }[];
-    bakeScale: number;
+    /** Satu varian = satu frame unik (srcKey). w/h = ukuran frame ITU SENDIRI
+     *  (bukan union semua frame — union membuat simulasi packing overestimate
+     *  sampai 2-4x dan memicu auto-fit 0.42 yang salah, voxel.ts:7492). */
+    variants: { scale: number; count: number; w: number; h: number }[];
+    /** ppv absolut sheet ini (slider kategori, atau ppvShadow untuk bayangan). */
+    ppv: number;
   }
+  const usePTForAtlas = pt.renderer !== 'canvas2d' && getPTRenderer() !== null;
+  const ptRenderSettings: PTRenderSettings = { ...bs, ...pt, ...(opts?.terrainPalette ? { terrainPalette: opts.terrainPalette } : {}) };
+  // Palette affects path-traced ground bounce; include it in the PT cache tag so
+  // palette edits do not reuse sheets baked with the previous ground colour.
+  const paletteTag = (() => {
+    const pal = opts?.terrainPalette;
+    if (!pal) return 'tpal0';
+    const keys = ['soilDry', 'soilRich', 'grassPrimary', 'grassSecondary', 'roadDirt', 'stonePaver', 'cliffStone', 'waterShallow', 'waterDeep', 'hazeDay'] as const;
+    let h = 5381;
+    for (const k of keys) {
+      const v = typeof pal[k] === 'string' ? pal[k].toLowerCase() : '';
+      h = ((h << 5) + h + v.charCodeAt(0) + v.charCodeAt(1) + v.charCodeAt(2) + v.charCodeAt(3)) >>> 0;
+    }
+    return `tpal${h.toString(36)}`;
+  })();
   const measureModel = (char: VoxelCharacter, angles: number[], anims: string[], fpc: number, shadowOn: boolean) => {
     let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+    const perFrame = new Map<string, { w: number; h: number }>();
     const cols = Math.max(1, fpc);
     const jobs: { angleId: number; gameAngle: VoxelAngleId; anim: string; f: number }[] = [];
     for (const d of angles) {
@@ -6657,11 +7348,21 @@ export async function bakeDefaultThemeAtlas(
         const clip = char.animations?.[anim];
         const dur = clip?.duration ?? 1;
         for (let f = 0; f < cols; f++) {
-          const b = measureFastBakeBounds(char, a.yawDeg, anim, frameTimeRatio(anim, f, cols, clip) * dur, shadowOn, bs);
+          const t = frameTimeRatio(anim, f, cols, clip) * dur;
+          const b = measureFastBakeBounds(char, a.yawDeg, anim, t, shadowOn, bs);
+          let fw = 0; let fh = 0;
           if (Number.isFinite(b.minX)) {
             minX = Math.min(minX, b.minX); maxX = Math.max(maxX, b.maxX);
             minY = Math.min(minY, b.minY); maxY = Math.max(maxY, b.maxY);
+            fw = b.maxX - b.minX; fh = b.maxY - b.minY;
           }
+          if (usePTForAtlas) {
+            const pb = measurePTBakeBounds(char, a.yawDeg, anim, t, shadowOn, ptRenderSettings);
+            minX = Math.min(minX, pb.minX); maxX = Math.max(maxX, pb.maxX);
+            minY = Math.min(minY, pb.minY); maxY = Math.max(maxY, pb.maxY);
+            fw = Math.max(fw, pb.maxX - pb.minX); fh = Math.max(fh, pb.maxY - pb.minY);
+          }
+          perFrame.set(`${a.id}_${anim}_${f}`, { w: fw, h: fh });
           jobs.push({ angleId: a.id, gameAngle: a.gameAngle, anim, f });
         }
       }
@@ -6670,6 +7371,7 @@ export async function bakeDefaultThemeAtlas(
     return {
       rawW: maxX - minX,
       rawH: maxY - minY,
+      perFrame,
       frames: jobs.map((j) => ({
         key: `${j.angleId}_${j.anim}_${j.f}`,
         angle: j.gameAngle,
@@ -6686,41 +7388,133 @@ export async function bakeDefaultThemeAtlas(
     };
   };
 
+  // Bayangan: SATU nilai slider untuk semua gshadow_* (default 0.5, rentang 0.2-1).
+  // Bukan 0.4 untuk sebagian dan 0.5 untuk sebagian seperti dulu.
+  const shadowPpv = Math.max(0.2, bs.ppvShadow);
+
   const measured: MeasuredSheet[] = [];
   for (const p of preps) {
-    const m = measureModel(p.char, p.def.defaultDir8, p.anims, p.framesPerClip, p.wantGroundShadow);
-    const seen = new Map<string, number>();
+    checkAborted();
+    // Separate ground shadow from main sprites: main cells stay tightly cropped to voxel geometry!
+    const m = measureModel(p.char, p.def.defaultDir8, p.anims, p.framesPerClip, false);
+    const seen = new Map<string, { scale: number; w: number; h: number }>();
     for (const mg of mapFramesToGameKeys(m.frames, p.def.gameSlot)) {
       const vk = `${mg.srcKey}|${mg.flipX ? 'f' : 'n'}|${mg.scale ?? 1}`;
-      if (!seen.has(vk)) seen.set(vk, mg.scale ?? 1);
+      if (!seen.has(vk)) {
+        const fb = m.perFrame.get(mg.srcKey);
+        seen.set(vk, { scale: mg.scale ?? 1, w: fb?.w ?? m.rawW, h: fb?.h ?? m.rawH });
+      }
     }
-    const variants: { scale: number; count: number }[] = [];
-    for (const sc of seen.values()) variants.push({ scale: sc, count: 1 });
-    measured.push({ rawW: m.rawW, rawH: m.rawH, variants, bakeScale: p.bakeScale });
+    const variants: { scale: number; count: number; w: number; h: number }[] = [];
+    for (const sc of seen.values()) variants.push({ scale: sc.scale, count: 1, w: sc.w, h: sc.h });
+    measured.push({ rawW: m.rawW, rawH: m.rawH, variants, ppv: p.categoryPpv });
+
+    if (p.wantGroundShadow && !p.def.id.startsWith('fx.')) {
+      const shFrames = p.def.defaultDir8.map((d) => ({
+        key: `${d}_idle_0`,
+        angle: (VOXEL_8_ANGLES.find((x) => x.id === d)?.gameAngle ?? 0) as VoxelAngleId,
+        angle8: d,
+        anim: 'idle',
+        frame: 0,
+        x: 0,
+        y: 0,
+        w: 1,
+        h: 1,
+        anchorX: 0.5,
+        anchorY: 0.5,
+      }));
+      let shMinX = Infinity, shMaxX = -Infinity, shMinY = Infinity, shMaxY = -Infinity;
+      for (const d of p.def.defaultDir8) {
+        const a = VOXEL_8_ANGLES.find((x) => x.id === d) ?? VOXEL_8_ANGLES[0];
+        const sb = measureGroundShadowBounds(p.char, a.yawDeg, 'idle', 0, bs);
+        if (Number.isFinite(sb.minX)) {
+          shMinX = Math.min(shMinX, sb.minX); shMaxX = Math.max(shMaxX, sb.maxX);
+          shMinY = Math.min(shMinY, sb.minY); shMaxY = Math.max(shMaxY, sb.maxY);
+        }
+      }
+      if (Number.isFinite(shMinX)) {
+        const sSeen = new Map<string, number>();
+        for (const mg of mapShadowFramesToGameKeys(shFrames, p.def.gameSlot)) {
+          const vk = `${mg.srcKey}|${mg.scale ?? 1}`;
+          if (!sSeen.has(vk)) sSeen.set(vk, mg.scale ?? 1);
+        }
+        measured.push({
+          rawW: shMaxX - shMinX,
+          rawH: shMaxY - shMinY,
+          variants: Array.from(sSeen.values()).map((sc) => ({ scale: sc, count: 1, w: shMaxX - shMinX, h: shMaxY - shMinY })),
+          ppv: shadowPpv, // bayangan: SATU nilai slider ppvShadow untuk semua gshadow_*
+        });
+      }
+    }
 
     if (p.rubbleChar) {
-      const rm = measureModel(p.rubbleChar, p.def.defaultDir8, ['idle'], 1, true);
+      const rm = measureModel(p.rubbleChar, p.def.defaultDir8, ['idle'], 1, false);
       const rSeen = new Set<string>();
       for (const mg of mapFramesToGameKeys(rm.frames, p.def.gameSlot)) {
         rSeen.add(`${mg.srcKey}|${mg.flipX ? 'f' : 'n'}|${mg.scale ?? 1}`);
       }
-      measured.push({ rawW: rm.rawW, rawH: rm.rawH, variants: Array.from(rSeen).map(() => ({ scale: 1, count: 1 })), bakeScale: p.bakeScale });
+      measured.push({ rawW: rm.rawW, rawH: rm.rawH, variants: Array.from(rSeen).map((vk) => { const fb = rm.perFrame.get(vk.split('|')[0]); return { scale: 1, count: 1, w: fb?.w ?? rm.rawW, h: fb?.h ?? rm.rawH }; }), ppv: p.categoryPpv });
+
+      if (p.wantGroundShadow && !p.def.id.startsWith('fx.')) {
+        const shFrames = p.def.defaultDir8.map((d) => ({
+          key: `${d}_idle_0`,
+          angle: (VOXEL_8_ANGLES.find((x) => x.id === d)?.gameAngle ?? 0) as VoxelAngleId,
+          angle8: d,
+          anim: 'idle',
+          frame: 0,
+          x: 0,
+          y: 0,
+          w: 1,
+          h: 1,
+          anchorX: 0.5,
+          anchorY: 0.5,
+        }));
+        let shMinX = Infinity, shMaxX = -Infinity, shMinY = Infinity, shMaxY = -Infinity;
+        for (const d of p.def.defaultDir8) {
+          const a = VOXEL_8_ANGLES.find((x) => x.id === d) ?? VOXEL_8_ANGLES[0];
+          const sb = measureGroundShadowBounds(p.rubbleChar, a.yawDeg, 'idle', 0, bs);
+          if (Number.isFinite(sb.minX)) {
+            shMinX = Math.min(shMinX, sb.minX); shMaxX = Math.max(shMaxX, sb.maxX);
+            shMinY = Math.min(shMinY, sb.minY); shMaxY = Math.max(shMaxY, sb.maxY);
+          }
+        }
+        if (Number.isFinite(shMinX)) {
+          const sSeen = new Map<string, number>();
+          for (const mg of mapShadowFramesToGameKeys(shFrames, p.def.gameSlot, true)) {
+            const vk = `${mg.srcKey}|${mg.scale ?? 1}`;
+            if (!sSeen.has(vk)) sSeen.set(vk, mg.scale ?? 1);
+          }
+          measured.push({
+            rawW: shMaxX - shMinX,
+            rawH: shMaxY - shMinY,
+            variants: Array.from(sSeen.values()).map((sc) => ({ scale: sc, count: 1, w: shMaxX - shMinX, h: shMaxY - shMinY })),
+            ppv: shadowPpv, // bayangan reruntuhan: SATU nilai slider ppvShadow
+          });
+        }
+      }
     }
   }
 
-  const fitsBestShelf = (testPpv: number): boolean => {
+  // Perkiraan packing dengan algoritma shelf yang SAMA dengan packing nyata di
+  // bawah (tallest-first, best-fit shelf, PAD 2) — tapi kotak dihitung dari
+  // ukuran PER FRAME, bukan union semua frame (union overestimate 2-4x dan
+  // dulu memicu auto-fit 0.42 yang salah). ppv tiap sheet SUDAH absolut dari
+  // slider (ms.ppv) — testPpv tidak dipakai lagi untuk menurunkan apa pun.
+  const fitsBestShelf = (_testPpv: number): { fits: boolean; nextY: number; placed: number; total: number; areaPct: number } => {
     const boxes: { w: number; h: number }[] = [];
+    let area = 0;
     for (const ms of measured) {
-      const ppv = testPpv * ms.bakeScale;
-      const cw = Math.max(1, Math.ceil(ms.rawW * ppv) + 4);
-      const ch = Math.max(1, Math.ceil(ms.rawH * ppv) + 4);
       for (const v of ms.variants) {
+        const cw = Math.max(1, Math.ceil(v.w * ms.ppv) + PAD);
+        const ch = Math.max(1, Math.ceil(v.h * ms.ppv));
         boxes.push({ w: Math.max(1, Math.round(cw * v.scale)), h: Math.max(1, Math.round(ch * v.scale)) });
+        area += Math.max(1, Math.round(cw * v.scale)) * Math.max(1, Math.round(ch * v.scale));
       }
     }
     boxes.sort((a, b) => (b.h - a.h) || (b.w - a.w));
     const shelves: { h: number; cx: number }[] = [];
     let nextY = PAD;
+    let placed = 0;
     for (const b of boxes) {
       let best: { h: number; cx: number } | null = null;
       for (const s of shelves) {
@@ -6728,18 +7522,30 @@ export async function bakeDefaultThemeAtlas(
       }
       if (best) {
         best.cx += b.w + PAD;
+        placed++;
       } else {
-        if (nextY + b.h > maxH) return false;
+        if (nextY + b.h > maxH) return { fits: false, nextY, placed, total: boxes.length, areaPct: (area / (SIZE * SIZE)) * 100 };
         shelves.push({ h: b.h, cx: PAD + b.w + PAD });
         nextY += b.h + PAD;
+        placed++;
       }
     }
-    return true;
+    return { fits: true, nextY, placed, total: boxes.length, areaPct: (area / (SIZE * SIZE)) * 100 };
   };
 
-  let effectivePpv = requestedPpv;
-  while (effectivePpv > 0.42 && !fitsBestShelf(effectivePpv)) {
-    effectivePpv = Math.max(0.42, Math.round((effectivePpv - 0.06) * 100) / 100);
+  // TIDAK ADA auto-fit yang menurunkan ppv (Ryan 20 Des 2026): dulu loop ini
+  // menurunkan effectivePpv sampai 0.42 saat simulasi union-bounds gagal —
+  // bangunan jadi blurry tanpa peringatan. Sekarang ppv slider dipakai apa
+  // adanya; kalau perkiraan packing tidak muat, beri peringatan dan biarkan
+  // packing nyata gagal jujur "Atlas tema penuh" — jangan diam-diam blur.
+  const effectivePpv = requestedPpv;
+  const fitCheck = fitsBestShelf(effectivePpv);
+  if (!fitCheck.fits) {
+    console.warn(
+      `[bake] Perkiraan packing atlas TIDAK MUAT di ${SIZE}x${SIZE} dengan ppv Bangunan ${bs.ppvBuilding} / Flora ${bs.ppvFlora} / Karakter ${bs.ppvCharacter} / Bayangan ${bs.ppvShadow} ` +
+      `(luas ${(fitCheck.areaPct).toFixed(1)}%, shelf ${fitCheck.nextY}/${maxH}, ${fitCheck.placed}/${fitCheck.total} rect). ` +
+      `ppv TIDAK diturunkan — Full Bake akan gagal "Atlas tema penuh" kalau packing nyata tidak muat. Turunkan salah satu slider ppv lalu Full Bake ulang.`,
+    );
   }
 
   const canvas = document.createElement('canvas');
@@ -6761,6 +7567,7 @@ export async function bakeDefaultThemeAtlas(
     depthSheet?: CanvasImageSource | null;
     frame: BakeManifestFrame;
     flipX?: boolean;
+    scale: number;
     dw: number;
     dh: number;
     ax: number;
@@ -6777,7 +7584,7 @@ export async function bakeDefaultThemeAtlas(
   // keep their old shading until a Full Bake (UI warns about the drift).
   const loadOrBake = async (
     key: string,
-    run: () => BakeResult,
+    run: () => BakeResult | Promise<BakeResult>,
   ): Promise<{ canvas: HTMLCanvasElement | ImageBitmap; depthCanvas?: HTMLCanvasElement; frames: BakeManifestFrame[] }> => {
     if (!opts?.fullBake) {
       const hit = await loadBakeSheet(key);
@@ -6786,7 +7593,7 @@ export async function bakeDefaultThemeAtlas(
         return { canvas: hit.bitmap, frames: hit.frames };
       }
     }
-    const baked = run();
+    const baked = await run();
     stats.baked++;
     await storeBakeSheet(key, baked.canvas, baked.manifest.frames);
     return { canvas: baked.canvas, depthCanvas: baked.depthCanvas, frames: baked.manifest.frames };
@@ -6804,6 +7611,7 @@ export async function bakeDefaultThemeAtlas(
           depthSheet,
           frame: m.frame,
           flipX: m.flipX,
+          scale,
           dw: Math.max(1, Math.round(m.frame.w * scale)),
           dh: Math.max(1, Math.round(m.frame.h * scale)),
           ax: m.flipX ? Math.round((1 - m.frame.anchorX) * 10000) / 10000 : m.frame.anchorX,
@@ -6819,9 +7627,13 @@ export async function bakeDefaultThemeAtlas(
   };
 
   for (let i = 0; i < preps.length; i++) {
+    checkAborted();
     const p = preps[i];
     onProgress?.(i, preps.length, p.def.id);
-    const assetPpv = effectivePpv * p.bakeScale;
+    // ppv absolut dari slider tema untuk kategori aset ini (tidak pernah diturunkan).
+    const assetPpv = p.categoryPpv;
+    const usePT = usePTForAtlas;
+    // Separate ground shadow: main voxel sprite bakes tightly with groundShadow = false.
     const baked = await loadOrBake(
       bakeSheetKey({
         registryId: p.def.id,
@@ -6829,20 +7641,73 @@ export async function bakeDefaultThemeAtlas(
         angles: p.def.defaultDir8,
         anims: p.anims,
         framesPerClip: p.framesPerClip,
-        groundShadow: p.wantGroundShadow,
+        groundShadow: false,
         ppv: assetPpv,
         cacheScope: opts?.cacheScope,
+        ...(usePT ? { tag: `pt|noshad|${paletteTag}` } : { tag: 'noshad' }),
       }),
-      () => bakeSpritesheetNative(p.char, {
-        angles: p.def.defaultDir8,
-        anims: p.anims,
-        framesPerClip: p.framesPerClip,
-        pxPerVoxel: assetPpv,
-        groundShadow: p.wantGroundShadow,
-        bakeSettings: bs,
-      }),
+      () =>
+        usePT
+          ? bakeSpritesheetNativePT(p.char, {
+              angles: p.def.defaultDir8,
+              anims: p.anims,
+              framesPerClip: p.framesPerClip,
+              pxPerVoxel: assetPpv,
+              groundShadow: false,
+              groundShadowMode: 'none',
+              bakeSettings: bs,
+              ptSettings: pt,
+              terrainPalette: opts?.terrainPalette,
+            }, getPTRenderer()!)
+          : bakeSpritesheetNative(p.char, {
+              angles: p.def.defaultDir8,
+              anims: p.anims,
+              framesPerClip: p.framesPerClip,
+              pxPerVoxel: assetPpv,
+              groundShadow: false,
+              bakeSettings: bs,
+            }),
     );
+    checkAborted();
     collectSheet(baked.canvas, mapFramesToGameKeys(baked.frames, p.def.gameSlot), assetPpv, baked.depthCanvas);
+
+    // Compact separated ground shadow sheet (1 idle frame per angle, lower ppv, no depth needed)
+    // Use WebGL2 Path Tracer when enabled so ground shadows get soft penumbra & ambient occlusion!
+    if (p.wantGroundShadow && !p.def.id.startsWith('fx.')) {
+      const shPpv = shadowPpv /* SATU nilai slider ppvShadow untuk semua bayangan */;
+      const shBaked = await loadOrBake(
+        bakeSheetKey({
+          registryId: p.def.id,
+          character: p.char,
+          angles: p.def.defaultDir8,
+          anims: ['idle'],
+          framesPerClip: 1,
+          groundShadow: true,
+          ppv: shPpv,
+          cacheScope: opts?.cacheScope,
+          tag: usePT ? `pt|gshadow2|${paletteTag}` : 'gshadow2',
+        }),
+        () =>
+          usePT
+            ? bakeSpritesheetNativePT(p.char, {
+                angles: p.def.defaultDir8,
+                anims: ['idle'],
+                framesPerClip: 1,
+                pxPerVoxel: shPpv,
+                groundShadow: true,
+                groundShadowMode: 'shadowOnly',
+                bakeSettings: bs,
+                ptSettings: pt,
+                terrainPalette: opts?.terrainPalette,
+              }, getPTRenderer()!)
+            : bakeGroundShadowSheet(p.char, {
+                angles: p.def.defaultDir8,
+                pxPerVoxel: shPpv,
+                bakeSettings: bs,
+              }),
+      );
+      collectSheet(shBaked.canvas, mapShadowFramesToGameKeys(shBaked.frames, p.def.gameSlot), shPpv, null);
+    }
 
     if (p.rubbleChar) {
       const rubbleBaked = await loadOrBake(
@@ -6852,19 +7717,32 @@ export async function bakeDefaultThemeAtlas(
           angles: p.def.defaultDir8,
           anims: ['idle'],
           framesPerClip: 1,
-          groundShadow: true,
+          groundShadow: false,
           ppv: assetPpv,
           cacheScope: opts?.cacheScope,
-          tag: `rubble|${ruinTag}`,
+          tag: usePT ? `pt|noshad|rubble|${ruinTag}|${paletteTag}` : `noshad|rubble|${ruinTag}`,
         }),
-        () => bakeSpritesheetNative(p.rubbleChar!, {
-          angles: p.def.defaultDir8,
-          anims: ['idle'],
-          framesPerClip: 1,
-          pxPerVoxel: assetPpv,
-          groundShadow: true,
-          bakeSettings: bs,
-        }),
+        () =>
+          usePT
+            ? bakeSpritesheetNativePT(p.rubbleChar!, {
+                angles: p.def.defaultDir8,
+                anims: ['idle'],
+                framesPerClip: 1,
+                pxPerVoxel: assetPpv,
+                groundShadow: false,
+                groundShadowMode: 'none',
+                bakeSettings: bs,
+                ptSettings: pt,
+                terrainPalette: opts?.terrainPalette,
+              }, getPTRenderer()!)
+            : bakeSpritesheetNative(p.rubbleChar!, {
+                angles: p.def.defaultDir8,
+                anims: ['idle'],
+                framesPerClip: 1,
+                pxPerVoxel: assetPpv,
+                groundShadow: false,
+                bakeSettings: bs,
+              }),
       );
       const rubbleMapped: MappedGameFrame[] = mapFramesToGameKeys(rubbleBaked.frames, p.def.gameSlot).map((m) => ({
         ...m,
@@ -6873,9 +7751,65 @@ export async function bakeDefaultThemeAtlas(
           : m.destKey.replace(/_(idle|attack)_\d+$/, '_breached'),
       }));
       collectSheet(rubbleBaked.canvas, rubbleMapped, assetPpv, rubbleBaked.depthCanvas);
+
+      if (p.wantGroundShadow && !p.def.id.startsWith('fx.')) {
+        const shPpv = shadowPpv /* SATU nilai slider ppvShadow untuk semua bayangan */;
+        const rubbleShBaked = await loadOrBake(
+          bakeSheetKey({
+            registryId: p.def.id,
+            character: p.rubbleChar,
+            angles: p.def.defaultDir8,
+            anims: ['idle'],
+            framesPerClip: 1,
+            groundShadow: true,
+            ppv: shPpv,
+            cacheScope: opts?.cacheScope,
+            tag: usePT ? `pt|gshadow2|rubble|${ruinTag}|${paletteTag}` : `gshadow2|rubble|${ruinTag}`,
+          }),
+          () =>
+            usePT
+              ? bakeSpritesheetNativePT(p.rubbleChar!, {
+                  angles: p.def.defaultDir8,
+                  anims: ['idle'],
+                  framesPerClip: 1,
+                  pxPerVoxel: shPpv,
+                  groundShadow: true,
+                  groundShadowMode: 'shadowOnly',
+                  bakeSettings: bs,
+                  ptSettings: pt,
+                  terrainPalette: opts?.terrainPalette,
+                }, getPTRenderer()!)
+              : bakeGroundShadowSheet(p.rubbleChar!, {
+                  angles: p.def.defaultDir8,
+                  pxPerVoxel: shPpv,
+                  bakeSettings: bs,
+                }),
+        );
+        collectSheet(rubbleShBaked.canvas, mapShadowFramesToGameKeys(rubbleShBaked.frames, p.def.gameSlot, true), shPpv, null);
+      }
     }
     registryIds.push(p.def.id);
-    if (i % 4 === 3) await new Promise<void>((r) => setTimeout(r, 0));
+    await new Promise<void>((r) => setTimeout(r, 0));
+    checkAborted();
+  }
+
+  checkAborted();
+  // Auto-trim every unique block in source space (adjusting foot anchor & keeping depth aligned)
+  for (const blk of blocks) {
+    const trimmed = trimCanvasFrameRect(blk.sheet, blk.frame, 2);
+    blk.frame = {
+      ...blk.frame,
+      x: blk.frame.x + trimmed.lx0,
+      y: blk.frame.y + trimmed.ly0,
+      w: trimmed.tw,
+      h: trimmed.th,
+      anchorX: trimmed.anchorX,
+      anchorY: trimmed.anchorY,
+    };
+    blk.dw = Math.max(1, Math.round(trimmed.tw * blk.scale));
+    blk.dh = Math.max(1, Math.round(trimmed.th * blk.scale));
+    blk.ax = blk.flipX ? Math.round((1 - trimmed.anchorX) * 10000) / 10000 : trimmed.anchorX;
+    blk.ay = trimmed.anchorY;
   }
 
   // Sort tallest-first & place with Best-Fit Shelf Packing for tightest fit in 4096×4024
@@ -6928,7 +7862,7 @@ export async function bakeDefaultThemeAtlas(
       } else {
         depthCtx.drawImage(blk.depthSheet, blk.frame.x, blk.frame.y, blk.frame.w, blk.frame.h, px, py, blk.dw, blk.dh);
       }
-    } else {
+    } else if (!blk.destKeys.every((k) => k.startsWith('gshadow_'))) {
       depthComplete = false;
     }
     for (const dk of blk.destKeys) {
@@ -6945,10 +7879,12 @@ export async function bakeDefaultThemeAtlas(
     stats,
     manifest: {
       schemaVersion: 10,
+      shadowHeightEncoding: 'rgb_z_v1',
       size: SIZE,
       ppv: effectivePpv,
       ...(typeof themeUpdatedAt === 'number' ? { themeUpdatedAt } : {}),
       bakeSettings: bs,
+      ptBakeSettings: pt,
       registryIds,
       rects,
     },
@@ -6963,6 +7899,65 @@ export interface MappedGameFrame {
   scale?: number;
   /** Alternate canvas this frame lives on (e.g. rubble bake); defaults to the main sheet. */
   src?: CanvasImageSource;
+}
+
+/** Pure mapping baked ground-shadow frames -> compact `gshadow_*` atlas keys (no flipX so sun stays consistent). */
+export function mapShadowFramesToGameKeys(
+  frames: BakeManifestFrame[],
+  slot: VoxelGameSlot,
+  breached = false,
+): MappedGameFrame[] {
+  if (!frames.length) return [];
+  const dir8Of = (f: BakeManifestFrame): number => f.angle8 ?? GAME_TO_DIR8[f.angle] ?? f.angle;
+  const find = (dir8: number): BakeManifestFrame | undefined =>
+    frames.find((f) => dir8Of(f) === dir8);
+  const findGame = (gameAngle: number): BakeManifestFrame | undefined =>
+    find(GAME_TO_DIR8[gameAngle as VoxelAngleId] ?? gameAngle) ?? frames.find((f) => f.angle === gameAngle);
+  const out: MappedGameFrame[] = [];
+  const suffix = breached ? '_breached' : '';
+  const push = (destKey: string, frame?: BakeManifestFrame, scale?: number) => {
+    if (frame) out.push({ srcKey: frame.key, destKey, frame, flipX: false, scale });
+  };
+  if (slot.kind === 'tree') {
+    // Same 0..15 grid as mapFramesToGameKeys: variants >= 4 would collide
+    // with the flip/scale families of variants 0..3 — skip them.
+    if (slot.variant > 3) return out;
+    const fA = find(0) ?? frames[0];
+    const fB = find(2) ?? fA;
+    push(`gshadow_tree_${slot.variant}${suffix}`, fA, 0.85);
+    push(`gshadow_tree_${slot.variant + 4}${suffix}`, fB, 0.85);
+    push(`gshadow_tree_${slot.variant + 8}${suffix}`, fA, 1.15);
+    push(`gshadow_tree_${slot.variant + 12}${suffix}`, fB, 1.15);
+  } else if (slot.kind === 'scatter') {
+    push(`gshadow_scatter_${slot.id}${suffix}`, find(0) ?? frames[0]);
+  } else if (slot.kind === 'structure') {
+    if (slot.id === 'bridge') {
+      const bridgeDir8: Record<VoxelAngleId, number> = { 0: 2, 1: 0, 2: 1, 3: 3 };
+      for (const a of [0, 1, 2, 3] as VoxelAngleId[]) {
+        push(`gshadow_struct_bridge_${a}${suffix}`, find(bridgeDir8[a]) ?? findGame(a) ?? frames[0]);
+      }
+    } else if (slot.id === 'gatehouse' || slot.id === 'wall_h' || slot.id === 'palisade') {
+      const axisDir8: Record<VoxelAngleId, number> = { 0: 2, 1: 0, 2: 6, 3: 4 };
+      for (const a of [0, 1, 2, 3] as VoxelAngleId[]) {
+        push(`gshadow_struct_${slot.id}_${a}${suffix}`, find(axisDir8[a]) ?? findGame(a) ?? frames[0]);
+      }
+    } else if (slot.id === 'wall_v') {
+      const sw = find(2) ?? findGame(1) ?? frames[0];
+      for (const a of [0, 1, 2, 3] as VoxelAngleId[]) {
+        push(`gshadow_struct_wall_v_${a}${suffix}`, sw);
+      }
+    } else {
+      for (const a of [0, 1, 2, 3] as VoxelAngleId[]) {
+        push(`gshadow_struct_${slot.id}_${a}${suffix}`, findGame(a) ?? frames.find((f) => f.angle === a) ?? frames[0]);
+      }
+    }
+  } else if (slot.kind === 'siege' || slot.kind === 'unit') {
+    for (let a8 = 0; a8 < 8; a8++) {
+      const a = (VOXEL_8_ANGLES[a8]?.gameAngle ?? 0) as VoxelAngleId;
+      push(`gshadow_unit_${slot.id}_${a8}${suffix}`, find(a8) ?? findGame(a) ?? frames[0]);
+    }
+  }
+  return out;
 }
 
 /** Pure mapping baked frames -> main-game atlas rect keys for a library slot.
@@ -6983,6 +7978,13 @@ export function mapFramesToGameKeys(
   };
 
   if (slot.kind === 'tree') {
+    // The battle renderer only draws tree variants 0..3 (landscapeGenerator
+    // clamps grove variants to 0..3), keyed on a fully-occupied 0..15 grid:
+    // tree_<v> (dir0 0.85x), +4 (dir2), +8 (dir0 1.15x), +12 (dir2 1.15x).
+    // Slots with variant >= 4 would collide with the flip/scale families of
+    // variants 0..3 and corrupt which tree each animation frame shows, so
+    // they must not be mapped into the atlas.
+    if (slot.variant > 3) return out;
     const dir0 = frames.filter((f) => dir8Of(f) === 0 && f.anim === 'idle');
     const dir2 = frames.filter((f) => dir8Of(f) === 2 && f.anim === 'idle');
     const idleA = dir0.length ? dir0 : frames.filter((f) => f.anim === 'idle');

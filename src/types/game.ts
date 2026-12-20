@@ -169,6 +169,8 @@ export interface LandscapeSpline {
   points: SplinePoint[];
 }
 
+export type CityBuildType = 'house' | 'rice_paddy' | 'market';
+
 export interface PlacedStructure {
   id: string;
   type: StructureType;
@@ -188,6 +190,12 @@ export interface PlacedStructure {
   destroyCount?: number;
   /** Destroyed twice → permanently ruined: can never be repaired again. */
   permanentlyRuined?: boolean;
+  /** In-game city building construction state (HP ramps 20% -> 100%, bonuses activate on completion). */
+  isUnderConstruction?: boolean;
+  buildProgress?: number;
+  buildDuration?: number;
+  /** True for player/AI extra city buildings constructed during battle (tracked for progressive cost & cap). */
+  isExtraBuilt?: boolean;
 }
 
 export type ProjectileShape = 'line' | 'ball' | 'box';
@@ -211,6 +219,33 @@ export interface UnitProjectileSpec {
   trail?: boolean;
   /** Diameter / pixel size for 'ball' and 'box' (or thick line tip). */
   size?: number;
+}
+
+export type UnitAttackSfxId =
+  | 'auto'
+  | 'none'
+  | 'volley'
+  | 'laserRifle'
+  | 'plasmaBlast'
+  | 'swordClash'
+  | 'siegeImpact'
+  | 'directArtillery'
+  | 'horn'
+  | 'drum';
+
+export interface UnitImpactFxSpec {
+  /** Explosion / fire-smoke burst intensity multiplier on impact (0..3, default 1). */
+  explosionScale?: number;
+  /** Optional RGB [0..1] override for explosion sparks & fire particles. */
+  explosionColor?: [number, number, number];
+  /** Blood droplet & ground splatter intensity multiplier on lethal hits (0..3, default 1). */
+  bloodScale?: number;
+  /** Knockback / fling velocity multiplier on lethal hits (0..3, default 1). */
+  knockbackScale?: number;
+  /** Override the synthesized sound played when this unit attacks ('auto' follows unit category, 'none' = silent). */
+  attackSfx?: UnitAttackSfxId;
+  /** Override the synthesized sound played when this unit's projectile HITS ('auto' = silent for small shots, boom for heavy ones; 'none' = silent). */
+  impactSfx?: UnitAttackSfxId;
 }
 
 export interface UnitDefinition {

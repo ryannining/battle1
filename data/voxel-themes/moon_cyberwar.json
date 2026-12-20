@@ -1,7 +1,9 @@
 {
   "id": "moon_cyberwar",
   "name": "Moon CyberWar",
-  "updatedAt": 1797516650706,
+  "updatedAt": 1797701693824,
+  "assetsUpdatedAt": 1797701693824,
+  "entriesHash": "2d4f5012f8be860152a4e33b9f830739010b73eb",
   "entries": [
     {
       "id": "moon_cyberwar_char_melee",
@@ -17735,18 +17737,36 @@
     }
   },
   "bakeSettings": {
-    "sunIntensity": 0.1,
-    "ambientIntensity": 1.25,
-    "aoRays": 6,
-    "maxSupersample": 1,
-    "sharpen": false,
-    "gamma": 1.05,
-    "sunAzimuth": 360,
-    "sunElevation": 44,
+    "sunIntensity": 0.35,
+    "ambientIntensity": 0.8,
+    "aoRays": 0,
+    "shareSkyVis": true,
+    "maxSupersample": 2,
+    "sharpen": true,
+    "gamma": 1.25,
+    "sunAzimuth": 235,
+    "sunElevation": 53,
     "ruinHeightRatio": 0.32,
     "wallRuinHeightRatio": 0.22,
     "ruinSpread": 0.16,
     "ruinScorch": 0.4
+  },
+  "ptBakeSettings": {
+    "aoMode": "ray",
+    "shadowMode": "dome",
+    "maxDomeDist": 15,
+    "softShadows": false,
+    "sunSoftness": 0,
+    "giBounces": 1,
+    "giStrength": 0.2,
+    "emissiveGI": true,
+    "specularStrength": 0.3,
+    "groundBounceStrength": 100,
+    "denoise": false,
+    "toneMap": "aces",
+    "aaFilter": "lanczos",
+    "renderer": "webgl2",
+    "voxelScale": 1
   },
   "music": {
     "menu": {
@@ -20766,15 +20786,27 @@
     }
   ],
   "terrainPalette": {
-    "soilDry": "#8E8A98",
-    "soilRich": "#6A6678",
-    "grassPrimary": "#5E6E84",
-    "grassSecondary": "#7D8BA2",
-    "roadDirt": "#6E6A7C",
-    "stonePaver": "#3B3F5E",
-    "cliffStone": "#4A4B60",
-    "waterShallow": "#2E8FA8",
-    "waterDeep": "#163B5C",
-    "hazeDay": "#B8B4D0"
+    "soilDry": "#8e8a98",
+    "soilRich": "#6a6678",
+    "grassPrimary": "#5e6e84",
+    "grassSecondary": "#7d8ba2",
+    "roadDirt": "#6e6a7c",
+    "stonePaver": "#3b3f5e",
+    "cliffStone": "#4a4b60",
+    "waterShallow": "#2e8fa8",
+    "waterDeep": "#163b5c",
+    "hazeDay": "#b8b4d0",
+    "detailContrast": 0.8
+  },
+  "uiTheme": {
+    "background": "#161a21",
+    "panel": "#272f3b",
+    "panelDeep": "#1c222b",
+    "inset": "#0f1217",
+    "border": "#505e73",
+    "accent": "#d99f4c",
+    "accentText": "#1c1204",
+    "text": "#e8edf5",
+    "textDim": "#9eaab8"
   }
 }

@@ -1,0 +1,764 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Hulk Trial — Copy JSON</title>
+<style>
+  body { font-family: system-ui, sans-serif; max-width: 720px; margin: 24px auto; padding: 0 16px; color: #222; }
+  button { font-size: 18px; padding: 12px 24px; cursor: pointer; }
+  #status { font-weight: bold; margin-left: 12px; }
+  pre { background: #f4f4f4; border: 1px solid #ccc; padding: 12px; overflow: auto; max-height: 320px; font-size: 12px; }
+  ol li { margin: 4px 0; }
+</style>
+</head>
+<body>
+<h1>Hulk Trial — Copy JSON</h1>
+<p>JSON di bawah ini <b>persis sama</b> dengan isi file <code>hulk_trial.voxel.json</code>
+(6208 karakter, 7 parts, tinggi 19 voxel, animasi: idle saja).</p>
+<p><button id="copyBtn" type="button">Copy JSON</button><span id="status"></span></p>
+<ol>
+  <li>Klik <b>Copy JSON</b> di atas (kalau gagal, blok semua teks di kotak bawah lalu <b>Ctrl+C</b>).</li>
+  <li>Buka game battle2 &rarr; menu <b>Tema &amp; Template Studio</b> (Voxel Generator, tab Assets).</li>
+  <li>Di bawah preview, klik tombol <b>Paste json</b> (ikon clipboard).</li>
+  <li>Yang harus terlihat: notifikasi <b>&ldquo;JSON ditempel: hulk_trial &middot; 3 perbaikan otomatis&rdquo;</b>,
+    preview menampilkan Hulk hijau, dan baris status <b>&ldquo;Tinggi 19 voxel &middot; 7 parts &middot; 530 voxels &middot; 17 warna&rdquo;</b>.
+    (3 perbaikan otomatis itu walk/attack/death yang dibuatkan klip kosong oleh game — trial ini hanya punya idle.)</li>
+  <li>Kalau mau kembali ke aset sebelumnya: tombol <b>Histori</b> di sebelahnya.</li>
+</ol>
+<pre id="preview">{
+  "id": "hulk_trial",
+  "name": "hulk_trial",
+  "rig": "fk",
+  "palette": {
+    "1": "#503072",
+    "2": "#7C4BA3",
+    "3": "#25163B",
+    "4": "#325F19",
+    "5": "#4E9B2F",
+    "6": "#6BC552",
+    "7": "#63B53E",
+    "8": "#477C25",
+    "9": "#89CB75",
+    "a": "#214010",
+    "b": "#3E7D24",
+    "c": "#55B43A",
+    "d": "#3D2459",
+    "e": "#140B20",
+    "f": "#683E8B",
+    "g": "#16240F",
+    "h": "#D8FF6A"
+  },
+  "parts": {
+    "pelvis": {
+      "size": [
+        4,
+        3,
+        4
+      ],
+      "pivot": [
+        0,
+        10,
+        0
+      ],
+      "offset": [
+        -2,
+        8,
+        -2
+      ],
+      "parent": "",
+      "layers": [
+        "0000033003300000",
+        "0110111111110110",
+        "0220222222220220"
+      ]
+    },
+    "torso": {
+      "size": [
+        6,
+        9,
+        4
+      ],
+      "pivot": [
+        0,
+        10,
+        0
+      ],
+      "offset": [
+        -3,
+        8,
+        -2
+      ],
+      "parent": "pelvis",
+      "layers": [
+        "000000003300003300000000",
+        "003300033330033330003300",
+        "001100014410014410001100",
+        "004400047740047740004400",
+        "077770077770077770077770",
+        "077770777777777777077770",
+        "077770077770077770077770",
+        "009900097790097790000000",
+        "000000009900009900000000"
+      ]
+    },
+    "head": {
+      "size": [
+        4,
+        5,
+        4
+      ],
+      "pivot": [
+        0,
+        14,
+        0
+      ],
+      "offset": [
+        -2,
+        14,
+        -2
+      ],
+      "parent": "torso",
+      "layers": [
+        "0aa0aaaa0aa00000",
+        "0bb0baab0aa00000",
+        "0000055005500440",
+        "0000055005500hh0",
+        "000006g006600000"
+      ]
+    },
+    "armL": {
+      "size": [
+        8,
+        10,
+        4
+      ],
+      "pivot": [
+        3,
+        16,
+        0
+      ],
+      "offset": [
+        -2,
+        6,
+        -2
+      ],
+      "parent": "torso",
+      "layers": [
+        "00000000000000a000000aa0000000a0",
+        "00000000000000b000000bb0000000c0",
+        "0000000000000050000005c000000000",
+        "00000000000006600000066500000050",
+        "0000000000000cc000000cc000000000",
+        "0000000008800770088007c000000000",
+        "88880000888809908888099088880000",
+        "88888000888886608888866088888000",
+        "99999000999996909999969099999000",
+        "00000000099999900999999000000000"
+      ]
+    },
+    "armR": {
+      "size": [
+        8,
+        10,
+        4
+      ],
+      "pivot": [
+        -3,
+        16,
+        0
+      ],
+      "offset": [
+        -6,
+        6,
+        -2
+      ],
+      "parent": "torso",
+      "layers": [
+        "000000000a0000000aa000000a000000",
+        "000000000b0000000bb000000c000000",
+        "00000000050000000c50000000000000",
+        "00000000066000005660000005000000",
+        "000000000cc000000cc0000000000000",
+        "00000000077008800c70088000000000",
+        "00008888099088880990888800008888",
+        "00088888066888880668888800088888",
+        "00099999096999990969999900099999",
+        "00000000099999900999999000000000"
+      ]
+    },
+    "legL": {
+      "size": [
+        5,
+        11,
+        4
+      ],
+      "pivot": [
+        2,
+        11,
+        0
+      ],
+      "offset": [
+        -2,
+        0,
+        -2
+      ],
+      "parent": "pelvis",
+      "layers": [
+        "00000000bb000aa000bb",
+        "00000000bb000bb00000",
+        "00000000cc000cc00000",
+        "00000000660006600000",
+        "00000000660006b00000",
+        "00000000cc000cc00000",
+        "00000000660006600066",
+        "00000000ff00d66000ff",
+        "00000011ff011ff00000",
+        "01100111221112201100",
+        "01100111201112001100"
+      ]
+    },
+    "legR": {
+      "size": [
+        5,
+        11,
+        4
+      ],
+      "pivot": [
+        -2,
+        11,
+        0
+      ],
+      "offset": [
+        -3,
+        0,
+        -2
+      ],
+      "parent": "pelvis",
+      "layers": [
+        "00000bb000aa000bb000",
+        "00000bb000bb00000000",
+        "00000cc000cc00000000",
+        "00000660006600000000",
+        "0000066000b600000000",
+        "00000cc000cc00000000",
+        "00000660006600066000",
+        "00000ff00066d00ff000",
+        "00000ff110ff11000000",
+        "00110221112211100110",
+        "00110021110211100110"
+      ]
+    }
+  },
+  "animations": {
+    "idle": {
+      "duration": 1.6,
+      "loop": true,
+      "tracks": {
+        "torso": [
+          [
+            0,
+            [
+              1,
+              0,
+              0
+            ],
+            [
+              0,
+              0,
+              0
+            ]
+          ],
+          [
+            0.5,
+            [
+              4,
+              0,
+              0
+            ],
+            [
+              0,
+              0.4,
+              0
+            ]
+          ],
+          [
+            1,
+            [
+              1,
+              0,
+              0
+            ],
+            [
+              0,
+              0,
+              0
+            ]
+          ]
+        ],
+        "head": [
+          [
+            0,
+            [
+              -1,
+              0,
+              0
+            ]
+          ],
+          [
+            0.5,
+            [
+              -4,
+              3,
+              0
+            ]
+          ],
+          [
+            1,
+            [
+              -1,
+              0,
+              0
+            ]
+          ]
+        ],
+        "armL": [
+          [
+            0,
+            [
+              0,
+              0,
+              2
+            ]
+          ],
+          [
+            0.5,
+            [
+              0,
+              0,
+              -2
+            ]
+          ],
+          [
+            1,
+            [
+              0,
+              0,
+              2
+            ]
+          ]
+        ],
+        "armR": [
+          [
+            0,
+            [
+              0,
+              0,
+              -2
+            ]
+          ],
+          [
+            0.5,
+            [
+              0,
+              0,
+              2
+            ]
+          ],
+          [
+            1,
+            [
+              0,
+              0,
+              -2
+            ]
+          ]
+        ]
+      }
+    }
+  }
+}</pre>
+<script type="application/json" id="voxelJson">{
+  "id": "hulk_trial",
+  "name": "hulk_trial",
+  "rig": "fk",
+  "palette": {
+    "1": "#503072",
+    "2": "#7C4BA3",
+    "3": "#25163B",
+    "4": "#325F19",
+    "5": "#4E9B2F",
+    "6": "#6BC552",
+    "7": "#63B53E",
+    "8": "#477C25",
+    "9": "#89CB75",
+    "a": "#214010",
+    "b": "#3E7D24",
+    "c": "#55B43A",
+    "d": "#3D2459",
+    "e": "#140B20",
+    "f": "#683E8B",
+    "g": "#16240F",
+    "h": "#D8FF6A"
+  },
+  "parts": {
+    "pelvis": {
+      "size": [
+        4,
+        3,
+        4
+      ],
+      "pivot": [
+        0,
+        10,
+        0
+      ],
+      "offset": [
+        -2,
+        8,
+        -2
+      ],
+      "parent": "",
+      "layers": [
+        "0000033003300000",
+        "0110111111110110",
+        "0220222222220220"
+      ]
+    },
+    "torso": {
+      "size": [
+        6,
+        9,
+        4
+      ],
+      "pivot": [
+        0,
+        10,
+        0
+      ],
+      "offset": [
+        -3,
+        8,
+        -2
+      ],
+      "parent": "pelvis",
+      "layers": [
+        "000000003300003300000000",
+        "003300033330033330003300",
+        "001100014410014410001100",
+        "004400047740047740004400",
+        "077770077770077770077770",
+        "077770777777777777077770",
+        "077770077770077770077770",
+        "009900097790097790000000",
+        "000000009900009900000000"
+      ]
+    },
+    "head": {
+      "size": [
+        4,
+        5,
+        4
+      ],
+      "pivot": [
+        0,
+        14,
+        0
+      ],
+      "offset": [
+        -2,
+        14,
+        -2
+      ],
+      "parent": "torso",
+      "layers": [
+        "0aa0aaaa0aa00000",
+        "0bb0baab0aa00000",
+        "0000055005500440",
+        "0000055005500hh0",
+        "000006g006600000"
+      ]
+    },
+    "armL": {
+      "size": [
+        8,
+        10,
+        4
+      ],
+      "pivot": [
+        3,
+        16,
+        0
+      ],
+      "offset": [
+        -2,
+        6,
+        -2
+      ],
+      "parent": "torso",
+      "layers": [
+        "00000000000000a000000aa0000000a0",
+        "00000000000000b000000bb0000000c0",
+        "0000000000000050000005c000000000",
+        "00000000000006600000066500000050",
+        "0000000000000cc000000cc000000000",
+        "0000000008800770088007c000000000",
+        "88880000888809908888099088880000",
+        "88888000888886608888866088888000",
+        "99999000999996909999969099999000",
+        "00000000099999900999999000000000"
+      ]
+    },
+    "armR": {
+      "size": [
+        8,
+        10,
+        4
+      ],
+      "pivot": [
+        -3,
+        16,
+        0
+      ],
+      "offset": [
+        -6,
+        6,
+        -2
+      ],
+      "parent": "torso",
+      "layers": [
+        "000000000a0000000aa000000a000000",
+        "000000000b0000000bb000000c000000",
+        "00000000050000000c50000000000000",
+        "00000000066000005660000005000000",
+        "000000000cc000000cc0000000000000",
+        "00000000077008800c70088000000000",
+        "00008888099088880990888800008888",
+        "00088888066888880668888800088888",
+        "00099999096999990969999900099999",
+        "00000000099999900999999000000000"
+      ]
+    },
+    "legL": {
+      "size": [
+        5,
+        11,
+        4
+      ],
+      "pivot": [
+        2,
+        11,
+        0
+      ],
+      "offset": [
+        -2,
+        0,
+        -2
+      ],
+      "parent": "pelvis",
+      "layers": [
+        "00000000bb000aa000bb",
+        "00000000bb000bb00000",
+        "00000000cc000cc00000",
+        "00000000660006600000",
+        "00000000660006b00000",
+        "00000000cc000cc00000",
+        "00000000660006600066",
+        "00000000ff00d66000ff",
+        "00000011ff011ff00000",
+        "01100111221112201100",
+        "01100111201112001100"
+      ]
+    },
+    "legR": {
+      "size": [
+        5,
+        11,
+        4
+      ],
+      "pivot": [
+        -2,
+        11,
+        0
+      ],
+      "offset": [
+        -3,
+        0,
+        -2
+      ],
+      "parent": "pelvis",
+      "layers": [
+        "00000bb000aa000bb000",
+        "00000bb000bb00000000",
+        "00000cc000cc00000000",
+        "00000660006600000000",
+        "0000066000b600000000",
+        "00000cc000cc00000000",
+        "00000660006600066000",
+        "00000ff00066d00ff000",
+        "00000ff110ff11000000",
+        "00110221112211100110",
+        "00110021110211100110"
+      ]
+    }
+  },
+  "animations": {
+    "idle": {
+      "duration": 1.6,
+      "loop": true,
+      "tracks": {
+        "torso": [
+          [
+            0,
+            [
+              1,
+              0,
+              0
+            ],
+            [
+              0,
+              0,
+              0
+            ]
+          ],
+          [
+            0.5,
+            [
+              4,
+              0,
+              0
+            ],
+            [
+              0,
+              0.4,
+              0
+            ]
+          ],
+          [
+            1,
+            [
+              1,
+              0,
+              0
+            ],
+            [
+              0,
+              0,
+              0
+            ]
+          ]
+        ],
+        "head": [
+          [
+            0,
+            [
+              -1,
+              0,
+              0
+            ]
+          ],
+          [
+            0.5,
+            [
+              -4,
+              3,
+              0
+            ]
+          ],
+          [
+            1,
+            [
+              -1,
+              0,
+              0
+            ]
+          ]
+        ],
+        "armL": [
+          [
+            0,
+            [
+              0,
+              0,
+              2
+            ]
+          ],
+          [
+            0.5,
+            [
+              0,
+              0,
+              -2
+            ]
+          ],
+          [
+            1,
+            [
+              0,
+              0,
+              2
+            ]
+          ]
+        ],
+        "armR": [
+          [
+            0,
+            [
+              0,
+              0,
+              -2
+            ]
+          ],
+          [
+            0.5,
+            [
+              0,
+              0,
+              2
+            ]
+          ],
+          [
+            1,
+            [
+              0,
+              0,
+              -2
+            ]
+          ]
+        ]
+      }
+    }
+  }
+}</script>
+<script>
+  var btn = document.getElementById("copyBtn");
+  var status = document.getElementById("status");
+  function setStatus(msg) { status.textContent = msg; }
+  function fallbackCopy(text) {
+    var ta = document.createElement("textarea");
+    ta.value = text;
+    ta.style.position = "fixed"; ta.style.opacity = "0";
+    document.body.appendChild(ta);
+    ta.select();
+    var ok = false;
+    try { ok = document.execCommand("copy"); } catch (e) { ok = false; }
+    document.body.removeChild(ta);
+    return ok;
+  }
+  btn.addEventListener("click", function () {
+    var text = document.getElementById("voxelJson").textContent;
+    function done(n) { setStatus("Tersalin: " + n + " karakter. Sekarang paste di game (Paste json)."); }
+    function fail() { setStatus("Copy otomatis gagal — blok teks di kotak bawah lalu Ctrl+C."); }
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(text).then(function () { done(text.length); }, function () {
+        if (fallbackCopy(text)) done(text.length); else fail();
+      });
+    } else if (fallbackCopy(text)) {
+      done(text.length);
+    } else {
+      fail();
+    }
+  });
+</script>
+</body>
+</html>

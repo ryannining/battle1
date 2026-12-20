@@ -15,7 +15,9 @@ import {
   ImageIcon,
   Layers,
   MessageSquare,
+  Mountain,
   Music,
+  Palette,
   Pause,
   Play,
   RefreshCw,
@@ -33,6 +35,10 @@ import {
   X,
 } from 'lucide-react';
 import { FortressEditorView } from './FortressEditorView';
+import { TerrainPaletteEditor } from './TerrainPaletteEditor';
+import { TerrainBakePreview } from './TerrainBakePreview';
+import { loadSavedRenderSettings, saveRenderSettings } from '../lib/renderSettings';
+import { DEFAULT_ZBUFFER_EFFECTS } from '../engine/webgl25d';
 import ThemeTextEditorModal from './ThemeTextEditorModal';
 import { OfficerPortrait } from './HistoricalArt';
 import { CAMPAIGN_PACKS } from '../data/campaigns';
@@ -40,12 +46,14 @@ import { resolveThemeFactionsAndActors } from '../lib/voxelPortrait';
 import {
   bakeDefaultThemeAtlas,
   bakeSpritesheetNative,
+  bakeSpritesheetNativePT,
   buildAssetById,
   buildSampleCharacter,
   chatVoxelLLM,
   collapseVoxelCharacter,
   fetchLlmModels,
   getCollapseKindForRegistryId,
+  getSharedPTRenderer,
   inferKind,
   repairCharacter,
   validateCharacter,
@@ -54,11 +62,12 @@ import type {
   VoxelBakeSettings,
   VoxelCharacter,
   VoxelLibraryEntry,
+  VoxelPTBakeSettings,
   LlmSettings,
 } from '../types/voxel';
 import { applyImageWeaponGrip, reconstruct2x4ImageToVoxelCharacter, type WeaponGripMode } from '../lib/imageToVoxel';
 import type { FortressMapData, LanguageMode } from '../types/game';
-import { DEFAULT_VOXEL_BAKE_SETTINGS, VOXEL_8_ANGLES, normalizeVoxelBakeSettings } from '../types/voxel';
+import { DEFAULT_VOXEL_BAKE_SETTINGS, DEFAULT_VOXEL_PT_BAKE_SETTINGS, VOXEL_8_ANGLES, estimateAtlasAreaPct, normalizeVoxelBakeSettings, normalizeVoxelPTBakeSettings } from '../types/voxel';
 import { VOXEL_ASSET_REGISTRY, VOXEL_REGISTRY_BY_ID, resolveRegistryId } from '../data/voxelAssetRegistry';
 import {
   soundFX,
@@ -68,19 +77,35 @@ import {
   type ThemeSfxSlot,
 } from '../lib/audio';
 import {
+  DEFAULT_TERRAIN_PALETTE,
+  UI_THEME_PRESETS,
   activateServerVoxelTheme,
-  fetchServerVoxelTheme,
-  listServerVoxelThemes,
-  readLocalThemeBakeSettings,
   applyThemeUiTheme,
+  fetchServerVoxelTheme,
+  findUiThemePresetId,
+  listServerVoxelThemes,
+  normalizeThemeTerrainPalette,
+  readLocalThemeBakeSettings,
+  readLocalThemePTSettings,
+  readLocalThemeTerrainPalette,
   readLocalThemeTextConfig,
+  readLocalThemeUiTheme,
+  resolveThemeTerrainPalette,
+  terrainPaletteEquals,
   saveServerVoxelTheme,
   saveServerVoxelThemeAtlas,
   saveServerVoxelThemeBakeSettings,
   saveServerVoxelThemeTextConfig,
+  saveServerVoxelThemeUiTheme,
   slugifyThemeId,
   writeLocalThemeBakeSettings,
+  writeLocalThemePTSettings,
+  writeLocalThemeTerrainPalette,
+  writeLocalThemeUiTheme,
   type ThemeFactionActor,
+  type ThemeTerrainPalette,
+  type ThemeTerrainPaletteKey,
+  type ThemeUiTheme,
   type VoxelThemeSummary,
   type VoxelThemeTextConfig,
 } from '../lib/voxelThemes';
@@ -126,6 +151,28 @@ const writeLightingBaseline = (themeId: string, bs: VoxelBakeSettings): Lighting
 
 const lightingEqual = (a: LightingSnapshot, b: LightingSnapshot): boolean =>
   LIGHTING_KEYS.every((k) => a[k] === b[k]);
+
+/** PT-only bake settings live in localStorage only (global key, not per-theme,
+ *  never saved into the theme). Read on editor open, written on every change. */
+const PT_SETTINGS_KEY = 'battle1_pt_bake_v1';
+
+const readPTBakeSettings = (): VoxelPTBakeSettings => {
+  try {
+    const raw = localStorage.getItem(PT_SETTINGS_KEY);
+    if (!raw) return { ...DEFAULT_VOXEL_PT_BAKE_SETTINGS };
+    return normalizeVoxelPTBakeSettings(JSON.parse(raw) as Partial<VoxelPTBakeSettings>);
+  } catch {
+    return { ...DEFAULT_VOXEL_PT_BAKE_SETTINGS };
+  }
+};
+
+const writePTBakeSettings = (pt: VoxelPTBakeSettings): void => {
+  try {
+    localStorage.setItem(PT_SETTINGS_KEY, JSON.stringify(pt));
+  } catch {
+    /* quota / private mode — PT settings simply don't persist */
+  }
+};
 
 
 interface PromptChatMessage {
@@ -269,7 +316,52 @@ export function VoxelGeneratorView({ lang, onBack, initialThemeId, initialTab, o
   const [dir8, setDir8] = useState<number>(0);
   const [playing, setPlaying] = useState(true);
   const [shadow, setShadow] = useState(true);
-  const [previewBg, setPreviewBg] = useState<'checker' | 'dark' | 'light'>('light');
+  const [previewBg, setPreviewBg] = useState<'checker' | 'dark' | 'light' | 'terrain'>('light');
+  /**
+   * Ryan 19 Des: checkbox "Fake Voxel" setting render (voxelTerrain) —
+   * menentukan terrain latar preview digambar terasering (ON) atau lereng
+   * halus (OFF). Disimpan ke key setting render yang sama dipakai game.
+   */
+  const [fakeVoxel, setFakeVoxel] = useState<boolean>(() => loadSavedRenderSettings().voxelTerrain ?? true);
+  /**
+   * Ryan 20 Des: checkbox "Detail Noise Tanah" setting render (terrainDetail) —
+   * sama dengan toggle di panel grafik game (label identik). Saat OFF, shader
+   * mematikan seluruh blok noise tanah (uTerrainDetail=0) dan slider "Variasi
+   * Tekstur Detail" tidak berefek; saat ON slider mengatur kontras noise.
+   */
+  const [detailNoise, setDetailNoise] = useState<boolean>(() => loadSavedRenderSettings().terrainDetail ?? true);
+  /** Simpan satu flag render ke key setting yang dipakai game (tk_render_settings_v2). */
+  const persistRenderSetting = (patch: { voxelTerrain?: boolean; terrainDetail?: boolean }) => {
+    const cur = loadSavedRenderSettings();
+    saveRenderSettings({
+      resScale: cur.resScale ?? 0.5,
+      bilinearFilter: cur.bilinearFilter ?? true,
+      terrainDetail: patch.terrainDetail ?? cur.terrainDetail ?? true,
+      voxelTerrain: patch.voxelTerrain ?? cur.voxelTerrain ?? true,
+      zEffects: { ...DEFAULT_ZBUFFER_EFFECTS, ...(cur.zEffects ?? {}) },
+    });
+  };
+  const toggleFakeVoxel = () => {
+    const next = !fakeVoxel;
+    setFakeVoxel(next);
+    persistRenderSetting({ voxelTerrain: next });
+  };
+  const toggleDetailNoise = () => {
+    const next = !detailNoise;
+    setDetailNoise(next);
+    persistRenderSetting({ terrainDetail: next });
+  };
+  /** Ryan 19 Des: ukuran kotak preview untuk latar "Terrain" (resize-aware). */
+  const [previewBoxSize, setPreviewBoxSize] = useState<{ w: number; h: number }>({ w: 440, h: 300 });
+  useEffect(() => {
+    const el = previewBoxRef.current;
+    if (!el) return;
+    const measure = () => setPreviewBoxSize({ w: el.clientWidth, h: el.clientHeight });
+    measure();
+    const ro = new ResizeObserver(measure);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
   const [previewZoomPct, setPreviewZoomPct] = useState<number>(400);
   const [displayTime, setDisplayTime] = useState(0);
   const previewBoxRef = useRef<HTMLDivElement | null>(null);
@@ -280,16 +372,41 @@ export function VoxelGeneratorView({ lang, onBack, initialThemeId, initialTab, o
   const [bakeSettings, setBakeSettings] = useState<VoxelBakeSettings>(() =>
     normalizeVoxelBakeSettings(readLocalThemeBakeSettings(initialThemeId ?? 'default')),
   );
+  // PT-only settings: stored per-theme (localStorage + server JSON), with global fallback.
+  const [ptSettings, setPTSettings] = useState<VoxelPTBakeSettings>(() =>
+    normalizeVoxelPTBakeSettings(readLocalThemePTSettings(initialThemeId ?? 'default') ?? readPTBakeSettings()),
+  );
   const [bakeSaveBusy, setBakeSaveBusy] = useState(false);
   const [lightingBaseline, setLightingBaseline] = useState<LightingSnapshot | null>(() =>
     readLightingBaseline(initialThemeId ?? 'default'),
   );
 
-  const [settingTab, setSettingTab] = useState<'lighting' | 'ruin'>('lighting');
+  const [settingTab, setSettingTab] = useState<'lighting' | 'ruin' | 'palette'>('lighting');
   const [showChatGuide, setShowChatGuide] = useState(true);
   const [themes, setThemes] = useState<VoxelThemeSummary[]>([{ id: 'default', name: 'Default', updatedAt: 0, entryCount: VOXEL_ASSET_REGISTRY.length, builtin: true }]);
   const [activeThemeId, setActiveThemeId] = useState<string>(initialThemeId ?? 'default');
   const [selectedThemeId, setSelectedThemeId] = useState<string>(initialThemeId ?? 'default');
+  // Rect atlas tema saat ini (untuk perkiraan luas atlas live di slider ppv).
+  const [atlasRects, setAtlasRects] = useState<Record<string, { w: number; h: number; ppv?: number }> | null>(null);
+  const [atlasManifestPpv, setAtlasManifestPpv] = useState<number | null>(null);
+  useEffect(() => {
+    let alive = true;
+    setAtlasRects(null);
+    setAtlasManifestPpv(null);
+    void fetch(`/api/voxel-themes/${encodeURIComponent(selectedThemeId)}/atlas.json`, { cache: 'no-store' })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((man) => {
+        if (!alive || !man?.rects) return;
+        setAtlasRects(man.rects as Record<string, { w: number; h: number; ppv?: number }>);
+        setAtlasManifestPpv(typeof man.ppv === 'number' ? man.ppv : null);
+      })
+      .catch(() => { /* atlas belum ada — perkiraan tidak tersedia */ });
+    return () => { alive = false; };
+  }, [selectedThemeId]);
+  const atlasAreaPct = useMemo(
+    () => estimateAtlasAreaPct(atlasRects, bakeSettings, atlasManifestPpv),
+    [atlasRects, bakeSettings, atlasManifestPpv],
+  );
   const [themeBusy, setThemeBusy] = useState(false);
   const [serverError, setServerError] = useState('');
   const [library, setLibrary] = useState<VoxelLibraryEntry[]>([]);
@@ -302,6 +419,20 @@ export function VoxelGeneratorView({ lang, onBack, initialThemeId, initialTab, o
   const [themeMusic, setThemeMusic] = useState<ThemeMusicPack | undefined>(undefined);
   const [themeSfx, setThemeSfx] = useState<ThemeSfxPack | undefined>(undefined);
   const [themeFactions, setThemeFactions] = useState<ThemeFactionActor[] | undefined>(undefined);
+  const [themeUiTheme, setThemeUiTheme] = useState<ThemeUiTheme | undefined>(undefined);
+  const [themeTerrainPalette, setThemeTerrainPalette] = useState<Required<ThemeTerrainPalette>>(() => {
+    const tid = initialThemeId ?? 'default';
+    const base = normalizeThemeTerrainPalette(resolveThemeTerrainPalette({ id: tid, name: tid }));
+    const local = readLocalThemeTerrainPalette(tid);
+    return local ? normalizeThemeTerrainPalette({ ...base, ...local }) : base;
+  });
+  const [themeSaveSnapshot, setThemeSaveSnapshot] = useState<{
+    bakeSettings: VoxelBakeSettings;
+    ptSettings: VoxelPTBakeSettings;
+    uiTheme?: ThemeUiTheme;
+    terrainPalette: Required<ThemeTerrainPalette>;
+  } | null>(null);
+  const [savingUiTheme, setSavingUiTheme] = useState(false);
   const [playingMusicSlot, setPlayingMusicSlot] = useState<ThemeMusicSlot | null>(null);
   const [showTextEditor, setShowTextEditor] = useState(false);
   const [pasteHistory, setPasteHistory] = useState<PasteHistoryEntry[]>([]);
@@ -418,9 +549,25 @@ export function VoxelGeneratorView({ lang, onBack, initialThemeId, initialTab, o
     >(),
   );
 
+  const ptPreviewCacheRef = useRef(
+    new Map<string, { canvas: HTMLCanvasElement; frames: ReturnType<typeof bakeSpritesheetNative>['manifest']['frames']; cw: number; ch: number; dur: number; cols: number }>(),
+  );
+  const [ptPreview, setPtPreview] = useState<{
+    key: string;
+    /** Character the frame was baked from — stale frames are reused only for the same character. */
+    src: VoxelCharacter;
+    data: { canvas: HTMLCanvasElement; frames: ReturnType<typeof bakeSpritesheetNative>['manifest']['frames']; cw: number; ch: number; dur: number; cols: number };
+  } | null>(null);
+
   // Bake exact game-resolution sprite frames (pxPerVoxel = 1.0 + global bakeSettings)
   // Memoized separately from zoom so slider/wheel zoom runs at zero CPU cost.
   const bakedPreview = useMemo(() => {
+    // WebGL2 PT owns the preview for this character: skip the synchronous CPU
+    // bake entirely (wasted work + canvas-quality flash) and reuse the last PT
+    // frame's dims until the new PT frame arrives.
+    if (ptSettings.renderer === 'webgl2' && ptPreview?.src === previewCharacter) {
+      return ptPreview.data;
+    }
     // Image tab preview: bake the pending conversion without touching `current`.
     const targetAnim = showBreachedPreview ? 'idle' : activeAnim;
     const previewSource = previewCharacter; // pending image result only enters preview on Use This
@@ -474,11 +621,94 @@ export function VoxelGeneratorView({ lang, onBack, initialThemeId, initialTab, o
     }
     charMap.set(cacheKey, res);
     return res;
-  }, [current, previewCharacter, showBreachedPreview, collapseKind, activeAnim, dir8, shadow, bakeSettings, selectedSlotDef]);
+  }, [current, previewCharacter, showBreachedPreview, collapseKind, activeAnim, dir8, shadow, bakeSettings, selectedSlotDef, ptSettings.renderer, ptPreview]);
+
+  const ptPreviewMeta = useMemo(() => {
+    const targetAnim = showBreachedPreview ? 'idle' : activeAnim;
+    const clip = previewCharacter.animations?.[targetAnim];
+    const dur = showBreachedPreview ? 0 : (clip?.duration ?? 0);
+    const hasBlink = Boolean(
+      previewCharacter.lights && Object.values(previewCharacter.lights).some((l) => Boolean(l?.blink)),
+    );
+    const cols = showBreachedPreview
+      ? 1
+      : dur > 0.01
+        ? selectedSlotDef?.kind === 'tree' || hasBlink
+          ? 4
+          : 2
+        : 1;
+    const useShadow = showBreachedPreview ? true : shadow;
+    const key = `${previewCharacter.name}|${showBreachedPreview ? 1 : 0}|${collapseKind}|${targetAnim}|${dir8}|${useShadow ? 1 : 0}|${cols}|${JSON.stringify(bakeSettings)}|${JSON.stringify(ptSettings)}|${JSON.stringify(themeTerrainPalette)}`;
+    return { targetAnim, dur, cols, useShadow, key };
+  }, [previewCharacter, showBreachedPreview, collapseKind, activeAnim, dir8, shadow, bakeSettings, ptSettings, themeTerrainPalette, selectedSlotDef]);
+
+  useEffect(() => {
+    if (ptSettings.renderer !== 'webgl2') return;
+    const ptRenderer = getSharedPTRenderer();
+    if (!ptRenderer) return;
+    const { targetAnim, dur, cols, useShadow, key } = ptPreviewMeta;
+    const cached = ptPreviewCacheRef.current.get(key);
+    if (cached) {
+      setPtPreview({ key, src: previewCharacter, data: cached });
+      return;
+    }
+    let cancelled = false;
+    const timer = window.setTimeout(() => {
+      void (async () => {
+        try {
+          const bakedPT = await bakeSpritesheetNativePT(
+            previewCharacter,
+            {
+              angles: [dir8],
+              anims: [targetAnim],
+              framesPerClip: cols,
+              pxPerVoxel: 1.0,
+              groundShadow: useShadow,
+              bakeSettings,
+              ptSettings,
+              terrainPalette: themeTerrainPalette,
+            },
+            ptRenderer,
+          );
+          if (cancelled) return;
+          const cw = Math.max(1, bakedPT.manifest.cellWidth ?? bakedPT.manifest.spriteSize);
+          const ch = Math.max(1, bakedPT.manifest.cellHeight ?? bakedPT.manifest.spriteSize);
+          const data = {
+            canvas: bakedPT.canvas,
+            frames: bakedPT.manifest.frames,
+            cw,
+            ch,
+            dur,
+            cols: Math.max(1, bakedPT.manifest.frames.length),
+          };
+          if (ptPreviewCacheRef.current.size >= 16) {
+            const oldest = ptPreviewCacheRef.current.keys().next().value;
+            if (oldest !== undefined) ptPreviewCacheRef.current.delete(oldest);
+          }
+          ptPreviewCacheRef.current.set(key, data);
+          setPtPreview({ key, src: previewCharacter, data });
+        } catch {
+          // WebGL2 PT failed — drop the stale frame so the CPU fallback takes
+          // over (unless a newer bake is already in flight).
+          if (!cancelled) setPtPreview(null);
+        }
+      })();
+    }, 60);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [ptSettings, ptPreviewMeta, previewCharacter, dir8, bakeSettings, themeTerrainPalette]);
+
+  // Show the LAST PT frame while a new bake is in flight (stale-while-revalidate)
+  // instead of flashing the CPU canvas bake; CPU bake only for the very first
+  // paint, canvas2d renderer, or PT failure.
+  const activePreview =
+    ptSettings.renderer === 'webgl2' && ptPreview ? ptPreview.data : bakedPreview;
 
   const zoomScale = (imgPending ? 800 : previewZoomPct) / 400; // pending image: preview zoomed in to judge weapon grip
-  const zoomedDrawW = Math.max(1, Math.round(bakedPreview.cw * zoomScale));
-  const zoomedDrawH = Math.max(1, Math.round(bakedPreview.ch * zoomScale));
+  const zoomedDrawW = Math.max(1, Math.round(activePreview.cw * zoomScale));
+  const zoomedDrawH = Math.max(1, Math.round(activePreview.ch * zoomScale));
   const previewCanvasW = zoomedDrawW + 24;
   const previewCanvasH = zoomedDrawH + 24;
 
@@ -507,7 +737,7 @@ export function VoxelGeneratorView({ lang, onBack, initialThemeId, initialTab, o
     let last = performance.now();
     const W = previewCanvasW;
     const H = previewCanvasH;
-    const { frames, dur } = bakedPreview;
+    const { frames, dur } = activePreview;
 
     const bakedFrames: HTMLCanvasElement[] = frames.map((fr) => {
       const fc = document.createElement('canvas');
@@ -525,7 +755,7 @@ export function VoxelGeneratorView({ lang, onBack, initialThemeId, initialTab, o
         const dh = Math.max(1, Math.round(fr.h * zoomScale));
         const ox = Math.floor((W - dw) / 2);
         const oy = Math.floor((H - dh) / 2);
-        fctx.drawImage(bakedPreview.canvas, fr.x, fr.y, fr.w, fr.h, ox, oy, dw, dh);
+        fctx.drawImage(activePreview.canvas, fr.x, fr.y, fr.w, fr.h, ox, oy, dw, dh);
       }
       return fc;
     });
@@ -561,7 +791,7 @@ export function VoxelGeneratorView({ lang, onBack, initialThemeId, initialTab, o
     };
     raf = requestAnimationFrame(loop);
     return () => cancelAnimationFrame(raf);
-  }, [bakedPreview, zoomScale, previewCanvasW, previewCanvasH]);
+  }, [activePreview, zoomScale, previewCanvasW, previewCanvasH]);
 
   const pushSystem = useCallback((text: string, isError = false) => {
     setMessages((prev) => [...prev, { id: uid(), role: 'system', text, at: Date.now(), isError }]);
@@ -895,61 +1125,176 @@ export function VoxelGeneratorView({ lang, onBack, initialThemeId, initialTab, o
     }
   };
 
+  const bakeAutoSaveTimerRef = useRef<number | null>(null);
+  const pendingBakePayloadRef = useRef<{
+    themeId: string;
+    bakeSettings: VoxelBakeSettings;
+    ptSettings: VoxelPTBakeSettings;
+    uiTheme?: ThemeUiTheme;
+    textConfig?: VoxelThemeTextConfig;
+  } | null>(null);
+
+  const flushPendingBakeSave = useCallback(async () => {
+    if (bakeAutoSaveTimerRef.current !== null) {
+      window.clearTimeout(bakeAutoSaveTimerRef.current);
+      bakeAutoSaveTimerRef.current = null;
+    }
+    const pending = pendingBakePayloadRef.current;
+    pendingBakePayloadRef.current = null;
+    if (!pending) return;
+    try {
+      await saveServerVoxelThemeBakeSettings(pending.themeId, pending.bakeSettings, {
+        ptBakeSettings: pending.ptSettings,
+        ...(pending.uiTheme ? { uiTheme: pending.uiTheme } : {}),
+        fallbackTextConfig: pending.textConfig,
+      });
+    } catch {
+      // keep localStorage copy intact if offline / static mode
+    }
+  }, []);
+
+  const scheduleBakeAutoSave = useCallback(
+    (
+      themeId: string,
+      nextBake: VoxelBakeSettings,
+      nextPt: VoxelPTBakeSettings,
+      nextUi?: ThemeUiTheme,
+      nextTextConfig?: VoxelThemeTextConfig,
+    ) => {
+      pendingBakePayloadRef.current = {
+        themeId,
+        bakeSettings: nextBake,
+        ptSettings: nextPt,
+        uiTheme: nextUi,
+        textConfig: nextTextConfig,
+      };
+      if (bakeAutoSaveTimerRef.current !== null) {
+        window.clearTimeout(bakeAutoSaveTimerRef.current);
+      }
+      bakeAutoSaveTimerRef.current = window.setTimeout(() => {
+        void flushPendingBakeSave();
+      }, 450);
+    },
+    [flushPendingBakeSave],
+  );
+
+  useEffect(() => {
+    return () => {
+      void flushPendingBakeSave();
+    };
+  }, [flushPendingBakeSave]);
+
+  const applyLoadedThemeData = useCallback((themeId: string, data: Awaited<ReturnType<typeof fetchServerVoxelTheme>>) => {
+    const nextEntries = data.entries ?? [];
+    setLibrary(nextEntries);
+    setThemeTextConfig(data.textConfig ?? readLocalThemeTextConfig(themeId) ?? {});
+    setThemeMusic(data.music);
+    setThemeSfx(data.sfx);
+    setThemeFactions(data.factions);
+    const localUi = readLocalThemeUiTheme(themeId);
+    const nextUiTheme = localUi ?? data.uiTheme;
+    setThemeUiTheme(nextUiTheme);
+    const serverPaletteBase = normalizeThemeTerrainPalette(
+      resolveThemeTerrainPalette({ id: themeId, name: data.name ?? themeId, terrainPalette: data.terrainPalette }),
+    );
+    const localPalette = readLocalThemeTerrainPalette(themeId);
+    const nextPalette = localPalette
+      ? normalizeThemeTerrainPalette({ ...serverPaletteBase, ...localPalette })
+      : serverPaletteBase;
+    setThemeTerrainPalette(nextPalette);
+    applyThemeUiTheme(nextUiTheme, nextPalette);
+    soundFX.setThemeAudio(data.music ?? null, data.sfx ?? null, themeId);
+    setPlayingMusicSlot(null);
+
+    const serverBake = data.bakeSettings ?? data.textConfig?.bakeSettings;
+    const localBake = readLocalThemeBakeSettings(themeId);
+    // TEMA MENANG (Ryan 20 Des 2026): field yang ada di JSON tema dipakai,
+    // localStorage hanya mengisi field yang belum ada di tema (tema lama tanpa
+    // ppv*). Dulu local menang penuh — PC lain yang local-nya masih default
+    // menimpa slider custom dari tema, lalu sync-back menimpa JSON tema.
+    const mergedBake = normalizeVoxelBakeSettings(localBake ? { ...localBake, ...(serverBake ?? {}) } : serverBake);
+    setBakeSettings(mergedBake);
+
+    const serverPt = data.ptBakeSettings ?? data.textConfig?.ptBakeSettings;
+    const localPt = readLocalThemePTSettings(themeId);
+    const mergedPt = normalizeVoxelPTBakeSettings(
+      localPt ? { ...(serverPt ?? {}), ...localPt } : (serverPt ?? readPTBakeSettings()),
+    );
+    setPTSettings(mergedPt);
+
+    // Baseline for the explicit Save button: palette stays dirty until saved
+    // through the button, while auto-saved bake/PT/UI values start clean.
+    setThemeSaveSnapshot({
+      bakeSettings: mergedBake,
+      ptSettings: mergedPt,
+      uiTheme: nextUiTheme,
+      terrainPalette: serverPaletteBase,
+    });
+
+    // Sync any newer local edits back up to server so theme JSON never drifts stale
+    if (localUi && (!data.uiTheme || JSON.stringify(localUi) !== JSON.stringify(data.uiTheme))) {
+      void saveServerVoxelThemeUiTheme(themeId, localUi).catch(() => {});
+    }
+    if (localBake || localPt) {
+      const serverNormBake = serverBake ? normalizeVoxelBakeSettings(serverBake) : null;
+      const serverNormPt = serverPt ? normalizeVoxelPTBakeSettings(serverPt) : null;
+      // Sync-back hanya kalau server BELUM punya bakeSettings, atau merged
+      // mengisi field yang server tidak punya (tema lama tanpa ppv*) — karena
+      // merged di atas tema-menang, beda vs server HANYA bisa dari itu.
+      // Kalau server sudah punya nilai ppv, local yang beda TIDAK ditimpa ke server.
+      const bakeDiffers = Boolean(localBake && (!serverNormBake || JSON.stringify(mergedBake) !== JSON.stringify(serverNormBake)));
+      if (serverNormBake && localBake) writeLocalThemeBakeSettings(themeId, mergedBake);
+      const ptDiffers = Boolean(localPt && (!serverNormPt || JSON.stringify(mergedPt) !== JSON.stringify(serverNormPt)));
+      if (bakeDiffers || ptDiffers) {
+        void saveServerVoxelThemeBakeSettings(themeId, mergedBake, {
+          ptBakeSettings: mergedPt,
+          ...(nextUiTheme ? { uiTheme: nextUiTheme } : {}),
+          fallbackTextConfig: data.textConfig,
+        }).catch(() => {});
+      }
+    }
+
+    setSelectedThemeId(themeId);
+    syncPreviewToTheme(nextEntries, slotChoiceRef.current);
+  }, [syncPreviewToTheme]);
+
   const loadThemeEntries = useCallback(async (themeId: string) => {
     setThemeBusy(true);
     setServerError('');
     try {
+      await flushPendingBakeSave();
       const data = await fetchServerVoxelTheme(themeId);
-      const nextEntries = data.entries ?? [];
-      setLibrary(nextEntries);
-      setThemeTextConfig(data.textConfig ?? readLocalThemeTextConfig(themeId) ?? {});
-      setThemeMusic(data.music);
-      setThemeSfx(data.sfx);
-      setThemeFactions(data.factions);
-      applyThemeUiTheme(data.uiTheme, data.terrainPalette);
-      soundFX.setThemeAudio(data.music ?? null, data.sfx ?? null, themeId);
-      setPlayingMusicSlot(null);
-      setBakeSettings(normalizeVoxelBakeSettings(data.bakeSettings ?? data.textConfig?.bakeSettings ?? readLocalThemeBakeSettings(themeId)));
-      setSelectedThemeId(themeId);
-      syncPreviewToTheme(nextEntries, slotChoiceRef.current);
+      applyLoadedThemeData(themeId, data);
     } catch (err) {
       setServerError(err instanceof Error ? err.message : String(err));
     } finally {
       setThemeBusy(false);
     }
-  }, [syncPreviewToTheme]);
+  }, [applyLoadedThemeData, flushPendingBakeSave]);
 
   const refreshServerThemes = useCallback(async (preferThemeId?: string) => {
     setThemeBusy(true);
     setServerError('');
     try {
+      await flushPendingBakeSave();
       const res = await listServerVoxelThemes();
       setThemes(res.themes);
       setActiveThemeId(res.activeThemeId);
-      onThemeChanged?.(res.activeThemeId);
       const target = preferThemeId && res.themes.some((t) => t.id === preferThemeId)
         ? preferThemeId
         : res.activeThemeId;
-      setSelectedThemeId(target);
+      if (!preferThemeId) {
+        onThemeChanged?.(res.activeThemeId);
+      }
       const data = await fetchServerVoxelTheme(target);
-      const nextEntries = data.entries ?? [];
-      setLibrary(nextEntries);
-      setThemeTextConfig(data.textConfig ?? readLocalThemeTextConfig(target) ?? {});
-      setThemeMusic(data.music);
-      setThemeSfx(data.sfx);
-      setThemeFactions(data.factions);
-      applyThemeUiTheme(data.uiTheme, data.terrainPalette);
-      soundFX.setThemeAudio(data.music ?? null, data.sfx ?? null, target);
-      setPlayingMusicSlot(null);
-      setBakeSettings(normalizeVoxelBakeSettings(data.bakeSettings ?? data.textConfig?.bakeSettings ?? readLocalThemeBakeSettings(target)));
-      syncPreviewToTheme(nextEntries, slotChoiceRef.current);
+      applyLoadedThemeData(target, data);
     } catch (err) {
       setServerError(err instanceof Error ? err.message : String(err));
       setLibrary(readLegacyLocalLibrary());
     } finally {
       setThemeBusy(false);
     }
-  }, [onThemeChanged, syncPreviewToTheme]);
+  }, [applyLoadedThemeData, flushPendingBakeSave, onThemeChanged]);
 
   useEffect(() => {
     void refreshServerThemes(initialThemeId);
@@ -990,8 +1335,12 @@ export function VoxelGeneratorView({ lang, onBack, initialThemeId, initialTab, o
         name: themeName,
         entries: nextEntries,
         bakeSettings,
+        ptBakeSettings: ptSettings,
+        ...(themeUiTheme ? { uiTheme: themeUiTheme } : {}),
+        terrainPalette: normalizeThemeTerrainPalette(themeTerrainPalette),
         activate: false,
       });
+      writeLocalThemeTerrainPalette(selectedThemeId, normalizeThemeTerrainPalette(themeTerrainPalette));
       setLibrary(nextEntries);
       await refreshServerThemes(selectedThemeId);
       soundFX.playHorn();
@@ -1003,12 +1352,13 @@ export function VoxelGeneratorView({ lang, onBack, initialThemeId, initialTab, o
     } finally {
       setApplyingAsset(false);
     }
-  }, [bakeSettings, current, flashPasteNotice, lang, library, refreshServerThemes, selectedThemeId, slotChoice, themes]);
+  }, [bakeSettings, current, flashPasteNotice, lang, library, ptSettings, refreshServerThemes, selectedThemeId, slotChoice, themeTerrainPalette, themeUiTheme, themes]);
 
   const activateSelectedTheme = async () => {
     setThemeBusy(true);
     setServerError('');
     try {
+      await flushPendingBakeSave();
       await activateServerVoxelTheme(selectedThemeId);
       setActiveThemeId(selectedThemeId);
       onThemeChanged?.(selectedThemeId);
@@ -1030,12 +1380,90 @@ export function VoxelGeneratorView({ lang, onBack, initialThemeId, initialTab, o
     return map;
   }, [library]);
 
+  const markAutoSavedSettings = (nextBake: VoxelBakeSettings, nextPt: VoxelPTBakeSettings, nextUi?: ThemeUiTheme) => {
+    // Bake/PT/UI edits are auto-saved; keep them out of the explicit-save dirty
+    // state so only explicit fields (terrain palette) keep the Save button blinking.
+    setThemeSaveSnapshot((prev) =>
+      prev
+        ? {
+            ...prev,
+            bakeSettings: normalizeVoxelBakeSettings(nextBake),
+            ptSettings: normalizeVoxelPTBakeSettings(nextPt),
+            ...(nextUi !== undefined ? { uiTheme: nextUi } : {}),
+          }
+        : prev,
+    );
+  };
+
   const updateBakeSetting = <K extends keyof VoxelBakeSettings>(key: K, value: VoxelBakeSettings[K]) => {
-    setBakeSettings((prev) => {
-      const next = normalizeVoxelBakeSettings({ ...prev, [key]: value });
-      writeLocalThemeBakeSettings(selectedThemeId, next);
+    const next = normalizeVoxelBakeSettings({ ...bakeSettings, [key]: value });
+    setBakeSettings(next);
+    writeLocalThemeBakeSettings(selectedThemeId, next);
+    scheduleBakeAutoSave(selectedThemeId, next, ptSettings, themeUiTheme, themeTextConfig);
+    markAutoSavedSettings(next, ptSettings, themeUiTheme);
+  };
+
+  const updatePTSetting = <K extends keyof VoxelPTBakeSettings>(key: K, value: VoxelPTBakeSettings[K]) => {
+    const next = normalizeVoxelPTBakeSettings({ ...ptSettings, [key]: value });
+    setPTSettings(next);
+    writeLocalThemePTSettings(selectedThemeId, next);
+    writePTBakeSettings(next);
+    scheduleBakeAutoSave(selectedThemeId, bakeSettings, next, themeUiTheme, themeTextConfig);
+    markAutoSavedSettings(bakeSettings, next, themeUiTheme);
+  };
+
+  const updateTerrainPaletteColor = (key: ThemeTerrainPaletteKey, hex: string) => {
+    setThemeTerrainPalette((prev) => {
+      const next = normalizeThemeTerrainPalette({ ...prev, [key]: hex });
+      writeLocalThemeTerrainPalette(selectedThemeId, next);
       return next;
     });
+  };
+
+  /** Ryan 19 Des: kontras/variasi tekstur detail tanah (0 lembut — 2 kasar). */
+  const updateTerrainPaletteDetail = (v: number) => {
+    setThemeTerrainPalette((prev) => {
+      const next = normalizeThemeTerrainPalette({ ...prev, detailContrast: v });
+      writeLocalThemeTerrainPalette(selectedThemeId, next);
+      return next;
+    });
+  };
+
+  const resetTerrainPalette = () => {
+    const next = normalizeThemeTerrainPalette(DEFAULT_TERRAIN_PALETTE);
+    setThemeTerrainPalette(next);
+    writeLocalThemeTerrainPalette(selectedThemeId, next);
+  };
+
+  const themePaletteDirty = Boolean(
+    themeSaveSnapshot && !terrainPaletteEquals(themeTerrainPalette, themeSaveSnapshot.terrainPalette),
+  );
+  const themeSaveDirty = Boolean(
+    themeSaveSnapshot &&
+      (themePaletteDirty ||
+        JSON.stringify(normalizeVoxelBakeSettings(bakeSettings)) !== JSON.stringify(themeSaveSnapshot.bakeSettings) ||
+        JSON.stringify(normalizeVoxelPTBakeSettings(ptSettings)) !== JSON.stringify(themeSaveSnapshot.ptSettings) ||
+        JSON.stringify(themeUiTheme ?? null) !== JSON.stringify(themeSaveSnapshot.uiTheme ?? null)),
+  );
+
+  const activeUiPresetId = useMemo(() => findUiThemePresetId(themeUiTheme), [themeUiTheme]);
+
+  const selectUiThemePreset = async (presetId: string) => {
+    const preset = UI_THEME_PRESETS.find((p) => p.id === presetId);
+    if (!preset) return;
+    soundFX.playClick();
+    setThemeUiTheme(preset.theme);
+    writeLocalThemeUiTheme(selectedThemeId, preset.theme);
+    applyThemeUiTheme(preset.theme);
+    setSavingUiTheme(true);
+    try {
+      await saveServerVoxelThemeUiTheme(selectedThemeId, preset.theme);
+      setThemeSaveSnapshot((prev) => (prev ? { ...prev, uiTheme: preset.theme } : prev));
+    } catch (err) {
+      setServerError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSavingUiTheme(false);
+    }
   };
 
   const selectedThemeSummary = useMemo(
@@ -1087,15 +1515,36 @@ export function VoxelGeneratorView({ lang, onBack, initialThemeId, initialTab, o
   const saveBakeSettingsToTheme = async () => {
     setBakeSaveBusy(true);
     setServerError('');
+    if (bakeAutoSaveTimerRef.current !== null) {
+      window.clearTimeout(bakeAutoSaveTimerRef.current);
+      bakeAutoSaveTimerRef.current = null;
+    }
+    pendingBakePayloadRef.current = null;
     try {
       const normalized = normalizeVoxelBakeSettings(bakeSettings);
-      const saved = await saveServerVoxelThemeBakeSettings(selectedThemeId, normalized, themeTextConfig);
+      const normalizedPt = normalizeVoxelPTBakeSettings(ptSettings);
+      const normalizedPalette = normalizeThemeTerrainPalette(themeTerrainPalette);
+      const saved = await saveServerVoxelThemeBakeSettings(selectedThemeId, normalized, {
+        ptBakeSettings: normalizedPt,
+        ...(themeUiTheme ? { uiTheme: themeUiTheme } : {}),
+        terrainPalette: normalizedPalette,
+        fallbackTextConfig: themeTextConfig,
+      });
       if (saved.usedTextFallback) {
-        setThemeTextConfig((prev) => ({ ...prev, bakeSettings: normalized }));
+        setThemeTextConfig((prev) => ({ ...prev, bakeSettings: normalized, ptBakeSettings: normalizedPt }));
       }
+      writeLocalThemeTerrainPalette(selectedThemeId, normalizedPalette);
       setBakeSettings(normalized);
+      setPTSettings(normalizedPt);
+      setThemeTerrainPalette(normalizedPalette);
+      setThemeSaveSnapshot({
+        bakeSettings: normalized,
+        ptSettings: normalizedPt,
+        uiTheme: themeUiTheme,
+        terrainPalette: normalizedPalette,
+      });
       pushSystem(
-        `${L('Setting lighting & bake disimpan ke tema', 'Lighting & bake settings saved to theme')} "${selectedThemeName}" (${selectedThemeId}).`,
+        `${L('Semua setting Global Bake, PT, Palet Tanah & Warna UI disimpan ke tema', 'All Global Bake, PT, Terrain Palette & UI Color settings saved to theme')} "${selectedThemeName}" (${selectedThemeId}).`,
       );
       soundFX.playHorn();
     } catch (err) {
@@ -1107,22 +1556,60 @@ export function VoxelGeneratorView({ lang, onBack, initialThemeId, initialTab, o
 
   /** Bake ALL 36 game assets (selected theme overrides + defaults) into ONE 4096x4096 1:1 voxel atlas & publish to server! */
   const [exportingAtlas, setExportingAtlas] = useState(false);
+  const bakeAbortRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    return () => {
+      bakeAbortRef.current?.abort();
+    };
+  }, []);
+
+  const stopAtlasBake = () => {
+    if (!bakeAbortRef.current) return;
+    soundFX.playClick();
+    bakeAbortRef.current.abort();
+  };
+
   const bakeAndPublishServerAtlas = async (alsoDownloadLocal: boolean, fullBake = false) => {
     if (exportingAtlas) return;
+    if (bakeAutoSaveTimerRef.current !== null) {
+      window.clearTimeout(bakeAutoSaveTimerRef.current);
+      bakeAutoSaveTimerRef.current = null;
+    }
+    pendingBakePayloadRef.current = null;
+    const ctrl = new AbortController();
+    bakeAbortRef.current = ctrl;
     setExportingAtlas(true);
     setServerError('');
     setAtlasBakeStatus(`0/${VOXEL_ASSET_REGISTRY.length}`);
     try {
       const normalizedBake = normalizeVoxelBakeSettings(bakeSettings);
+      const normalizedPt = normalizeVoxelPTBakeSettings(ptSettings);
+      const normalizedPalette = normalizeThemeTerrainPalette(themeTerrainPalette);
       let syncUpdatedAt: number | undefined;
       try {
-        const savedMeta = await saveServerVoxelThemeBakeSettings(selectedThemeId, normalizedBake, themeTextConfig);
+        const savedMeta = await saveServerVoxelThemeBakeSettings(selectedThemeId, normalizedBake, {
+          ptBakeSettings: normalizedPt,
+          ...(themeUiTheme ? { uiTheme: themeUiTheme } : {}),
+          terrainPalette: normalizedPalette,
+          fallbackTextConfig: themeTextConfig,
+        });
         syncUpdatedAt = savedMeta.updatedAt;
         if (savedMeta.usedTextFallback) {
-          setThemeTextConfig((prev) => ({ ...prev, bakeSettings: normalizedBake }));
+          setThemeTextConfig((prev) => ({ ...prev, bakeSettings: normalizedBake, ptBakeSettings: normalizedPt }));
         }
+        writeLocalThemeTerrainPalette(selectedThemeId, normalizedPalette);
+        setThemeSaveSnapshot({
+          bakeSettings: normalizedBake,
+          ptSettings: normalizedPt,
+          uiTheme: themeUiTheme,
+          terrainPalette: normalizedPalette,
+        });
       } catch (err) {
         console.warn('[bake] gagal menyimpan bakeSettings sebelum bake atlas:', err);
+      }
+      if (ctrl.signal.aborted) {
+        throw new DOMException('Atlas bake dibatalkan.', 'AbortError');
       }
       const { canvas, depthCanvas, manifest, stats } = await bakeDefaultThemeAtlas(
         1.0,
@@ -1132,8 +1619,11 @@ export function VoxelGeneratorView({ lang, onBack, initialThemeId, initialTab, o
         },
         normalizedBake,
         syncUpdatedAt,
-        { fullBake, cacheScope: selectedThemeId },
+        { fullBake, cacheScope: selectedThemeId, ptSettings, terrainPalette: normalizedPalette, signal: ctrl.signal },
       );
+      if (ctrl.signal.aborted) {
+        throw new DOMException('Atlas bake dibatalkan.', 'AbortError');
+      }
       const nextBaseline = fullBake || !lightingBaseline
         ? writeLightingBaseline(selectedThemeId, normalizedBake)
         : lightingBaseline;
@@ -1163,10 +1653,22 @@ export function VoxelGeneratorView({ lang, onBack, initialThemeId, initialTab, o
       );
       soundFX.playHorn();
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      setServerError(`${L('Bake atlas gagal', 'Atlas bake failed')}: ${msg}`);
-      pushSystem(`${L('Bake atlas gagal', 'Atlas bake failed')}: ${msg}`, true);
+      if (ctrl.signal.aborted || (err instanceof DOMException && err.name === 'AbortError')) {
+        pushSystem(
+          L(
+            'Bake atlas dihentikan. Anda bisa ubah setting terlebih dahulu lalu bake ulang.',
+            'Atlas bake stopped. You can adjust settings and bake again anytime.',
+          ),
+        );
+      } else {
+        const msg = err instanceof Error ? err.message : String(err);
+        setServerError(`${L('Bake atlas gagal', 'Atlas bake failed')}: ${msg}`);
+        pushSystem(`${L('Bake atlas gagal', 'Atlas bake failed')}: ${msg}`, true);
+      }
     } finally {
+      if (bakeAbortRef.current === ctrl) {
+        bakeAbortRef.current = null;
+      }
       setExportingAtlas(false);
       setAtlasBakeStatus('');
     }
@@ -1203,14 +1705,24 @@ export function VoxelGeneratorView({ lang, onBack, initialThemeId, initialTab, o
   const scrubMax = duration;
   const checkerStyle: React.CSSProperties = previewBg === 'checker'
     ? { backgroundImage: 'conic-gradient(#3a2c1e 25%, #241a11 0 50%, #3a2c1e 0 75%, #241a11 0)', backgroundSize: '24px 24px' }
-    : { background: previewBg === 'dark' ? '#14100b' : '#e8dcc3' };
+    : previewBg === 'terrain'
+      // Ryan 19 Des: latar digambar kanvas TerrainBakePreview; warna dasar hangat
+      // hanya untuk area tepi saat scroll.
+      ? { background: '#1a150e' }
+      : { background: previewBg === 'dark' ? '#14100b' : '#e8dcc3' };
 
   return (
-    <div className="w-full h-full flex flex-col bg-[#1A130D] text-[#EDE0C8]">
+    <div className="w-full h-full flex flex-col bg-[var(--ui-bg)] text-[var(--ui-text)]">
       {/* Header: User chooses Theme at the very top first, then switches tabs */}
-      <header className="flex items-center justify-between gap-2.5 border-b border-[#594126] bg-[#1D150E] px-3.5 py-2 shrink-0 flex-wrap">
+      <header className="flex items-center justify-between gap-2.5 border-b border-[var(--ui-border)] bg-[var(--ui-panel-deep)] px-3.5 py-2 shrink-0 flex-wrap">
         <div className="flex items-center gap-2.5 flex-wrap">
-          <button onClick={() => { soundFX.playClick(); onBack(); }} className="imperial-btn px-2.5 py-1.5 text-xs rounded-sm flex items-center gap-1.5">
+          <button
+            onClick={() => {
+              soundFX.playClick();
+              void flushPendingBakeSave().finally(() => onBack());
+            }}
+            className="imperial-btn px-2.5 py-1.5 text-xs rounded-sm flex items-center gap-1.5"
+          >
             <ArrowLeft className="w-3.5 h-3.5" />
             <span>{L('Kembali', 'Back')}</span>
           </button>
@@ -1380,17 +1892,17 @@ export function VoxelGeneratorView({ lang, onBack, initialThemeId, initialTab, o
       ) : (
       /* Body: 3-column layout (Left: Chat Agent | Center: Preview + Bake | Right: Theme & Asset List) */
       <div className="flex-1 min-h-0 grid lg:grid-cols-12">
-        {/* Center (order-2 on desktop): compact settings above + preview */}
-        <div className="lg:col-span-5 lg:order-2 overflow-y-auto p-2.5 space-y-2 min-h-0">
-          {/* Compact Global Lighting & Ruin Tuning (ABOVE Preview so changes are visible immediately without scrolling) */}
-          <section className="imperial-panel p-2.5 rounded-sm space-y-1.5 text-[10px]">
+        {/* Center (order-2 on desktop): compact settings above + preview without scrolling */}
+        <div className="lg:col-span-5 lg:order-2 overflow-y-auto p-2 space-y-1.5 min-h-0">
+          {/* Compact Global Lighting & Ruin Tuning */}
+          <section className="imperial-panel p-2 rounded-sm space-y-1 text-[10px]">
             <div className="flex items-center justify-between gap-1.5 flex-wrap">
               <div className="flex items-center gap-1.5 flex-wrap">
-                <span className="font-display text-xs font-bold text-[#F5DFAD] flex items-center gap-1">
+                <span className="font-display text-[11px] font-bold text-[#F5DFAD] flex items-center gap-1">
                   <Settings2 className="w-3.5 h-3.5 text-[#D4A13E]" />
                   {L('Global Setting', 'Global Settings')}
                 </span>
-                <div className="flex items-center gap-0.5 rounded-sm bg-[#140D07] p-0.5 border border-[#4A3620]">
+                <div className="flex items-center gap-0.5 rounded-sm bg-[var(--ui-inset)] p-0.5 border border-[var(--ui-border)]">
                   <button
                     type="button"
                     onClick={() => setSettingTab('lighting')}
@@ -1400,10 +1912,32 @@ export function VoxelGeneratorView({ lang, onBack, initialThemeId, initialTab, o
                   </button>
                   <button
                     type="button"
-                    onClick={() => setSettingTab('ruin')}
+                    onClick={() => {
+                      setSettingTab('ruin');
+                      if (!supportsBreachedPreview) {
+                        loadRegistryPreset('structure.command_hq');
+                      }
+                      setPreviewDamageState('breached');
+                    }}
                     className={`px-2 py-0.5 text-[10px] rounded-sm ${settingTab === 'ruin' ? 'bg-[#8F2D22] border border-[#E87A6B]/60 text-[#FFE8E4] font-bold' : 'text-[#D89A8E] hover:text-[#FFE0D8]'}`}
                   >
                     {L('Tuning Hancur', 'Ruins Tuning')}
+                  </button>
+                  <button
+                    type="button"
+                  onClick={() => {
+                    setSettingTab('palette');
+                    // Ryan 19 Des: tab Palet Tanah otomatis pakai latar Terrain (zoom 200%)
+                    setPreviewBg('terrain');
+                    setPreviewZoomPct(200);
+                  }}
+                    className={`px-2 py-0.5 text-[10px] rounded-sm flex items-center gap-1 ${settingTab === 'palette' ? 'imperial-btn-primary font-bold' : 'text-[#B6A489] hover:text-[#F5DFAD]'}`}
+                  >
+                    <Palette className="w-3 h-3" />
+                    <span>{L('Palet Tanah', 'Terrain Palette')}</span>
+                    {themePaletteDirty && (
+                      <span className="w-1.5 h-1.5 rounded-full bg-[#F5C56B] animate-pulse" aria-label={L('Belum disimpan', 'Unsaved')} />
+                    )}
                   </button>
                 </div>
               </div>
@@ -1412,8 +1946,14 @@ export function VoxelGeneratorView({ lang, onBack, initialThemeId, initialTab, o
                   type="button"
                   onClick={() => {
                     const def = { ...DEFAULT_VOXEL_BAKE_SETTINGS };
+                    const ptDef = { ...DEFAULT_VOXEL_PT_BAKE_SETTINGS };
                     setBakeSettings(def);
                     writeLocalThemeBakeSettings(selectedThemeId, def);
+                    setPTSettings(ptDef);
+                    writeLocalThemePTSettings(selectedThemeId, ptDef);
+                    writePTBakeSettings(ptDef);
+                    scheduleBakeAutoSave(selectedThemeId, def, ptDef, themeUiTheme, themeTextConfig);
+                    markAutoSavedSettings(def, ptDef, themeUiTheme);
                   }}
                   className="imperial-btn px-1.5 py-0.5 text-[10px] rounded-sm"
                 >
@@ -1423,19 +1963,57 @@ export function VoxelGeneratorView({ lang, onBack, initialThemeId, initialTab, o
                   type="button"
                   onClick={() => void saveBakeSettingsToTheme()}
                   disabled={bakeSaveBusy || themeBusy}
-                  className="imperial-btn-primary px-2 py-0.5 text-[10px] rounded-sm flex items-center gap-1 disabled:opacity-50 font-bold"
+                  className={`imperial-btn-primary px-2 py-0.5 text-[10px] rounded-sm flex items-center gap-1 disabled:opacity-50 font-bold transition-shadow ${themeSaveDirty ? 'animate-pulse ring-2 ring-[#F5C56B]/80 shadow-[0_0_12px_rgba(245,197,107,0.65)]' : ''}`}
+                  title={themeSaveDirty ? L('Ada perubahan belum disimpan', 'Unsaved changes') : undefined}
                 >
-                  <Save className="w-3 h-3" />
+                  <Save className={`w-3 h-3 ${themeSaveDirty ? 'animate-pulse' : ''}`} />
                   <span>{bakeSaveBusy ? L('Simpan…', 'Saving…') : L(`Simpan (${selectedThemeName})`, `Save (${selectedThemeName})`)}</span>
                 </button>
               </div>
             </div>
 
-            {settingTab === 'lighting' ? (
-              <div className="border border-[#47331F] bg-[#160F09] rounded-sm p-2 space-y-1.5">
-                <div className="grid grid-cols-2 sm:grid-cols-3 gap-x-2.5 gap-y-1">
+            {settingTab === 'palette' ? (
+              <div className="border border-[var(--ui-border)] bg-[var(--ui-inset)] rounded-sm p-1.5 space-y-1.5">
+                <TerrainPaletteEditor
+                  palette={themeTerrainPalette}
+                  onChange={updateTerrainPaletteColor}
+                  onReset={resetTerrainPalette}
+                  lang={lang}
+                />
+                {/* Ryan 19 Des: kontras variasi tekstur detail tanah — tersimpan di tema */}
+                <div className="pt-0.5 space-y-0.5">
+                  <div className="flex justify-between text-[#D6C5AA] leading-tight">
+                    <span>{L('Variasi Tekstur Detail', 'Texture Detail Variation')}</span>
+                    <span className="font-mono-num text-[#E6BA64]">
+                      {themeTerrainPalette.detailContrast < 0.35
+                        ? L('Lembut', 'Soft')
+                        : themeTerrainPalette.detailContrast > 1.65
+                          ? L('Kasar', 'Coarse')
+                          : `${themeTerrainPalette.detailContrast.toFixed(2)}×`}
+                    </span>
+                  </div>
+                  <input
+                    type="range"
+                    min={0}
+                    max={2}
+                    step={0.05}
+                    value={themeTerrainPalette.detailContrast}
+                    onChange={(e) => updateTerrainPaletteDetail(Number(e.target.value))}
+                    className="w-full h-3 accent-[#D4A13E]"
+                  />
+                  <p className="text-[10px] text-[#B6A489] leading-snug">
+                    {L(
+                      'Atur kasar/lembutnya noise tekstur tanah. Lihat hasilnya lewat latar "Terrain" di preview bake (ikon gunung).',
+                      'Adjust how coarse/soft the ground texture noise is. Check it via the "Terrain" bake-preview backdrop (mountain icon).',
+                    )}
+                  </p>
+                </div>
+              </div>
+            ) : settingTab === 'lighting' ? (
+              <div className="border border-[var(--ui-border)] bg-[var(--ui-inset)] rounded-sm p-1.5 space-y-1">
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-x-2 gap-y-0.5">
                   <label className="block">
-                    <div className="flex justify-between text-[#D6C5AA]">
+                    <div className="flex justify-between text-[#D6C5AA] leading-tight">
                       <span>{L('Matahari', 'Sun')}</span>
                       <span className="font-mono-num text-[#E6BA64]">{bakeSettings.sunIntensity.toFixed(2)}×</span>
                     </div>
@@ -1446,12 +2024,12 @@ export function VoxelGeneratorView({ lang, onBack, initialThemeId, initialTab, o
                       step={0.05}
                       value={bakeSettings.sunIntensity}
                       onChange={(e) => updateBakeSetting('sunIntensity', Number(e.target.value))}
-                      className="w-full h-3 accent-[#D4A13E]"
+                      className="w-full h-2.5 accent-[#D4A13E]"
                     />
                   </label>
 
                   <label className="block">
-                    <div className="flex justify-between text-[#D6C5AA]">
+                    <div className="flex justify-between text-[#D6C5AA] leading-tight">
                       <span>{L('Ambient', 'Ambient')}</span>
                       <span className="font-mono-num text-[#E6BA64]">{bakeSettings.ambientIntensity.toFixed(2)}×</span>
                     </div>
@@ -1462,43 +2040,28 @@ export function VoxelGeneratorView({ lang, onBack, initialThemeId, initialTab, o
                       step={0.05}
                       value={bakeSettings.ambientIntensity}
                       onChange={(e) => updateBakeSetting('ambientIntensity', Number(e.target.value))}
-                      className="w-full h-3 accent-[#D4A13E]"
+                      className="w-full h-2.5 accent-[#D4A13E]"
                     />
                   </label>
 
                   <label className="block">
-                    <div className="flex justify-between text-[#D6C5AA]">
+                    <div className="flex justify-between text-[#D6C5AA] leading-tight">
                       <span>{L('Ray AO', 'AO Rays')}</span>
                       <span className="font-mono-num text-[#E6BA64]">{bakeSettings.aoRays}</span>
                     </div>
                     <input
                       type="range"
                       min={0}
-                      max={16}
+                      max={32}
                       step={1}
                       value={bakeSettings.aoRays}
                       onChange={(e) => updateBakeSetting('aoRays', Number(e.target.value))}
-                      className="w-full h-3 accent-[#D4A13E]"
+                      className="w-full h-2.5 accent-[#D4A13E]"
                     />
-                  </label>
-
-                  <label className="flex items-start gap-1 text-[#D6C5AA] cursor-pointer">
-                    <input
-                      type="checkbox"
-                      checked={bakeSettings.shareSkyVis}
-                      onChange={(e) => updateBakeSetting('shareSkyVis', e.target.checked)}
-                      className="accent-[#D4A13E] mt-0.5"
-                    />
-                    <span>
-                      {L('Cache AO (1× untuk 8 arah)', 'Cache AO (1× for 8 directions)')}
-                      <span className="block text-[10px] text-[#9C8B74]">
-                        {L('Mati = hitung ulang ray AO per arah seperti dulu (lebih lambat, hasil sama).', 'Off = re-trace AO rays per direction like before (slower, same result).')}
-                      </span>
-                    </span>
                   </label>
 
                   <label className="block">
-                    <div className="flex justify-between text-[#D6C5AA]">
+                    <div className="flex justify-between text-[#D6C5AA] leading-tight">
                       <span>Gamma</span>
                       <span className="font-mono-num text-[#E6BA64]">{bakeSettings.gamma.toFixed(2)}</span>
                     </div>
@@ -1509,12 +2072,12 @@ export function VoxelGeneratorView({ lang, onBack, initialThemeId, initialTab, o
                       step={0.05}
                       value={bakeSettings.gamma}
                       onChange={(e) => updateBakeSetting('gamma', Number(e.target.value))}
-                      className="w-full h-3 accent-[#D4A13E]"
+                      className="w-full h-2.5 accent-[#D4A13E]"
                     />
                   </label>
 
                   <label className="block">
-                    <div className="flex justify-between text-[#D6C5AA]">
+                    <div className="flex justify-between text-[#D6C5AA] leading-tight">
                       <span>{L('Azimuth', 'Azimuth')}</span>
                       <span className="font-mono-num text-[#E6BA64]">{bakeSettings.sunAzimuth}°</span>
                     </div>
@@ -1525,12 +2088,12 @@ export function VoxelGeneratorView({ lang, onBack, initialThemeId, initialTab, o
                       step={5}
                       value={bakeSettings.sunAzimuth}
                       onChange={(e) => updateBakeSetting('sunAzimuth', Number(e.target.value))}
-                      className="w-full h-3 accent-[#D4A13E]"
+                      className="w-full h-2.5 accent-[#D4A13E]"
                     />
                   </label>
 
                   <label className="block">
-                    <div className="flex justify-between text-[#D6C5AA]">
+                    <div className="flex justify-between text-[#D6C5AA] leading-tight">
                       <span>{L('Elevasi', 'Elevation')}</span>
                       <span className="font-mono-num text-[#E6BA64]">{bakeSettings.sunElevation}°</span>
                     </div>
@@ -1541,24 +2104,172 @@ export function VoxelGeneratorView({ lang, onBack, initialThemeId, initialTab, o
                       step={1}
                       value={bakeSettings.sunElevation}
                       onChange={(e) => updateBakeSetting('sunElevation', Number(e.target.value))}
-                      className="w-full h-3 accent-[#D4A13E]"
+                      className="w-full h-2.5 accent-[#D4A13E]"
                     />
                   </label>
+
+                  <label className="block">
+                    <div className="flex justify-between text-[#D6C5AA] leading-tight">
+                      <span>{L('Pantulan GI', 'GI Bounces')}</span>
+                      <span className="font-mono-num text-[#E6BA64]">{ptSettings.giBounces}</span>
+                    </div>
+                    <input
+                      type="range"
+                      min={1}
+                      max={3}
+                      step={1}
+                      value={ptSettings.giBounces}
+                      onChange={(e) => updatePTSetting('giBounces', Number(e.target.value))}
+                      className="w-full h-2.5 accent-[#D4A13E]"
+                    />
+                  </label>
+
+                  <label className="block">
+                    <div className="flex justify-between text-[#D6C5AA] leading-tight">
+                      <span>{L('Intensitas GI', 'GI Strength')}</span>
+                      <span className="font-mono-num text-[#E6BA64]">{ptSettings.giStrength.toFixed(2)}×</span>
+                    </div>
+                    <input
+                      type="range"
+                      min={0}
+                      max={2}
+                      step={0.05}
+                      value={ptSettings.giStrength}
+                      onChange={(e) => updatePTSetting('giStrength', Number(e.target.value))}
+                      className="w-full h-2.5 accent-[#D4A13E]"
+                    />
+                  </label>
+
+                  <label className="block">
+                    <div className="flex justify-between text-[#D6C5AA] leading-tight">
+                      <span>{L('Pantulan Terrain', 'Terrain Bounce')}</span>
+                      <span className="font-mono-num text-[#E6BA64]">{ptSettings.groundBounceStrength}%</span>
+                    </div>
+                    <input
+                      type="range"
+                      min={0}
+                      max={100}
+                      step={5}
+                      value={ptSettings.groundBounceStrength}
+                      onChange={(e) => updatePTSetting('groundBounceStrength', Number(e.target.value))}
+                      className="w-full h-2.5 accent-[#D4A13E]"
+                    />
+                  </label>
+
+                  <label className="block">
+                    <div className="flex justify-between text-[#D6C5AA] leading-tight">
+                      <span>{L('MaxDist Ray', 'Ray MaxDist')}</span>
+                      <span className="font-mono-num text-[#E6BA64]">{ptSettings.maxDomeDist}</span>
+                    </div>
+                    <input
+                      type="range"
+                      min={1}
+                      max={64}
+                      step={1}
+                      value={ptSettings.maxDomeDist}
+                      onChange={(e) => updatePTSetting('maxDomeDist', Number(e.target.value))}
+                      className="w-full h-2.5 accent-[#D4A13E]"
+                    />
+                  </label>
+
+                  <label className="block">
+                    <div className="flex justify-between text-[#D6C5AA] leading-tight">
+                      <span>Penumbra</span>
+                      <span className="font-mono-num text-[#E6BA64]">{ptSettings.sunSoftness.toFixed(3)}</span>
+                    </div>
+                    <input
+                      type="range"
+                      min={0}
+                      max={0.2}
+                      step={0.005}
+                      value={ptSettings.sunSoftness}
+                      onChange={(e) => updatePTSetting('sunSoftness', Number(e.target.value))}
+                      className="w-full h-2.5 accent-[#D4A13E]"
+                    />
+                  </label>
+
+                  <div className="flex items-end pb-0.5 text-[9px] text-[#8F7C62] font-mono-num">
+                    WebGL2 PT · Lanczos · AO Cache
+                  </div>
                 </div>
 
-                <div className="flex items-center justify-between gap-2 flex-wrap pt-1 border-t border-[#2E2012]">
-                  <label className="flex items-center gap-1.5 text-[#D6C5AA]">
-                    <span>{L('Downsample:', 'Downsample:')}</span>
+                <div className="flex items-center gap-x-2.5 gap-y-1 flex-wrap pt-1 border-t border-[var(--ui-border)]/50">
+                  <label className="flex items-center gap-1 text-[#D6C5AA]">
+                    <span>{L('AO:', 'AO:')}</span>
+                    <select
+                      value={ptSettings.aoMode}
+                      onChange={(e) => updatePTSetting('aoMode', e.target.value as VoxelPTBakeSettings['aoMode'])}
+                      className="imperial-inset px-1 py-0.5 text-[10px] rounded-sm font-mono-num"
+                    >
+                      <option value="ray">ray</option>
+                      <option value="analytic">analytic</option>
+                      <option value="off">off</option>
+                    </select>
+                  </label>
+                  <label className="flex items-center gap-1 text-[#D6C5AA]">
+                    <span>{L('Bayangan:', 'Shadow:')}</span>
+                    <select
+                      value={ptSettings.shadowMode}
+                      onChange={(e) => updatePTSetting('shadowMode', e.target.value as VoxelPTBakeSettings['shadowMode'])}
+                      className="imperial-inset px-1 py-0.5 text-[10px] rounded-sm font-mono-num"
+                    >
+                      <option value="dome">Dome</option>
+                      <option value="sun">{L('Matahari', 'Sun')}</option>
+                    </select>
+                  </label>
+                  <label className="flex items-center gap-1 text-[#D6C5AA]">
+                    <span>{L('Tone:', 'Tone:')}</span>
+                    <select
+                      value={ptSettings.toneMap}
+                      onChange={(e) => updatePTSetting('toneMap', e.target.value as VoxelPTBakeSettings['toneMap'])}
+                      className="imperial-inset px-1 py-0.5 text-[10px] rounded-sm font-mono-num"
+                    >
+                      <option value="aces">aces</option>
+                      <option value="classic">classic</option>
+                    </select>
+                  </label>
+                  <label className="flex items-center gap-1 text-[#D6C5AA]">
+                    <span>{L('SSAA:', 'SSAA:')}</span>
                     <select
                       value={bakeSettings.maxSupersample}
                       onChange={(e) => updateBakeSetting('maxSupersample', Number(e.target.value))}
-                      className="imperial-inset px-1.5 py-0.5 text-[10px] rounded-sm font-mono-num"
+                      className="imperial-inset px-1 py-0.5 text-[10px] rounded-sm font-mono-num"
                     >
-                      <option value={1}>1× ({L('Tercepat', 'Fastest')})</option>
-                      <option value={2}>2× (AA {L('Cepat', 'Fast')})</option>
-                      <option value={3}>3× ({L('Standar', 'Standard')})</option>
-                      <option value={4}>4× (Max AA)</option>
+                      <option value={1}>1×</option>
+                      <option value={2}>2×</option>
+                      <option value={3}>3×</option>
+                      <option value={4}>4×</option>
                     </select>
+                  </label>
+                  <label
+                    className="flex items-center gap-1 text-[#D6C5AA] cursor-pointer"
+                    title={L('Denoise A-trous setelah pass path-trace (hanya mode ray).', 'A-trous denoise after the path-trace passes (ray mode only).')}
+                  >
+                    <input
+                      type="checkbox"
+                      checked={ptSettings.denoise}
+                      onChange={(e) => updatePTSetting('denoise', e.target.checked)}
+                      className="accent-[#D4A13E]"
+                    />
+                    <span>Denoise</span>
+                  </label>
+                  <label className="flex items-center gap-1 text-[#D6C5AA] cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={ptSettings.emissiveGI}
+                      onChange={(e) => updatePTSetting('emissiveGI', e.target.checked)}
+                      className="accent-[#D4A13E]"
+                    />
+                    <span>{L('Lentera GI', 'Lantern GI')}</span>
+                  </label>
+                  <label className="flex items-center gap-1 text-[#D6C5AA] cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={ptSettings.softShadows}
+                      onChange={(e) => updatePTSetting('softShadows', e.target.checked)}
+                      className="accent-[#D4A13E]"
+                    />
+                    <span>{L('Bayangan Halus', 'Soft Shadows')}</span>
                   </label>
                   <label className="flex items-center gap-1 text-[#D6C5AA] cursor-pointer">
                     <input
@@ -1567,16 +2278,95 @@ export function VoxelGeneratorView({ lang, onBack, initialThemeId, initialTab, o
                       onChange={(e) => updateBakeSetting('sharpen', e.target.checked)}
                       className="accent-[#D4A13E]"
                     />
-                    <span>{L('Sharpen', 'Sharpen')}</span>
+                    <span>Sharpen</span>
                   </label>
+                </div>
+
+                {/* Resolusi bake (ppv) per kategori — disimpan di JSON tema (bakeSettings).
+                    Default: Bangunan 1, Flora Fauna 1, Karakter 2, Bayangan 0.5.
+                    Ubah slider -> otomatis tersimpan ke tema -> Full Bake ulang. */}
+                <div className="pt-1.5 border-t border-[var(--ui-border)]/50">
+                  <div className="text-[#E6BA64] text-[11px] font-semibold pb-1">
+                    {L('Resolusi Bake (ppv) per Kategori', 'Bake Resolution (ppv) per Category')}
+                  </div>
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-x-3 gap-y-2">
+                    <label className="block">
+                      <div className="flex justify-between text-[#D6C5AA] leading-tight">
+                        <span title={L('Struktur & dinding', 'Structures & walls')}>{L('Bangunan', 'Buildings')}</span>
+                        <span className="font-mono-num text-[#E6BA64]">{bakeSettings.ppvBuilding.toFixed(2)}×</span>
+                      </div>
+                      <input type="range" min={0.5} max={2} step={0.05} value={bakeSettings.ppvBuilding}
+                        onChange={(e) => updateBakeSetting('ppvBuilding', Number(e.target.value))}
+                        className="w-full h-2.5 accent-[#D4A13E]" />
+                    </label>
+                    <label className="block">
+                      <div className="flex justify-between text-[#D6C5AA] leading-tight">
+                        <span title={L('Pohon, semak & fauna', 'Trees, shrubs & fauna')}>{L('Flora Fauna', 'Flora & Fauna')}</span>
+                        <span className="font-mono-num text-[#E6BA64]">{bakeSettings.ppvFlora.toFixed(2)}×</span>
+                      </div>
+                      <input type="range" min={0.5} max={2} step={0.05} value={bakeSettings.ppvFlora}
+                        onChange={(e) => updateBakeSetting('ppvFlora', Number(e.target.value))}
+                        className="w-full h-2.5 accent-[#D4A13E]" />
+                    </label>
+                    <label className="block">
+                      <div className="flex justify-between text-[#D6C5AA] leading-tight">
+                        <span title={L('Unit & siege (12 def) — 2x lebih tajam saat zoom close-up', 'Units & siege (12 defs) — 2x sharper on close-up zoom')}>{L('Karakter', 'Characters')}</span>
+                        <span className="font-mono-num text-[#E6BA64]">{bakeSettings.ppvCharacter.toFixed(2)}×</span>
+                      </div>
+                      <input type="range" min={0.5} max={2} step={0.05} value={bakeSettings.ppvCharacter}
+                        onChange={(e) => updateBakeSetting('ppvCharacter', Number(e.target.value))}
+                        className="w-full h-2.5 accent-[#D4A13E]" />
+                    </label>
+                    <label className="block">
+                      <div className="flex justify-between text-[#D6C5AA] leading-tight">
+                        <span title={L('Semua bayangan tanah (gshadow_*) pakai satu nilai ini', 'All ground shadows (gshadow_*) use this one value')}>{L('Bayangan', 'Shadows')}</span>
+                        <span className="font-mono-num text-[#E6BA64]">{bakeSettings.ppvShadow.toFixed(2)}×</span>
+                      </div>
+                      <input type="range" min={0.2} max={1} step={0.05} value={bakeSettings.ppvShadow}
+                        onChange={(e) => updateBakeSetting('ppvShadow', Number(e.target.value))}
+                        className="w-full h-2.5 accent-[#D4A13E]" />
+                    </label>
+                  </div>
+                  <div className={`text-[10px] pt-1 ${atlasAreaPct !== null && atlasAreaPct > 100 ? 'text-red-400 font-semibold' : atlasAreaPct !== null && atlasAreaPct > 90 ? 'text-yellow-300' : 'text-[#8F7C62]'}`}>
+                    {atlasAreaPct !== null
+                      ? atlasAreaPct > 100
+                        ? L(`Perkiraan luas atlas: ${atlasAreaPct.toFixed(1)}% — TIDAK MUAT di 4096×4096! Turunkan salah satu slider lalu Full Bake ulang.`, `Estimated atlas area: ${atlasAreaPct.toFixed(1)}% — DOES NOT FIT 4096×4096! Lower a slider, then Full Bake again.`)
+                        : L(`Perkiraan luas atlas: ${atlasAreaPct.toFixed(1)}% dari 4096×4096 (dari manifest atlas tema ini).`, `Estimated atlas area: ${atlasAreaPct.toFixed(1)}% of 4096×4096 (from this theme's atlas manifest).`)
+                      : L('Perkiraan luas atlas: belum ada atlas tema ini — bake sekali dulu. Default 1/1/2/0.5 terukur 82–93% di tema lain.', 'Estimated atlas area: no atlas for this theme yet — bake once first. Default 1/1/2/0.5 measured 82–93% on other themes.')}
+                  </div>
                 </div>
               </div>
             ) : (
-              <div className="border border-[#47331F] bg-[#160F09] rounded-sm p-2 space-y-1.5">
-                <div className="grid grid-cols-2 gap-x-3 gap-y-1">
+              <div className="border border-[var(--ui-border)] bg-[var(--ui-inset)] rounded-sm p-1.5 space-y-1.5">
+                <div className="flex items-center gap-1 flex-wrap">
+                  <span className="text-[#B6A489] mr-0.5">{L('Contoh Hancur:', 'Ruin Sample:')}</span>
+                  {(
+                    [
+                      ['structure.command_hq', L('Markas', 'HQ')],
+                      ['wall.perimeter_h', L('Tembok', 'Wall')],
+                      ['structure.main_gate', L('Gerbang', 'Gate')],
+                      ['structure.house', L('Rumah', 'House')],
+                      ['structure.market', L('Pasar', 'Market')],
+                      ['siege.heavy_artillery', L('Artileri', 'Artillery')],
+                    ] as const
+                  ).map(([regId, lbl]) => (
+                    <button
+                      key={regId}
+                      type="button"
+                      onClick={() => {
+                        loadRegistryPreset(regId);
+                        setPreviewDamageState('breached');
+                      }}
+                      className={`px-1.5 py-0.5 text-[10px] rounded-sm ${canonicalSelectedSlot === regId && showBreachedPreview ? 'imperial-btn-primary font-bold' : 'imperial-btn'}`}
+                    >
+                      {lbl}
+                    </button>
+                  ))}
+                </div>
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-x-2.5 gap-y-1">
                   <label className="block">
-                    <div className="flex justify-between text-[#D6C5AA]">
-                      <span>{L('Tinggi Bangunan', 'Building Height')}</span>
+                    <div className="flex justify-between text-[#D6C5AA] leading-tight">
+                      <span>{L('Tinggi Bangunan', 'Bldg Height')}</span>
                       <span className="font-mono-num text-[#E6BA64]">{Math.round(bakeSettings.ruinHeightRatio * 100)}%</span>
                     </div>
                     <input
@@ -1586,13 +2376,13 @@ export function VoxelGeneratorView({ lang, onBack, initialThemeId, initialTab, o
                       step={0.02}
                       value={bakeSettings.ruinHeightRatio}
                       onChange={(e) => updateBakeSetting('ruinHeightRatio', Number(e.target.value))}
-                      className="w-full h-3 accent-[#D4A13E]"
+                      className="w-full h-2.5 accent-[#D4A13E]"
                     />
                   </label>
 
                   <label className="block">
-                    <div className="flex justify-between text-[#D6C5AA]">
-                      <span>{L('Tinggi Tembok/Gerbang', 'Wall/Gate Height')}</span>
+                    <div className="flex justify-between text-[#D6C5AA] leading-tight">
+                      <span>{L('Tinggi Tembok', 'Wall Height')}</span>
                       <span className="font-mono-num text-[#E6BA64]">{Math.round(bakeSettings.wallRuinHeightRatio * 100)}%</span>
                     </div>
                     <input
@@ -1602,13 +2392,13 @@ export function VoxelGeneratorView({ lang, onBack, initialThemeId, initialTab, o
                       step={0.02}
                       value={bakeSettings.wallRuinHeightRatio}
                       onChange={(e) => updateBakeSetting('wallRuinHeightRatio', Number(e.target.value))}
-                      className="w-full h-3 accent-[#D4A13E]"
+                      className="w-full h-2.5 accent-[#D4A13E]"
                     />
                   </label>
 
                   <label className="block">
-                    <div className="flex justify-between text-[#D6C5AA]">
-                      <span>{L('Sebaran Puing', 'Rubble Spread')}</span>
+                    <div className="flex justify-between text-[#D6C5AA] leading-tight">
+                      <span>{L('Sebaran Puing', 'Spread')}</span>
                       <span className="font-mono-num text-[#E6BA64]">{Math.round(bakeSettings.ruinSpread * 100)}%</span>
                     </div>
                     <input
@@ -1618,13 +2408,13 @@ export function VoxelGeneratorView({ lang, onBack, initialThemeId, initialTab, o
                       step={0.01}
                       value={bakeSettings.ruinSpread}
                       onChange={(e) => updateBakeSetting('ruinSpread', Number(e.target.value))}
-                      className="w-full h-3 accent-[#D4A13E]"
+                      className="w-full h-2.5 accent-[#D4A13E]"
                     />
                   </label>
 
                   <label className="block">
-                    <div className="flex justify-between text-[#D6C5AA]">
-                      <span>{L('Intensitas Gosong', 'Scorch / Char')}</span>
+                    <div className="flex justify-between text-[#D6C5AA] leading-tight">
+                      <span>{L('Gosong', 'Scorch')}</span>
                       <span className="font-mono-num text-[#E6BA64]">{Math.round(bakeSettings.ruinScorch * 100)}%</span>
                     </div>
                     <input
@@ -1634,7 +2424,7 @@ export function VoxelGeneratorView({ lang, onBack, initialThemeId, initialTab, o
                       step={0.05}
                       value={bakeSettings.ruinScorch}
                       onChange={(e) => updateBakeSetting('ruinScorch', Number(e.target.value))}
-                      className="w-full h-3 accent-[#D4A13E]"
+                      className="w-full h-2.5 accent-[#D4A13E]"
                     />
                   </label>
                 </div>
@@ -1643,37 +2433,37 @@ export function VoxelGeneratorView({ lang, onBack, initialThemeId, initialTab, o
           </section>
 
           {/* Preview */}
-          <section className="imperial-panel p-3 rounded-sm space-y-2">
-            <div className="flex items-center gap-2 flex-wrap">
-              <label className="text-[11px] font-bold text-[#E6BA64] shrink-0" htmlFor="asset-name-input">{L('Nama aset:', 'Asset name:')}</label>
-              <input
-                id="asset-name-input"
-                value={assetNameDraft}
-                onChange={(e) => {
-                  const v = e.target.value;
-                  setAssetNameDraft(v);
-                  if (v.trim()) setCurrent((prev) => ({ ...prev, name: v }));
-                }}
-                placeholder={L('mis. Spearman Majapahit Baru', 'e.g. New Majapahit Spearman')}
-                className="imperial-inset px-2 py-1 text-xs rounded-sm text-[#F5DFAD] min-w-[200px] flex-1 max-w-[320px]"
-              />
-              <span className="text-[10px] text-[#8F7C62]">{L('tersimpan saat Apply ke Tema', 'saved on Apply to Theme')}</span>
-            </div>
+          <section className="imperial-panel p-2.5 rounded-sm space-y-1.5">
             <div className="flex items-center justify-between gap-2 flex-wrap">
-              <h2 className="font-display text-xs sm:text-sm font-bold text-[#F5DFAD] flex items-center gap-1.5">
-                <Box className="w-4 h-4 text-[#D4A13E]" />
-                <span>{L('Preview Bake (1px/voxel)', 'Baked Preview (1px/voxel)')}</span>
-                <span className="text-[10px] font-mono-num px-1.5 py-0.5 rounded-sm bg-[#241A11] border border-[#594126] text-[#E6BA64]">
-                  {slotChoice !== 'none' ? slotChoice : (current.name ?? 'Voxel')} · {bakedPreview.cw}×{bakedPreview.ch}px ({bakedPreview.cols}f · {previewZoomPct}%)
+              <h2 className="font-display text-xs font-bold text-[#F5DFAD] flex items-center gap-1.5">
+                <Box className="w-3.5 h-3.5 text-[#D4A13E]" />
+                <span>{L('Preview Bake', 'Baked Preview')}</span>
+                <span className="text-[10px] font-mono-num px-1.5 py-0.5 rounded-sm bg-[var(--ui-inset)] border border-[var(--ui-border)] text-[#E6BA64]">
+                  {previewBg === 'terrain'
+                    ? `${L('Terrain Dummy · tanpa flora/fauna', 'Dummy Terrain · no flora/fauna')} · ${previewZoomPct}%`
+                    : `${slotChoice !== 'none' ? slotChoice : (current.name ?? 'Voxel')} · ${bakedPreview.cw}×${bakedPreview.ch}px (${bakedPreview.cols}f · ${previewZoomPct}%)`}
                 </span>
               </h2>
-              <div className="flex gap-1.5 flex-wrap items-center">
+              <div className="flex items-center gap-1.5 flex-1 min-w-[160px] max-w-[260px]">
+                <input
+                  id="asset-name-input"
+                  value={assetNameDraft}
+                  onChange={(e) => {
+                    const v = e.target.value;
+                    setAssetNameDraft(v);
+                    if (v.trim()) setCurrent((prev) => ({ ...prev, name: v }));
+                  }}
+                  placeholder={L('Nama aset…', 'Asset name…')}
+                  className="imperial-inset px-2 py-0.5 text-[11px] rounded-sm text-[#F5DFAD] w-full"
+                />
+              </div>
+              <div className="flex gap-1 flex-wrap items-center">
                 {supportsBreachedPreview && (
-                  <div className="flex items-center gap-0.5 rounded-sm bg-[#160F09] p-0.5 border border-[#594126] mr-1">
+                  <div className="flex items-center gap-0.5 rounded-sm bg-[var(--ui-inset)] p-0.5 border border-[var(--ui-border)] mr-1">
                     <button
                       type="button"
                       onClick={() => setPreviewDamageState('intact')}
-                      className={`px-2 py-0.5 text-[11px] rounded-sm ${!showBreachedPreview ? 'imperial-btn-primary font-bold' : 'text-[#B6A489] hover:text-[#F5DFAD]'}`}
+                      className={`px-2 py-0.5 text-[10px] rounded-sm ${!showBreachedPreview ? 'imperial-btn-primary font-bold' : 'text-[#B6A489] hover:text-[#F5DFAD]'}`}
                     >
                       {L('Utuh', 'Intact')}
                     </button>
@@ -1683,14 +2473,14 @@ export function VoxelGeneratorView({ lang, onBack, initialThemeId, initialTab, o
                         setPreviewDamageState('breached');
                         setSettingTab('ruin');
                       }}
-                      className={`px-2 py-0.5 text-[11px] rounded-sm ${showBreachedPreview ? 'bg-[#8F2D22] border border-[#E87A6B]/70 text-[#FFE8E4] font-bold' : 'text-[#D89A8E] hover:text-[#FFE0D8]'}`}
+                      className={`px-2 py-0.5 text-[10px] rounded-sm ${showBreachedPreview ? 'bg-[#8F2D22] border border-[#E87A6B]/70 text-[#FFE8E4] font-bold' : 'text-[#D89A8E] hover:text-[#FFE0D8]'}`}
                     >
                       {L('Versi Hancur', 'Breached')}
                     </button>
                   </div>
                 )}
                 {!showBreachedPreview && animNames.map((a) => (
-                  <button key={a} onClick={() => { setPreviewAnim(a); timeRef.current = 0; }} className={`px-2 py-0.5 text-[11px] rounded-sm ${a === activeAnim ? 'imperial-btn-primary' : 'imperial-btn'}`}>{a}</button>
+                  <button key={a} onClick={() => { setPreviewAnim(a); timeRef.current = 0; }} className={`px-1.5 py-0.5 text-[10px] rounded-sm ${a === activeAnim ? 'imperial-btn-primary' : 'imperial-btn'}`}>{a}</button>
                 ))}
               </div>
             </div>
@@ -1711,10 +2501,22 @@ export function VoxelGeneratorView({ lang, onBack, initialThemeId, initialTab, o
               }}
               onMouseUp={() => { previewDragRef.current.active = false; }}
               onMouseLeave={() => { previewDragRef.current.active = false; }}
-              className="imperial-inset rounded-sm p-2 h-[380px] overflow-auto flex select-none cursor-grab active:cursor-grabbing"
+              className="imperial-inset rounded-sm p-2 h-[290px] xl:h-[325px] overflow-auto flex relative select-none cursor-grab active:cursor-grabbing"
               style={checkerStyle}
               title={L('Scroll mouse untuk zoom, drag untuk geser', 'Scroll mouse wheel to zoom, drag to pan')}
             >
+              {previewBg === 'terrain' && (
+                <div className="absolute inset-0 overflow-hidden pointer-events-none rounded-sm z-0">
+                  <TerrainBakePreview
+                    palette={themeTerrainPalette}
+                    zoomPct={previewZoomPct}
+                    fakeVoxel={fakeVoxel}
+                    terrainDetail={detailNoise}
+                    fillWidth={previewBoxSize.w}
+                    fillHeight={previewBoxSize.h}
+                  />
+                </div>
+              )}
               <canvas
                 ref={canvasRef}
                 width={previewCanvasW}
@@ -1726,7 +2528,7 @@ export function VoxelGeneratorView({ lang, onBack, initialThemeId, initialTab, o
                   flexShrink: 0,
                   imageRendering: previewZoomPct >= 400 ? 'pixelated' : 'auto',
                 }}
-                className="block pixel-canvas"
+                className="block pixel-canvas relative z-10"
               />
             </div>
 
@@ -1757,7 +2559,7 @@ export function VoxelGeneratorView({ lang, onBack, initialThemeId, initialTab, o
                   type="button"
                   onClick={() => {
                     const boxW = (previewBoxRef.current?.clientWidth ?? 440) - 24;
-                    const boxH = (previewBoxRef.current?.clientHeight ?? 380) - 24;
+                    const boxH = (previewBoxRef.current?.clientHeight ?? 310) - 24;
                     const fitScale = Math.max(0.25, Math.min(boxW / bakedPreview.cw, boxH / bakedPreview.ch));
                     setPreviewZoomPct(Math.max(100, Math.min(1200, Math.round((fitScale * 400) / 25) * 25)));
                   }}
@@ -1787,9 +2589,34 @@ export function VoxelGeneratorView({ lang, onBack, initialThemeId, initialTab, o
                 <button key={a.id} onClick={() => setDir8(a.id)} className={`px-1.5 py-0.5 rounded-sm ${a.id === dir8 ? 'imperial-btn-primary' : 'imperial-btn'}`}>{a.label} {a.sub}</button>
               ))}
               <span className="text-[#D6C5AA] font-bold ml-1">BG:</span>
-              {(['checker', 'dark', 'light'] as const).map((b) => (
-                <button key={b} onClick={() => setPreviewBg(b)} className={`px-1.5 py-0.5 rounded-sm capitalize ${b === previewBg ? 'imperial-btn-primary' : 'imperial-btn'}`}>{b === 'checker' ? 'Alpha' : b}</button>
+              {(['checker', 'dark', 'light', 'terrain'] as const).map((b) => (
+                <button
+                  key={b}
+                  onClick={() => {
+                    setPreviewBg(b);
+                    if (b === 'terrain') setPreviewZoomPct(200); // zoom acuan terrain (mirip tampilan game)
+                  }}
+                  className={`px-1.5 py-0.5 rounded-sm capitalize flex items-center gap-1 ${b === previewBg ? 'imperial-btn-primary' : 'imperial-btn'}`}
+                >
+                  {b === 'checker' ? 'Alpha' : b === 'terrain' ? <><Mountain className="w-3 h-3" />Terrain</> : b}
+                </button>
               ))}
+              <button
+                type="button"
+                onClick={toggleFakeVoxel}
+                className={`px-1.5 py-0.5 rounded-sm ${fakeVoxel ? 'imperial-btn-primary' : 'imperial-btn'}`}
+                title={L('Terasering fake voxel saat render (setting render game)', 'Fake voxel terracing at render time (game render setting)')}
+              >
+                {L('Fake Voxel', 'Fake Voxel')} {fakeVoxel ? 'ON' : 'OFF'}
+              </button>
+              <button
+                type="button"
+                onClick={toggleDetailNoise}
+                className={`px-1.5 py-0.5 rounded-sm ${detailNoise ? 'imperial-btn-primary' : 'imperial-btn'}`}
+                title={L('Detail noise tanah saat render — slider Variasi Tekstur Detail mengatur kontrasnya saat ON (setting render game)', 'Terrain noise detail at render time — the Texture Detail Variation slider controls its contrast when ON (game render setting)')}
+              >
+                {L('Detail Noise', 'Detail Noise')} {detailNoise ? 'ON' : 'OFF'}
+              </button>
               <label className="flex items-center gap-1 ml-1 text-[#D6C5AA]"><input type="checkbox" checked={shadow} onChange={(e) => setShadow(e.target.checked)} className="accent-[#D4A13E]" /> Shadow</label>
             </div>
 
@@ -1882,7 +2709,7 @@ export function VoxelGeneratorView({ lang, onBack, initialThemeId, initialTab, o
         </div>
 
         {/* Right (order-3 on desktop): Server Voxel Themes & Always-Visible Asset List */}
-        <div className="lg:col-span-3 lg:order-3 overflow-y-auto p-3 space-y-3 min-h-0 border-t lg:border-t-0 lg:border-l border-[#594126] bg-[#1A120A]">
+        <div className="lg:col-span-3 lg:order-3 overflow-y-auto p-3 space-y-3 min-h-0 border-t lg:border-t-0 lg:border-l border-[var(--ui-border)] bg-[var(--ui-panel-deep)]">
           <section className="imperial-panel p-3 rounded-sm space-y-2.5">
             <div className="flex items-center justify-between gap-2 flex-wrap">
               <h3 className="font-display text-xs font-bold text-[#F5DFAD] flex items-center gap-1.5">
@@ -1927,11 +2754,21 @@ export function VoxelGeneratorView({ lang, onBack, initialThemeId, initialTab, o
                   >
                     {L('Full Bake (semua aset)', 'Full Bake (all assets)')}
                   </button>
+                  {exportingAtlas && (
+                    <button
+                      type="button"
+                      onClick={stopAtlasBake}
+                      className="px-2 py-0.5 rounded-sm text-[10px] font-bold bg-[#8F241A] hover:bg-[#B32D20] border border-[#F08A7A] text-[#FFE5E0]"
+                    >
+                      <Square className="w-2.5 h-2.5 inline mr-1 fill-current" />
+                      {L('Stop Bake', 'Stop Bake')}
+                    </button>
+                  )}
                 </div>
               </div>
             )}
 
-            <div className="flex items-center justify-between gap-2 text-[10px] border-t border-[#47331F] pt-2">
+            <div className="flex items-center justify-between gap-2 text-[10px] border-t border-[var(--ui-border)]/60 pt-2">
               <span className="text-[#B6A489]">{L('Status Atlas Server:', 'Server Atlas Status:')}</span>
               {isServerAtlasReady ? (
                 <span className="px-2 py-0.5 rounded-sm bg-[#1D3520] border border-[#54C77B]/60 text-[#CFFFD8] font-bold">
@@ -1940,7 +2777,14 @@ export function VoxelGeneratorView({ lang, onBack, initialThemeId, initialTab, o
               ) : (
                 <span className="px-2 py-0.5 rounded-sm bg-[#3A2714] border border-[#E6BA64]/60 text-[#F5DFAD]">
                   ⚠ {selectedThemeSummary?.hasBakedAtlas
-                    ? L(`Perlu Re-bake (${selectedThemeSummary.atlasStatusReason ?? 'stale'})`, `Needs Re-bake (${selectedThemeSummary.atlasStatusReason ?? 'stale'})`)
+                    ? L(
+                        selectedThemeSummary.atlasStatusReason === 'incomplete'
+                          ? 'Atlas Belum Lengkap (perlu Full Bake)'
+                          : selectedThemeSummary.atlasStatusReason === 'bake_settings_changed'
+                            ? 'Perlu Re-bake (setting bake berubah)'
+                            : 'Perlu Re-bake (aset berubah)',
+                        `Needs Re-bake (${selectedThemeSummary.atlasStatusReason ?? 'stale'})`,
+                      )
                     : L('Belum Dibake', 'Not Baked Yet')}
                 </span>
               )}
@@ -1950,6 +2794,16 @@ export function VoxelGeneratorView({ lang, onBack, initialThemeId, initialTab, o
               <button onClick={() => void bakeAndPublishServerAtlas(false)} disabled={exportingAtlas} className="imperial-btn-primary px-3 py-1.5 text-xs rounded-sm flex items-center gap-1.5 disabled:opacity-50 font-bold">
                 <Layers className="w-3.5 h-3.5" /> {exportingAtlas ? `${L('Baking Atlas 4096²', 'Baking 4096² Atlas')} ${atlasBakeStatus}` : L('Bake ke Server (Inkremental)', 'Bake to Server (Incremental)')}
               </button>
+              {exportingAtlas && (
+                <button
+                  type="button"
+                  onClick={stopAtlasBake}
+                  className="px-3 py-1.5 text-xs rounded-sm flex items-center gap-1.5 font-bold bg-[#8F241A] hover:bg-[#B32D20] border border-[#F08A7A] text-[#FFE5E0]"
+                  title={L('Hentikan proses bake sekarang jika ada setting yang lupa diubah', 'Stop baking now if you forgot to change something')}
+                >
+                  <Square className="w-3 h-3 fill-current" /> {L('Stop Bake', 'Stop Bake')}
+                </button>
+              )}
               <button onClick={() => void bakeAndPublishServerAtlas(false, true)} disabled={exportingAtlas} className="imperial-btn px-3 py-1.5 text-xs rounded-sm flex items-center gap-1.5 disabled:opacity-50" title={L('Abaikan cache, bake ulang semua aset (wajib setelah ubah lighting)', 'Ignore cache, rebake every asset (required after lighting changes)')}>
                 <RefreshCw className="w-3.5 h-3.5" /> {L('Full Bake', 'Full Bake')}
               </button>
@@ -1964,8 +2818,64 @@ export function VoxelGeneratorView({ lang, onBack, initialThemeId, initialTab, o
               </button>
             </div>
 
+            <div className="text-[10px] text-[#B6A489] border border-[var(--ui-border)]/60 bg-[var(--ui-inset)] rounded-sm px-2.5 py-1.5">
+              {L(
+                'Resolusi bake diatur slider di atas (Bangunan 1 / Flora Fauna 1 / Karakter 2 / Bayangan 0.5) dan tersimpan di JSON tema — bukan di localStorage. Ukuran di layar saat zoom normal tidak berubah. Full Bake ulang per tema untuk menerapkan; kalau luas atlas >100% jangan bake dulu, turunkan slider.',
+                'Bake resolution is set by the sliders above (Buildings 1 / Flora & Fauna 1 / Characters 2 / Shadows 0.5) and saved in the theme JSON — not in localStorage. On-screen size at normal zoom is unchanged. Full Bake each theme to apply; if atlas area is over 100%, lower a slider first.',
+              )}
+            </div>
+
+            {/* 20 Curated UI Background Themes Selector */}
+            <div className="border border-[var(--ui-border)] bg-[var(--ui-inset)] rounded-sm p-2 space-y-1.5 text-[10px]">
+              <div className="flex items-center justify-between gap-2 flex-wrap">
+                <span className="font-display font-bold text-[#E6BA64] flex items-center gap-1.5 text-[11px]">
+                  <Palette className="w-3.5 h-3.5" />
+                  {L('Tema Warna UI (20 Pilihan)', 'UI Color Theme (20 Presets)')}
+                </span>
+                <span className="text-[#9E8B70] truncate max-w-[140px]">
+                  {savingUiTheme
+                    ? L('Menyimpan…', 'Saving…')
+                    : (lang === 'en'
+                        ? UI_THEME_PRESETS.find((p) => p.id === activeUiPresetId)?.enName
+                        : UI_THEME_PRESETS.find((p) => p.id === activeUiPresetId)?.name) ?? ''}
+                </span>
+              </div>
+              <div className="grid grid-cols-5 gap-1">
+                {UI_THEME_PRESETS.map((preset) => {
+                  const isSel = activeUiPresetId === preset.id;
+                  const title = lang === 'en' ? preset.enName : preset.name;
+                  return (
+                    <button
+                      key={preset.id}
+                      type="button"
+                      disabled={savingUiTheme}
+                      onClick={() => void selectUiThemePreset(preset.id)}
+                      title={title}
+                      className={`group rounded-sm px-1 py-1 border text-left transition-all flex items-center gap-1 min-w-0 ${
+                        isSel
+                          ? 'ring-1 ring-white border-white shadow-sm'
+                          : 'border-white/15 hover:border-white/50 opacity-90 hover:opacity-100'
+                      }`}
+                      style={{ backgroundColor: preset.theme.background }}
+                    >
+                      <span
+                        className="w-2.5 h-2.5 rounded-full shrink-0 border border-white/30"
+                        style={{ backgroundColor: preset.theme.accent }}
+                      />
+                      <span
+                        className="text-[9px] truncate font-medium"
+                        style={{ color: preset.theme.text }}
+                      >
+                        {title}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
             {/* Theme Factions & Voxel Actors Preview */}
-            <div className="border border-[#47331F] bg-[#160F09] rounded-sm p-2.5 space-y-2 text-[10px]">
+            <div className="border border-[var(--ui-border)] bg-[var(--ui-inset)] rounded-sm p-2.5 space-y-2 text-[10px]">
               <div className="flex items-center justify-between gap-2 flex-wrap">
                 <span className="font-display font-bold text-[#E6BA64] text-[11px]">
                   {L('Faksi & Aktor Tema (Potret Voxel)', 'Theme Factions & Voxel Actors')}

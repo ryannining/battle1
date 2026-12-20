@@ -78,6 +78,17 @@ export interface SpriteDrawItem {
   emissive: number;
   xray?: boolean;
   floor?: boolean;
+  footX?: number;
+  footY?: number;
+  /** Normalized minimum caster height (0..1 -> 0..255 voxels) required to darken this sprite; omit or <0 to opt out. */
+  shadowMinCasterH?: number;
+  /**
+   * Ryan 19 Des: ground-shadow quad milik caster bergerak (pasukan/siege/warga/props kecil).
+   * Quad ini tetap menggelapkan TANAH (oLight) tapi tidak boleh menggelapkan SPRITE
+   * (oUnitShadow ditulis 1.0) — data tinggi bayangan unit membuat mesin siege
+   * menggelapkan badannya sendiri sehingga sprite tampak berkedip.
+   */
+  unitCasterShadow?: boolean;
 }
 
 export interface ZBufferEffects {
@@ -166,6 +177,8 @@ uniform sampler2D uMaskTex;
 uniform sampler2D uTrailTex;
 uniform sampler2D uFogExploreTex;
 uniform sampler2D uHeightTex;
+uniform sampler2D uShadowLightTex;
+uniform vec2 uViewport;
 uniform float uWorldSize;
 uniform float uHeightSize;
 uniform float uZoom;
@@ -181,6 +194,7 @@ uniform float uFogFactor;
 uniform float uGaleFactor;
 uniform float uMarsTheme;
 uniform float uTerrainDetail;
+uniform float uDetailContrast; // Ryan 19 Des: 0 = lembut/datar, 1 = standar, 2 = kasar (dari tema)
 uniform vec3 uColSoilDry;
 uniform vec3 uColSoilRich;
 uniform vec3 uColGrass1;
@@ -230,15 +244,7 @@ float sampleHeightWorld(vec2 wp) {
 
 float quantizeTerrainHeight(vec2 wp, float voxH) {
   float h = sampleHeightWorld(wp);
-  vec4 m = texture(uMaskTex, clamp(wp / max(1.0, uWorldSize), 0.0, 1.0));
-  // Recessed riverbank step where river/moat meets dry land
-  float riverDrop = smoothstep(0.24, 0.56, m.r) * 0.85;
-  float q = floor((h - riverDrop) / voxH + 0.5) * voxH;
-  // Keep water surface flat inside deep channel while preserving stepped banks
-  if (m.r > 0.36) {
-    q = min(q, floor((h - 0.85) / voxH + 0.5) * voxH);
-  }
-  return q;
+  return floor(h / voxH + 0.5) * voxH;
 }
 
 void main() {
@@ -255,7 +261,7 @@ void main() {
 
   if (uVoxelTerrain > 0.5) {
     const float RAY_XY_PER_Z = 1.25 / 1.12;
-    float leadZ = 3.2 * VOX_H;
+    float leadZ = 2.2 * VOX_H;
     float zStart = vHeight + leadZ;
     vec2 posStart = vWorldPos + vec2(RAY_XY_PER_Z * leadZ);
     vec2 colF = posStart / VOX_W;
@@ -264,11 +270,11 @@ void main() {
     float sMaxX = max(1e-4, colF.x - float(col.x)) * invRate;
     float sMaxY = max(1e-4, colF.y - float(col.y)) * invRate;
     float sPrev = 0.0;
-    float sLimit = 6.4 * VOX_H;
+    float sLimit = 4.4 * VOX_H;
     int hitAxis = -1;
     bool foundHit = false;
 
-    for (int stepIdx = 0; stepIdx < 16; stepIdx++) {
+    for (int stepIdx = 0; stepIdx < 10; stepIdx++) {
       float zEntry = zStart - sPrev;
       vec2 colCenter = (vec2(col) + 0.5) * VOX_W;
       float colH = quantizeTerrainHeight(colCenter, VOX_H);
@@ -283,6 +289,12 @@ void main() {
         ivec2 prevCol = (hitAxis == 0) ? (col + ivec2(1, 0)) : (col + ivec2(0, 1));
         float prevH = quantizeTerrainHeight((vec2(prevCol) + 0.5) * VOX_W, VOX_H);
         stepDrop = max(0.0, colH - prevH);
+        // Smooth chamfer bevel at top lip and bottom foot of each voxel step + anti-alias sub-pixel grazing edges
+        float stepUnits = max(0.25, stepDrop / VOX_H);
+        float topBevel = smoothstep(0.0, min(0.28, stepUnits * 0.42), riserFrac);
+        float botBevel = 1.0 - smoothstep(stepUnits - min(0.26, stepUnits * 0.38), stepUnits, riserFrac);
+        float bevelWeight = min(topBevel, botBevel);
+        hitNormal = normalize(mix(vec3(0.0, 0.0, 1.0), hitNormal, bevelWeight * 0.88));
         foundHit = true;
         break;
       }
@@ -296,15 +308,19 @@ void main() {
         hitPos = posStart - vec2(RAY_XY_PER_Z) * sHit;
         hitZ = colH;
         hitColH = colH;
-        // Inner contour Contact AO from taller uphill neighbors (-X / -Y)
+        // Soft inner contour Contact AO from taller uphill neighbors (-X / -Y) + gentle lip bevel
         float hUpX = quantizeTerrainHeight(colCenter - vec2(VOX_W, 0.0), VOX_H);
         float hUpY = quantizeTerrainHeight(colCenter - vec2(0.0, VOX_W), VOX_H);
         vec2 localUv = fract(hitPos / VOX_W);
         if (hUpX > colH + 0.1) {
-          topContactAO *= mix(0.90, 1.0, smoothstep(0.0, 0.45, localUv.x));
+          float aoX = smoothstep(0.0, 0.55, localUv.x);
+          topContactAO *= mix(0.93, 1.0, aoX);
+          hitNormal = normalize(mix(vec3(0.28, 0.0, 0.96), hitNormal, smoothstep(0.0, 0.30, localUv.x)));
         }
         if (hUpY > colH + 0.1) {
-          topContactAO *= mix(0.88, 1.0, smoothstep(0.0, 0.45, localUv.y));
+          float aoY = smoothstep(0.0, 0.55, localUv.y);
+          topContactAO *= mix(0.91, 1.0, aoY);
+          hitNormal = normalize(mix(vec3(0.0, 0.28, 0.96), hitNormal, smoothstep(0.0, 0.30, localUv.y)));
         }
         foundHit = true;
         break;
@@ -391,17 +407,27 @@ void main() {
     tuft = smoothstep(0.35, 0.70, n3 * 0.55 + n4 * 0.45);
   }
 
+  // Ryan 19 Des: kontras variasi detail (dari tema, 0..2). Delta noise mikro
+  // diskalakan di sekitar nilai tengahnya — 1.0 = tampilan standar lama.
+  float dCon = clamp(uDetailContrast, 0.0, 2.0);
+  detail = 0.5 + (detail - 0.5) * dCon;
+  grassBlend = clamp(0.5 + (grassBlend - 0.5) * dCon, 0.0, 1.0);
+  tuft = clamp(0.5 + (tuft - 0.5) * dCon, 0.0, 1.0);
+  pebble *= clamp(dCon, 0.0, 1.5);
+  clod *= dCon;
+  fineGrain *= dCon;
+
   vec3 dryLoam = uColSoilDry;
   vec3 richEarth = uColSoilRich;
   vec3 grassOlive = uColGrass1;
   vec3 grassLush = uColGrass2;
 
   vec3 soil = mix(richEarth, dryLoam, smoothstep(0.25, 0.75, n1 * 0.55 + n3 * 0.45));
-  soil += (n4 - 0.5) * 0.07 + clod;
+  soil += (n4 - 0.5) * 0.07 * dCon + clod;
   soil = mix(soil, soil * 0.84 + vec3(0.06, 0.05, 0.04), pebble * 0.45);
 
   vec3 meadow = mix(grassOlive, grassLush, tuft);
-  meadow += (n4 - 0.5) * 0.06 + fineGrain * 0.85;
+  meadow += (n4 - 0.5) * 0.06 * dCon + fineGrain * 0.85;
 
   vec3 ground = mix(soil, meadow, grassBlend) + fineGrain * (1.0 - grassBlend * 0.25);
 
@@ -479,16 +505,16 @@ void main() {
     ground = mix(ground, trailColor, clamp(tAmt * trailOpacity, 0.0, 0.82));
   }
 
-  // Fake-voxel terrace edges keep the same surface albedo as top voxels; 3D lighting (uSunDir) creates natural depth
+  // Fake-voxel terrace edges keep the same surface albedo as top voxels; beveled normals + soft AA prevent harsh black steps
   if (uVoxelTerrain > 0.5 && hitFace > 0) {
     float isCliff = smoothstep(2.0 * VOX_H, 3.2 * VOX_H, stepDrop);
     if (isCliff > 0.01) {
       float strata = uTerrainDetail > 0.5 ? hash(vec2(floor(hitPos.x / VOX_W) + floor(hitPos.y / VOX_W), floor(hitZ / VOX_H))) : 0.5;
       vec3 cliffStone = mix(uColCliff * 1.10, uColCliff * 0.88, strata);
-      ground = mix(ground, cliffStone, isCliff * 0.55);
+      ground = mix(ground, cliffStone, isCliff * 0.50);
     }
-    float baseShadow = 1.0 - smoothstep(0.60, 0.96, fract(riserFrac));
-    ground *= mix(0.92, 1.0, baseShadow);
+    float baseShadow = 1.0 - smoothstep(0.55, 0.98, fract(riserFrac));
+    ground *= mix(0.94, 1.0, baseShadow);
   } else if (uVoxelTerrain > 0.5) {
     ground *= topContactAO;
   }
@@ -556,6 +582,8 @@ void main() {
       moatCol += vec3(0.06, 0.08, 0.09) * (rFine - 0.5);
       stCol = mix(stCol, moatCol, smoothstep(0.20, 0.42, water));
     }
+    vec3 stShadowLight = texture(uShadowLightTex, gl_FragCoord.xy / max(vec2(1.0), uViewport)).rgb;
+    stCol *= stShadowLight;
     outColor = vec4(stCol, 1.0);
     return;
   }
@@ -565,17 +593,25 @@ void main() {
     ground *= (1.0 - uRainFactor * 0.14);
   }
 
-  // 2.5D Directional sun/moon lighting (crisp analytical facet normal in Fake Voxel mode; micro-bump in Smooth mode)
+  // 2.5D Directional sun/moon lighting (beveled AA voxel normals + soft wrap diffuse on risers so steps never go pitch black)
   vec3 surfNormal;
   if (uVoxelTerrain > 0.5) {
-    surfNormal = mix(hitNormal, vec3(0.0, 0.0, 1.0), smoothstep(0.22, 0.45, water));
+    // Soften voxel step normal contrast when zoomed out or on sub-pixel grazing edges to eliminate staircase speckles
+    float zoomAA = smoothstep(0.35, 0.85, uZoom);
+    float edgeSlopeAA = 1.0 - smoothstep(0.35, 1.15, fwidth(hitZ) / max(0.01, VOX_H));
+    vec3 softVoxelN = normalize(mix(normalize(vNormal), hitNormal, zoomAA * mix(0.42, 1.0, edgeSlopeAA)));
+    surfNormal = mix(softVoxelN, vec3(0.0, 0.0, 1.0), smoothstep(0.22, 0.45, water));
   } else {
     float hC = n3 * 0.60 + n4 * 0.40;
     float dryLand = uTerrainDetail > 0.5 ? (1.0 - smoothstep(0.18, 0.42, water)) : 0.0;
     vec3 microBump = vec3(-dFdx(hC), dFdy(hC), 0.0) * (1.8 * dryLand);
     surfNormal = normalize(mix(normalize(vNormal + microBump), vec3(0.0, 0.0, 1.0), smoothstep(0.22, 0.45, water)));
   }
-  float diff = max(0.0, dot(surfNormal, normalize(uSunDir)));
+  float rawDot = dot(surfNormal, normalize(uSunDir));
+  // Subtle wrap diffuse on voxel terrace faces so shadow-facing risers stay warm and readable instead of black stripes
+  float diff = uVoxelTerrain > 0.5
+    ? clamp((rawDot + 0.28) / 1.28, 0.0, 1.0)
+    : max(0.0, rawDot);
   vec3 lit = ground * (uAmbientColor + uSunColor * diff * 0.82);
 
   // Warm flickering torch point lights at Dusk/Night
@@ -598,6 +634,10 @@ void main() {
     lit = mix(lit, fogColor, fogAmt);
   }
 
+  // Multiply terrain lighting by the pre-rendered gl.MIN Light Buffer (prevents double-darkening overlapping shadows)
+  vec3 shadowLight = texture(uShadowLightTex, gl_FragCoord.xy / max(vec2(1.0), uViewport)).rgb;
+  lit *= shadowLight;
+
   // Scouting Fog of War: unscouted (0.0) is dark, previously scouted (0.55) is softly dimmed, active vision (1.0) is bright
   float explore = texture(uFogExploreTex, sampleUv).r;
   float visBright = mix(0.22, 0.72, smoothstep(0.05, 0.50, explore));
@@ -618,16 +658,20 @@ layout(location = 3) in vec4 aTint;    // r, g, b, a
 layout(location = 4) in float aEmissive;
 layout(location = 5) in float aBaseDepth;
 layout(location = 6) in float aXray;
+layout(location = 7) in vec3 aUnitShadow; // footScreenX, footScreenY, unitMinCasterH (<0 = do not receive, >1.5 = shadow quad of a mobile/unit caster)
 
 uniform vec2 uViewport;
 uniform float uDepthMax;
 uniform highp int uPassMode;
+uniform sampler2D uUnitShadowTex;
 
 out vec2 vUv;
 out vec4 vTint;
 out float vEmissive;
 out float vBaseDepth;
 out float vXray;
+out vec3 vFootShadowLight;
+out float vUnitCaster;
 
 void main() {
   // Early vertex-stage culling: reject non-matching instances before rasterizer runs!
@@ -635,7 +679,9 @@ void main() {
     (uPassMode == 1 && (aXray < -0.5 || aTint.a < 0.98)) ||
     (uPassMode == 2 && aTint.a < 0.98) ||
     (uPassMode == 3 && (aXray < 0.5 || aTint.a < 0.98)) ||
-    (uPassMode == 4 && aTint.a >= 0.98)
+    (uPassMode == 4 && aTint.a >= 0.98) ||
+    (uPassMode == 5 && (aXray >= -0.5 || aTint.a < 0.98)) ||
+    (uPassMode == 6 && (aXray < -0.5 || aTint.a < 0.98))
   ) {
     gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
     return;
@@ -644,7 +690,9 @@ void main() {
   vec2 pxPos = aPosSize.xy + aCorner * aPosSize.zw;
   float ndcX = (pxPos.x / uViewport.x) * 2.0 - 1.0;
   float ndcY = 1.0 - (pxPos.y / uViewport.y) * 2.0;
-  float ndcZ = 1.0 - 2.0 * clamp(aBaseDepth / max(1.0, uDepthMax), 0.001, 0.999);
+  float ndcZ = uPassMode == 6
+    ? 0.9995
+    : 1.0 - 2.0 * clamp(aBaseDepth / max(1.0, uDepthMax), 0.001, 0.999);
   gl_Position = vec4(ndcX, ndcY, ndcZ, 1.0);
 
   vUv = mix(aUvRect.xy, aUvRect.zw, aCorner);
@@ -652,6 +700,23 @@ void main() {
   vEmissive = aEmissive;
   vBaseDepth = aBaseDepth;
   vXray = aXray;
+
+  vec3 footLight = vec3(1.0);
+  // z > 1.5 menandai quad gshadow caster bergerak (unit/siege/scatter kecil) —
+  // bukan penerima, jadi jangan sampling unitShadowTex untuk quad itu.
+  if (aUnitShadow.z >= 0.0 && aUnitShadow.z <= 1.5 && uPassMode != 3 && uPassMode != 5) {
+    vec2 footUv = clamp(
+      vec2(aUnitShadow.x / max(1.0, uViewport.x), 1.0 - aUnitShadow.y / max(1.0, uViewport.y)),
+      vec2(0.001),
+      vec2(0.999)
+    );
+    vec4 us = textureLod(uUnitShadowTex, footUv, 0.0);
+    float maxCasterH = 1.0 - us.a;
+    float inTallShadow = smoothstep(aUnitShadow.z - 0.015, aUnitShadow.z + 0.015, maxCasterH);
+    footLight = mix(vec3(1.0), us.rgb, inTallShadow);
+  }
+  vFootShadowLight = footLight;
+  vUnitCaster = uPassMode == 0 && aUnitShadow.z > 1.5 ? 1.0 : 0.0;
 }
 `;
 
@@ -663,12 +728,14 @@ in vec4 vTint;
 in float vEmissive;
 in float vBaseDepth;
 in float vXray;
+in vec3 vFootShadowLight;
 
 uniform sampler2D uAtlasTex;
 uniform sampler2D uDepthAtlasTex;
 uniform vec3 uSpriteLight;
 uniform float uDepthMax;
-uniform highp int uPassMode; // 0 = legacy, 1 = opaque Z-write, 2 = ground shadow (no depth test), 3 = xray silhouette, 4 = fading/alpha sprite
+uniform highp int uPassMode; // 0 = legacy, 1 = opaque Z-write, 2 = ground shadow (no depth test), 3 = xray silhouette, 4 = fading/alpha sprite, 6 = AA edge blend
+uniform float uHasSepShadows;
 
 out vec4 outColor;
 
@@ -684,9 +751,21 @@ void main() {
     if (vXray < 0.5 || tex.a < 0.85 || vTint.a < 0.98) discard;
   } else if (uPassMode == 4) {
     if (vTint.a >= 0.98) discard;
+  } else if (uPassMode == 6) {
+    // Anti-aliased silhouette edges discarded by Pass 1 (0.02..0.90 for separated shadows, 0.50..0.90 for legacy to avoid double-drawing embedded shadows)
+    float minA = uHasSepShadows > 0.5 ? 0.02 : 0.50;
+    if (vXray < -0.5 || vTint.a < 0.98 || tex.a < minA || tex.a >= 0.90) discard;
   }
 
   float dTex = texture(uDepthAtlasTex, vUv).r;
+  if (dTex <= 0.002) {
+    // Bilinear/mipmapped color edges can hit an empty NEAREST depth texel; sample cardinal neighbors before falling back.
+    vec2 ts = 1.0 / vec2(textureSize(uDepthAtlasTex, 0));
+    dTex = max(
+      max(texture(uDepthAtlasTex, vUv + vec2(ts.x, 0.0)).r, texture(uDepthAtlasTex, vUv - vec2(ts.x, 0.0)).r),
+      max(texture(uDepthAtlasTex, vUv + vec2(0.0, ts.y)).r, texture(uDepthAtlasTex, vUv - vec2(0.0, ts.y)).r)
+    );
+  }
   float localDepth = dTex > 0.002
     ? ((dTex * 255.0 - 128.0) * (96.0 / 127.0)) * 0.1976
     : -0.6;
@@ -699,7 +778,8 @@ void main() {
     return;
   }
 
-  vec3 lit = mix(tex.rgb * uSpriteLight, tex.rgb * 1.25, vEmissive);
+  vec3 texRgb = clamp(tex.rgb / max(tex.a, 0.004), 0.0, 1.0);
+  vec3 lit = mix(texRgb * uSpriteLight * vFootShadowLight, texRgb * 1.25, vEmissive);
   outColor = vec4(lit * vTint.rgb, uPassMode == 1 ? 0.94 : tex.a * vTint.a);
 }
 `;
@@ -713,10 +793,12 @@ in vec4 vTint;
 in float vEmissive;
 in float vBaseDepth;
 in float vXray;
+in vec3 vFootShadowLight;
 
 uniform sampler2D uAtlasTex;
 uniform vec3 uSpriteLight;
 uniform highp int uPassMode;
+uniform float uHasSepShadows;
 
 out vec4 outColor;
 
@@ -726,6 +808,8 @@ void main() {
 
   if (uPassMode == 2) {
     if (vTint.a < 0.98 || (tex.a >= 0.90 && vXray >= -0.5)) discard;
+  } else if (uPassMode == 5) {
+    if (vTint.a < 0.98 || vXray >= -0.5) discard;
   } else if (uPassMode == 3) {
     if (vXray < 0.5 || tex.a < 0.85 || vTint.a < 0.98) discard;
     vec3 silCol = mix(vTint.rgb, vec3(0.95, 0.95, 1.0), 0.25);
@@ -733,10 +817,70 @@ void main() {
     return;
   } else if (uPassMode == 4) {
     if (vTint.a >= 0.98) discard;
+  } else if (uPassMode == 6) {
+    // Early-Z friendly AA silhouette edges (no gl_FragDepth write, no depth-atlas read)
+    float minA = uHasSepShadows > 0.5 ? 0.02 : 0.50;
+    if (vXray < -0.5 || vTint.a < 0.98 || tex.a < minA || tex.a >= 0.90) discard;
   }
 
-  vec3 lit = mix(tex.rgb * uSpriteLight, tex.rgb * 1.25, vEmissive);
+  vec3 texRgb = clamp(tex.rgb / max(tex.a, 0.004), 0.0, 1.0);
+  vec3 lit = mix(texRgb * uSpriteLight * vFootShadowLight, texRgb * 1.25, vEmissive);
   outColor = vec4(lit * vTint.rgb, uPassMode == 1 ? 0.94 : tex.a * vTint.a);
+}
+`;
+
+// Light Buffer shadow shader: outputs multiplicative light factor for gl.blendEquation(gl.MIN)
+// oLight writes full terrain lighting; oUnitShadow filters out short unit/self casters using atlas G/B height channels.
+const SHADOW_FS = `#version 300 es
+precision highp float;
+
+in vec2 vUv;
+in vec4 vTint;
+in float vEmissive;
+in float vBaseDepth;
+in float vXray;
+in vec3 vFootShadowLight;
+in float vUnitCaster;
+
+uniform sampler2D uAtlasTex;
+uniform highp int uPassMode; // 0 = separated gshadow_* sprite, 2 = legacy embedded shadow pixels
+uniform float uShadowStrength;
+uniform vec3 uShadowColor;
+uniform float uShadowDataV2;
+
+layout(location = 0) out vec4 oLight;
+layout(location = 1) out vec4 oUnitShadow;
+
+void main() {
+  vec4 tex = texture(uAtlasTex, vUv);
+  if (uShadowDataV2 > 0.5 && uPassMode == 0) {
+    float cov = clamp(tex.a, 0.0, 1.0);
+    if (cov < 0.02) discard;
+    float shadowAmt = clamp(tex.r * vTint.a * uShadowStrength, 0.0, 1.0);
+    vec3 lightMul = mix(vec3(1.0), uShadowColor, shadowAmt);
+    oLight = vec4(lightMul, 1.0);
+    float invCov = 1.0 / max(cov, 0.05);
+    float casterTopH = clamp(tex.g * invCov, 0.0, 1.0);
+    float rayHitH = clamp(tex.b * invCov, 0.0, 1.0);
+    float effHeight = max(casterTopH, rayHitH);
+    // Ignore short casters (< 29 voxels, i.e. soldiers/cavalry/small rocks) so units never self-shadow.
+    // Ryan 19 Des: caster bergerak (pasukan/siege/warga/props kecil, vUnitCaster) juga tidak
+    // pernah menggelapkan sprite — bayangan trebuchet yang tinggi pernah menggelapkan
+    // badannya sendiri tiap ganti frame/angle sehingga gambar tampak berkedip.
+    // Tanah (oLight) tetap digelapkan supaya bayangan di tanah tetap terlihat.
+    if (vUnitCaster > 0.5 || effHeight < 0.1137) {
+      oUnitShadow = vec4(1.0);
+    } else {
+      oUnitShadow = vec4(lightMul, 1.0 - effHeight);
+    }
+  } else {
+    if (tex.a < 0.01) discard;
+    if (uPassMode == 2 && (vTint.a < 0.98 || tex.a >= 0.90 || vXray < -0.5)) discard;
+    float shadowAmt = clamp(tex.a * vTint.a * uShadowStrength, 0.0, 1.0);
+    vec3 lightMul = mix(vec3(1.0), uShadowColor, shadowAmt);
+    oLight = vec4(lightMul, 1.0);
+    oUnitShadow = vec4(1.0);
+  }
 }
 `;
 
@@ -904,19 +1048,14 @@ void main() {
     float coc = smoothstep(0.13, 0.44, edgeDist + depthDiff);
     if (coc > 0.03) {
       vec2 aspectPx = vec2(1.0 / max(1.0, uViewport.x), 1.0 / max(1.0, uViewport.y));
-      float blurPx = max(2.8, uViewport.y * 0.0058) * coc;
-      vec2 rad = aspectPx * blurPx;
-      vec2 radIn = rad * 0.46;
-      vec3 accum = col * 0.12;
-      accum += texture(uSceneTex, clamp(vUv + vec2(radIn.x, 0.0), 0.002, 0.998)).rgb * 0.11;
-      accum += texture(uSceneTex, clamp(vUv - vec2(radIn.x, 0.0), 0.002, 0.998)).rgb * 0.11;
-      accum += texture(uSceneTex, clamp(vUv + vec2(0.0, radIn.y), 0.002, 0.998)).rgb * 0.11;
-      accum += texture(uSceneTex, clamp(vUv - vec2(0.0, radIn.y), 0.002, 0.998)).rgb * 0.11;
-      accum += texture(uSceneTex, clamp(vUv + vec2(rad.x * 0.707, rad.y * 0.707), 0.002, 0.998)).rgb * 0.11;
-      accum += texture(uSceneTex, clamp(vUv + vec2(-rad.x * 0.707, rad.y * 0.707), 0.002, 0.998)).rgb * 0.11;
-      accum += texture(uSceneTex, clamp(vUv + vec2(rad.x * 0.707, -rad.y * 0.707), 0.002, 0.998)).rgb * 0.11;
-      accum += texture(uSceneTex, clamp(vUv + vec2(-rad.x * 0.707, -rad.y * 0.707), 0.002, 0.998)).rgb * 0.11;
-      col = mix(col, accum, clamp(coc * 0.94, 0.0, 0.94));
+      float blurPx = max(2.4, uViewport.y * 0.0052) * coc;
+      vec2 rad = aspectPx * blurPx * 0.72;
+      vec3 accum = col * 0.28;
+      accum += texture(uSceneTex, clamp(vUv + vec2(rad.x, rad.y), 0.002, 0.998)).rgb * 0.18;
+      accum += texture(uSceneTex, clamp(vUv + vec2(-rad.x, rad.y), 0.002, 0.998)).rgb * 0.18;
+      accum += texture(uSceneTex, clamp(vUv + vec2(rad.x, -rad.y), 0.002, 0.998)).rgb * 0.18;
+      accum += texture(uSceneTex, clamp(vUv + vec2(-rad.x, -rad.y), 0.002, 0.998)).rgb * 0.18;
+      col = mix(col, accum, clamp(coc * 0.92, 0.0, 0.92));
     }
     // Subtle tilt-shift miniature saturation & contrast pop
     float lum = dot(col, vec3(0.299, 0.587, 0.114));
@@ -1001,6 +1140,7 @@ export class WebGL25DRenderer {
   private terrainDepthProg: WebGLProgram;
   private spriteProg: WebGLProgram;
   private spriteFlatProg: WebGLProgram;
+  private shadowProg: WebGLProgram;
   private particleProg: WebGLProgram;
   private lineProg: WebGLProgram;
   private postProg: WebGLProgram;
@@ -1022,10 +1162,11 @@ export class WebGL25DRenderer {
 
   private atlasTex: WebGLTexture;
   private depthAtlasTex: WebGLTexture;
+  private hasHeightEncodedShadows = false;
   private quadBuf: WebGLBuffer;
   private spriteVao: WebGLVertexArrayObject;
   private spriteInstanceBuf: WebGLBuffer;
-  private spriteData = new Float32Array(MAX_INSTANCES * 15);
+  private spriteData = new Float32Array(MAX_INSTANCES * 18);
 
   private particleVao: WebGLVertexArrayObject;
   private particleInstanceBuf: WebGLBuffer;
@@ -1034,13 +1175,20 @@ export class WebGL25DRenderer {
   private lineVao: WebGLVertexArrayObject;
   private lineBuf: WebGLBuffer;
   private lineData = new Float32Array(MAX_LINES * 12);
+  private projRectsBuf: { x: number; y: number; w: number; h: number; r: number; g: number; b: number; a: number; isProj?: boolean; blendMode?: ProjectileBlendMode; circle?: boolean }[] = [];
+  private postRectsBuf: { x: number; y: number; w: number; h: number; r: number; g: number; b: number; a: number; isProj?: boolean; blendMode?: ProjectileBlendMode; circle?: boolean }[] = [];
 
   private postVao: WebGLVertexArrayObject;
   private sceneFbo: WebGLFramebuffer;
   private sceneColorTex: WebGLTexture;
   private sceneDepthTex: WebGLTexture;
+  private lightFbo: WebGLFramebuffer;
+  private lightTex: WebGLTexture;
+  private unitShadowTex: WebGLTexture;
   private fboW = 0;
   private fboH = 0;
+  private lightW = 0;
+  private lightH = 0;
 
   private worldSize = 1000;
   private townBounds = new Float32Array(16);
@@ -1063,6 +1211,7 @@ export class WebGL25DRenderer {
     );
     this.spriteProg = compileProgram(gl, SPRITE_VS, SPRITE_FS);
     this.spriteFlatProg = compileProgram(gl, SPRITE_VS, SPRITE_FLAT_FS);
+    this.shadowProg = compileProgram(gl, SPRITE_VS, SHADOW_FS);
     this.particleProg = compileProgram(gl, PARTICLE_VS, PARTICLE_FS);
     this.lineProg = compileProgram(gl, LINE_VS, `
       #version 300 es
@@ -1078,6 +1227,9 @@ export class WebGL25DRenderer {
     this.sceneFbo = gl.createFramebuffer()!;
     this.sceneColorTex = gl.createTexture()!;
     this.sceneDepthTex = gl.createTexture()!;
+    this.lightFbo = gl.createFramebuffer()!;
+    this.lightTex = gl.createTexture()!;
+    this.unitShadowTex = gl.createTexture()!;
     this.refreshAtlas(atlas);
 
     this.maskTex = gl.createTexture()!;
@@ -1148,7 +1300,7 @@ export class WebGL25DRenderer {
     this.spriteInstanceBuf = gl.createBuffer()!;
     gl.bindBuffer(gl.ARRAY_BUFFER, this.spriteInstanceBuf);
     gl.bufferData(gl.ARRAY_BUFFER, this.spriteData.byteLength, gl.DYNAMIC_DRAW);
-    const stride = 15 * 4;
+    const stride = 18 * 4;
     gl.enableVertexAttribArray(1);
     gl.vertexAttribPointer(1, 4, gl.FLOAT, false, stride, 0);
     gl.vertexAttribDivisor(1, 1);
@@ -1167,6 +1319,9 @@ export class WebGL25DRenderer {
     gl.enableVertexAttribArray(6);
     gl.vertexAttribPointer(6, 1, gl.FLOAT, false, stride, 56);
     gl.vertexAttribDivisor(6, 1);
+    gl.enableVertexAttribArray(7);
+    gl.vertexAttribPointer(7, 3, gl.FLOAT, false, stride, 60);
+    gl.vertexAttribDivisor(7, 1);
 
     // Fullscreen quad VAO for Z-buffer post-processing
     this.postVao = gl.createVertexArray()!;
@@ -1224,12 +1379,18 @@ export class WebGL25DRenderer {
 
   public refreshAtlas(atlas: PixelSpriteAtlas) {
     const gl = this.gl;
+    this.hasHeightEncodedShadows = typeof atlas.hasHeightEncodedShadows === 'function'
+      ? atlas.hasHeightEncodedShadows()
+      : false;
     gl.bindTexture(gl.TEXTURE_2D, this.atlasTex);
+    // Premultiply on upload so mipmaps and bilinear filtering never bleed dark transparent (0,0,0,0) borders into sprite edges
+    gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true);
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, atlas.canvas);
+    gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
     gl.generateMipmap(gl.TEXTURE_2D);
-    // Smooth mipmapped downscale at 100% zoom (5px character) + crisp 1:1 voxel at 400% zoom (20px character)
+    // Smooth mipmapped downscale & smooth bilinear magnification so edges and soft shadows never turn blocky
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
 
@@ -1263,6 +1424,27 @@ export class WebGL25DRenderer {
     gl.bindFramebuffer(gl.FRAMEBUFFER, this.sceneFbo);
     gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, this.sceneColorTex, 0);
     gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.TEXTURE_2D, this.sceneDepthTex, 0);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+  }
+
+  private ensureLightFbo(w: number, h: number) {
+    if (this.lightW === w && this.lightH === h) return;
+    const gl = this.gl;
+    this.lightW = w;
+    this.lightH = h;
+    for (const tex of [this.lightTex, this.unitShadowTex]) {
+      gl.bindTexture(gl.TEXTURE_2D, tex);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    }
+
+    gl.bindFramebuffer(gl.FRAMEBUFFER, this.lightFbo);
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, this.lightTex, 0);
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT1, gl.TEXTURE_2D, this.unitShadowTex, 0);
+    gl.drawBuffers([gl.COLOR_ATTACHMENT0, gl.COLOR_ATTACHMENT1]);
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
   }
 
@@ -1308,10 +1490,23 @@ export class WebGL25DRenderer {
     const cells = hs - 1;
     const step = landscape.worldSize / cells;
 
-    // Upload raw heightmap (R32F, NEAREST + GLSL bilinear) for GPU fake-voxel DDA terrain
+    // Pre-bake riverbank step drops directly into R32F heightmap so TERRAIN_FS DDA skips all mask fetches!
+    const effHeights = new Float32Array(hs * hs);
+    const masks = landscape.terrainMasks;
+    for (let i = 0; i < hs * hs; i++) {
+      const mr = masks[i * 4] / 255;
+      let drop = 0;
+      if (mr > 0.36) {
+        drop = 0.85;
+      } else if (mr > 0.24) {
+        const t = (mr - 0.24) / 0.32;
+        drop = t * t * (3 - 2 * t) * 0.85;
+      }
+      effHeights[i] = landscape.heightmap[i] - drop;
+    }
     gl.bindTexture(gl.TEXTURE_2D, this.heightTex);
     gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
-    gl.texImage2D(gl.TEXTURE_2D, 0, gl.R32F, hs, hs, 0, gl.RED, gl.FLOAT, landscape.heightmap);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.R32F, hs, hs, 0, gl.RED, gl.FLOAT, effHeights);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
@@ -1388,10 +1583,9 @@ export class WebGL25DRenderer {
 
   public setBilinearFiltering(enabled: boolean) {
     const gl = this.gl;
-    const filter = enabled ? gl.LINEAR : gl.NEAREST;
     gl.bindTexture(gl.TEXTURE_2D, this.atlasTex);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, filter);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, filter);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, enabled ? gl.LINEAR_MIPMAP_LINEAR : gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, enabled ? gl.LINEAR : gl.NEAREST);
     gl.bindTexture(gl.TEXTURE_2D, null);
   }
 
@@ -1415,6 +1609,7 @@ export class WebGL25DRenderer {
     projectileBlend?: ProjectileBlendMode;
     zEffects?: ZBufferEffects;
     torchesWorld: { x: number; y: number }[];
+    shadows?: SpriteDrawItem[];
     sprites: SpriteDrawItem[];
     rects: { x: number; y: number; w: number; h: number; r: number; g: number; b: number; a: number; isProj?: boolean; blendMode?: ProjectileBlendMode; circle?: boolean }[];
     lines?: LineDrawItem[];
@@ -1440,6 +1635,7 @@ export class WebGL25DRenderer {
       projectileBlend = 'additive',
       zEffects = DEFAULT_ZBUFFER_EFFECTS,
       torchesWorld,
+      shadows = [],
       sprites,
       rects,
       lines = [],
@@ -1450,6 +1646,105 @@ export class WebGL25DRenderer {
 
     const useZBuf = zEffects.enabled;
     const depthMax = this.worldSize * 1.15 + 160.0;
+
+    // Day/Night & Weather lighting constants (computed before Light Buffer pass)
+    const rainFactor = weather === 'rain' ? 1.0 : 0.0;
+    const snowFactor = weather === 'snow' ? 1.0 : 0.0;
+    const fogFactor = weather === 'fog' ? 1.0 : weather === 'rain' ? 0.22 : 0.0;
+    const galeFactor = weather === 'gale' ? 1.0 : 0.0;
+
+    let shadowStrength = 1.0;
+    if (timeOfDay === 'dawn' || timeOfDay === 'dusk') shadowStrength *= 0.78;
+    else if (timeOfDay === 'night') shadowStrength *= 0.35;
+    if (weather === 'fog') shadowStrength *= 0.50;
+    else if (weather === 'rain') shadowStrength *= 0.65;
+    const shadowColor: [number, number, number] = whiteStudio
+      ? (studioBrownGray ? [0.50, 0.52, 0.56] : [0.64, 0.67, 0.72])
+      : timeOfDay === 'night'
+        ? [0.62, 0.66, 0.74]
+        : [0.46, 0.50, 0.58];
+
+    const uploadSpriteList = (list: SpriteDrawItem[]): { count: number; hasFloor: boolean; hasFading: boolean; hasXray: boolean } => {
+      const n = Math.min(MAX_INSTANCES, list.length);
+      let hasFloor = false;
+      let hasFading = false;
+      let hasXray = false;
+      for (let i = 0; i < n; i++) {
+        const s = list[i];
+        if (s.floor) hasFloor = true;
+        if (s.tintA < 0.98) hasFading = true;
+        if (s.xray) hasXray = true;
+        const base = i * 18;
+        // Keep sub-pixel floating-point coordinates so adjacent tiles/walls
+        // share exact edges without wobbling or opening 1px gaps during
+        // zoom/pan motion (terrain shader also uses unrounded uCam/uZoom).
+        this.spriteData[base + 0] = (s.x - camX) * zoom;
+        this.spriteData[base + 1] = (s.y - camY) * zoom;
+        this.spriteData[base + 2] = Math.max(0.5, s.w * zoom);
+        this.spriteData[base + 3] = Math.max(0.5, s.h * zoom);
+        this.spriteData[base + 4] = s.u0;
+        this.spriteData[base + 5] = s.v0;
+        this.spriteData[base + 6] = s.u1;
+        this.spriteData[base + 7] = s.v1;
+        this.spriteData[base + 8] = s.tintR;
+        this.spriteData[base + 9] = s.tintG;
+        this.spriteData[base + 10] = s.tintB;
+        this.spriteData[base + 11] = s.tintA;
+        this.spriteData[base + 12] = s.emissive;
+        this.spriteData[base + 13] = s.depth ?? s.sortY;
+        this.spriteData[base + 14] = s.floor ? -1.0 : s.xray ? 1.0 : 0.0;
+        const recv = s.shadowMinCasterH !== undefined && s.shadowMinCasterH >= 0;
+        this.spriteData[base + 15] = recv ? ((s.footX ?? (s.x + s.w * 0.5)) - camX) * zoom : 0;
+        this.spriteData[base + 16] = recv ? ((s.footY ?? (s.y + s.h * 0.85)) - camY) * zoom : 0;
+        // 2.0 = penanda "quad gshadow caster bergerak": SHADOW_FS memaksa oUnitShadow = 1.
+        this.spriteData[base + 17] = s.unitCasterShadow ? 2.0 : recv ? s.shadowMinCasterH! : -1.0;
+      }
+      if (n > 0) {
+        gl.bindBuffer(gl.ARRAY_BUFFER, this.spriteInstanceBuf);
+        gl.bufferSubData(gl.ARRAY_BUFFER, 0, this.spriteData.subarray(0, n * 18));
+      }
+      return { count: n, hasFloor, hasFading, hasXray };
+    };
+
+    // Sort main sprites once up front (shared order for legacy shadow pass & main sprite pass)
+    sprites.sort((a, b) => a.sortY - b.sortY);
+
+    // Phase 0: Pre-render all ground shadows into HALF-RES Light Buffer (MRT: terrain lightTex + unitShadowTex) using gl.MIN
+    // Cleared to 1.0 (255) so overlapping shadows keep the darkest value without double-darkening.
+    const lightW = Math.max(1, viewportW >> 1);
+    const lightH = Math.max(1, viewportH >> 1);
+    this.ensureLightFbo(lightW, lightH);
+    gl.activeTexture(gl.TEXTURE2);
+    gl.bindTexture(gl.TEXTURE_2D, null);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, this.lightFbo);
+    gl.viewport(0, 0, lightW, lightH);
+    gl.disable(gl.DEPTH_TEST);
+    gl.depthMask(false);
+    gl.clearColor(1.0, 1.0, 1.0, 1.0);
+    gl.clear(gl.COLOR_BUFFER_BIT);
+
+    const hasSepShadows = shadows.length > 0;
+    const shadowUpload = hasSepShadows ? uploadSpriteList(shadows) : uploadSpriteList(sprites);
+    const shadowSrcCount = shadowUpload.count;
+    if (shadowSrcCount > 0) {
+      gl.enable(gl.BLEND);
+      gl.blendEquation(gl.MIN);
+      gl.blendFunc(gl.ONE, gl.ONE);
+      gl.bindVertexArray(this.spriteVao);
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D, this.atlasTex);
+      gl.useProgram(this.shadowProg);
+      gl.uniform1i(this.uLoc(this.shadowProg, 'uAtlasTex'), 0);
+      gl.uniform2f(this.uLoc(this.shadowProg, 'uViewport'), viewportW, viewportH);
+      gl.uniform1f(this.uLoc(this.shadowProg, 'uDepthMax'), depthMax);
+      gl.uniform1i(this.uLoc(this.shadowProg, 'uPassMode'), hasSepShadows ? 0 : 2);
+      gl.uniform1f(this.uLoc(this.shadowProg, 'uShadowStrength'), shadowStrength);
+      gl.uniform3fv(this.uLoc(this.shadowProg, 'uShadowColor'), shadowColor);
+      gl.uniform1f(this.uLoc(this.shadowProg, 'uShadowDataV2'), this.hasHeightEncodedShadows ? 1.0 : 0.0);
+      gl.drawArraysInstanced(gl.TRIANGLES, 0, 6, shadowSrcCount);
+      gl.blendEquation(gl.FUNC_ADD);
+      gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+    }
 
     if (useZBuf) {
       this.ensureSceneFbo(viewportW, viewportH);
@@ -1466,7 +1761,7 @@ export class WebGL25DRenderer {
     gl.clear(useZBuf ? gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT : gl.COLOR_BUFFER_BIT);
 
     if (useZBuf) {
-      // Ground is drawn first with depth test & depth write OFF so ground ALWAYS loses to shadows & buildings
+      // Ground is drawn first with depth test & depth write OFF so ground ALWAYS loses to buildings
       gl.disable(gl.DEPTH_TEST);
       gl.depthMask(false);
     }
@@ -1504,12 +1799,7 @@ export class WebGL25DRenderer {
       nightFactor = 1.0;
     }
 
-    const rainFactor = weather === 'rain' ? 1.0 : 0.0;
-    const snowFactor = weather === 'snow' ? 1.0 : 0.0;
-    const fogFactor = weather === 'fog' ? 1.0 : weather === 'rain' ? 0.22 : 0.0;
-    const galeFactor = weather === 'gale' ? 1.0 : 0.0;
-
-    // 1. Render Continuous Heightmap & Spline Terrain (disable BLEND so water alpha writes cleanly to sceneColor.a)
+    // 1. Render Continuous Heightmap & Spline Terrain multiplied by Light Buffer (disable BLEND so water alpha writes cleanly to sceneColor.a)
     gl.disable(gl.BLEND);
     gl.useProgram(this.terrainProg);
     gl.bindVertexArray(this.terrainVao);
@@ -1525,6 +1815,9 @@ export class WebGL25DRenderer {
     gl.activeTexture(gl.TEXTURE3);
     gl.bindTexture(gl.TEXTURE_2D, this.heightTex);
     gl.uniform1i(this.uLoc(this.terrainProg, 'uHeightTex'), 3);
+    gl.activeTexture(gl.TEXTURE4);
+    gl.bindTexture(gl.TEXTURE_2D, this.lightTex);
+    gl.uniform1i(this.uLoc(this.terrainProg, 'uShadowLightTex'), 4);
     gl.uniform2f(this.uLoc(this.terrainProg, 'uCam'), camX, camY);
     gl.uniform2f(this.uLoc(this.terrainProg, 'uViewport'), viewportW, viewportH);
     gl.uniform1f(this.uLoc(this.terrainProg, 'uWorldSize'), this.worldSize);
@@ -1555,6 +1848,10 @@ export class WebGL25DRenderer {
     const defWaterD: [number, number, number] = marsTheme ? [0.14, 0.28, 0.38] : [0.11, 0.34, 0.48];
     const defHazeDay: [number, number, number] = marsTheme ? [0.82, 0.58, 0.44] : [0.76, 0.82, 0.88];
 
+    gl.uniform1f(
+      this.uLoc(this.terrainProg, 'uDetailContrast'),
+      Math.min(2, Math.max(0, terrainPalette?.detailContrast ?? 1)),
+    );
     gl.uniform3fv(this.uLoc(this.terrainProg, 'uColSoilDry'), hexToRgb01(terrainPalette?.soilDry, defSoilDry));
     gl.uniform3fv(this.uLoc(this.terrainProg, 'uColSoilRich'), hexToRgb01(terrainPalette?.soilRich, defSoilRich));
     gl.uniform3fv(this.uLoc(this.terrainProg, 'uColGrass1'), hexToRgb01(terrainPalette?.grassPrimary, defGrass1));
@@ -1582,28 +1879,9 @@ export class WebGL25DRenderer {
     gl.drawArrays(gl.TRIANGLES, 0, this.terrainVertexCount);
     gl.enable(gl.BLEND);
 
-    // 2. Depth-sort & draw all 2.5D Voxel Sprites (at 400% zoom, 1 texel = 1 screen pixel!)
-    sprites.sort((a, b) => a.sortY - b.sortY);
-    const spriteCount = Math.min(MAX_INSTANCES, sprites.length);
-    for (let i = 0; i < spriteCount; i++) {
-      const s = sprites[i];
-      const base = i * 15;
-      this.spriteData[base + 0] = Math.round((s.x - camX) * zoom);
-      this.spriteData[base + 1] = Math.round((s.y - camY) * zoom);
-      this.spriteData[base + 2] = Math.max(1, Math.round(s.w * zoom));
-      this.spriteData[base + 3] = Math.max(1, Math.round(s.h * zoom));
-      this.spriteData[base + 4] = s.u0;
-      this.spriteData[base + 5] = s.v0;
-      this.spriteData[base + 6] = s.u1;
-      this.spriteData[base + 7] = s.v1;
-      this.spriteData[base + 8] = s.tintR;
-      this.spriteData[base + 9] = s.tintG;
-      this.spriteData[base + 10] = s.tintB;
-      this.spriteData[base + 11] = s.tintA;
-      this.spriteData[base + 12] = s.emissive;
-      this.spriteData[base + 13] = s.depth ?? s.sortY;
-      this.spriteData[base + 14] = s.floor ? -1.0 : s.xray ? 1.0 : 0.0;
-    }
+    // 2. Upload & draw all 2.5D Voxel Sprites (already sorted before Light Buffer pass)
+    const spriteUpload = hasSepShadows ? uploadSpriteList(sprites) : shadowUpload;
+    const spriteCount = spriteUpload.count;
 
     if (spriteCount > 0) {
       gl.bindVertexArray(this.spriteVao);
@@ -1611,23 +1889,28 @@ export class WebGL25DRenderer {
       gl.bindTexture(gl.TEXTURE_2D, this.atlasTex);
       gl.activeTexture(gl.TEXTURE1);
       gl.bindTexture(gl.TEXTURE_2D, this.depthAtlasTex);
+      gl.activeTexture(gl.TEXTURE2);
+      gl.bindTexture(gl.TEXTURE_2D, this.unitShadowTex);
       gl.bindBuffer(gl.ARRAY_BUFFER, this.spriteInstanceBuf);
-      gl.bufferSubData(gl.ARRAY_BUFFER, 0, this.spriteData.subarray(0, spriteCount * 15));
 
       const bindFlat = (mode: number) => {
         gl.useProgram(this.spriteFlatProg);
         gl.uniform1i(this.uLoc(this.spriteFlatProg, 'uAtlasTex'), 0);
+        gl.uniform1i(this.uLoc(this.spriteFlatProg, 'uUnitShadowTex'), 2);
         gl.uniform2f(this.uLoc(this.spriteFlatProg, 'uViewport'), viewportW, viewportH);
         gl.uniform3fv(this.uLoc(this.spriteFlatProg, 'uSpriteLight'), spriteLight);
         gl.uniform1i(this.uLoc(this.spriteFlatProg, 'uPassMode'), mode);
+        gl.uniform1f(this.uLoc(this.spriteFlatProg, 'uHasSepShadows'), hasSepShadows ? 1.0 : 0.0);
       };
 
       if (useZBuf) {
-        // Pass 2 first (Early-Z / no depth write): Ground shadows & walkable floors over terrain
-        gl.disable(gl.DEPTH_TEST);
-        gl.depthMask(false);
-        bindFlat(2);
-        gl.drawArraysInstanced(gl.TRIANGLES, 0, 6, spriteCount);
+        // Pass 5 first (Early-Z / no depth write): skip completely if no floor sprites are visible
+        if (spriteUpload.hasFloor) {
+          gl.disable(gl.DEPTH_TEST);
+          gl.depthMask(false);
+          bindFlat(5);
+          gl.drawArraysInstanced(gl.TRIANGLES, 0, 6, spriteCount);
+        }
 
         // Pass 1: Opaque voxel pixels write real 3D Z-buffer & 0.94 alpha tag for SSR
         gl.disable(gl.BLEND);
@@ -1637,38 +1920,52 @@ export class WebGL25DRenderer {
         gl.useProgram(this.spriteProg);
         gl.uniform1i(this.uLoc(this.spriteProg, 'uAtlasTex'), 0);
         gl.uniform1i(this.uLoc(this.spriteProg, 'uDepthAtlasTex'), 1);
+        gl.uniform1i(this.uLoc(this.spriteProg, 'uUnitShadowTex'), 2);
         gl.uniform2f(this.uLoc(this.spriteProg, 'uViewport'), viewportW, viewportH);
         gl.uniform3fv(this.uLoc(this.spriteProg, 'uSpriteLight'), spriteLight);
         gl.uniform1f(this.uLoc(this.spriteProg, 'uDepthMax'), depthMax);
         gl.uniform1i(this.uLoc(this.spriteProg, 'uPassMode'), 1);
+        gl.uniform1f(this.uLoc(this.spriteProg, 'uHasSepShadows'), hasSepShadows ? 1.0 : 0.0);
         gl.drawArraysInstanced(gl.TRIANGLES, 0, 6, spriteCount);
-        gl.enable(gl.BLEND);
 
-        // Pass 4 (Early-Z enabled): Fading/semi-transparent units read Z-buffer without writing
+        // Pass 6: Anti-aliased outer silhouette edge blend (ndcZ=0.9995 rejects any overlap with Pass 1 opaque walls/sprites, only blends onto cleared ground/background!)
+        gl.enable(gl.BLEND);
+        gl.blendEquation(gl.FUNC_ADD);
+        gl.blendFuncSeparate(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA, gl.ZERO, gl.ONE);
+        gl.depthFunc(gl.LESS);
         gl.depthMask(false);
-        bindFlat(4);
+        bindFlat(6);
         gl.drawArraysInstanced(gl.TRIANGLES, 0, 6, spriteCount);
+        gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+
+        // Pass 4 (Early-Z enabled): skip completely if no fading/alpha sprites exist
+        if (spriteUpload.hasFading) {
+          bindFlat(4);
+          gl.drawArraysInstanced(gl.TRIANGLES, 0, 6, spriteCount);
+        }
 
         // Pass 3 (Early-Z enabled): X-Ray Silhouette for units occluded behind walls/trees
-        if (zEffects.xraySilhouette) {
+        if (zEffects.xraySilhouette && spriteUpload.hasXray) {
           gl.depthFunc(gl.GREATER);
           bindFlat(3);
           gl.drawArraysInstanced(gl.TRIANGLES, 0, 6, spriteCount);
           gl.depthFunc(gl.LESS);
         }
 
-        // Fill terrain depth into remaining empty (1.0) depth pixels using ultra-light depth-only shader
-        gl.colorMask(false, false, false, false);
-        gl.depthMask(true);
-        gl.useProgram(this.terrainDepthProg);
-        gl.bindVertexArray(this.terrainVao);
-        gl.uniform2f(this.uLoc(this.terrainDepthProg, 'uCam'), camX, camY);
-        gl.uniform2f(this.uLoc(this.terrainDepthProg, 'uViewport'), viewportW, viewportH);
-        gl.uniform1f(this.uLoc(this.terrainDepthProg, 'uWorldSize'), this.worldSize);
-        gl.uniform1f(this.uLoc(this.terrainDepthProg, 'uZoom'), zoom);
-        gl.uniform1f(this.uLoc(this.terrainDepthProg, 'uDepthMax'), depthMax);
-        gl.drawArrays(gl.TRIANGLES, 0, this.terrainVertexCount);
-        gl.colorMask(true, true, true, true);
+        // Fill terrain depth only when a post-effect reads the depth buffer
+        if (zEffects.ssao || zEffects.depthHaze || zEffects.depthOfField || zEffects.softParticles || zEffects.debugZBuffer) {
+          gl.colorMask(false, false, false, false);
+          gl.depthMask(true);
+          gl.useProgram(this.terrainDepthProg);
+          gl.bindVertexArray(this.terrainVao);
+          gl.uniform2f(this.uLoc(this.terrainDepthProg, 'uCam'), camX, camY);
+          gl.uniform2f(this.uLoc(this.terrainDepthProg, 'uViewport'), viewportW, viewportH);
+          gl.uniform1f(this.uLoc(this.terrainDepthProg, 'uWorldSize'), this.worldSize);
+          gl.uniform1f(this.uLoc(this.terrainDepthProg, 'uZoom'), zoom);
+          gl.uniform1f(this.uLoc(this.terrainDepthProg, 'uDepthMax'), depthMax);
+          gl.drawArrays(gl.TRIANGLES, 0, this.terrainVertexCount);
+          gl.colorMask(true, true, true, true);
+        }
       } else {
         bindFlat(0);
         gl.drawArraysInstanced(gl.TRIANGLES, 0, 6, spriteCount);
@@ -1761,8 +2058,8 @@ export class WebGL25DRenderer {
         for (let i = 0; i < batch.length; i++) {
           const r = batch[i];
           const base = i * 8;
-          this.particleData[base + 0] = Math.round(r.x);
-          this.particleData[base + 1] = Math.round(r.y);
+          this.particleData[base + 0] = r.x;
+          this.particleData[base + 1] = r.y;
           this.particleData[base + 2] = r.circle ? -Math.abs(r.w) : Math.abs(r.w);
           this.particleData[base + 3] = Math.abs(r.h);
           this.particleData[base + 4] = r.r;
@@ -1778,13 +2075,19 @@ export class WebGL25DRenderer {
     };
 
     const projInScene = useZBuf && zEffects.depthOfField;
+    this.projRectsBuf.length = 0;
+    this.postRectsBuf.length = 0;
     if (projInScene) {
+      for (let i = 0; i < rects.length; i++) {
+        const r = rects[i];
+        if (r.isProj) this.projRectsBuf.push(r);
+        else this.postRectsBuf.push(r);
+      }
       // Draw projectiles into sceneFbo before post-processing so they receive Diorama DoF blur
       gl.disable(gl.DEPTH_TEST);
       gl.depthMask(false);
       drawProjLinesPass();
-      const projRects = rects.filter((r) => r.isProj);
-      if (projRects.length > 0) drawRectsPass(projRects, false);
+      if (this.projRectsBuf.length > 0) drawRectsPass(this.projRectsBuf, false);
     }
 
     // 2a. Composite offscreen scene + Z-buffer post-processing (SSAO, Dynamic Glow, Depth Haze, DoF)
@@ -1894,7 +2197,7 @@ export class WebGL25DRenderer {
     }
 
     // 3. Draw Remaining Particles, Selection Brackets & Weather Streaks
-    const postRects = projInScene ? rects.filter((r) => !r.isProj) : rects;
+    const postRects = projInScene ? this.postRectsBuf : rects;
     drawRectsPass(postRects, useZBuf && zEffects.softParticles);
 
     gl.bindVertexArray(null);
@@ -1919,11 +2222,15 @@ export class WebGL25DRenderer {
     gl.deleteTexture(this.depthAtlasTex);
     gl.deleteTexture(this.sceneColorTex);
     gl.deleteTexture(this.sceneDepthTex);
+    gl.deleteTexture(this.lightTex);
+    gl.deleteTexture(this.unitShadowTex);
     gl.deleteFramebuffer(this.sceneFbo);
+    gl.deleteFramebuffer(this.lightFbo);
     gl.deleteProgram(this.terrainProg);
     gl.deleteProgram(this.terrainDepthProg);
     gl.deleteProgram(this.spriteProg);
     gl.deleteProgram(this.spriteFlatProg);
+    gl.deleteProgram(this.shadowProg);
     gl.deleteProgram(this.particleProg);
     gl.deleteProgram(this.lineProg);
     gl.deleteProgram(this.postProg);

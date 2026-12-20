@@ -33,13 +33,15 @@ import {
   fetchServerVoxelTheme,
   listServerVoxelThemes,
   readLocalThemeBakeSettings,
+  readLocalThemePTSettings,
   readLocalThemeTextConfig,
+  readLocalThemeUiTheme,
   resolveThemeTerrainPalette,
   applyThemeUiTheme,
   type VoxelThemeData,
   type VoxelThemeSummary,
 } from './lib/voxelThemes';
-import { normalizeVoxelBakeSettings } from './types/voxel';
+import { normalizeVoxelBakeSettings, normalizeVoxelPTBakeSettings } from './types/voxel';
 import type {
   BattleMatchFormat,
   BattleSlotSpec,
@@ -208,6 +210,10 @@ export default function App() {
     battleTheme === 'three_kingdoms' &&
     Boolean(selectedThemeSummary) &&
     selectedThemeSummary?.atlasUpToDate === false;
+  const missingAtlasFile =
+    battleTheme === 'three_kingdoms' &&
+    Boolean(selectedThemeSummary) &&
+    !selectedThemeSummary?.hasBakedAtlas;
 
   const previewCanvasRef = useRef<HTMLCanvasElement | null>(null);
 
@@ -215,12 +221,18 @@ export default function App() {
     if (!activeThemeData) return null;
     const localText = readLocalThemeTextConfig(activeVoxelThemeId);
     const localBake = readLocalThemeBakeSettings(activeVoxelThemeId);
+    const localPt = readLocalThemePTSettings(activeVoxelThemeId);
+    const localUi = readLocalThemeUiTheme(activeVoxelThemeId);
     return {
       ...activeThemeData,
       ...(localText ? { textConfig: { ...(activeThemeData.textConfig ?? {}), ...localText } } : {}),
       ...(localBake || activeThemeData.bakeSettings
         ? { bakeSettings: normalizeVoxelBakeSettings({ ...(activeThemeData.bakeSettings ?? {}), ...(localBake ?? {}) }) }
         : {}),
+      ...(localPt || activeThemeData.ptBakeSettings
+        ? { ptBakeSettings: normalizeVoxelPTBakeSettings({ ...(activeThemeData.ptBakeSettings ?? {}), ...(localPt ?? {}) }) }
+        : {}),
+      ...(localUi ? { uiTheme: localUi } : {}),
     };
   }, [activeThemeData, activeVoxelThemeId]);
 
@@ -423,7 +435,8 @@ export default function App() {
       .then((data) => {
         if (cancelled) return;
         setActiveThemeData(data);
-        applyThemeUiTheme(data?.uiTheme, data?.terrainPalette);
+        const localUi = readLocalThemeUiTheme(activeVoxelThemeId);
+        applyThemeUiTheme(localUi ?? data?.uiTheme, data?.terrainPalette);
         soundFX.setThemeAudio(data?.music ?? null, data?.sfx ?? null, activeVoxelThemeId);
       });
     return () => { cancelled = true; };
@@ -556,15 +569,15 @@ export default function App() {
 
   return (
     <AppErrorBoundary>
-      <div className="w-screen h-dvh overflow-hidden bg-[#1D1712] text-[#EDE0C8]">
+      <div className="w-screen h-dvh overflow-hidden bg-[var(--ui-bg)] text-[var(--ui-text)]">
         {/* 1. OFFLINE TWIN-FORTRESS SKIRMISH SETUP */}
         {screen === 'TITLE_MENU' && (
-          <div className="relative w-full h-full flex flex-col justify-between p-5 bg-[#1A130D] overflow-y-auto">
+          <div className="relative w-full h-full flex flex-col justify-between p-5 bg-[var(--ui-bg)] overflow-y-auto">
             <div
-              className="absolute inset-0 pointer-events-none"
+              className="absolute inset-0 pointer-events-none opacity-45"
               style={{
                 background:
-                  'radial-gradient(circle at 22% 24%, rgba(162, 58, 36, 0.22), transparent 48%), radial-gradient(circle at 78% 72%, rgba(52, 92, 146, 0.22), transparent 50%), linear-gradient(180deg, rgba(22,16,11,0.92) 0%, rgba(28,20,14,0.86) 50%, rgba(18,13,9,0.96) 100%)',
+                  'radial-gradient(circle at 22% 24%, rgba(162, 58, 36, 0.25), transparent 48%), radial-gradient(circle at 78% 72%, rgba(52, 92, 146, 0.25), transparent 50%)',
               }}
             />
 
@@ -668,6 +681,13 @@ export default function App() {
                     <span>{lang === 'id' ? 'Tema & Benteng' : 'Theme & Fortress Studio'}</span>
                   </button>
                 )}
+                <a
+                  href="/testrender.html"
+                  className="imperial-btn px-3 py-1.5 text-xs rounded-sm flex items-center gap-1.5"
+                >
+                  <Box className="w-3.5 h-3.5 text-[#D4A13E]" />
+                  <span>Test Render</span>
+                </a>
               </div>
             </header>
 
@@ -1111,8 +1131,18 @@ export default function App() {
                         <AlertTriangle className="w-4 h-4 text-[#E6BA64] shrink-0 mt-0.5" />
                         <span>
                           {lang === 'id'
-                            ? `Atlas tema "${selectedThemeSummary?.name ?? activeVoxelThemeId}" ${selectedThemeSummary?.atlasStatusReason === 'missing' ? 'belum dibake ke server' : 'perlu dibake ulang (ada perubahan aset/setting)'}. Start sekarang akan auto-bake di browser lebih lama.`
-                            : `Atlas for theme "${selectedThemeSummary?.name ?? activeVoxelThemeId}" is not baked/up-to-date. Starting now will auto-bake in browser.`}
+                            ? selectedThemeSummary?.hasBakedAtlas
+                              ? `Peringatan: Atlas tema "${selectedThemeSummary?.name ?? activeVoxelThemeId}" perlu diperbarui (${
+                                  selectedThemeSummary?.atlasStatusReason === 'incomplete'
+                                    ? 'atlas belum lengkap'
+                                    : selectedThemeSummary?.atlasStatusReason === 'bake_settings_changed'
+                                      ? 'setting bake berubah'
+                                      : 'ada perubahan aset'
+                                }). Game tetap memakai file atlas yang ada; bake ulang di Tema & Benteng jika ingin memperbarui.`
+                              : `Atlas tema "${selectedThemeSummary?.name ?? activeVoxelThemeId}" belum ada di server. Silakan bake di Tema & Benteng terlebih dahulu.`
+                            : selectedThemeSummary?.hasBakedAtlas
+                              ? `Warning: Atlas for "${selectedThemeSummary?.name ?? activeVoxelThemeId}" is outdated. The existing atlas file will still be used; rebake in Theme & Fortress Studio to update.`
+                              : `Atlas for theme "${selectedThemeSummary?.name ?? activeVoxelThemeId}" is missing. Please bake in Theme & Fortress Studio first.`}
                         </span>
                       </div>
                       {!LAUNCH_MODE && (
@@ -1121,7 +1151,7 @@ export default function App() {
                           onClick={() => setScreen('VOXEL_GENERATOR')}
                           className="imperial-btn px-2 py-1 text-[10px] rounded-sm shrink-0 text-[#F5DFAD]"
                         >
-                          {lang === 'id' ? 'Buka Generator' : 'Open Generator'}
+                          {lang === 'id' ? 'Buka Tema & Benteng' : 'Open Studio'}
                         </button>
                       )}
                     </div>
@@ -1129,7 +1159,7 @@ export default function App() {
                   <div className={LAUNCH_MODE ? 'flex flex-col items-stretch gap-2' : 'flex items-center gap-3'}>
                     <button
                       onClick={() => {
-                        if (needsAtlasBakeWarning) {
+                        if (missingAtlasFile) {
                           soundFX.playClick();
                           setConfirmUnbakedModal(true);
                           return;
@@ -1155,6 +1185,11 @@ export default function App() {
                       <button
                         type="button"
                         onClick={() => {
+                          if (missingAtlasFile) {
+                            soundFX.playClick();
+                            setConfirmUnbakedModal(true);
+                            return;
+                          }
                           soundFX.playClick();
                           setScreen('BALANCE_LAB');
                         }}
@@ -1282,16 +1317,18 @@ export default function App() {
                   </div>
                   <p className="text-xs text-[#D6C5AA] leading-relaxed">
                     {lang === 'id'
-                      ? `Tema "${selectedThemeSummary?.name ?? activeVoxelThemeId}" belum memiliki atlas server terbaru (${
+                      ? `Tema "${selectedThemeSummary?.name ?? activeVoxelThemeId}" belum memiliki atlas server lengkap (${
                           selectedThemeSummary?.atlasStatusReason === 'missing'
                             ? 'belum pernah dibake'
-                            : selectedThemeSummary?.atlasStatusReason === 'bake_settings_changed'
-                              ? 'setting lighting/bake berubah'
-                              : selectedThemeSummary?.atlasStatusReason === 'outdated_schema'
-                                ? 'versi atlas lama'
-                                : 'ada perubahan tema setelah bake terakhir'
-                        }). Jika langsung mulai, game akan membake otomatis di browser.`
-                      : `Theme "${selectedThemeSummary?.name ?? activeVoxelThemeId}" has no up-to-date server atlas yet. Starting now will auto-bake in browser.`}
+                            : selectedThemeSummary?.atlasStatusReason === 'incomplete'
+                              ? 'atlas lama tidak lengkap'
+                              : selectedThemeSummary?.atlasStatusReason === 'bake_settings_changed'
+                                ? 'setting lighting/bake berubah'
+                                : selectedThemeSummary?.atlasStatusReason === 'outdated_schema'
+                                  ? 'versi atlas lama'
+                                  : 'ada perubahan aset voxel setelah bake terakhir'
+                        }). Proses bake hanya boleh dilakukan di menu Tema & Benteng.`
+                      : `Theme "${selectedThemeSummary?.name ?? activeVoxelThemeId}" does not have an up-to-date server atlas. Baking is only permitted in Theme & Fortress Studio.`}
                   </p>
                   <div className="flex items-center justify-end gap-2 pt-2 flex-wrap">
                     <button
@@ -1299,7 +1336,7 @@ export default function App() {
                       onClick={() => setConfirmUnbakedModal(false)}
                       className="imperial-btn px-3 py-1.5 text-xs rounded-sm"
                     >
-                      {lang === 'id' ? 'Batal' : 'Cancel'}
+                      {lang === 'id' ? 'Tutup' : 'Close'}
                     </button>
                     {!LAUNCH_MODE && (
                       <button
@@ -1308,23 +1345,11 @@ export default function App() {
                           setConfirmUnbakedModal(false);
                           setScreen('VOXEL_GENERATOR');
                         }}
-                        className="imperial-btn px-3 py-1.5 text-xs rounded-sm text-[#F5DFAD] border-[#D4A13E]"
+                        className="imperial-btn-primary px-4 py-1.5 text-xs rounded-sm font-bold"
                       >
-                        {lang === 'id' ? 'Buka Voxel Generator' : 'Open Voxel Generator'}
+                        {lang === 'id' ? 'Buka Tema & Benteng untuk Bake' : 'Open Theme & Fortress to Bake'}
                       </button>
                     )}
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setConfirmUnbakedModal(false);
-                        setCustomBattleMap(null);
-                        soundFX.playHorn();
-                        setScreen('SIEGE_BATTLE');
-                      }}
-                      className="imperial-btn-primary px-4 py-1.5 text-xs rounded-sm font-bold"
-                    >
-                      {lang === 'id' ? 'Tetap Mulai (Auto-Bake)' : 'Start Anyway (Auto-Bake)'}
-                    </button>
                   </div>
                 </div>
               </div>

@@ -1,3 +1,4 @@
+import crypto from 'crypto';
 import express from 'express';
 import fs from 'fs/promises';
 import http from 'http';
@@ -8,7 +9,7 @@ import { WebSocketServer, WebSocket } from 'ws';
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-const PORT = 3000;
+const PORT = Number(process.env.PORT ?? 3000);
 
 interface RoomPlayer {
   clientId: string;
@@ -96,23 +97,83 @@ function resolveThemeAtlasPaths(id: string): { jsonPath: string; pngPath: string
 interface StoredThemeMeta {
   activeThemeId: string;
   defaultBakeSettings?: Record<string, unknown>;
+  defaultPtBakeSettings?: Record<string, unknown>;
+  defaultUiTheme?: Record<string, unknown>;
+  defaultTerrainPalette?: Record<string, unknown>;
+  defaultUnitStats?: Record<string, unknown>;
+  defaultProjectiles?: Record<string, unknown>;
+  defaultImpactFx?: Record<string, unknown>;
+  defaultTextConfig?: Record<string, unknown>;
   defaultUpdatedAt?: number;
+  defaultAssetsUpdatedAt?: number;
 }
 
 interface StoredThemePayload {
   id: string;
   name: string;
   updatedAt: number;
+  assetsUpdatedAt?: number;
+  entriesHash?: string;
   entries: unknown[];
   textConfig?: Record<string, unknown>;
   projectiles?: Record<string, unknown>;
+  impactFx?: Record<string, unknown>;
   bakeSettings?: Record<string, unknown>;
+  ptBakeSettings?: Record<string, unknown>;
   music?: Record<string, unknown>;
   sfx?: Record<string, unknown>;
   factions?: unknown[];
   terrainPalette?: Record<string, unknown>;
   uiTheme?: Record<string, unknown>;
   unitStats?: Record<string, unknown>;
+}
+
+function computeEntriesHash(entries: unknown[]): string {
+  const canonical = entries.map((raw) => {
+    const e = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {};
+    return {
+      r: e.registryId ?? null,
+      g: e.gameSlot ?? null,
+      c: e.character ?? null,
+      s: e.sheetDataUrl ?? null,
+    };
+  });
+  return crypto.createHash('sha1').update(JSON.stringify(canonical)).digest('hex');
+}
+
+function normServerBake(b?: Record<string, unknown>) {
+  return {
+    sunIntensity: typeof b?.sunIntensity === 'number' ? Math.round(b.sunIntensity * 100) / 100 : 1,
+    ambientIntensity: typeof b?.ambientIntensity === 'number' ? Math.round(b.ambientIntensity * 100) / 100 : 1,
+    aoRays: typeof b?.aoRays === 'number' ? Math.round(b.aoRays) : 5,
+    maxSupersample: typeof b?.maxSupersample === 'number' ? Math.round(b.maxSupersample) : 3,
+    sharpen: typeof b?.sharpen === 'boolean' ? b.sharpen : false,
+    gamma: typeof b?.gamma === 'number' ? Math.round(b.gamma * 100) / 100 : 1,
+    sunAzimuth: typeof b?.sunAzimuth === 'number' ? Math.round(b.sunAzimuth) : 151,
+    sunElevation: typeof b?.sunElevation === 'number' ? Math.round(b.sunElevation) : 58,
+    ruinHeightRatio: typeof b?.ruinHeightRatio === 'number' ? Math.round(b.ruinHeightRatio * 100) / 100 : 0.34,
+    wallRuinHeightRatio: typeof b?.wallRuinHeightRatio === 'number' ? Math.round(b.wallRuinHeightRatio * 100) / 100 : 0.22,
+    ruinSpread: typeof b?.ruinSpread === 'number' ? Math.round(b.ruinSpread * 100) / 100 : 0.16,
+    ruinScorch: typeof b?.ruinScorch === 'number' ? Math.round(b.ruinScorch * 100) / 100 : 0.35,
+  };
+}
+
+function serverBakeEqual(a?: Record<string, unknown>, b?: Record<string, unknown>): boolean {
+  return JSON.stringify(normServerBake(a)) === JSON.stringify(normServerBake(b));
+}
+
+function normServerPt(p?: Record<string, unknown>) {
+  return {
+    renderer: p?.renderer === 'canvas2d' ? 'canvas2d' : 'webgl2',
+    aoRays: typeof p?.aoRays === 'number' ? Math.round(p.aoRays) : 4,
+    bounces: typeof p?.bounces === 'number' ? Math.round(p.bounces) : 2,
+    samples: typeof p?.samples === 'number' ? Math.round(p.samples) : 1,
+    shadows: typeof p?.shadows === 'boolean' ? p.shadows : true,
+  };
+}
+
+function serverPtEqual(a?: Record<string, unknown>, b?: Record<string, unknown>): boolean {
+  return JSON.stringify(normServerPt(a)) === JSON.stringify(normServerPt(b));
 }
 
 async function ensureThemesDir() {
@@ -129,7 +190,29 @@ async function readThemeMeta(): Promise<StoredThemeMeta> {
       ...(parsed.defaultBakeSettings && typeof parsed.defaultBakeSettings === 'object'
         ? { defaultBakeSettings: parsed.defaultBakeSettings }
         : {}),
+      ...(parsed.defaultPtBakeSettings && typeof parsed.defaultPtBakeSettings === 'object'
+        ? { defaultPtBakeSettings: parsed.defaultPtBakeSettings }
+        : {}),
+      ...(parsed.defaultUiTheme && typeof parsed.defaultUiTheme === 'object'
+        ? { defaultUiTheme: parsed.defaultUiTheme }
+        : {}),
+      ...(parsed.defaultTerrainPalette && typeof parsed.defaultTerrainPalette === 'object'
+        ? { defaultTerrainPalette: parsed.defaultTerrainPalette }
+        : {}),
+      ...(parsed.defaultUnitStats && typeof parsed.defaultUnitStats === 'object'
+        ? { defaultUnitStats: parsed.defaultUnitStats }
+        : {}),
+      ...(parsed.defaultProjectiles && typeof parsed.defaultProjectiles === 'object'
+        ? { defaultProjectiles: parsed.defaultProjectiles }
+        : {}),
+      ...(parsed.defaultImpactFx && typeof parsed.defaultImpactFx === 'object'
+        ? { defaultImpactFx: parsed.defaultImpactFx }
+        : {}),
+      ...(parsed.defaultTextConfig && typeof parsed.defaultTextConfig === 'object'
+        ? { defaultTextConfig: parsed.defaultTextConfig }
+        : {}),
       ...(typeof parsed.defaultUpdatedAt === 'number' ? { defaultUpdatedAt: parsed.defaultUpdatedAt } : {}),
+      ...(typeof parsed.defaultAssetsUpdatedAt === 'number' ? { defaultAssetsUpdatedAt: parsed.defaultAssetsUpdatedAt } : {}),
     };
   } catch {
     return { activeThemeId: 'default' };
@@ -144,8 +227,32 @@ async function writeThemeMeta(meta: StoredThemeMeta): Promise<void> {
     ...(meta.defaultBakeSettings ?? prev.defaultBakeSettings
       ? { defaultBakeSettings: meta.defaultBakeSettings ?? prev.defaultBakeSettings }
       : {}),
+    ...(meta.defaultPtBakeSettings ?? prev.defaultPtBakeSettings
+      ? { defaultPtBakeSettings: meta.defaultPtBakeSettings ?? prev.defaultPtBakeSettings }
+      : {}),
+    ...(meta.defaultUiTheme ?? prev.defaultUiTheme
+      ? { defaultUiTheme: meta.defaultUiTheme ?? prev.defaultUiTheme }
+      : {}),
+    ...(meta.defaultTerrainPalette ?? prev.defaultTerrainPalette
+      ? { defaultTerrainPalette: meta.defaultTerrainPalette ?? prev.defaultTerrainPalette }
+      : {}),
+    ...(meta.defaultUnitStats ?? prev.defaultUnitStats
+      ? { defaultUnitStats: meta.defaultUnitStats ?? prev.defaultUnitStats }
+      : {}),
+    ...(meta.defaultProjectiles ?? prev.defaultProjectiles
+      ? { defaultProjectiles: meta.defaultProjectiles ?? prev.defaultProjectiles }
+      : {}),
+    ...(meta.defaultImpactFx ?? prev.defaultImpactFx
+      ? { defaultImpactFx: meta.defaultImpactFx ?? prev.defaultImpactFx }
+      : {}),
+    ...(meta.defaultTextConfig ?? prev.defaultTextConfig
+      ? { defaultTextConfig: meta.defaultTextConfig ?? prev.defaultTextConfig }
+      : {}),
     ...(typeof (meta.defaultUpdatedAt ?? prev.defaultUpdatedAt) === 'number'
       ? { defaultUpdatedAt: meta.defaultUpdatedAt ?? prev.defaultUpdatedAt }
+      : {}),
+    ...(typeof (meta.defaultAssetsUpdatedAt ?? prev.defaultAssetsUpdatedAt) === 'number'
+      ? { defaultAssetsUpdatedAt: meta.defaultAssetsUpdatedAt ?? prev.defaultAssetsUpdatedAt }
       : {}),
   };
   await fs.writeFile(META_FILE, JSON.stringify(next, null, 2), 'utf8');
@@ -161,10 +268,14 @@ async function readThemeFile(id: string): Promise<StoredThemePayload | null> {
       id,
       name: typeof parsed.name === 'string' && parsed.name.trim() ? parsed.name.slice(0, 64) : id,
       updatedAt: typeof parsed.updatedAt === 'number' ? parsed.updatedAt : Date.now(),
+      ...(typeof parsed.assetsUpdatedAt === 'number' ? { assetsUpdatedAt: parsed.assetsUpdatedAt } : {}),
+      ...(typeof parsed.entriesHash === 'string' ? { entriesHash: parsed.entriesHash } : {}),
       entries: Array.isArray(parsed.entries) ? parsed.entries : [],
       ...(parsed.textConfig && typeof parsed.textConfig === 'object' ? { textConfig: parsed.textConfig } : {}),
       ...(parsed.projectiles && typeof parsed.projectiles === 'object' ? { projectiles: parsed.projectiles } : {}),
+      ...(parsed.impactFx && typeof parsed.impactFx === 'object' ? { impactFx: parsed.impactFx } : {}),
       ...(parsed.bakeSettings && typeof parsed.bakeSettings === 'object' ? { bakeSettings: parsed.bakeSettings } : {}),
+      ...(parsed.ptBakeSettings && typeof parsed.ptBakeSettings === 'object' ? { ptBakeSettings: parsed.ptBakeSettings } : {}),
       ...(parsed.music && typeof parsed.music === 'object' ? { music: parsed.music } : {}),
       ...(parsed.sfx && typeof parsed.sfx === 'object' ? { sfx: parsed.sfx } : {}),
       ...(Array.isArray(parsed.factions) ? { factions: parsed.factions } : {}),
@@ -191,28 +302,16 @@ async function startServer() {
       const meta = await readThemeMeta();
       const files = await fs.readdir(THEMES_DIR);
       const fileSet = new Set(files);
-      const normBake = (b?: Record<string, unknown>) => ({
-        sunIntensity: typeof b?.sunIntensity === 'number' ? Math.round(b.sunIntensity * 100) / 100 : 1,
-        ambientIntensity: typeof b?.ambientIntensity === 'number' ? Math.round(b.ambientIntensity * 100) / 100 : 1,
-        aoRays: typeof b?.aoRays === 'number' ? Math.round(b.aoRays) : 5,
-        maxSupersample: typeof b?.maxSupersample === 'number' ? Math.round(b.maxSupersample) : 3,
-        sharpen: typeof b?.sharpen === 'boolean' ? b.sharpen : false,
-        gamma: typeof b?.gamma === 'number' ? Math.round(b.gamma * 100) / 100 : 1,
-        sunAzimuth: typeof b?.sunAzimuth === 'number' ? Math.round(b.sunAzimuth) : 151,
-        sunElevation: typeof b?.sunElevation === 'number' ? Math.round(b.sunElevation) : 58,
-        ruinHeightRatio: typeof b?.ruinHeightRatio === 'number' ? Math.round(b.ruinHeightRatio * 100) / 100 : 0.34,
-        wallRuinHeightRatio: typeof b?.wallRuinHeightRatio === 'number' ? Math.round(b.wallRuinHeightRatio * 100) / 100 : 0.22,
-        ruinSpread: typeof b?.ruinSpread === 'number' ? Math.round(b.ruinSpread * 100) / 100 : 0.16,
-        ruinScorch: typeof b?.ruinScorch === 'number' ? Math.round(b.ruinScorch * 100) / 100 : 0.35,
-      });
       const inspectAtlas = async (
         id: string,
-        expectedUpdatedAt: number,
+        expectedAssetsUpdatedAt: number,
+        expectedEntriesHash?: string,
         expectedBake?: Record<string, unknown>,
+        expectedPtBake?: Record<string, unknown>,
       ): Promise<{
         hasBakedAtlas: boolean;
         atlasUpToDate: boolean;
-        atlasStatusReason?: 'missing' | 'outdated_schema' | 'theme_modified' | 'bake_settings_changed';
+        atlasStatusReason?: 'missing' | 'outdated_schema' | 'theme_modified' | 'bake_settings_changed' | 'incomplete';
       }> => {
         if (!fileSet.has(`${id}.atlas.json`) || !fileSet.has(`${id}.atlas.png`)) {
           return { hasBakedAtlas: false, atlasUpToDate: false, atlasStatusReason: 'missing' };
@@ -224,33 +323,33 @@ async function startServer() {
           const man = JSON.parse(raw) as {
             schemaVersion?: number;
             themeUpdatedAt?: number;
+            assetsUpdatedAt?: number;
+            entriesHash?: string;
             bakeSettings?: Record<string, unknown>;
+            ptBakeSettings?: Record<string, unknown>;
+            rects?: Record<string, unknown>;
           };
           if (man?.schemaVersion !== 10) {
             return { hasBakedAtlas: true, atlasUpToDate: false, atlasStatusReason: 'outdated_schema' };
           }
-          if (expectedUpdatedAt > 0 && man.themeUpdatedAt !== expectedUpdatedAt) {
-            return { hasBakedAtlas: true, atlasUpToDate: false, atlasStatusReason: 'theme_modified' };
+          if (!man.rects || Object.keys(man.rects).length < 500) {
+            return { hasBakedAtlas: true, atlasUpToDate: false, atlasStatusReason: 'incomplete' };
           }
-          if (expectedBake) {
-            const a = normBake(man.bakeSettings);
-            const b = normBake(expectedBake);
-            if (
-              a.sunIntensity !== b.sunIntensity ||
-              a.ambientIntensity !== b.ambientIntensity ||
-              a.aoRays !== b.aoRays ||
-              a.maxSupersample !== b.maxSupersample ||
-              a.sharpen !== b.sharpen ||
-              a.gamma !== b.gamma ||
-              a.sunAzimuth !== b.sunAzimuth ||
-              a.sunElevation !== b.sunElevation ||
-              a.ruinHeightRatio !== b.ruinHeightRatio ||
-              a.wallRuinHeightRatio !== b.wallRuinHeightRatio ||
-              a.ruinSpread !== b.ruinSpread ||
-              a.ruinScorch !== b.ruinScorch
-            ) {
-              return { hasBakedAtlas: true, atlasUpToDate: false, atlasStatusReason: 'bake_settings_changed' };
+          if (typeof man.entriesHash === 'string' && man.entriesHash.length > 0 && expectedEntriesHash) {
+            if (man.entriesHash !== expectedEntriesHash) {
+              return { hasBakedAtlas: true, atlasUpToDate: false, atlasStatusReason: 'theme_modified' };
             }
+          } else {
+            const atlasStamp = man.assetsUpdatedAt ?? man.themeUpdatedAt;
+            if (expectedAssetsUpdatedAt > 0 && atlasStamp !== expectedAssetsUpdatedAt) {
+              return { hasBakedAtlas: true, atlasUpToDate: false, atlasStatusReason: 'theme_modified' };
+            }
+          }
+          if (expectedBake && !serverBakeEqual(man.bakeSettings, expectedBake)) {
+            return { hasBakedAtlas: true, atlasUpToDate: false, atlasStatusReason: 'bake_settings_changed' };
+          }
+          if (man.ptBakeSettings && expectedPtBake && !serverPtEqual(man.ptBakeSettings, expectedPtBake)) {
+            return { hasBakedAtlas: true, atlasUpToDate: false, atlasStatusReason: 'bake_settings_changed' };
           }
           return { hasBakedAtlas: true, atlasUpToDate: true };
         } catch {
@@ -268,12 +367,21 @@ async function startServer() {
           builtin?: boolean;
           hasBakedAtlas?: boolean;
           atlasUpToDate?: boolean;
-          atlasStatusReason?: 'missing' | 'outdated_schema' | 'theme_modified' | 'bake_settings_changed';
+          atlasStatusReason?: 'missing' | 'outdated_schema' | 'theme_modified' | 'bake_settings_changed' | 'incomplete';
         }
       >();
       const defaultFile = await readThemeFile('default');
       if (!defaultFile) {
-        const defAtlas = await inspectAtlas('default', meta.defaultUpdatedAt ?? 0, meta.defaultBakeSettings);
+        const defAtlas = await inspectAtlas(
+          'default',
+          // Stamp aset visual saja — JANGAN fallback ke defaultUpdatedAt (naik
+          // tiap simpan balance/stats) supaya badge Needs Re-bake tidak salah
+          // muncul saat hanya spesifikasi tentara yang berubah. 0 = skip stamp.
+          meta.defaultAssetsUpdatedAt ?? 0,
+          undefined,
+          meta.defaultBakeSettings,
+          meta.defaultPtBakeSettings,
+        );
         map.set('default', {
           id: 'default',
           name: 'Default',
@@ -292,7 +400,18 @@ async function startServer() {
         const tcBake = (payload.textConfig?.bakeSettings && typeof payload.textConfig.bakeSettings === 'object')
           ? (payload.textConfig.bakeSettings as Record<string, unknown>)
           : undefined;
-        const atlasInfo = await inspectAtlas(id, payload.updatedAt, payload.bakeSettings ?? tcBake);
+        const tcPt = (payload.textConfig?.ptBakeSettings && typeof payload.textConfig.ptBakeSettings === 'object')
+          ? (payload.textConfig.ptBakeSettings as Record<string, unknown>)
+          : undefined;
+        const entriesHash = payload.entriesHash ?? computeEntriesHash(payload.entries);
+        const atlasInfo = await inspectAtlas(
+          id,
+          // Sama seperti default: stamp aset visual saja, tanpa fallback updatedAt.
+          payload.assetsUpdatedAt ?? 0,
+          entriesHash,
+          payload.bakeSettings ?? tcBake,
+          payload.ptBakeSettings ?? tcPt,
+        );
         map.set(id, {
           id: payload.id,
           name: payload.name,
@@ -323,8 +442,19 @@ async function startServer() {
             id: 'default',
             name: 'Default',
             updatedAt: meta.defaultUpdatedAt ?? 0,
+            // Stamp aset visual — dipakai validasi atlas prebaked (bukan updatedAt).
+            ...(typeof meta.defaultAssetsUpdatedAt === 'number'
+              ? { assetsUpdatedAt: meta.defaultAssetsUpdatedAt }
+              : {}),
             entries: [],
             ...(meta.defaultBakeSettings ? { bakeSettings: meta.defaultBakeSettings } : {}),
+            ...(meta.defaultPtBakeSettings ? { ptBakeSettings: meta.defaultPtBakeSettings } : {}),
+            ...(meta.defaultUiTheme ? { uiTheme: meta.defaultUiTheme } : {}),
+            ...(meta.defaultTerrainPalette ? { terrainPalette: meta.defaultTerrainPalette } : {}),
+            ...(meta.defaultUnitStats ? { unitStats: meta.defaultUnitStats } : {}),
+            ...(meta.defaultProjectiles ? { projectiles: meta.defaultProjectiles } : {}),
+            ...(meta.defaultImpactFx ? { impactFx: meta.defaultImpactFx } : {}),
+            ...(meta.defaultTextConfig ? { textConfig: meta.defaultTextConfig } : {}),
             builtinOnly: true,
           },
         });
@@ -338,6 +468,13 @@ async function startServer() {
           updatedAt: meta.defaultUpdatedAt ?? 0,
           entries: [],
           ...(meta.defaultBakeSettings ? { bakeSettings: meta.defaultBakeSettings } : {}),
+          ...(meta.defaultPtBakeSettings ? { ptBakeSettings: meta.defaultPtBakeSettings } : {}),
+          ...(meta.defaultUiTheme ? { uiTheme: meta.defaultUiTheme } : {}),
+          ...(meta.defaultTerrainPalette ? { terrainPalette: meta.defaultTerrainPalette } : {}),
+          ...(meta.defaultUnitStats ? { unitStats: meta.defaultUnitStats } : {}),
+          ...(meta.defaultProjectiles ? { projectiles: meta.defaultProjectiles } : {}),
+          ...(meta.defaultImpactFx ? { impactFx: meta.defaultImpactFx } : {}),
+          ...(meta.defaultTextConfig ? { textConfig: meta.defaultTextConfig } : {}),
           builtinOnly: true,
         },
       });
@@ -357,8 +494,19 @@ async function startServer() {
         id: 'default',
         name: 'Default',
         updatedAt: meta.defaultUpdatedAt ?? 0,
+        // Stamp aset visual — dipakai validasi atlas prebaked (bukan updatedAt).
+        ...(typeof meta.defaultAssetsUpdatedAt === 'number'
+          ? { assetsUpdatedAt: meta.defaultAssetsUpdatedAt }
+          : {}),
         entries: [],
         ...(meta.defaultBakeSettings ? { bakeSettings: meta.defaultBakeSettings } : {}),
+        ...(meta.defaultPtBakeSettings ? { ptBakeSettings: meta.defaultPtBakeSettings } : {}),
+        ...(meta.defaultUiTheme ? { uiTheme: meta.defaultUiTheme } : {}),
+        ...(meta.defaultTerrainPalette ? { terrainPalette: meta.defaultTerrainPalette } : {}),
+        ...(meta.defaultUnitStats ? { unitStats: meta.defaultUnitStats } : {}),
+        ...(meta.defaultProjectiles ? { projectiles: meta.defaultProjectiles } : {}),
+        ...(meta.defaultImpactFx ? { impactFx: meta.defaultImpactFx } : {}),
+        ...(meta.defaultTextConfig ? { textConfig: meta.defaultTextConfig } : {}),
         builtinOnly: true,
       });
     }
@@ -369,7 +517,7 @@ async function startServer() {
     const id = sanitizeThemeId(req.params.id);
     const filePath = id ? resolveThemePath(id) : null;
     if (!id || !filePath) return res.status(400).json({ error: 'Invalid theme id (use letters, numbers, - or _)' });
-    const body = (req.body ?? {}) as { name?: unknown; entries?: unknown; textConfig?: unknown; projectiles?: unknown; bakeSettings?: unknown; music?: unknown; sfx?: unknown; factions?: unknown; terrainPalette?: unknown; uiTheme?: unknown; unitStats?: unknown; activate?: unknown };
+    const body = (req.body ?? {}) as { name?: unknown; entries?: unknown; textConfig?: unknown; projectiles?: unknown; impactFx?: unknown; bakeSettings?: unknown; ptBakeSettings?: unknown; music?: unknown; sfx?: unknown; factions?: unknown; terrainPalette?: unknown; uiTheme?: unknown; unitStats?: unknown; activate?: unknown };
     if (!Array.isArray(body.entries) || body.entries.length > 300) {
       return res.status(400).json({ error: 'entries must be an array (max 300)' });
     }
@@ -383,10 +531,18 @@ async function startServer() {
       body.projectiles && typeof body.projectiles === 'object'
         ? (body.projectiles as Record<string, unknown>)
         : existing?.projectiles;
+    const nextImpactFx =
+      body.impactFx && typeof body.impactFx === 'object'
+        ? (body.impactFx as Record<string, unknown>)
+        : existing?.impactFx;
     const nextBakeSettings =
       body.bakeSettings && typeof body.bakeSettings === 'object' && !Array.isArray(body.bakeSettings)
         ? (body.bakeSettings as Record<string, unknown>)
         : existing?.bakeSettings;
+    const nextPtBakeSettings =
+      body.ptBakeSettings && typeof body.ptBakeSettings === 'object' && !Array.isArray(body.ptBakeSettings)
+        ? (body.ptBakeSettings as Record<string, unknown>)
+        : existing?.ptBakeSettings;
     const nextMusic =
       body.music && typeof body.music === 'object' && !Array.isArray(body.music)
         ? (body.music as Record<string, unknown>)
@@ -411,14 +567,31 @@ async function startServer() {
       body.unitStats && typeof body.unitStats === 'object' && !Array.isArray(body.unitStats)
         ? (body.unitStats as Record<string, unknown>)
         : existing?.unitStats;
+    const nextEntriesHash = computeEntriesHash(sanitizedEntries);
+    const prevEntriesHash = existing ? (existing.entriesHash ?? computeEntriesHash(existing.entries)) : '';
+    const entriesChanged = !existing || nextEntriesHash !== prevEntriesHash;
+    const bakeChanged = !existing || !serverBakeEqual(existing.bakeSettings, nextBakeSettings);
+    const ptChanged = Boolean(nextPtBakeSettings && !serverPtEqual(existing?.ptBakeSettings, nextPtBakeSettings));
+    const paletteChanged =
+      Boolean(nextTerrainPalette) &&
+      JSON.stringify(existing?.terrainPalette ?? null) !== JSON.stringify(nextTerrainPalette ?? null);
+    const now = Date.now();
+    const nextAssetsUpdatedAt =
+      entriesChanged || bakeChanged || ptChanged || paletteChanged
+        ? now
+        : (existing?.assetsUpdatedAt ?? existing?.updatedAt ?? now);
     const payload: StoredThemePayload = {
       id,
       name: typeof body.name === 'string' && body.name.trim() ? body.name.trim().slice(0, 64) : id,
-      updatedAt: Date.now(),
+      updatedAt: now,
+      assetsUpdatedAt: nextAssetsUpdatedAt,
+      entriesHash: nextEntriesHash,
       entries: sanitizedEntries,
       ...(nextTextConfig ? { textConfig: nextTextConfig } : {}),
       ...(nextProjectiles ? { projectiles: nextProjectiles } : {}),
+      ...(nextImpactFx ? { impactFx: nextImpactFx } : {}),
       ...(nextBakeSettings ? { bakeSettings: nextBakeSettings } : {}),
+      ...(nextPtBakeSettings ? { ptBakeSettings: nextPtBakeSettings } : {}),
       ...(nextMusic ? { music: nextMusic } : {}),
       ...(nextSfx ? { sfx: nextSfx } : {}),
       ...(nextFactions && nextFactions.length > 0 ? { factions: nextFactions } : {}),
@@ -432,7 +605,7 @@ async function startServer() {
       if (body.activate === true) {
         await writeThemeMeta({ activeThemeId: id });
       }
-      return res.json({ ok: true, id: payload.id, name: payload.name, updatedAt: payload.updatedAt, entryCount: payload.entries.length });
+      return res.json({ ok: true, id: payload.id, name: payload.name, updatedAt: payload.updatedAt, assetsUpdatedAt: payload.assetsUpdatedAt, entryCount: payload.entries.length });
     } catch (err) {
       return res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
     }
@@ -457,6 +630,13 @@ async function startServer() {
           : existing.projectiles;
     const payload: StoredThemePayload = {
       ...existing,
+      // Simpan non-graphics (textConfig/uiTheme/balance) tidak menyentuh aset
+      // visual: pertahankan stamp aset apa adanya — jangan mengarang nilai dari
+      // updatedAt (naik tiap save) supaya atlas tidak salah dianggap stale.
+      ...(typeof existing.assetsUpdatedAt === 'number'
+        ? { assetsUpdatedAt: existing.assetsUpdatedAt }
+        : {}),
+      entriesHash: existing.entriesHash ?? computeEntriesHash(existing.entries),
       updatedAt: Date.now(),
       textConfig: tc,
       ...(nextProjectiles ? { projectiles: nextProjectiles } : {}),
@@ -472,17 +652,106 @@ async function startServer() {
   app.patch('/api/voxel-themes/:id/bake-settings', async (req, res) => {
     const id = sanitizeThemeId(req.params.id);
     if (!id) return res.status(400).json({ error: 'Invalid theme id' });
-    const body = (req.body ?? {}) as { bakeSettings?: unknown };
+    const body = (req.body ?? {}) as { bakeSettings?: unknown; ptBakeSettings?: unknown; uiTheme?: unknown; terrainPalette?: unknown };
     if (!body.bakeSettings || typeof body.bakeSettings !== 'object' || Array.isArray(body.bakeSettings)) {
       return res.status(400).json({ error: 'bakeSettings must be an object' });
     }
     const bs = body.bakeSettings as Record<string, unknown>;
+    const ptBs = body.ptBakeSettings && typeof body.ptBakeSettings === 'object' && !Array.isArray(body.ptBakeSettings)
+      ? (body.ptBakeSettings as Record<string, unknown>)
+      : undefined;
+    const uiTheme = body.uiTheme && typeof body.uiTheme === 'object' && !Array.isArray(body.uiTheme)
+      ? (body.uiTheme as Record<string, unknown>)
+      : undefined;
+    const terrainPalette = body.terrainPalette && typeof body.terrainPalette === 'object' && !Array.isArray(body.terrainPalette)
+      ? (body.terrainPalette as Record<string, unknown>)
+      : undefined;
     const existingDefault = id === 'default' ? await readThemeFile('default') : null;
     if (id === 'default' && !existingDefault) {
       const meta = await readThemeMeta();
       const now = Date.now();
-      await writeThemeMeta({ activeThemeId: meta.activeThemeId, defaultBakeSettings: bs, defaultUpdatedAt: now });
-      return res.json({ ok: true, id: 'default', name: 'Default', updatedAt: now, bakeSettings: bs });
+      const bakeChanged = !serverBakeEqual(meta.defaultBakeSettings, bs);
+      const ptChanged = Boolean(ptBs && !serverPtEqual(meta.defaultPtBakeSettings, ptBs));
+      const paletteChanged = Boolean(
+        terrainPalette &&
+        JSON.stringify(meta.defaultTerrainPalette ?? null) !== JSON.stringify(terrainPalette ?? null),
+      );
+      const nextAssetsAt = bakeChanged || ptChanged || paletteChanged ? now : (meta.defaultAssetsUpdatedAt ?? meta.defaultUpdatedAt ?? now);
+      await writeThemeMeta({
+        activeThemeId: meta.activeThemeId,
+        defaultBakeSettings: bs,
+        ...(ptBs ? { defaultPtBakeSettings: ptBs } : {}),
+        ...(uiTheme ? { defaultUiTheme: uiTheme } : {}),
+        ...(terrainPalette ? { defaultTerrainPalette: terrainPalette } : {}),
+        defaultUpdatedAt: now,
+        defaultAssetsUpdatedAt: nextAssetsAt,
+      });
+      return res.json({
+        ok: true,
+        id: 'default',
+        name: 'Default',
+        updatedAt: now,
+        assetsUpdatedAt: nextAssetsAt,
+        bakeSettings: bs,
+        ...(ptBs ? { ptBakeSettings: ptBs } : {}),
+        ...(uiTheme ? { uiTheme } : {}),
+        ...(terrainPalette ? { terrainPalette } : {}),
+      });
+    }
+    const filePath = resolveThemePath(id);
+    if (!filePath) return res.status(400).json({ error: 'Invalid theme id' });
+    const existing = await readThemeFile(id);
+    if (!existing) return res.status(404).json({ error: 'Theme not found' });
+    const now = Date.now();
+    const bakeChanged = !serverBakeEqual(existing.bakeSettings, bs);
+    const ptChanged = Boolean(ptBs && !serverPtEqual(existing.ptBakeSettings, ptBs));
+    const nextPalette = terrainPalette ?? existing.terrainPalette;
+    const paletteChanged = Boolean(
+      terrainPalette &&
+      JSON.stringify(existing.terrainPalette ?? null) !== JSON.stringify(terrainPalette ?? null),
+    );
+    const nextAssetsAt = bakeChanged || ptChanged || paletteChanged ? now : (existing.assetsUpdatedAt ?? existing.updatedAt);
+    const payload: StoredThemePayload = {
+      ...existing,
+      updatedAt: now,
+      assetsUpdatedAt: nextAssetsAt,
+      entriesHash: existing.entriesHash ?? computeEntriesHash(existing.entries),
+      bakeSettings: bs,
+      ...(ptBs ? { ptBakeSettings: ptBs } : existing.ptBakeSettings ? { ptBakeSettings: existing.ptBakeSettings } : {}),
+      ...(uiTheme ? { uiTheme } : existing.uiTheme ? { uiTheme: existing.uiTheme } : {}),
+      ...(nextPalette ? { terrainPalette: nextPalette } : {}),
+    };
+    try {
+      await fs.writeFile(filePath, JSON.stringify(payload, null, 2), 'utf8');
+      return res.json({
+        ok: true,
+        id: payload.id,
+        name: payload.name,
+        updatedAt: payload.updatedAt,
+        assetsUpdatedAt: payload.assetsUpdatedAt,
+        bakeSettings: payload.bakeSettings,
+        ...(payload.ptBakeSettings ? { ptBakeSettings: payload.ptBakeSettings } : {}),
+        ...(payload.uiTheme ? { uiTheme: payload.uiTheme } : {}),
+        ...(payload.terrainPalette ? { terrainPalette: payload.terrainPalette } : {}),
+      });
+    } catch (err) {
+      return res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  app.patch('/api/voxel-themes/:id/ui-theme', async (req, res) => {
+    const id = sanitizeThemeId(req.params.id);
+    if (!id) return res.status(400).json({ error: 'Invalid theme id' });
+    const body = (req.body ?? {}) as { uiTheme?: unknown };
+    if (!body.uiTheme || typeof body.uiTheme !== 'object' || Array.isArray(body.uiTheme)) {
+      return res.status(400).json({ error: 'uiTheme must be an object' });
+    }
+    const uiTheme = body.uiTheme as Record<string, unknown>;
+    const existingDefault = id === 'default' ? await readThemeFile('default') : null;
+    if (id === 'default' && !existingDefault) {
+      const meta = await readThemeMeta();
+      await writeThemeMeta({ activeThemeId: meta.activeThemeId, defaultUiTheme: uiTheme });
+      return res.json({ ok: true, id: 'default', uiTheme });
     }
     const filePath = resolveThemePath(id);
     if (!filePath) return res.status(400).json({ error: 'Invalid theme id' });
@@ -490,12 +759,72 @@ async function startServer() {
     if (!existing) return res.status(404).json({ error: 'Theme not found' });
     const payload: StoredThemePayload = {
       ...existing,
-      updatedAt: Date.now(),
-      bakeSettings: bs,
+      // uiTheme bukan bagian aset baked: pertahankan stamp aset apa adanya.
+      ...(typeof existing.assetsUpdatedAt === 'number'
+        ? { assetsUpdatedAt: existing.assetsUpdatedAt }
+        : {}),
+      entriesHash: existing.entriesHash ?? computeEntriesHash(existing.entries),
+      uiTheme,
     };
     try {
       await fs.writeFile(filePath, JSON.stringify(payload, null, 2), 'utf8');
-      return res.json({ ok: true, id: payload.id, name: payload.name, updatedAt: payload.updatedAt, bakeSettings: payload.bakeSettings });
+      return res.json({ ok: true, id: payload.id, uiTheme: payload.uiTheme });
+    } catch (err) {
+      return res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  app.patch('/api/voxel-themes/:id/balance', async (req, res) => {
+    const id = sanitizeThemeId(req.params.id);
+    if (!id) return res.status(400).json({ error: 'Invalid theme id' });
+    const body = (req.body ?? {}) as {
+      unitStats?: unknown;
+      textConfig?: unknown;
+      projectiles?: unknown;
+      impactFx?: unknown;
+    };
+    const asObj = (v: unknown) =>
+      v && typeof v === 'object' && !Array.isArray(v) ? (v as Record<string, unknown>) : undefined;
+    const unitStats = asObj(body.unitStats);
+    const textConfig = asObj(body.textConfig);
+    const projectiles = asObj(body.projectiles);
+    const impactFx = asObj(body.impactFx);
+    const existingDefault = id === 'default' ? await readThemeFile('default') : null;
+    if (id === 'default' && !existingDefault) {
+      const meta = await readThemeMeta();
+      const now = Date.now();
+      await writeThemeMeta({
+        activeThemeId: meta.activeThemeId,
+        ...(unitStats ? { defaultUnitStats: unitStats } : {}),
+        ...(textConfig ? { defaultTextConfig: textConfig } : {}),
+        ...(projectiles ? { defaultProjectiles: projectiles } : {}),
+        ...(impactFx ? { defaultImpactFx: impactFx } : {}),
+        defaultUpdatedAt: now,
+      });
+      return res.json({ ok: true, id: 'default', updatedAt: now });
+    }
+    const filePath = resolveThemePath(id);
+    if (!filePath) return res.status(400).json({ error: 'Invalid theme id' });
+    const existing = await readThemeFile(id);
+    if (!existing) return res.status(404).json({ error: 'Theme not found' });
+    const payload: StoredThemePayload = {
+      ...existing,
+      // Simpan balance (unitStats/text/projectiles/impactFx) tidak menyentuh
+      // aset visual: pertahankan stamp aset apa adanya — jangan mengarang nilai
+      // dari updatedAt (naik tiap save) supaya atlas tidak salah dianggap stale.
+      ...(typeof existing.assetsUpdatedAt === 'number'
+        ? { assetsUpdatedAt: existing.assetsUpdatedAt }
+        : {}),
+      entriesHash: existing.entriesHash ?? computeEntriesHash(existing.entries),
+      updatedAt: Date.now(),
+      ...(unitStats ? { unitStats } : {}),
+      ...(textConfig ? { textConfig } : {}),
+      ...(projectiles ? { projectiles } : {}),
+      ...(impactFx ? { impactFx } : {}),
+    };
+    try {
+      await fs.writeFile(filePath, JSON.stringify(payload, null, 2), 'utf8');
+      return res.json({ ok: true, id: payload.id, updatedAt: payload.updatedAt });
     } catch (err) {
       return res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
     }
@@ -585,37 +914,59 @@ async function startServer() {
       await ensureThemesDir();
       // Keep theme JSON & atlas manifest synchronized so prebaked atlas is accepted immediately at game start
       let stampedUpdatedAt = typeof m.themeUpdatedAt === 'number' ? m.themeUpdatedAt : 0;
+      let stampedAssetsAt = stampedUpdatedAt;
+      let stampedEntriesHash: string | undefined;
       const defaultFile = id === 'default' ? await readThemeFile('default') : null;
       if (id === 'default' && !defaultFile) {
         const meta = await readThemeMeta();
         if (m.bakeSettings && typeof m.bakeSettings === 'object' && !Array.isArray(m.bakeSettings)) {
-          const nextUpdatedAt = meta.defaultUpdatedAt ?? Date.now();
+          const nextUpdatedAt = meta.defaultAssetsUpdatedAt ?? meta.defaultUpdatedAt ?? Date.now();
           await writeThemeMeta({
             activeThemeId: body.activate === true ? 'default' : meta.activeThemeId,
             defaultBakeSettings: m.bakeSettings as Record<string, unknown>,
-            defaultUpdatedAt: nextUpdatedAt,
+            ...(m.ptBakeSettings && typeof m.ptBakeSettings === 'object' && !Array.isArray(m.ptBakeSettings)
+              ? { defaultPtBakeSettings: m.ptBakeSettings as Record<string, unknown> }
+              : {}),
+            defaultUpdatedAt: meta.defaultUpdatedAt ?? nextUpdatedAt,
+            defaultAssetsUpdatedAt: nextUpdatedAt,
           });
-          stampedUpdatedAt = nextUpdatedAt;
+          stampedUpdatedAt = meta.defaultUpdatedAt ?? nextUpdatedAt;
+          stampedAssetsAt = nextUpdatedAt;
         } else {
           stampedUpdatedAt = meta.defaultUpdatedAt ?? stampedUpdatedAt;
+          stampedAssetsAt = meta.defaultAssetsUpdatedAt ?? stampedUpdatedAt;
         }
       } else {
         const existing = await readThemeFile(id);
         if (existing) {
           stampedUpdatedAt = existing.updatedAt;
-          if (m.bakeSettings && typeof m.bakeSettings === 'object' && !Array.isArray(m.bakeSettings)) {
-            const themePath = resolveThemePath(id);
-            if (themePath) {
-              const updatedTheme: StoredThemePayload = {
-                ...existing,
-                bakeSettings: m.bakeSettings as Record<string, unknown>,
-              };
-              await fs.writeFile(themePath, JSON.stringify(updatedTheme, null, 2), 'utf8');
-            }
+          stampedAssetsAt = existing.assetsUpdatedAt ?? existing.updatedAt;
+          stampedEntriesHash = computeEntriesHash(existing.entries);
+          const themePath = resolveThemePath(id);
+          if (themePath) {
+            const updatedTheme: StoredThemePayload = {
+              ...existing,
+              assetsUpdatedAt: stampedAssetsAt,
+              entriesHash: stampedEntriesHash,
+              ...(m.bakeSettings && typeof m.bakeSettings === 'object' && !Array.isArray(m.bakeSettings)
+                ? { bakeSettings: m.bakeSettings as Record<string, unknown> }
+                : {}),
+              ...(m.ptBakeSettings && typeof m.ptBakeSettings === 'object' && !Array.isArray(m.ptBakeSettings)
+                ? { ptBakeSettings: m.ptBakeSettings as Record<string, unknown> }
+                : existing.ptBakeSettings
+                  ? { ptBakeSettings: existing.ptBakeSettings }
+                  : {}),
+            };
+            await fs.writeFile(themePath, JSON.stringify(updatedTheme, null, 2), 'utf8');
           }
         }
       }
-      const nextManifest: Record<string, unknown> = { ...m, themeUpdatedAt: stampedUpdatedAt };
+      const nextManifest: Record<string, unknown> = {
+        ...m,
+        themeUpdatedAt: stampedUpdatedAt,
+        assetsUpdatedAt: stampedAssetsAt,
+        ...(stampedEntriesHash ? { entriesHash: stampedEntriesHash } : {}),
+      };
       if (depthBuf) {
         nextManifest.depthThemeUpdatedAt = stampedUpdatedAt;
         await fs.writeFile(atlasPaths.depthPath, depthBuf);
@@ -628,7 +979,7 @@ async function startServer() {
       if (body.activate === true) {
         await writeThemeMeta({ activeThemeId: id });
       }
-      return res.json({ ok: true, id, bytes: pngBuf.length, themeUpdatedAt: stampedUpdatedAt });
+      return res.json({ ok: true, id, bytes: pngBuf.length, themeUpdatedAt: stampedUpdatedAt, assetsUpdatedAt: stampedAssetsAt });
     } catch (err) {
       return res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
     }
@@ -909,15 +1260,164 @@ async function startServer() {
     });
   });
 
+  // --- Shared replay & edit storage untuk /battlevid (lintas PC / tablet / HP) ---
+  const BATTLEVID_REPLAYS_DIR = path.resolve(__dirname, 'data', 'replays');
+  const safeReplayFile = (raw: string): string | null => {
+    const base = path.basename(String(raw || '').trim());
+    if (!base || base.length > 160) return null;
+    if (!/^[a-zA-Z0-9._-]+$/.test(base)) return null;
+    if (!base.endsWith('.battlevid.json') && !base.endsWith('.battlereplay.json')) return null;
+    return base;
+  };
+  const ensureReplaysDir = async () => {
+    await fs.mkdir(BATTLEVID_REPLAYS_DIR, { recursive: true });
+  };
+
+  app.get('/api/battlevid/files', async (_req, res) => {
+    try {
+      await ensureReplaysDir();
+      const entries = await fs.readdir(BATTLEVID_REPLAYS_DIR);
+      const files: Array<{ name: string; kind: 'edit' | 'replay'; size: number; mtime: number }> = [];
+      for (const name of entries) {
+        const safe = safeReplayFile(name);
+        if (!safe) continue;
+        const st = await fs.stat(path.join(BATTLEVID_REPLAYS_DIR, safe));
+        if (!st.isFile()) continue;
+        files.push({
+          name: safe,
+          kind: safe.endsWith('.battlevid.json') ? 'edit' : 'replay',
+          size: st.size,
+          mtime: st.mtimeMs,
+        });
+      }
+      files.sort((a, b) => b.mtime - a.mtime);
+      res.json({ ok: true, files });
+    } catch (err) {
+      res.status(500).json({ ok: false, error: err instanceof Error ? err.message : 'Gagal membaca daftar file' });
+    }
+  });
+
+  app.post('/api/battlevid/files', async (req, res) => {
+    try {
+      const name = safeReplayFile(req.body?.name);
+      const content = req.body?.content;
+      if (!name) {
+        return res.status(400).json({ ok: false, error: 'Nama file tidak valid (.battlevid.json / .battlereplay.json)' });
+      }
+      if (typeof content !== 'string' || content.length < 2) {
+        return res.status(400).json({ ok: false, error: 'Isi file kosong' });
+      }
+      await ensureReplaysDir();
+      const target = path.join(BATTLEVID_REPLAYS_DIR, name);
+      await fs.writeFile(target, content, 'utf-8');
+      const st = await fs.stat(target);
+      res.json({
+        ok: true,
+        file: {
+          name,
+          kind: name.endsWith('.battlevid.json') ? 'edit' : 'replay',
+          size: st.size,
+          mtime: st.mtimeMs,
+        },
+      });
+    } catch (err) {
+      res.status(500).json({ ok: false, error: err instanceof Error ? err.message : 'Gagal menyimpan file ke server' });
+    }
+  });
+
+  app.get('/api/battlevid/files/:name', async (req, res) => {
+    try {
+      const name = safeReplayFile(req.params.name);
+      if (!name) return res.status(400).json({ ok: false, error: 'Nama file tidak valid' });
+      const target = path.join(BATTLEVID_REPLAYS_DIR, name);
+      const raw = await fs.readFile(target, 'utf-8');
+      res.setHeader('Content-Type', 'application/json; charset=utf-8');
+      res.setHeader('Content-Disposition', `attachment; filename="${name}"`);
+      res.send(raw);
+    } catch (err) {
+      res.status(404).json({ ok: false, error: err instanceof Error ? err.message : 'File tidak ditemukan' });
+    }
+  });
+
+  app.delete('/api/battlevid/files/:name', async (req, res) => {
+    try {
+      const name = safeReplayFile(req.params.name);
+      if (!name) return res.status(400).json({ ok: false, error: 'Nama file tidak valid' });
+      const target = path.join(BATTLEVID_REPLAYS_DIR, name);
+      await fs.unlink(target);
+      res.json({ ok: true });
+    } catch (err) {
+      res.status(404).json({ ok: false, error: err instanceof Error ? err.message : 'File tidak ditemukan' });
+    }
+  });
+
+  // Prevent unmatched /api/* paths from falling through to Vite SPA index.html
+  app.use('/api', (_req, res) => {
+    res.status(404).json({ error: 'API route not found' });
+  });
+
+  // Battlevid: disajikan dari server yang sama (satu origin, port 3000) di
+  // /battlevid — supaya IndexedDB (dan localStorage) bisa dibaca bersama
+  // battle2 dan battlevid. JANGAN jalankan server battlevid terpisah :8322.
+  // - Dev: vite kedua (middleware mode, root = folder battlevid) di proses
+  //   yang sama — bukan server kedua; refresh langsung ambil source terbaru.
+  // - Prod: folder battlevid/dist (hasil `npm run build` di battlevid)
+  //   disajikan statis di /battlevid.
+  const BATTLEVID_DIR = path.resolve(__dirname, '..', 'battlevid');
+  const BATTLEVID_DIST = path.resolve(BATTLEVID_DIR, 'dist');
+
   if (process.env.NODE_ENV !== 'production') {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: { middlewareMode: true },
       appType: 'spa',
     });
+    const viteBv = await createViteServer({
+      root: BATTLEVID_DIR,
+      base: '/battlevid/',
+      // HMR battlevid di port sendiri (24679) — vite game memakai 24678,
+      // dua instance dalam satu proses tidak boleh rebutan satu port.
+      server: { middlewareMode: true, hmr: { port: 24679 } },
+      appType: 'custom',
+    });
+    // PENTING — BUG 19 Des 23:09: vite battlevid HANYA boleh menangani path
+    // /battlevid/*. Tanpa guard ini, viteBv (di-mount tanpa prefix, sebelum
+    // vite game) ikut melayani /src/main.tsx milik game dengan main.tsx
+    // battlevid — halaman / (game) me-mount React Battlevid padahal URL
+    // tetap /. HTML / benar (judul game), tapi JS-nya ketukar. Guard ini
+    // menjamin: /src/*, /@vite/*, /@react-refresh milik game TIDAK PERNAH
+    // disentuh vite battlevid; modul battlevid hanya di /battlevid/*.
+    app.use((req, res, next) => {
+      if (req.path === '/battlevid' || req.path.startsWith('/battlevid/')) {
+        viteBv.middlewares(req, res, next);
+      } else {
+        next();
+      }
+    });
+    // HTML battlevid (transform index.html lewat vite battlevid).
+    app.get(['/battlevid', '/battlevid/*'], async (req, res, next) => {
+      try {
+        const html = await fs.readFile(path.resolve(BATTLEVID_DIR, 'index.html'), 'utf-8');
+        const transformed = await viteBv.transformIndexHtml(req.originalUrl, html);
+        res.status(200).set({ 'Content-Type': 'text/html' }).end(transformed);
+      } catch (e) {
+        next(e);
+      }
+    });
     app.use(vite.middlewares);
   } else {
     const distPath = path.resolve(__dirname, 'dist');
+    app.use('/battlevid', express.static(BATTLEVID_DIST));
+    app.get(['/battlevid', '/battlevid/*'], (_req, res) => {
+      res.sendFile(path.join(BATTLEVID_DIST, 'index.html'), (err) => {
+        if (err) {
+          res
+            .status(503)
+            .type('text/plain')
+            .send('Battlevid belum di-build. Jalankan `npm run build` di ~/git/game/battlevid, lalu restart server battle2.');
+        }
+      });
+    });
     app.use(express.static(distPath));
     app.get('*', (_req, res) => {
       res.sendFile(path.join(distPath, 'index.html'));

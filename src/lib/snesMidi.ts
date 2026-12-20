@@ -661,7 +661,7 @@ const SONGS: Record<SnesTrackId, SnesMidiSong> = {
 };
 
 export class SnesMidiEngine {
-  private ctx: AudioContext | null = null;
+  private ctx: BaseAudioContext | null = null;
   private noiseBuf: AudioBuffer | null = null;
   private masterGain: GainNode | null = null;
   private echoSend: GainNode | null = null;
@@ -675,14 +675,14 @@ export class SnesMidiEngine {
   public muted = false;
   public volume = 0.42;
 
-  public bindContext(ctx: AudioContext, noiseBuf: AudioBuffer) {
+  public bindContext(ctx: BaseAudioContext, noiseBuf: AudioBuffer, dest?: AudioNode) {
     if (this.ctx === ctx && this.masterGain) return;
     this.ctx = ctx;
     this.noiseBuf = noiseBuf;
 
     const master = ctx.createGain();
     master.gain.value = this.muted ? 0 : this.volume;
-    master.connect(ctx.destination);
+    master.connect(dest ?? ctx.destination);
     this.masterGain = master;
 
     // SPC700-style stereo echo / damped feedback delay
@@ -761,6 +761,47 @@ export class SnesMidiEngine {
     this.playing = false;
     this.currentSong = null;
     this.currentTrackId = null;
+  }
+
+  /**
+   * Render lagu MIDI secara offline ke OfflineAudioContext (dipakai export MP4 battlevid).
+   * Menggunakan scheduleStep + triggerVoice + SPC700 stereo echo yang persis sama dengan game.
+   */
+  public renderTrackOffline(
+    ctx: BaseAudioContext,
+    noiseBuf: AudioBuffer,
+    trackId: SnesTrackId,
+    durationSec: number,
+    opts: { startOffsetSec?: number; volume?: number; dest?: AudioNode; startAtSec?: number } = {},
+  ) {
+    const song = SONGS[trackId];
+    if (!song || durationSec <= 0) return;
+    this.volume = opts.volume ?? this.volume;
+    this.muted = false;
+    this.bindContext(ctx, noiseBuf, opts.dest);
+    if (this.echoSend) {
+      this.echoSend.gain.setValueAtTime(song.echoWet, opts.startAtSec ?? 0);
+    }
+
+    const stepDur = 60 / song.bpm / 4;
+    const startAt = Math.max(0, opts.startAtSec ?? 0);
+    const endAt = startAt + durationSec;
+    const offsetSteps = Math.max(0, Math.floor((opts.startOffsetSec ?? 0) / stepDur));
+    let step = song.loop ? offsetSteps % song.totalSteps : offsetSteps;
+    let t = startAt;
+
+    while (t < endAt) {
+      if (step >= song.totalSteps) {
+        if (song.loop) {
+          step = 0;
+        } else {
+          break;
+        }
+      }
+      this.scheduleStep(song, step, t, stepDur);
+      t += stepDur;
+      step += 1;
+    }
   }
 
   private scheduler() {
