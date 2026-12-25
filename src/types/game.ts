@@ -5,7 +5,8 @@ export type GameScreen =
   | 'SIEGE_BATTLE'
   | 'FORTRESS_EDITOR'
   | 'VOXEL_GENERATOR'
-  | 'BALANCE_LAB';
+  | 'BALANCE_LAB'
+  | 'SANDBOX';
 
 export type SkirmishBiome = 'river_valley' | 'highland_pass' | 'twin_plains';
 export type SkirmishDifficulty = 'normal' | 'hard' | 'legendary';
@@ -34,7 +35,7 @@ export type LanguageMode = 'bilingual' | 'id' | 'en';
 export type FacingAngle = 0 | 1 | 2 | 3; // 0: SE (↘), 1: SW (↙), 2: NE (↗), 3: NW (↖)
 /** 8-direction ring: even = FacingAngle centers, odd = interpolated S/W/N/E. */
 export type FacingAngle8 = 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7;
-export type UnitAnimState = 'idle' | 'rest' | 'attack' | 'death';
+export type UnitAnimState = 'idle' | 'walk' | 'rest' | 'attack' | 'death';
 
 export type TerrainType =
   | 'plains'
@@ -68,7 +69,7 @@ export type StructureType =
 
 export type BattleThemeId = 'three_kingdoms' | 'wars_on_mars' | 'grand_kingdom';
 export type ProjectileBlendMode = 'additive' | 'normal' | 'subtract';
-export type RenderResolutionScale = 1 | 0.5;
+export type RenderResolutionScale = 1 | 0.75 | 0.5;
 
 export type UnitTypeId =
   | 'spearman'
@@ -77,7 +78,7 @@ export type UnitTypeId =
   | 'archer'
   | 'crossbowman'
   | 'fire_archer'
-  | 'laser_rifle'
+  | 'special_unit'
   | 'heavy_cavalry'
   | 'horse_archer'
   | 'heavy_artillery'
@@ -115,6 +116,8 @@ export type FactionSide = 'attacker' | 'defender' | 'faction_2' | 'faction_3';
 
 export type BattleMatchFormat = '1v1' | '1v2' | '2v1' | 'ffa3' | '2v2' | 'ffa4';
 
+export type ThemeBalanceMode = 'composite' | 'total_hp' | 'total_attack' | 'total_cost' | 'none';
+
 export interface BattleSlotSpec {
   side: FactionSide;
   teamId: number;
@@ -125,6 +128,7 @@ export interface BattleSlotSpec {
   actorName: string;
   actorTitle?: string;
   templateId?: string;
+  themeId?: string;
   isPlayer?: boolean;
 }
 
@@ -179,6 +183,8 @@ export interface PlacedStructure {
   angle: FacingAngle;
   hp: number;
   maxHp: number;
+  /** HP dasar sebelum multiplier tema (textConfig.structureHpMult) — acuan rescale tema. */
+  baseMaxHp?: number;
   breached?: boolean;
   ownerSide?: FactionSide;
   isRepairing?: boolean;
@@ -275,6 +281,17 @@ export interface UnitDefinition {
     footprint: number;
     /** Ranged ammo count (arrows/bolts). When depleted, the unit fights hand-to-hand. */
     ammo?: number;
+    /** Attacks/shots per second (overrides default reload time when set, e.g. rifle 1.2/s vs sniper 0.45/s). */
+    attackRate?: number;
+    /** Sebaran titik mendarat proyektil (world unit, 0 = presisi). Override tema: unitStats.scatter. */
+    scatter?: number;
+    /** Massa total unit (kg): penunggang + kuda + zirah, atau rangka mesin. Turunan
+     * volume voxel model (1 voxel = 10cm) × densitas material. Dipakai fisika
+     * terpental mayat (Δv = impulse/massa). Override tema: unitStats.massKg. */
+    massKg?: number;
+    /** Kemungkinan mundur/ngeper 0..100 untuk unit ini — mengabaikan
+     * textConfig.retreatChancePct global tema. Override tema: unitStats.retreatChancePct. */
+    retreatChancePct?: number;
   };
   projectile?: UnitProjectileSpec;
   requiredTech?: string;
@@ -421,6 +438,49 @@ export interface FortressTileStructure {
   ownerSide?: FactionSide;
 }
 
+/**
+ * Opsi generator terrain (PLAN-AIR-DALAM, 24 Des 2026) — danau/laut & air dalam.
+ * Semua angka dalam unit dunia (1 unit = 0,30 m). Default = terrain lama, tanpa danau.
+ * Ambang & kedalaman dipilih dari pengukuran Fase 0: lantai alami ≈ -0,85 unit,
+ * dasar sungai ≈ -0,85 — jadi ambang -6 dan galian -12 memisahkan air dalam
+ * dari semua terrain alami dengan margin besar.
+ */
+export interface TerrainGenOptions {
+  /** Seed integer (0 = bentuk lama). Mengubah seed mengubah kontur, danau, sungai & pohon. */
+  seed?: number;
+  /** Ambang air dalam: sel dengan tinggi < nilai ini = air dalam, tidak bisa dilewati. Default -3 (-0,9 m). */
+  waterLevel?: number;
+  /** Jumlah danau prosedural (0..6). Default 0. */
+  lakeCount?: number;
+  /** Radius danau (unit). Default 90. */
+  lakeRadius?: number;
+  /** Kedalaman galian danau/laut (unit, digali ke -nilai ini). Default 12 (-3,6 m). */
+  lakeDepth?: number;
+  /** Tepi peta = laut (mode pulau). Default false. */
+  islandMode?: boolean;
+  /** Lebar sabuk laut tepi peta (unit). Default 120. */
+  islandWidth?: number;
+  /** Skala tinggi bukit (amplitudo noise). Default 1 (0 = datar, 2 = pegunungan). */
+  hillHeight?: number;
+  /** Jumlah sungai prosedural (0..2). Default 0 (sungai dari spline gambar user). */
+  riverCount?: number;
+  /** Lebar sungai prosedural (unit). Default 18. */
+  riverWidth?: number;
+}
+
+export const DEFAULT_TERRAIN_GEN: Required<TerrainGenOptions> = {
+  seed: 0,
+  waterLevel: -3,
+  lakeCount: 0,
+  lakeRadius: 90,
+  lakeDepth: 12,
+  islandMode: false,
+  islandWidth: 120,
+  hillHeight: 1,
+  riverCount: 0,
+  riverWidth: 18,
+};
+
 export interface FortressMapData {
   id: string;
   title: string;
@@ -439,6 +499,10 @@ export interface FortressMapData {
   skirmishSeed?: string;
   biome?: SkirmishBiome;
   noAutoNature?: boolean;
+  /** Kepadatan pohon pohon 0..2 (1 = default). 0 = tanpa pohon. */
+  treeDensity?: number;
+  /** Opsi generator terrain (danau/laut/air dalam). Tanpa ini = terrain lama. */
+  terrainGen?: TerrainGenOptions;
   attackerSpawn: { x: number; y: number };
   defenderSpawn: { x: number; y: number };
   isPublic?: boolean;

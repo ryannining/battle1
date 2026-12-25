@@ -1,9 +1,10 @@
+import { spawn } from 'child_process';
 import crypto from 'crypto';
 import express from 'express';
 import fs from 'fs/promises';
 import http from 'http';
 import path from 'path';
-import { fileURLToPath } from 'url';
+import { fileURLToPath, pathToFileURL } from 'url';
 import { WebSocketServer, WebSocket } from 'ws';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -126,6 +127,8 @@ interface StoredThemePayload {
   terrainPalette?: Record<string, unknown>;
   uiTheme?: Record<string, unknown>;
   unitStats?: Record<string, unknown>;
+  format?: string;
+  assetsV4?: unknown[];
 }
 
 function computeEntriesHash(entries: unknown[]): string {
@@ -135,6 +138,7 @@ function computeEntriesHash(entries: unknown[]): string {
       r: e.registryId ?? null,
       g: e.gameSlot ?? null,
       c: e.character ?? null,
+      v: e.v4 ?? e.assetId ?? null,
       s: e.sheetDataUrl ?? null,
     };
   });
@@ -155,6 +159,7 @@ function normServerBake(b?: Record<string, unknown>) {
     wallRuinHeightRatio: typeof b?.wallRuinHeightRatio === 'number' ? Math.round(b.wallRuinHeightRatio * 100) / 100 : 0.22,
     ruinSpread: typeof b?.ruinSpread === 'number' ? Math.round(b.ruinSpread * 100) / 100 : 0.16,
     ruinScorch: typeof b?.ruinScorch === 'number' ? Math.round(b.ruinScorch * 100) / 100 : 0.35,
+    floraCropVox: typeof b?.floraCropVox === 'number' ? Math.max(0, Math.min(8, Math.round(b.floraCropVox))) : 2,
   };
 }
 
@@ -282,18 +287,94 @@ async function readThemeFile(id: string): Promise<StoredThemePayload | null> {
       ...(parsed.terrainPalette && typeof parsed.terrainPalette === 'object' ? { terrainPalette: parsed.terrainPalette } : {}),
       ...(parsed.uiTheme && typeof parsed.uiTheme === 'object' ? { uiTheme: parsed.uiTheme } : {}),
       ...(parsed.unitStats && typeof parsed.unitStats === 'object' ? { unitStats: parsed.unitStats } : {}),
+      ...(typeof parsed.format === 'string' ? { format: parsed.format } : {}),
+      ...(Array.isArray(parsed.assetsV4) ? { assetsV4: parsed.assetsV4 } : {}),
     };
   } catch {
     return null;
   }
 }
 
+const _themeWriteQueues = new Map<string, Promise<void>>();
+let _tmpSeq = 0;
+
+/**
+ * Serializes writes per file path and writes via temp file + atomic rename
+ * so concurrent autosaves never interleave or leave trailing corrupt bytes.
+ */
+function writeJsonAtomic(filePath: string, data: unknown): Promise<void> {
+  const prev = _themeWriteQueues.get(filePath) ?? Promise.resolve();
+  const next = prev.catch(() => {}).then(async () => {
+    const tmp = `${filePath}.${process.pid}.${++_tmpSeq}.tmp`;
+    await fs.writeFile(tmp, JSON.stringify(data, null, 2), 'utf8');
+    await fs.rename(tmp, filePath);
+  });
+  _themeWriteQueues.set(filePath, next);
+  return next;
+}
+
+const VALID_MUSIC_SLOTS = new Set(['menu', 'battle', 'victory', 'defeat']);
+
+function resolveThemeMusicWavPath(id: string, slot: string): string | null {
+  const safeId = sanitizeThemeId(id);
+  if (!safeId || !VALID_MUSIC_SLOTS.has(slot)) return null;
+  const wavPath = path.resolve(THEMES_DIR, `${safeId}.music.${slot}.wav`);
+  if (!wavPath.startsWith(THEMES_DIR + path.sep)) return null;
+  return wavPath;
+}
+
 async function startServer() {
   const app = express();
   app.use(express.json({ limit: '40mb' }));
 
+  // CORS longgar khusus dev: izinkan alat debug eksternal (mis. atlas-inspector.html
+  // yang dibuka via file:// atau vite :5173) memuat atlas dari server ini.
+  app.use((req, res, next) => {
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    res.setHeader('Access-Control-Allow-Methods', 'GET,POST,PUT,DELETE,OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', '*');
+    if (req.method === 'OPTIONS') { res.sendStatus(204); return; }
+    next();
+  });
+
   app.get('/api/health', (_req, res) => {
     res.json({ ok: true, activeRooms: rooms.size });
+  });
+
+  // ---------------------------------------------------------------------------
+  // Ryan 23 Des — LOG AI ke FILE: klien (SiegeBattleView) mengirim batch baris
+  // telemetri keputusan AI, server append ke ai.txt di root repo dengan format:
+  //   [YYYY-MM-DD HH:MM:SS] [t=123dtk] defender: REKRUT archer ...
+  // Satu pertempuran = satu blok "===== SESI =====" supaya mudah dibaca/dikirim.
+  // ---------------------------------------------------------------------------
+  const aiLogSessions = new Set<string>();
+  const AI_LOG_PATH = path.resolve(__dirname, 'ai.txt');
+  app.post('/api/ai-log', async (req, res) => {
+    try {
+      const sessionId = typeof req.body?.sessionId === 'string' ? req.body.sessionId : '';
+      const lines = Array.isArray(req.body?.lines) ? req.body.lines : [];
+      const safeId = sessionId.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 80) || 'anon';
+      const clean = lines
+        .filter((l: unknown): l is string => typeof l === 'string')
+        .slice(0, 400)
+        .map((l: string) => l.replace(/[\r\n\t]+/g, ' ').slice(0, 400));
+      if (clean.length === 0) {
+        res.json({ ok: true, written: 0 });
+        return;
+      }
+      let out = '';
+      if (!aiLogSessions.has(safeId)) {
+        aiLogSessions.add(safeId);
+        out += `\n===== SESI ${safeId} | dibuka ${new Date().toISOString()} =====\n`;
+      }
+      const stamp = new Date().toISOString().replace('T', ' ').slice(0, 19);
+      for (const line of clean) out += `[${stamp}] ${line}\n`;
+      await fs.appendFile(AI_LOG_PATH, out, 'utf8');
+      res.json({ ok: true, written: clean.length });
+    } catch (err) {
+      console.error('[ai-log] gagal menulis ai.txt:', err);
+      res.status(500).json({ ok: false, error: 'write_failed' });
+    }
   });
 
   app.get('/api/voxel-themes', async (_req, res) => {
@@ -421,13 +502,142 @@ async function startServer() {
         });
       }
       const activeThemeId = map.has(meta.activeThemeId) ? meta.activeThemeId : 'default';
-      return res.json({
-        activeThemeId,
-        themes: Array.from(map.values()).sort((a, b) => (a.id === 'default' ? -1 : b.id === 'default' ? 1 : b.updatedAt - a.updatedAt)),
-      });
+      const themes = Array.from(map.values())
+        .map((t) => ({
+          ...t,
+          hasDepthAtlas: fileSet.has(`${t.id}.atlas.depth.png`),
+          musicSlots: ['menu', 'battle', 'victory', 'defeat'].filter((slot) => fileSet.has(`${t.id}.music.${slot}.wav`)),
+        }))
+        .sort((a, b) => (a.id === 'default' ? -1 : b.id === 'default' ? 1 : b.updatedAt - a.updatedAt));
+      return res.json({ activeThemeId, themes });
     } catch (err) {
       return res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
     }
+  });
+
+  // ---------------------------------------------------------------------------
+  // Build konfigurasi launch (ZIP siap itch.io): panel di halaman utama
+  // memanggil POST /api/build-launch, lalu polling status, lalu unduh ZIP.
+  // Skrip yang dijalankan: scripts/build-launch.sh (tema dipilih lewat arg/ENV).
+  // ---------------------------------------------------------------------------
+  const BUILD_ZIP_PATH = path.resolve(__dirname, 'battle2-launch.zip');
+  interface LaunchBuildJob {
+    id: string;
+    status: 'running' | 'done' | 'error';
+    startedAt: number;
+    finishedAt?: number;
+    themes: string[];
+    activeThemeId: string;
+    includeMusic: boolean;
+    includeDepth: boolean;
+    log: string[];
+    error?: string;
+    zipSize?: number;
+  }
+  let launchBuildJob: LaunchBuildJob | null = null;
+
+  app.post('/api/build-launch', async (req, res) => {
+    try {
+      if (launchBuildJob?.status === 'running') {
+        res.status(409).json({ error: 'Build masih berjalan. Tunggu sampai selesai.', job: launchBuildJob });
+        return;
+      }
+      const rawThemes = Array.isArray(req.body?.themes) ? req.body.themes : [];
+      const themes: string[] = [];
+      for (const raw of rawThemes) {
+        const id = sanitizeThemeId(raw);
+        if (!id) {
+          res.status(400).json({ error: `ID tema tidak valid: ${String(raw)}` });
+          return;
+        }
+        if (themes.includes(id)) continue;
+        for (const f of [`${id}.json`, `${id}.atlas.json`, `${id}.atlas.png`]) {
+          try {
+            await fs.access(path.join(THEMES_DIR, f));
+          } catch {
+            res.status(400).json({ error: `Aset tema belum lengkap: data/voxel-themes/${f}` });
+            return;
+          }
+        }
+        themes.push(id);
+      }
+      if (themes.length === 0) {
+        res.status(400).json({ error: 'Pilih minimal satu tema untuk di-include.' });
+        return;
+      }
+      let activeThemeId = sanitizeThemeId(req.body?.activeThemeId) ?? themes[0];
+      if (!themes.includes(activeThemeId)) activeThemeId = themes[0];
+      const includeMusic = req.body?.includeMusic !== false;
+      const includeDepth = req.body?.includeDepth !== false;
+      const job: LaunchBuildJob = {
+        id: `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`,
+        status: 'running',
+        startedAt: Date.now(),
+        themes,
+        activeThemeId,
+        includeMusic,
+        includeDepth,
+        log: [],
+      };
+      launchBuildJob = job;
+      const child = spawn('bash', ['scripts/build-launch.sh', ...themes], {
+        cwd: __dirname,
+        env: {
+          ...process.env,
+          LAUNCH_THEMES: themes.join(' '),
+          LAUNCH_ACTIVE_THEME: activeThemeId,
+          LAUNCH_INCLUDE_MUSIC: includeMusic ? '1' : '0',
+          LAUNCH_INCLUDE_DEPTH: includeDepth ? '1' : '0',
+          LAUNCH_ZIP: '1',
+        },
+      });
+      const pushLog = (chunk: Buffer) => {
+        for (const line of chunk.toString('utf8').split(/\r?\n/)) {
+          if (!line.trim()) continue;
+          job.log.push(line);
+          if (job.log.length > 400) job.log.splice(0, job.log.length - 400);
+        }
+      };
+      child.stdout.on('data', pushLog);
+      child.stderr.on('data', pushLog);
+      child.on('error', (err) => {
+        job.status = 'error';
+        job.error = err.message;
+        job.finishedAt = Date.now();
+      });
+      child.on('close', (code) => {
+        job.finishedAt = Date.now();
+        if (code === 0) {
+          void fs
+            .stat(BUILD_ZIP_PATH)
+            .then((st) => {
+              job.zipSize = st.size;
+              job.status = 'done';
+            })
+            .catch(() => {
+              job.status = 'done';
+            });
+        } else {
+          job.status = 'error';
+          job.error = `scripts/build-launch.sh keluar dengan kode ${code ?? '?'}`;
+        }
+      });
+      res.status(202).json({ job });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  app.get('/api/build-launch/status', (_req, res) => {
+    res.json({ job: launchBuildJob });
+  });
+
+  app.get('/api/build-launch/zip', (_req, res) => {
+    res.download(BUILD_ZIP_PATH, 'battle2-launch.zip', (err) => {
+      if (err && !res.headersSent) {
+        res.status(404).json({ error: 'ZIP belum tersedia. Jalankan build dulu.' });
+      }
+    });
   });
 
   app.get('/api/voxel-themes/active', async (_req, res) => {
@@ -522,7 +732,11 @@ async function startServer() {
       return res.status(400).json({ error: 'entries must be an array (max 300)' });
     }
     const existing = await readThemeFile(id);
-    const sanitizedEntries = body.entries.filter((e) => e && typeof e === 'object' && typeof (e as Record<string, unknown>).character === 'object');
+    const sanitizedEntries = body.entries.filter((e) => {
+      if (!e || typeof e !== 'object') return false;
+      const rec = e as Record<string, unknown>;
+      return typeof rec.character === 'object' || typeof rec.v4 === 'object' || typeof rec.assetId === 'string';
+    });
     const nextTextConfig =
       body.textConfig && typeof body.textConfig === 'object'
         ? (body.textConfig as Record<string, unknown>)
@@ -601,7 +815,7 @@ async function startServer() {
     };
     try {
       await ensureThemesDir();
-      await fs.writeFile(filePath, JSON.stringify(payload, null, 2), 'utf8');
+      await writeJsonAtomic(filePath, payload);
       if (body.activate === true) {
         await writeThemeMeta({ activeThemeId: id });
       }
@@ -642,7 +856,7 @@ async function startServer() {
       ...(nextProjectiles ? { projectiles: nextProjectiles } : {}),
     };
     try {
-      await fs.writeFile(filePath, JSON.stringify(payload, null, 2), 'utf8');
+      await writeJsonAtomic(filePath, payload);
       return res.json({ ok: true, id: payload.id, updatedAt: payload.updatedAt, textConfig: payload.textConfig });
     } catch (err) {
       return res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
@@ -722,7 +936,7 @@ async function startServer() {
       ...(nextPalette ? { terrainPalette: nextPalette } : {}),
     };
     try {
-      await fs.writeFile(filePath, JSON.stringify(payload, null, 2), 'utf8');
+      await writeJsonAtomic(filePath, payload);
       return res.json({
         ok: true,
         id: payload.id,
@@ -767,7 +981,7 @@ async function startServer() {
       uiTheme,
     };
     try {
-      await fs.writeFile(filePath, JSON.stringify(payload, null, 2), 'utf8');
+      await writeJsonAtomic(filePath, payload);
       return res.json({ ok: true, id: payload.id, uiTheme: payload.uiTheme });
     } catch (err) {
       return res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
@@ -823,7 +1037,7 @@ async function startServer() {
       ...(impactFx ? { impactFx } : {}),
     };
     try {
-      await fs.writeFile(filePath, JSON.stringify(payload, null, 2), 'utf8');
+      await writeJsonAtomic(filePath, payload);
       return res.json({ ok: true, id: payload.id, updatedAt: payload.updatedAt });
     } catch (err) {
       return res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
@@ -847,6 +1061,9 @@ async function startServer() {
     if (!id || !atlasPaths) return res.status(400).json({ error: 'Invalid theme id' });
     try {
       const raw = await fs.readFile(atlasPaths.jsonPath, 'utf8');
+      // Atlas sering di-rebake + diambil lintas-origin (inspector): jangan di-cache
+      // HTTP — 304 dari entri cache lama bisa gagal pemeriksaan CORS.
+      res.set('Cache-Control', 'no-cache');
       return res.type('application/json').send(raw);
     } catch {
       return res.status(404).json({ error: 'Baked atlas not found' });
@@ -859,6 +1076,7 @@ async function startServer() {
     if (!id || !atlasPaths) return res.status(400).json({ error: 'Invalid theme id' });
     try {
       const buf = await fs.readFile(atlasPaths.pngPath);
+      res.set('Cache-Control', 'no-cache');
       return res.type('image/png').send(buf);
     } catch {
       return res.status(404).json({ error: 'Baked atlas PNG not found' });
@@ -871,9 +1089,116 @@ async function startServer() {
     if (!id || !atlasPaths) return res.status(400).json({ error: 'Invalid theme id' });
     try {
       const buf = await fs.readFile(atlasPaths.depthPath);
+      res.set('Cache-Control', 'no-cache');
       return res.type('image/png').send(buf);
     } catch {
       return res.status(404).json({ error: 'Baked atlas depth PNG not found' });
+    }
+  });
+
+  app.get('/api/voxel-themes/:id/music/:slot.wav', async (req, res) => {
+    const wavPath = resolveThemeMusicWavPath(req.params.id, req.params.slot);
+    if (!wavPath) return res.status(400).json({ error: 'Invalid theme id or music slot' });
+    try {
+      const buf = await fs.readFile(wavPath);
+      return res.type('audio/wav').send(buf);
+    } catch {
+      return res.status(404).json({ error: 'Baked music WAV not found' });
+    }
+  });
+
+  app.put('/api/voxel-themes/:id/music/:slot.wav', async (req, res) => {
+    const wavPath = resolveThemeMusicWavPath(req.params.id, req.params.slot);
+    if (!wavPath) return res.status(400).json({ error: 'Invalid theme id or music slot' });
+    const body = (req.body ?? {}) as { wavDataUrl?: unknown };
+    const prefix = 'data:audio/wav;base64,';
+    if (typeof body.wavDataUrl !== 'string' || !body.wavDataUrl.startsWith(prefix)) {
+      return res.status(400).json({ error: 'wavDataUrl must be a base64 WAV data URL' });
+    }
+    const buf = Buffer.from(body.wavDataUrl.slice(prefix.length), 'base64');
+    if (buf.length === 0 || buf.length > 25 * 1024 * 1024) {
+      return res.status(400).json({ error: 'WAV size out of allowed bounds' });
+    }
+    try {
+      await ensureThemesDir();
+      const tmp = `${wavPath}.${process.pid}.${++_tmpSeq}.tmp`;
+      await fs.writeFile(tmp, buf);
+      await fs.rename(tmp, wavPath);
+      // Cache OGG launch dianggap basi setelah rebake musik.
+      const safeId = sanitizeThemeId(req.params.id);
+      if (safeId) {
+        await fs.unlink(path.resolve(THEMES_DIR, `${safeId}.music.${req.params.slot}.ogg`)).catch(() => {});
+      }
+      return res.json({ ok: true, bytes: buf.length });
+    } catch (err) {
+      return res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to save WAV' });
+    }
+  });
+
+  // Alias kompatibilitas Battle Sandbox: frontend lama meminta ekstensi
+  // .webp/.mp3, sedangkan data kanonik battle2 tetap PNG/WAV.
+  app.get('/api/voxel-themes/:id/atlas.webp', async (req, res) => {
+    const id = sanitizeThemeId(req.params.id);
+    const atlasPaths = id ? resolveThemeAtlasPaths(id) : null;
+    if (!id || !atlasPaths) return res.status(400).json({ error: 'Invalid theme id' });
+    try {
+      const buf = await fs.readFile(atlasPaths.pngPath);
+      res.set('Cache-Control', 'no-cache');
+      return res.type('image/png').send(buf);
+    } catch {
+      return res.status(404).json({ error: 'Baked atlas PNG not found' });
+    }
+  });
+
+  app.get('/api/voxel-themes/:id/atlas.depth.webp', async (req, res) => {
+    const id = sanitizeThemeId(req.params.id);
+    const atlasPaths = id ? resolveThemeAtlasPaths(id) : null;
+    if (!id || !atlasPaths) return res.status(400).json({ error: 'Invalid theme id' });
+    try {
+      const buf = await fs.readFile(atlasPaths.depthPath);
+      res.set('Cache-Control', 'no-cache');
+      return res.type('image/png').send(buf);
+    } catch {
+      return res.status(404).json({ error: 'Baked atlas depth PNG not found' });
+    }
+  });
+
+  app.get('/api/voxel-themes/:id/music/:slot.mp3', async (req, res) => {
+    const wavPath = resolveThemeMusicWavPath(req.params.id, req.params.slot);
+    if (!wavPath) return res.status(400).json({ error: 'Invalid theme id or music slot' });
+    try {
+      const buf = await fs.readFile(wavPath);
+      return res.type('audio/wav').send(buf);
+    } catch {
+      return res.status(404).json({ error: 'Baked music WAV not found' });
+    }
+  });
+
+  app.put('/api/voxel-themes/:id/music/:slot.mp3', async (req, res) => {
+    const wavPath = resolveThemeMusicWavPath(req.params.id, req.params.slot);
+    if (!wavPath) return res.status(400).json({ error: 'Invalid theme id or music slot' });
+    const body = (req.body ?? {}) as { wavDataUrl?: unknown };
+    const prefix = 'data:audio/wav;base64,';
+    if (typeof body.wavDataUrl !== 'string' || !body.wavDataUrl.startsWith(prefix)) {
+      return res.status(400).json({ error: 'wavDataUrl must be a base64 WAV data URL' });
+    }
+    const buf = Buffer.from(body.wavDataUrl.slice(prefix.length), 'base64');
+    if (buf.length === 0 || buf.length > 25 * 1024 * 1024) {
+      return res.status(400).json({ error: 'WAV size out of allowed bounds' });
+    }
+    try {
+      await ensureThemesDir();
+      const tmp = `${wavPath}.${process.pid}.${++_tmpSeq}.tmp`;
+      await fs.writeFile(tmp, buf);
+      await fs.rename(tmp, wavPath);
+      // Cache OGG launch dianggap basi setelah rebake musik.
+      const safeId = sanitizeThemeId(req.params.id);
+      if (safeId) {
+        await fs.unlink(path.resolve(THEMES_DIR, `${safeId}.music.${req.params.slot}.ogg`)).catch(() => {});
+      }
+      return res.json({ ok: true, bytes: buf.length });
+    } catch (err) {
+      return res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to save WAV' });
     }
   });
 
@@ -957,7 +1282,7 @@ async function startServer() {
                   ? { ptBakeSettings: existing.ptBakeSettings }
                   : {}),
             };
-            await fs.writeFile(themePath, JSON.stringify(updatedTheme, null, 2), 'utf8');
+            await writeJsonAtomic(themePath, updatedTheme);
           }
         }
       }
@@ -976,6 +1301,9 @@ async function startServer() {
       }
       await fs.writeFile(atlasPaths.pngPath, pngBuf);
       await fs.writeFile(atlasPaths.jsonPath, JSON.stringify(nextManifest), 'utf8');
+      // Cache WebP launch dianggap basi setelah rebake atlas.
+      await fs.unlink(path.resolve(THEMES_DIR, `${id}.atlas.webp`)).catch(() => {});
+      await fs.unlink(path.resolve(THEMES_DIR, `${id}.atlas.depth.webp`)).catch(() => {});
       if (body.activate === true) {
         await writeThemeMeta({ activeThemeId: id });
       }
@@ -1000,6 +1328,11 @@ async function startServer() {
       await fs.unlink(atlasPaths.jsonPath).catch(() => {});
       await fs.unlink(atlasPaths.pngPath).catch(() => {});
       await fs.unlink(atlasPaths.depthPath).catch(() => {});
+    }
+    await fs.unlink(path.resolve(THEMES_DIR, `${id}.atlas.webp`)).catch(() => {});
+    await fs.unlink(path.resolve(THEMES_DIR, `${id}.atlas.depth.webp`)).catch(() => {});
+    for (const slot of ['menu', 'battle', 'victory', 'defeat']) {
+      await fs.unlink(path.resolve(THEMES_DIR, `${id}.music.${slot}.ogg`)).catch(() => {});
     }
     const meta = await readThemeMeta();
     if (meta.activeThemeId === id) {
@@ -1351,6 +1684,21 @@ async function startServer() {
     }
   });
 
+  // Battleforge API (dipasang in-process): server battle2 :3000 juga melayani
+  // /battleforge beserta API-nya (/api/themes, /api/chat-sculpt, dll).
+  try {
+    const forgeServerUrl = pathToFileURL(path.resolve(__dirname, '..', 'battleforge', 'server.ts')).href;
+    const forgeMod = (await import(forgeServerUrl)) as { buildForgeApp?: () => Promise<express.Express> };
+    if (typeof forgeMod.buildForgeApp === 'function') {
+      app.use(await forgeMod.buildForgeApp());
+      console.log('[battleforge] API mounted');
+    } else {
+      console.warn('[battleforge] buildForgeApp tidak ditemukan');
+    }
+  } catch (err) {
+    console.error('[battleforge] gagal memuat API:', err);
+  }
+
   // Prevent unmatched /api/* paths from falling through to Vite SPA index.html
   app.use('/api', (_req, res) => {
     res.status(404).json({ error: 'API route not found' });
@@ -1365,6 +1713,8 @@ async function startServer() {
   //   disajikan statis di /battlevid.
   const BATTLEVID_DIR = path.resolve(__dirname, '..', 'battlevid');
   const BATTLEVID_DIST = path.resolve(BATTLEVID_DIR, 'dist');
+  const BATTLEFORGE_DIR = path.resolve(__dirname, '..', 'battleforge');
+  const BATTLEFORGE_DIST = path.resolve(BATTLEFORGE_DIR, 'dist');
 
   if (process.env.NODE_ENV !== 'production') {
     const { createServer: createViteServer } = await import('vite');
@@ -1387,15 +1737,9 @@ async function startServer() {
     // tetap /. HTML / benar (judul game), tapi JS-nya ketukar. Guard ini
     // menjamin: /src/*, /@vite/*, /@react-refresh milik game TIDAK PERNAH
     // disentuh vite battlevid; modul battlevid hanya di /battlevid/*.
-    app.use((req, res, next) => {
-      if (req.path === '/battlevid' || req.path.startsWith('/battlevid/')) {
-        viteBv.middlewares(req, res, next);
-      } else {
-        next();
-      }
-    });
-    // HTML battlevid (transform index.html lewat vite battlevid).
-    app.get(['/battlevid', '/battlevid/*'], async (req, res, next) => {
+    // HTML battlevid (transform index.html lewat vite battlevid) — didaftarkan
+    // sebelum guard middleware Vite (Vite melepas base prefix dari req.url).
+    app.get(['/battlevid', '/battlevid/', '/battlevid/index.html'], async (req, res, next) => {
       try {
         const html = await fs.readFile(path.resolve(BATTLEVID_DIR, 'index.html'), 'utf-8');
         const transformed = await viteBv.transformIndexHtml(req.originalUrl, html);
@@ -1404,6 +1748,42 @@ async function startServer() {
         next(e);
       }
     });
+    app.use((req, res, next) => {
+      if (req.path === '/battlevid' || req.path.startsWith('/battlevid/')) {
+        viteBv.middlewares(req, res, next);
+      } else {
+        next();
+      }
+    });
+
+    // Battleforge: Vite middleware hanya untuk prefix-nya sendiri (pola sama dengan battlevid).
+    const viteForge = await createViteServer({
+      root: BATTLEFORGE_DIR,
+      base: '/battleforge/',
+      server: { middlewareMode: true, hmr: { port: 24680 } },
+      appType: 'custom',
+    });
+    const mountSubApp = async (prefix: string, rootDir: string, viteInst: typeof viteBv) => {
+      // HTML dulu (sebelum middleware Vite, karena middleware Vite bisa
+      // mengubah req.url saat melepas base prefix).
+      app.get([prefix, `${prefix}/`, `${prefix}/index.html`], async (req, res, next) => {
+        try {
+          const html = await fs.readFile(path.resolve(rootDir, 'index.html'), 'utf-8');
+          const transformed = await viteInst.transformIndexHtml(req.originalUrl, html);
+          res.status(200).set({ 'Content-Type': 'text/html' }).end(transformed);
+        } catch (e) {
+          next(e);
+        }
+      });
+      app.use((req, res, next) => {
+        if (req.path === prefix || req.path.startsWith(`${prefix}/`)) {
+          viteInst.middlewares(req, res, next);
+        } else {
+          next();
+        }
+      });
+    };
+    await mountSubApp('/battleforge', BATTLEFORGE_DIR, viteForge);
     app.use(vite.middlewares);
   } else {
     const distPath = path.resolve(__dirname, 'dist');
@@ -1418,6 +1798,20 @@ async function startServer() {
         }
       });
     });
+    const mountDistSpa = (prefix: string, distDir: string, label: string) => {
+      app.use(prefix, express.static(distDir));
+      app.get([prefix, `${prefix}/*`], (_req, res) => {
+        res.sendFile(path.join(distDir, 'index.html'), (err) => {
+          if (err) {
+            res
+              .status(503)
+              .type('text/plain')
+              .send(`${label} belum di-build. Jalankan \`npm run build\` di folder ${label}, lalu restart server battle2.`);
+          }
+        });
+      });
+    };
+    mountDistSpa('/battleforge', BATTLEFORGE_DIST, 'battleforge');
     app.use(express.static(distPath));
     app.get('*', (_req, res) => {
       res.sendFile(path.join(distPath, 'index.html'));

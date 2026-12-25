@@ -10,12 +10,14 @@ import {
   type FormationType,
   type FortressBounds,
   type FortressMapData,
+  type FortressTemplateStructure,
   type LanguageMode,
   type PlacedStructure,
   type ProjectileBlendMode,
   type ProjectileShape,
   type SkirmishDifficulty,
   type StructureType,
+  type TerrainGenOptions,
   type TimeOfDay,
   type UnitAnimState,
   type UnitAttackSfxId,
@@ -27,11 +29,16 @@ import {
 import {
   buildContinuousLandscape,
   derivePlacedStructuresFromMap,
+  isDeepWaterAt,
   pointInPolygon,
+  TREE_MAX_HP,
   type ContinuousLandscape,
+  type LandscapeTree,
 } from './landscapeGenerator';
 import type { PixelSpriteAtlas } from './spriteAtlas';
 import type { VoxelThemeTextConfig } from '../lib/voxelThemes';
+import { battleThemeIdForVoxelTheme } from '../lib/voxelThemes';
+import { rotateTemplateStructures } from '../lib/fortressTemplates';
 import {
   sampleHeightAt,
   worldToIso25D,
@@ -49,6 +56,13 @@ export function applyThemeUnitStats(overrides?: Record<string, unknown> | null):
   for (const [id, def] of Object.entries(UNIT_DEFINITIONS)) {
     const base = BASE_UNIT_STATS[id];
     if (!base) continue;
+    // Ryan 22 Des: hapus dulu key non-base yang tersisa dari tema sebelumnya —
+    // Object.assign saja TIDAK menghapus, jadi stat tema lama yang tak ada di base
+    // (mis. unitStats.retreatChancePct) bocor ke tema berikutnya.
+    const statRec = def.stats as unknown as Record<string, unknown>;
+    for (const k of Object.keys(statRec)) {
+      if (!(k in base)) delete statRec[k];
+    }
     Object.assign(def.stats, base);
     const ov = overrides?.[id];
     if (!ov || typeof ov !== 'object') continue;
@@ -62,12 +76,45 @@ export function getBaseUnitStats(unitType: UnitTypeId): Record<string, number | 
   return { ...(BASE_UNIT_STATS[unitType] ?? UNIT_DEFINITIONS[unitType].stats) };
 }
 
+/** Exchange goods (grain) for gold using the theme's goodsPerGoldRate (default 2 goods = 1 gold). */
+export function tradeGoodsForGold(
+  sim: SiegeSimulation,
+  side: FactionSide,
+  goodsAmount = 100,
+): { ok: boolean; goodsSpent: number; goldGained: number; rate: number } {
+  const rawRate = sim.sideThemeTextConfig?.[side]?.goodsPerGoldRate ?? sim.themeTextConfig?.goodsPerGoldRate;
+  const rate = typeof rawRate === 'number' && Number.isFinite(rawRate) && rawRate > 0
+    ? Math.min(50, Math.max(0.5, rawRate))
+    : 2;
+  const faction = getFaction(sim, side);
+  const econ = faction.economy;
+  const spend = Math.max(1, Math.round(goodsAmount));
+  if (econ.grain < spend) {
+    return { ok: false, goodsSpent: 0, goldGained: 0, rate };
+  }
+  const goldGained = Math.max(1, Math.floor(spend / rate));
+  econ.grain = Math.max(0, econ.grain - spend);
+  econ.gold += goldGained;
+  return { ok: true, goodsSpent: spend, goldGained, rate };
+}
+
+/** Return effective unit stats for a given faction side (guest theme balanced overrides or main theme stats). */
+export function getUnitStatsForSide(
+  sim: Pick<SiegeSimulation, 'sideUnitStats'> | undefined | null,
+  side: FactionSide | undefined,
+  unitType: UnitTypeId,
+) {
+  const ov = side ? sim?.sideUnitStats?.[side]?.[unitType] : undefined;
+  return (ov ?? UNIT_DEFINITIONS[unitType].stats) as typeof UNIT_DEFINITIONS[UnitTypeId]['stats'];
+}
+
 export const REPAIR_SAFE_RADIUS = 110;
 export const MAX_SOLDIERS_PER_SIDE = 900;
 export const MAX_PLAYER_SQUADS = 24;
 
 export type SquadRole = 'attack' | 'defend' | 'rally';
-export type SquadAiMode = 'advance' | 'defend_base' | 'retreat_recover' | 'rally_gather' | 'rally_ready' | 'merge_seek';
+/** deploy_gather: tentara masih keluar satu-per-satu dari barak/bengkel — skuad menunggu di titik keluar sampai lengkap. */
+export type SquadAiMode = 'advance' | 'defend_base' | 'retreat_recover' | 'rally_gather' | 'rally_ready' | 'merge_seek' | 'deploy_gather';
 export type SquadTraitId = 'fierce' | 'stalwart' | 'swift' | 'disciplined' | 'valiant' | 'cautious';
 
 export interface SquadTraitProfile {
@@ -131,15 +178,41 @@ export const SKIRMISH_RECRUIT_CATALOG: SkirmishRecruitOption[] = [
     defaultFormation: 'line',
   },
   {
+    unitType: 'halberdier',
+    label: 'Heavy Melee',
+    shortLabel: 'Serbu',
+    shortLabelEn: 'Heavy',
+    goldCost: 220,
+    grainCost: 130,
+    popCost: 16,
+    count: 16,
+    trainTime: 6.5,
+    requires: 'barracks',
+    defaultFormation: 'line',
+  },
+  {
     unitType: 'archer',
     label: 'Ranged Attacker',
     shortLabel: 'J.Jauh',
     shortLabelEn: 'Ranged',
     goldCost: 170,
     grainCost: 95,
-    popCost: 30,
-    count: 30,
+    popCost: 20,
+    count: 20,
     trainTime: 6.0,
+    requires: 'barracks',
+    defaultFormation: 'loose',
+  },
+  {
+    unitType: 'crossbowman',
+    label: 'Precision Ranged',
+    shortLabel: 'Penembak',
+    shortLabelEn: 'Crossbow',
+    goldCost: 195,
+    grainCost: 100,
+    popCost: 16,
+    count: 16,
+    trainTime: 6.5,
     requires: 'barracks',
     defaultFormation: 'loose',
   },
@@ -150,8 +223,21 @@ export const SKIRMISH_RECRUIT_CATALOG: SkirmishRecruitOption[] = [
     shortLabelEn: 'Splash',
     goldCost: 200,
     grainCost: 105,
-    popCost: 28,
-    count: 28,
+    popCost: 12,
+    count: 12,
+    trainTime: 7.0,
+    requires: 'barracks',
+    defaultFormation: 'loose',
+  },
+  {
+    unitType: 'special_unit',
+    label: 'Specialist Ranged',
+    shortLabel: 'Khusus',
+    shortLabelEn: 'Specialist',
+    goldCost: 300,
+    grainCost: 150,
+    popCost: 10,
+    count: 10,
     trainTime: 7.0,
     requires: 'barracks',
     defaultFormation: 'loose',
@@ -163,11 +249,24 @@ export const SKIRMISH_RECRUIT_CATALOG: SkirmishRecruitOption[] = [
     shortLabelEn: 'Fast',
     goldCost: 250,
     grainCost: 145,
-    popCost: 22,
-    count: 22,
+    popCost: 8,
+    count: 8,
     trainTime: 8.5,
     requires: 'barracks',
     defaultFormation: 'wedge',
+  },
+  {
+    unitType: 'horse_archer',
+    label: 'Mobile Skirmisher',
+    shortLabel: 'Skirmish',
+    shortLabelEn: 'Skirmish',
+    goldCost: 230,
+    grainCost: 130,
+    popCost: 8,
+    count: 8,
+    trainTime: 7.5,
+    requires: 'barracks',
+    defaultFormation: 'loose',
   },
   {
     unitType: 'direct_artillery',
@@ -187,8 +286,8 @@ export const SKIRMISH_RECRUIT_CATALOG: SkirmishRecruitOption[] = [
     label: 'Field Medic',
     shortLabel: 'Medis',
     shortLabelEn: 'Medic',
-    goldCost: 220,
-    grainCost: 110,
+    goldCost: 170,
+    grainCost: 85,
     popCost: 12,
     count: 8,
     trainTime: 8.0,
@@ -236,7 +335,7 @@ export const MARS_RECRUIT_CATALOG: SkirmishRecruitOption[] = [
     defaultFormation: 'line',
   },
   {
-    unitType: 'laser_rifle',
+    unitType: 'special_unit',
     label: 'Laser Riflemen',
     shortLabel: 'Laser Rifle',
     goldCost: 185,
@@ -313,7 +412,7 @@ export function getBaseRecruitOption(
   theme: BattleThemeId = 'three_kingdoms',
   unitType: UnitTypeId,
 ): SkirmishRecruitOption | undefined {
-  const base = theme === 'wars_on_mars' ? MARS_RECRUIT_CATALOG : SKIRMISH_RECRUIT_CATALOG;
+  const base = SKIRMISH_RECRUIT_CATALOG;
   const opt = base.find((o) => o.unitType === unitType);
   return opt ? { ...opt } : undefined;
 }
@@ -366,7 +465,7 @@ export function getRecruitCatalog(
   lang: LanguageMode = 'id',
   textConfig?: VoxelThemeTextConfig,
 ): SkirmishRecruitOption[] {
-  const base = theme === 'wars_on_mars' ? MARS_RECRUIT_CATALOG : SKIRMISH_RECRUIT_CATALOG;
+  const base = SKIRMISH_RECRUIT_CATALOG;
   return base.map((opt) => {
     const custom = textConfig?.units?.[opt.unitType];
     const defaultShort = lang === 'en' ? (opt.shortLabelEn ?? opt.shortLabel) : opt.shortLabel;
@@ -401,6 +500,25 @@ export function getRecruitCatalog(
   });
 }
 
+/**
+ * Recruit catalog for one side in a (possibly multi-theme) battle. The side's
+ * own theme text (unit names/prices/counts) wins, falling back to the battle's
+ * main theme text; the base catalog follows the side's own voxel theme (Moon
+ * plays the Mars catalog). Panel and engine MUST use this for the recruiting
+ * side — using the main theme text here shows the wrong names/prices when the
+ * player fights as a guest theme.
+ */
+export function getSideRecruitCatalog(
+  sim: Pick<SiegeSimulation, 'battleTheme' | 'themeTextConfig' | 'sideThemeIds' | 'sideThemeTextConfig'>,
+  side: FactionSide,
+  lang: LanguageMode = 'id',
+): SkirmishRecruitOption[] {
+  const sideThemeId = sim.sideThemeIds?.[side];
+  const theme = sideThemeId ? battleThemeIdForVoxelTheme(sideThemeId) : sim.battleTheme;
+  const textConfig = sim.sideThemeTextConfig?.[side] ?? sim.themeTextConfig;
+  return getRecruitCatalog(theme, lang, textConfig);
+}
+
 /** Balance Lab catalog: EXACTLY the main game's recruit roster (same types, same counts,
  * same costs) — Ryan: "jenis tentaranya sesuai game saja". */
 export function getBalanceLabCatalog(
@@ -421,6 +539,31 @@ export interface ProductionQueueItem {
   totalTime: number;
   remainingTime: number;
   pausedByDamage: boolean;
+  /** Ryan 24 Des: spawn bertahap — skuad dibuat saat tentara pertama keluar, lalu 1 prajurit tiap totalTime/count detik. */
+  squadId?: string;
+  spawnedCount?: number;
+  /** Spot produksi: tengah bangunan (spawn), pintu, AABB gedung, dan titik kumpul di luar. */
+  exitSpot?: ProductionExitSpot;
+  /** Ryan 24 Des: produksi selesai tapi menunggu seluruh prajurit selesai berjalan keluar gedung sebelum skuad dilepas. */
+  awaitingExit?: boolean;
+}
+
+/** Ryan 24 Des: spot keluar produksi — prajurit muncul di tengah gedung, keluar lewat pintu, kumpul di exit. */
+export interface ProductionExitSpot {
+  /** Tengah bangunan produksi (posisi lahir prajurit). */
+  spawnX: number;
+  spawnY: number;
+  /** Titik pintu (tepi luar bangunan arah staging). */
+  doorX: number;
+  doorY: number;
+  /** AABB gedung produksi (untuk deteksi "sudah keluar"). */
+  cx: number;
+  cy: number;
+  hx: number;
+  hy: number;
+  /** Titik kumpul formasi di sekitar keluar bangunan. */
+  exitX: number;
+  exitY: number;
 }
 
 export interface Soldier {
@@ -437,6 +580,8 @@ export interface Soldier {
   cooldown: number;
   /** Ranged ammo left (arrows/bolts); 0 or undefined = no ammo (melee fallback). */
   arrowsLeft?: number;
+  /** Ryan 21 Des: archer sedang kite-retreat (hp < 50%, musuh < 70% jarak tembak). */
+  kiting?: boolean;
   offsetX: number;
   offsetY: number;
   scatterJitterX: number;
@@ -464,6 +609,34 @@ export interface Soldier {
   personalGoalX?: number;
   personalGoalY?: number;
   stuckFrames?: number;
+  cachedSepX?: number;
+  cachedSepY?: number;
+  /** Short-lived ally-avoidance side commitment (see steerAroundAllies). */
+  avoidSide?: number;
+  avoidUntil?: number;
+  /** Short-lived obstacle-corner sidestep commitment (8-dir sprite facing). */
+  cornerEscapeUntil?: number;
+  cornerEscapeAngle?: FacingAngle8;
+  /** Siege vehicle reversing maneuver (backs straight at <=25% forward speed). */
+  reversing?: boolean;
+  reverseStartedAt?: number;
+  /** Balance Lab movement ghost trail sampled at 20 Hz (max 100 pts = 5s) for the clicked unit. */
+  debugTrail?: { x: number; y: number; h: number }[];
+  debugTrailNextAt?: number;
+  /** Short decaying hit-shake/jitter timer (seconds) & amplitude (px). */
+  hitShake?: number;
+  hitShakeMag?: number;
+  /** Ryan 24 Des: prajurit produksi masih DI DALAM bangunan — berjalan ter-script ke pintu (abaikan obstacle) sampai keluar, baru AI formasi ambil alih. Selesai saat mencapai pintu ATAU sudah di luar AABB gedung ATAU timeout. totalDist = jarak spawn→pintu untuk gradasi fade-in render. */
+  buildingExit?: {
+    doorX: number;
+    doorY: number;
+    cx: number;
+    cy: number;
+    hx: number;
+    hy: number;
+    startAt: number;
+    totalDist: number;
+  };
 }
 
 export type TacticalStance = 'attack' | 'hold' | 'retreat';
@@ -504,6 +677,13 @@ export interface Squad {
   manualHold?: boolean;
   /** Game-time of the last autonomous retreat trigger (terdesak). Gates rally snap-back. */
   lastRetreatAt?: number;
+  /** Rally/regroup point used while retreating to recover. */
+  retreatX?: number;
+  retreatY?: number;
+  /** True when the player explicitly ordered this squad to retreat (do not auto-cancel on nearby allies). */
+  manualRetreat?: boolean;
+  /** True when a depleted squad was auto-sent back to the rally point (cancelled if allies are nearby). */
+  autoRetreatRally?: boolean;
   /** Game-time of the last rally snap-back / recovery rejoin. Retreat trigger is suppressed briefly after. */
   lastRallyAt?: number;
   /** Stuck-monitor state for rally/merge marches: last sampled center + time, last sampled distance-to-goal, consecutive no-progress samples, recovery attempts. */
@@ -517,6 +697,8 @@ export interface Squad {
   rallyUnreachable?: boolean;
   /** Id of the bigger same-type squad this squad is marching to merge into. */
   mergeTargetSquadId?: string;
+  /** Ryan 23 Des: true saat skuad ditahan koordinator gelombang AI di titik staging — maju bersama begitu gelombang cukup besar. */
+  waveStaging?: boolean;
   orderMoveTimer?: number;
   attackTargetSquadId?: string;
   attackTargetStructId?: string;
@@ -528,6 +710,13 @@ export interface Squad {
   pathRecomputeAt?: number;
   /** Balance Lab staging slot index (0..BALANCE_LAB_MAX_SQUADS_PER_SIDE-1). */
   balanceSlot?: number;
+  /** Actual center velocity (world units/s) this tick — used to scale formation-slot approach speed. */
+  centerVx?: number;
+  centerVy?: number;
+  /** Rigid formation-origin nudge that keeps the whole formation footprint clear of buildings. */
+  formShiftTick?: number;
+  formShiftX?: number;
+  formShiftY?: number;
 }
 
 export interface AmbientCitizen {
@@ -543,6 +732,41 @@ export interface AmbientCitizen {
   waitTimer: number;
   speed: number;
   angle: FacingAngle8;
+  /** PLAN-BBOX-1M F8b: komitmen sisi steer sudut bangunan (cermin
+   *  avoidSide/avoidUntil prajurit di steerAroundAllies) — cegah steer
+   *  bolak-balik sisi tiap tick sehingga warga bergetar di sudut rumah. */
+  avoidSide?: number;
+  avoidUntil?: number;
+  /** PLAN-BBOX-1M F11: jangkar titik bypass yang dikomit — bila steer
+   *  berbalik sisi (dua bypass skornya nyaris seri), warga tetap menuju
+   *  titik ini sampai penghalang terlewati, bukan berosilasi. */
+  avoidTx?: number;
+  avoidTy?: number;
+  /** PLAN-BBOX-1M F10b: pelacak kemajuan warga — bila tidak maju >=2 unit
+   *  selama 6 detik menuju waypoint, waypoint dilewati (anti-stuck). */
+  checkX?: number;
+  checkY?: number;
+  stuckTime?: number;
+  /** PLAN-BBOX-1M F10d: latch mode lari — sekali bahaya terdeteksi, warga
+   *  lari tiap tick sampai cek berkala menyatakan bahaya hilang. Tanpa
+   *  latch, `danger` (variabel lokal, dicek 1 dari 8 tick) membuat warga
+   *  lari hanya 1/8 tick dan 7/8 tick jalan ke waypoint — tidak pernah
+   *  sampai ke safePt (probe: 0/20 sampai, median jarak akhir 180 unit). */
+  fleeing?: boolean;
+  /** PLAN-BBOX-1M F11: jalur nav grid ala prajurit (cermin personalWps /
+   *  personalNavVer / personalGoalX / personalGoalY / personalPathAt /
+   *  stuckFrames prajurit di :602-607) — warga tidak lagi steer langsung
+   *  tanpa pathfinding: rute jauh dihitung findNavPath/A* sekali, lalu
+   *  diikuti titik demi titik dengan steer + push-out + hysteresis yang
+   *  sudah ada. Tanpa ini, di kota padat semua kandidat bypass steer
+   *  jatuh di zona rumah tetangga (semua kena penalti sama) sehingga warga
+   *  geser menyusuri dinding, bukan memutar. */
+  personalWps?: { x: number; y: number }[];
+  personalNavVer?: number;
+  personalPathAt?: number;
+  personalGoalX?: number;
+  personalGoalY?: number;
+  stuckFrames?: number;
   animSeed: number;
   tintR: number;
   tintG: number;
@@ -587,6 +811,13 @@ export interface Projectile {
 
 export const WORLD_UNIT_METERS = 0.30; // 100 world units = 30m; 175 world units = 52.5m
 
+/** Radius pohon utuh yang memperlambat unit: 5 meter (world unit = 0.30 m). */
+export const TREE_SLOW_RADIUS = 5 / WORLD_UNIT_METERS;
+/** Unit yang melewati radius pohon utuh melambat 20%. */
+export const TREE_SLOW_FACTOR = 0.8;
+/** Jalan mempercepat gerak unit +20%. */
+export const ROAD_SPEED_BONUS = 1.2;
+
 export function normalizeRgba(raw?: number[]): [number, number, number, number] {
   if (!raw || raw.length < 3) return [0.94, 0.89, 0.78, 0.95];
   const needsScale = raw[0] > 1 || raw[1] > 1 || raw[2] > 1;
@@ -610,10 +841,28 @@ export function unitReloadSeconds(unitType: UnitTypeId, isMars = false): number 
   switch (unitType) {
     case 'heavy_artillery': return isMars ? 5.8 : 6.2;
     case 'direct_artillery': return isMars ? 5.8 : 1.75;
-    case 'laser_rifle': return 0.88;
-    case 'crossbowman': return 1.05;
+    case 'special_unit': return 0.88;
+    case 'crossbowman': return 2.0;
     default: return 1.55;
   }
+}
+
+/** Effective seconds between attacks honoring per-side/theme `attackRate` override. */
+export function unitReloadSecondsFor(
+  sim: Pick<SiegeSimulation, 'battleTheme' | 'sideUnitStats'> | undefined | null,
+  side: FactionSide | undefined,
+  unitType: UnitTypeId,
+  fallbackMeleeSec = 0.85,
+): number {
+  const customRate = getUnitStatsForSide(sim, side, unitType).attackRate;
+  if (typeof customRate === 'number' && Number.isFinite(customRate) && customRate > 0) {
+    return 1 / Math.max(0.05, Math.min(10, customRate));
+  }
+  const cat = UNIT_DEFINITIONS[unitType].category;
+  if (cat === 'ranged' || cat === 'siege') {
+    return unitReloadSeconds(unitType, sim?.battleTheme === 'wars_on_mars');
+  }
+  return fallbackMeleeSec;
 }
 
 export function effectiveProjectileRangeWorld(
@@ -625,12 +874,18 @@ export function effectiveProjectileRangeWorld(
   if (!spec) return def?.stats.range ?? 60;
   if (def.category === 'siege') return Math.min(def.stats.range * 0.5, 100);
   const v = Math.max(5, spec.speed || 38);
-  const mass = Math.max(0.01, (spec.weight ?? 0) > 0.001 ? (spec.weight as number) : 0.02);
+  const weight = spec.weight ?? 0;
+  // Flat-trajectory bullets, lasers, and plasma (speed >= 200 or zero-weight beam)
+  // bypass medieval arrow drag so their Tuning `range` is honored directly.
+  if (v >= 200 || weight <= 0.001) {
+    return Math.max(20, def.stats.range);
+  }
+  const mass = Math.max(0.01, weight > 0.001 ? weight : 0.02);
   // Quadratic-drag approximation: lighter arrows lose speed faster than heavy bolts/shells.
   const k = 0.55 / (mass * 100 + 1);
   const flightSec = 1.6;
   const dragMeters = Math.log(1 + k * v * flightSec) / k;
-  const cappedMeters = Math.min(15, dragMeters * 0.5);
+  const cappedMeters = Math.min(60, dragMeters * 0.5);
   return Math.max(20, Math.min(def.stats.range, cappedMeters / WORLD_UNIT_METERS));
 }
 
@@ -897,6 +1152,16 @@ export interface Particle {
   a: number;
   size: number;
   spriteKind?: 'fire' | 'smoke';
+  /** Gentle directional wind drift (world units/s), e.g. along projectile travel direction. */
+  windX?: number;
+  windY?: number;
+  /** Per-second velocity damping so initial blast decelerates into a gentle drift. */
+  drag?: number;
+  /** Subtle rotating wind eddy phase/speed (radians & rad/s). */
+  swirlPhase?: number;
+  swirlSpeed?: number;
+  /** When set, particle scales down toward 0.25× its size as life fades out. */
+  shrinkFade?: boolean;
 }
 
 export interface BattleLogEntry {
@@ -934,6 +1199,8 @@ export interface NavGrid {
   attackerCost: Uint8Array;
   defenderCost: Uint8Array;
   sideCosts: Record<string, Uint8Array>;
+  /** Faktor biaya A* per sel: <1 di jalan supaya pathfinder memilih jalan (lebih cepat). */
+  roadCost?: Float32Array;
   // Reusable zero-GC A* scratch buffers
   gScore: Float32Array;
   fScore: Float32Array;
@@ -953,6 +1220,8 @@ export interface SkirmishEconomy {
   incomeGoldGross: number;
   /** Gold upkeep per second for living soldiers (aliveCount x rate). */
   upkeepGold: number;
+  /** Smoothed gold per second actually spent on structure auto-repair (not part of incomeGold). */
+  repairGoldRate: number;
   civilianPop: number;
   militaryPop: number;
   totalPop: number;
@@ -985,6 +1254,12 @@ export interface FactionRuntimeState {
   morale: number;
   aiDecisionTimer: number;
   aiWaveCount: number;
+  /** Telemetri: jumlah skuad staging pada koordinator terakhir (deteksi perubahan untuk log). */
+  aiLastStagedCount?: number;
+  /** Ryan 23 Des: waktu game saat skuad pertama mulai menunggu gelombang (anti-deadlock). */
+  aiWaveWaitSince?: number;
+  /** Telemetri: waktu game log "alasan skip rekrut" terakhir (rate-limit). */
+  aiLastSkipLogAt?: number;
   eliminated: boolean;
   isPlayer: boolean;
 }
@@ -1039,10 +1314,18 @@ function findNearestEnemyTown(sim: SiegeSimulation, mySide: FactionSide, wx: num
   return bestAlive ?? bestAny ?? sim.enemyTown;
 }
 
+export interface TreeProximityGrid {
+  cell: number;
+  cols: number;
+  buckets: LandscapeTree[][];
+}
+
 export interface SiegeSimulation {
   battleTheme: BattleThemeId;
   map: FortressMapData;
   landscape: ContinuousLandscape;
+  /** Grid spasial pohon untuk cek perlambatan 20% dalan radius 5 m dari pohon utuh. */
+  treeGrid?: TreeProximityGrid;
   structures: PlacedStructure[];
   obstacleGrid: ObstacleGrid;
   navGrid: NavGrid;
@@ -1078,6 +1361,10 @@ export interface SiegeSimulation {
   trailValues: Float32Array;
   trailBytes: Uint8Array;
   trailDirty: boolean;
+  /** Ryan 23 Des: true saat ada pohon yang baru runtuh — view re-bake canopy AO. */
+  canopyDirty?: boolean;
+  /** Ryan 23 Des: timeAccumulator SFX runtuh pohon terakhir (pembatas suara). */
+  treeCollapseSfxAt?: number;
   fogSize: number;
   fogBytes: Uint8Array;
   fogDirty: boolean;
@@ -1116,8 +1403,27 @@ export interface SiegeSimulation {
   unitSpacing?: Partial<Record<UnitTypeId, number>>;
   /** Ryan 19 Des: DEBUG Balance Lab — render lingkaran radius fisik tiap unit (collision footprint). */
   debugFootprint?: boolean;
+  /** Selected soldier ID whose 20 Hz / 100-point ghost movement trail is recorded & drawn. */
+  debugTrailSoldierId?: number | null;
   themeTextConfig?: VoxelThemeTextConfig;
+  /** Multi-theme per-side overrides (index 0 = main theme atlas, 1..3 = guest theme atlases). */
+  sideThemeIds?: Partial<Record<FactionSide, string>>;
+  sideAtlasIndex?: Partial<Record<FactionSide, number>>;
+  sideUnitStats?: Partial<Record<FactionSide, Record<string, Record<string, number | undefined>>>>;
+  sideProjectiles?: Partial<Record<FactionSide, Partial<Record<string, Partial<UnitProjectileSpec>>>>>;
+  sideImpactFx?: Partial<Record<FactionSide, Partial<Record<string, UnitImpactFxSpec>>>>;
+  sideThemeTextConfig?: Partial<Record<FactionSide, VoxelThemeTextConfig>>;
+  /** Per-town atlas slot index aligned with landscape.townBounds[0..3] (0 = main theme, 1..3 = guest). */
+  townAtlasIndex?: number[];
+  /** World-space blend radius outside guest fortress walls for terrain & flora/fauna blending. */
+  townBlendRadius?: number;
   logs: BattleLogEntry[];
+  /** Ryan 23 Des: ring buffer telemetri keputusan AI (1 baris per keputusan/15 dtk) — tampil di panel "Log AI" HUD, tidak mengganggu battle log pemain. */
+  aiDebugLog: string[];
+  /** Ryan 23 Des: hook opsional — dipanggil setiap baris log AI baru (dipakai view untuk mengarsip ke ai.txt via server). */
+  onAiDebugLine?: (line: string) => void;
+  /** Waktu game saat snapshot telemetri periodik terakhir. */
+  aiTelemetryLastAt?: number;
   // --- Balance Lab sandbox mode (manual free spawn, no AI / economy / fog) ---
   sandboxMode?: boolean;
   sandboxStarted?: boolean;
@@ -1265,11 +1571,47 @@ function getStructureHalfExtents(
   }
 }
 
+// PLAN-BBOX-1M F9: strip vertikal gerbang (pengganti split-2 F7).
+// Diukur dari sprite atlas gerbang yang di-bake (kerajaan_doraemon_v4,
+// kerajaan_saiya, romance_3_kingdom, moon_cyberwar — semua angle 0-3):
+// lubang terowongan yang tembus pandang ada di UV ~[0.25, 0.57] untuk gerbang
+// horizontal (angle 0/2) dan ~[0.43, 0.75] untuk gerbang vertikal (angle 1/3),
+// pusatnya bergeser +/-0.10 dari anchorX (bukan 0.50) karena muka depan
+// gerbang (kedalaman 70 voxel = 23,3 unit) menggeser proyeksi isometrik.
+// Strip: 6 — dua strip dinding kiri, dua strip lubang, dua strip dinding
+// kanan. sortY tiap strip dihitung dari titik tanah di tengah stripnya
+// (bukan dari setengah collider seperti F7 — collider 68 unit memampatkan
+// rentang sortY jadi 19 unit iso, padahal sprite selebar r.w membentang
+// ~42 unit iso; itu penyebab utama split-2 "tidak cukup").
+// axisOffset = jarak (unit dunia) titik tanah strip dari pusat gerbang
+// sepanjang sumbu panjangnya.
+export function computeGatehouseStrips(rectW: number, anchorX: number, horizGate: boolean): { u0: number; u1: number; axisOffset: number }[] {
+  const span = rectW / 1.12; // (wx-wy) yang dicakup rect: iso.x = (wx-wy)*1.12
+  const shift = horizGate ? -0.10 : 0.10; // pusat lubang vs anchorX (terukur)
+  const oL = anchorX + shift - 0.16; // tepi kiri lubang (setengah lebar 0.16 terukur)
+  const oC = anchorX + shift; // tengah lubang
+  const oR = anchorX + shift + 0.16; // tepi kanan lubang
+  const clamp01 = (v: number) => Math.max(0, Math.min(1, v));
+  const bounds = [0, clamp01(oL / 2), clamp01(oL), clamp01(oC), clamp01(oR), clamp01((oR + 1) / 2), 1];
+  const out: { u0: number; u1: number; axisOffset: number }[] = [];
+  for (let i = 0; i < bounds.length - 1; i++) {
+    const f0 = bounds[i];
+    const f1 = bounds[i + 1];
+    if (f1 - f0 < 0.01) continue;
+    const uvCenter = (f0 + f1) / 2;
+    // Gerbang vertikal: sumbu panjang = Y; UV naik = (wx-wy) naik = wy turun.
+    const axisOffset = (horizGate ? 1 : -1) * (uvCenter - anchorX) * span;
+    out.push({ u0: f0, u1: f1, axisOffset });
+  }
+  return out;
+}
+
 export function buildObstacleGrid(
   structures: PlacedStructure[],
   worldSize = 1600,
   forestZones: { x: number; y: number }[][] = [],
   teamBySide: Record<string, number> = { attacker: 0, defender: 1, faction_2: 2, faction_3: 3 },
+  landscape?: ContinuousLandscape,
 ): ObstacleGrid {
   const cellSize = 32;
   const cols = Math.ceil(worldSize / cellSize) + 1;
@@ -1292,6 +1634,30 @@ export function buildObstacleGrid(
   for (const st of structures) {
     const ext = getStructureHalfExtents(st);
     if (!ext) continue;
+    // PLAN-BBOX-1M F7: gatehouse bukan satu AABB — daftarkan 2 pilar + 1 lubang.
+    // Lubang bersih kontrak §C: >=100 voxel = 10 m ~= 33 world unit, di tengah
+    // (OPEN_HALF = 16.5). Pilar tipe wall_h/wall_v (solid untuk semua pihak);
+    // lubang tipe gatehouse (skip bila sekutu / solid bila musuh — logika skip
+    // yang sudah ada). Daun pintu selalu terbuka jadi tidak ada yang menutup jalur.
+    if (st.type === 'gatehouse') {
+      const OPEN_HALF = 16.5;
+      const horiz = st.angle === 0 || st.angle === 2;
+      const ownerSide = st.ownerSide ?? 'defender';
+      if (horiz) {
+        const pillarHx = (ext.hx - OPEN_HALF) / 2;
+        const pillarOff = OPEN_HALF + pillarHx;
+        registerCollider({ id: `${st.id}:pillarL`, type: 'wall_h', ownerSide, cx: st.x + ext.ox - pillarOff, cy: st.y + ext.oy, hx: pillarHx, hy: ext.hy, st });
+        registerCollider({ id: `${st.id}:pillarR`, type: 'wall_h', ownerSide, cx: st.x + ext.ox + pillarOff, cy: st.y + ext.oy, hx: pillarHx, hy: ext.hy, st });
+        registerCollider({ id: `${st.id}:opening`, type: 'gatehouse', ownerSide, cx: st.x + ext.ox, cy: st.y + ext.oy, hx: OPEN_HALF, hy: ext.hy, st });
+      } else {
+        const pillarHy = (ext.hy - OPEN_HALF) / 2;
+        const pillarOff = OPEN_HALF + pillarHy;
+        registerCollider({ id: `${st.id}:pillarL`, type: 'wall_v', ownerSide, cx: st.x + ext.ox, cy: st.y + ext.oy - pillarOff, hx: ext.hx, hy: pillarHy, st });
+        registerCollider({ id: `${st.id}:pillarR`, type: 'wall_v', ownerSide, cx: st.x + ext.ox, cy: st.y + ext.oy + pillarOff, hx: ext.hx, hy: pillarHy, st });
+        registerCollider({ id: `${st.id}:opening`, type: 'gatehouse', ownerSide, cx: st.x + ext.ox, cy: st.y + ext.oy, hx: ext.hx, hy: OPEN_HALF, st });
+      }
+      continue;
+    }
     registerCollider({
       id: st.id,
       type: st.type,
@@ -1343,15 +1709,133 @@ export function buildObstacleGrid(
     }
   }
 
+  // PLAN-AIR-DALAM: air dalam (danau/laut) = penghalang seperti zona hutan.
+  // Diturunkan dari TINGGI heightmap (h < deepWaterLevel), bukan nilai R —
+  // sungai (R bisa 255) dangkal & tetap bisa dilewati. Collider dummy wall_h
+  // step 20 hx/hy 11 (pola zona hutan) menutup A* + steer + push-out sekaligus.
+  if (landscape) {
+    const { heightSize, worldSize: ws, heightmap } = landscape;
+    const level = landscape.deepWaterLevel ?? -6;
+    for (let iy = 0; iy < heightSize; iy += 2) {
+      for (let ix = 0; ix < heightSize; ix += 2) {
+        if (heightmap[iy * heightSize + ix] >= level) continue;
+        const dwx = (ix / (heightSize - 1)) * ws;
+        const dwy = (iy / (heightSize - 1)) * ws;
+        const dummySt: PlacedStructure = {
+          id: `deepwater_obs_${Math.round(dwx)}_${Math.round(dwy)}`,
+          type: 'none',
+          x: dwx,
+          y: dwy,
+          angle: 0,
+          hp: 99999,
+          maxHp: 99999,
+          breached: false,
+        };
+        registerCollider({
+          id: dummySt.id,
+          type: 'wall_h',
+          ownerSide: 'defender',
+          cx: dwx,
+          cy: dwy,
+          hx: 11,
+          hy: 11,
+          st: dummySt,
+        });
+      }
+    }
+  }
+
   return { cellSize, cols, worldSize, cells, all, teamBySide };
 }
 
-function createNavGrid(obstacleGrid: ObstacleGrid): NavGrid {
+/** PLAN-AIR-DALAM: bangun ulang obstacle + nav grid sim dari struktur + landscape
+ *  saat ini (dipakai rebuildTerrain Sandbox setelah landscape diganti). */
+export function refreshSimObstacleGrids(sim: SiegeSimulation): void {
+  const teamBySide: Record<string, number> = {};
+  for (const f of sim.factions) teamBySide[f.side] = f.teamId;
+  sim.obstacleGrid = buildObstacleGrid(
+    sim.structures,
+    sim.landscape.worldSize,
+    sim.landscape.forestZones,
+    teamBySide,
+    sim.landscape,
+  );
+  rebuildNavGrid(sim.navGrid, sim.obstacleGrid);
+  sim.navVersion += 1;
+}
+
+function roadCostFactor(roadMask: number): number {
+  if (roadMask <= 36) return 1;
+  const t = Math.min(1, (roadMask - 36) / 150);
+  return 1 / (1 + (ROAD_SPEED_BONUS - 1) * t);
+}
+
+function roadMaskAt(landscape: ContinuousLandscape, wx: number, wy: number): number {
+  const { heightSize, worldSize, terrainMasks } = landscape;
+  const hx = Math.max(0, Math.min(heightSize - 1, Math.floor((wx / worldSize) * (heightSize - 1))));
+  const hy = Math.max(0, Math.min(heightSize - 1, Math.floor((wy / worldSize) * (heightSize - 1))));
+  return terrainMasks[(hy * heightSize + hx) * 4 + 1];
+}
+
+/** Faktor kecepatan di jalan (1 = bukan jalan, 1.2 = tengah jalan). */
+function roadSpeedFactorAt(sim: SiegeSimulation, wx: number, wy: number): number {
+  return 1 / roadCostFactor(roadMaskAt(sim.landscape, wx, wy));
+}
+
+function buildTreeProximityGrid(landscape: ContinuousLandscape): TreeProximityGrid {
+  const cell = Math.max(24, TREE_SLOW_RADIUS * 2);
+  const cols = Math.max(1, Math.ceil(landscape.worldSize / cell));
+  const buckets: LandscapeTree[][] = Array.from({ length: cols * cols }, () => []);
+  for (let i = 0; i < landscape.trees.length; i++) {
+    const t = landscape.trees[i];
+    const gx = Math.max(0, Math.min(cols - 1, Math.floor(t.x / cell)));
+    const gy = Math.max(0, Math.min(cols - 1, Math.floor(t.y / cell)));
+    buckets[gy * cols + gx].push(t);
+  }
+  return { cell, cols, buckets };
+}
+
+/** 0.8 bila unit berada dalam radius 5 m dari pohon yang masih utuh, selain itu 1. */
+function treeSlowFactorAt(sim: SiegeSimulation, wx: number, wy: number): number {
+  const grid = sim.treeGrid;
+  if (!grid) return 1;
+  const { cell, cols, buckets } = grid;
+  const cx = Math.max(0, Math.min(cols - 1, Math.floor(wx / cell)));
+  const cy = Math.max(0, Math.min(cols - 1, Math.floor(wy / cell)));
+  const r2 = TREE_SLOW_RADIUS * TREE_SLOW_RADIUS;
+  for (let oy = -1; oy <= 1; oy++) {
+    const gy = cy + oy;
+    if (gy < 0 || gy >= cols) continue;
+    for (let ox = -1; ox <= 1; ox++) {
+      const gx = cx + ox;
+      if (gx < 0 || gx >= cols) continue;
+      const list = buckets[gy * cols + gx];
+      for (let i = 0; i < list.length; i++) {
+        const t = list[i];
+        if (t.collapsed || t.hp <= 0) continue; // hanya pohon utuh
+        const dx = t.x - wx;
+        const dy = t.y - wy;
+        if (dx * dx + dy * dy <= r2) return TREE_SLOW_FACTOR;
+      }
+    }
+  }
+  return 1;
+}
+
+function createNavGrid(obstacleGrid: ObstacleGrid, landscape: ContinuousLandscape): NavGrid {
   const cellSize = 12;
   const cols = Math.ceil(obstacleGrid.worldSize / cellSize);
   const total = cols * cols;
   const sideCosts: Record<string, Uint8Array> = {};
   for (const s of ALL_SIDES) sideCosts[s] = new Uint8Array(total);
+  const roadCost = new Float32Array(total);
+  for (let gy = 0; gy < cols; gy++) {
+    for (let gx = 0; gx < cols; gx++) {
+      const wx = (gx + 0.5) * cellSize;
+      const wy = (gy + 0.5) * cellSize;
+      roadCost[gy * cols + gx] = roadCostFactor(roadMaskAt(landscape, wx, wy));
+    }
+  }
   const nav: NavGrid = {
     cellSize,
     cols,
@@ -1359,6 +1843,7 @@ function createNavGrid(obstacleGrid: ObstacleGrid): NavGrid {
     attackerCost: sideCosts.attacker,
     defenderCost: sideCosts.defender,
     sideCosts,
+    roadCost,
     gScore: new Float32Array(total),
     fScore: new Float32Array(total),
     parent: new Int32Array(total),
@@ -1391,7 +1876,7 @@ function rebuildNavGrid(nav: NavGrid, obstacleGrid: ObstacleGrid) {
         c.type === 'gatehouse' ||
         c.type === 'palisade';
       const softPad = isPerimeterWall ? 14 : 6;
-      const solidPad = isPerimeterWall ? 4.8 : 2.0;
+      const solidPad = isPerimeterWall ? 4.8 : 3.33; // PLAN-BBOX-1M F1: offset keras 1 m (dulu 0,6 m); perimeter tetap 4.8
       const minGx = Math.max(0, Math.floor((c.cx - c.hx - softPad) / cellSize));
       const maxGx = Math.min(cols - 1, Math.floor((c.cx + c.hx + softPad) / cellSize));
       const minGy = Math.max(0, Math.floor((c.cy - c.hy - softPad) / cellSize));
@@ -1483,12 +1968,14 @@ function findNavPath(
   const straightDist = Math.hypot(goalX - startX, goalY - startY);
   if (straightDist < 20) return [{ x: goalX, y: goalY }];
 
-  // Fast O(1) short-circuit when unobstructed wide line exists
-  if (hasClearNavLine(nav, side, startX, startY, goalX, goalY, true, 4.5)) {
+  // Short-circuit hanya untuk jarak dekat. Jarak jauh tetap lewat A* agar
+  // pathfinder bisa memilih jalan (lebih cepat) sebagai jalur tercepat.
+  if (straightDist < 140 && hasClearNavLine(nav, side, startX, startY, goalX, goalY, true, 4.5)) {
     return [{ x: goalX, y: goalY }];
   }
 
   const gridArr = nav.sideCosts[side] ?? nav.defenderCost;
+  const roadCostArr = nav.roadCost;
   const { cellSize, cols, gScore, fScore, parent, visited, closed, heap } = nav;
 
   const findNearestOpenCell = (wx: number, wy: number, maxRad: number): { gx: number; gy: number } => {
@@ -1576,16 +2063,19 @@ function findNavPath(
     return top;
   };
 
+  // Heuristik memakai biaya minimum (jalan) agar tetap admissible saat jalan
+  // memiliki biaya lebih murah daripada rumput.
+  const minStepFactor = 1 / ROAD_SPEED_BONUS;
   visited[startIdx] = sid;
   gScore[startIdx] = 0;
-  fScore[startIdx] = octile(sCell.gx, sCell.gy, gCell.gx, gCell.gy);
+  fScore[startIdx] = octile(sCell.gx, sCell.gy, gCell.gx, gCell.gy) * minStepFactor;
   parent[startIdx] = -1;
   heapPush(startIdx);
 
   let reachedIdx = startIdx;
   let bestHeuristic = octile(sCell.gx, sCell.gy, gCell.gx, gCell.gy);
   let expansions = 0;
-  const maxExpansions = 4800;
+  const maxExpansions = 9000;
 
   while (heapLen > 0 && expansions < maxExpansions) {
     const cur = heapPop();
@@ -1620,13 +2110,15 @@ function findNavPath(
 
       // Soft clearance buffer encourages squads to swing cleanly wide around fortress corners & palisades
       const terrainPenalty = cellCode === 1 ? 2.35 : 0;
-      const nextG = curG + stepCost + terrainPenalty;
+      // Jalan lebih murah di A* (biaya = waktu tempuh) supaya unit memilih jalan.
+      const roadFactor = roadCostArr ? roadCostArr[nIdx] : 1;
+      const nextG = curG + stepCost * roadFactor + terrainPenalty;
 
       if (visited[nIdx] !== sid || nextG < gScore[nIdx]) {
         visited[nIdx] = sid;
         gScore[nIdx] = nextG;
         const h = octile(nx, ny, gCell.gx, gCell.gy);
-        fScore[nIdx] = nextG + h * 1.08;
+        fScore[nIdx] = nextG + h * minStepFactor * 1.08;
         parent[nIdx] = cur;
         heapPush(nIdx);
         if (h < bestHeuristic) {
@@ -1655,17 +2147,54 @@ function findNavPath(
   rawPts.reverse();
   rawPts.push({ x: goalX, y: goalY });
 
+  // Biaya tempuh per sel (rumput = 1, jalan = <1, sel clearance = +2.35).
+  // Dipakai untuk smoothing: jalur lurus hanya dipilih jika tidak lebih lambat
+  // daripada mengikuti belokan jalan.
+  const cellCostAt = (idx: number): number => {
+    const roadF = roadCostArr ? roadCostArr[idx] : 1;
+    return roadF + (gridArr[idx] === 1 ? 2.35 : 0);
+  };
+  const segmentCost = (ax: number, ay: number, bx: number, by: number): number => {
+    const dist = Math.hypot(bx - ax, by - ay);
+    if (dist < 0.001) return 0;
+    const steps = Math.max(1, Math.ceil(dist / (cellSize * 0.5)));
+    let acc = 0;
+    for (let s = 1; s <= steps; s++) {
+      const t = s / steps;
+      const wx = ax + (bx - ax) * t;
+      const wy = ay + (by - ay) * t;
+      const gx = Math.max(0, Math.min(cols - 1, Math.floor(wx / cellSize)));
+      const gy = Math.max(0, Math.min(cols - 1, Math.floor(wy / cellSize)));
+      acc += (dist / steps) * cellCostAt(gy * cols + gx);
+    }
+    return acc;
+  };
+  const rawPrefix: number[] = new Array(rawPts.length);
+  let prefixAcc = 0;
+  let prevPx = startX;
+  let prevPy = startY;
+  for (let k = 0; k < rawPts.length; k++) {
+    prefixAcc += segmentCost(prevPx, prevPy, rawPts[k].x, rawPts[k].y);
+    rawPrefix[k] = prefixAcc;
+    prevPx = rawPts[k].x;
+    prevPy = rawPts[k].y;
+  }
+
   // String-pull (line-of-sight smoothing) so squads march in crisp straight segments around obstacles
   const smoothed: { x: number; y: number }[] = [];
   let anchorX = startX;
   let anchorY = startY;
+  let anchorIndex = -1;
   let i = 0;
   while (i < rawPts.length) {
     let furthest = i;
     const maxLook = Math.min(rawPts.length - 1, i + 18);
     for (let j = maxLook; j > i; j--) {
       const isFinal = j === rawPts.length - 1;
-      if (hasClearNavLine(nav, side, anchorX, anchorY, rawPts[j].x, rawPts[j].y, isFinal, 4.5)) {
+      if (!hasClearNavLine(nav, side, anchorX, anchorY, rawPts[j].x, rawPts[j].y, isFinal, 4.5)) continue;
+      const rawSubCost = rawPrefix[j] - (anchorIndex >= 0 ? rawPrefix[anchorIndex] : 0);
+      const candCost = segmentCost(anchorX, anchorY, rawPts[j].x, rawPts[j].y);
+      if (candCost <= rawSubCost * 1.06 + 0.001) {
         furthest = j;
         break;
       }
@@ -1674,6 +2203,7 @@ function findNavPath(
     smoothed.push(chosen);
     anchorX = chosen.x;
     anchorY = chosen.y;
+    anchorIndex = furthest;
     i = furthest + 1;
   }
 
@@ -1825,23 +2355,14 @@ export function resolveObstacleCollision(
         const refOy = c.hy + radius - Math.abs(sideDy);
         const pushXAxis = prevX !== undefined && prevY !== undefined ? refOx < refOy : ox < oy;
 
-        const slideBoost = passHits >= 2 ? 1.45 : 0.95;
+        // Push cleanly out of the AABB only — NEVER inject a hardcoded 0.95u/1.45u
+        // perpendicular teleport (caused tanks to slide sideways 8x faster than normal!).
         if (pushXAxis) {
           const signX = (prevX !== undefined ? sideDx : dx) >= 0 ? 1 : -1;
           x = c.cx + signX * (c.hx + radius + 0.08);
-          if (slideDirY !== undefined && Math.abs(slideDirY) > 0.08) {
-            y += Math.sign(slideDirY) * slideBoost;
-          } else if (tangentSign !== 0) {
-            y += tangentSign * 1.15;
-          }
         } else {
           const signY = (prevY !== undefined ? sideDy : dy) >= 0 ? 1 : -1;
           y = c.cy + signY * (c.hy + radius + 0.08);
-          if (slideDirX !== undefined && Math.abs(slideDirX) > 0.08) {
-            x += Math.sign(slideDirX) * slideBoost;
-          } else if (tangentSign !== 0) {
-            x += tangentSign * 1.15;
-          }
         }
       }
     }
@@ -1969,7 +2490,7 @@ function shiftCenterClearOfBuildings(
  * Corner-steers a squad center or individual soldier around any non-wall building
  * directly blocking the segment from (fromX, fromY) to (destX, destY).
  */
-function steerAroundBlockingBuilding(
+export function steerAroundBlockingBuilding(
   grid: ObstacleGrid,
   fromX: number,
   fromY: number,
@@ -2012,6 +2533,8 @@ function steerAroundBlockingBuilding(
     }
 
     // Do not steer away if the destination is intentionally attacking this exact enemy building
+    // (PLAN-BBOX-1M: sempat dipersempit ke "tujuan di dalam AABB+pad", tapi
+    // harness membuktikan S2 memburuk 31 -> 364 tick tanpa manfaat — dikembalikan.)
     if (!areSidesAlliedOnGrid(grid, c.ownerSide, side) && Math.hypot(destX - c.cx, destY - c.cy) <= Math.hypot(c.hx, c.hy) + 8) {
       continue;
     }
@@ -2191,24 +2714,32 @@ function resolveSoldierPhysicsCollisions(sim: SiegeSimulation) {
             const totalInv = pA.invM + pB.invM;
             const wA = pA.invM / totalInv;
             const wB = pB.invM / totalInv;
-            const push = overlap * 0.42;
+            const isBig = pA.invM < 0.8 || pB.invM < 0.8;
+            if (isBig) {
+              // Strict rule: big vehicles/tanks/artillery NEVER slide sideways on contact!
+              // Stop forward overlap by pushing strictly along each vehicle's own facing axis.
+              const hA = worldHeadingFromFacing8(a.angle);
+              const axA = Math.cos(hA);
+              const ayA = Math.sin(hA);
+              const projA = (-nx * axA - ny * ayA);
+              const stepA = projA * overlap * 0.25 * wA;
+              a.wx += axA * stepA;
+              a.wy += ayA * stepA;
 
-            // Both bodies move symmetrically in opposite directions
-            a.wx -= nx * push * wA;
-            a.wy -= ny * push * wA;
-            b.wx += nx * push * wB;
-            b.wy += ny * push * wB;
-
-            // Consistent lateral slip when two crossing friendly squads meet head-on
-            if (a.side === b.side && a.squadId !== b.squadId) {
-              const slipSign = a.squadId < b.squadId ? 1 : -1;
-              const slip = Math.min(overlap, 1.4) * 0.2 * slipSign;
-              const tx = -ny;
-              const ty = nx;
-              a.wx += tx * slip * wA;
-              a.wy += ty * slip * wA;
-              b.wx -= tx * slip * wB;
-              b.wy -= ty * slip * wB;
+              const hB = worldHeadingFromFacing8(b.angle);
+              const axB = Math.cos(hB);
+              const ayB = Math.sin(hB);
+              const projB = (nx * axB + ny * ayB);
+              const stepB = projB * overlap * 0.25 * wB;
+              b.wx += axB * stepB;
+              b.wy += ayB * stepB;
+            } else {
+              // Small infantry: pure particle circle-circle separation along contact normal
+              const push = overlap * 0.35;
+              a.wx -= nx * push * wA;
+              a.wy -= ny * push * wA;
+              b.wx += nx * push * wB;
+              b.wy += ny * push * wB;
             }
 
             touched[i] = 1;
@@ -2224,6 +2755,9 @@ function resolveSoldierPhysicsCollisions(sim: SiegeSimulation) {
   for (let i = 0; i < living.length; i++) {
     if (!touched[i]) continue;
     const s = living[i];
+    // Ryan 24 Des: prajurit produksi yang masih keluar dari dalam bangunan
+    // boleh berada di dalam AABB gedungnya — jangan teleport keluar.
+    if (s.buildingExit) continue;
     const rad = Math.max(UNIT_DEFINITIONS[s.unitType].category === 'siege' ? 4.2 : 1.8, unitSpacingFor(sim, s.unitType) * 0.3);
     const resolved = resolveObstacleCollision(sim.obstacleGrid, s.wx, s.wy, rad, s.side, 0, undefined, undefined, preX[i], preY[i]);
     s.wx = Math.max(45, Math.min(maxPos, resolved.x));
@@ -2488,6 +3022,31 @@ export function facing8FromVector(dx: number, dy: number): FacingAngle8 {
   return (((idx % 8) + 8) % 8) as FacingAngle8;
 }
 
+/** Cincin waypoint deterministik (seeded, tanpa Math.random agar replay tetap
+ *  deterministik): 6-8 titik mengelilingi anchor dengan fase & radius bervariasi
+ *  per hewan sehingga heading jalan menyebar ke hampir semua 8 arah sprite —
+ *  pola segitiga 3 titik yang lama hanya memakai 3 heading (SE/SW/N) padahal
+ *  atlas fauna membake 8 arah. */
+function ringWaypoints(
+  bx: number,
+  by: number,
+  spread: number,
+  seed: number,
+  ws: number,
+  margin: number,
+): { x: number; y: number }[] {
+  const clamp = (v: number) => Math.max(margin, Math.min(ws - margin, v));
+  const ringN = 6 + (seed % 3);
+  const baseAng = ((seed * 137) % 360) * (Math.PI / 180);
+  const wps: { x: number; y: number }[] = [];
+  for (let k = 0; k < ringN; k++) {
+    const ang = baseAng + (k / ringN) * Math.PI * 2 + (((seed * 31 + k * 17) % 13) - 6) * 0.045;
+    const rad = spread * (0.55 + ((seed * 53 + k * 29) % 10) / 18);
+    wps.push({ x: clamp(bx + Math.cos(ang) * rad * 1.5), y: clamp(by + Math.sin(ang) * rad) });
+  }
+  return wps;
+}
+
 /** Continuous world heading (radians) for a dir8 sprite index. */
 export function worldHeadingFromFacing8(angle: FacingAngle8): number {
   const iso = ((angle + 1) * Math.PI) / 4;
@@ -2514,13 +3073,15 @@ export function unitSpacingFor(sim: Pick<SiegeSimulation, 'unitSpacing'>, unitTy
  * mesin siege, dan debug lingkaran radius di Balance Lab.
  */
 export function unitPhysRadiusFor(sim: Pick<SiegeSimulation, 'unitSpacing'>, unitType: UnitTypeId): number {
-  const cat = UNIT_DEFINITIONS[unitType].category;
-  // Ryan 19 Des: kompres 0.8× — cincin dorong dulu tampak lebih besar dari badan
-  // visual (ellipse kuning trebuchet melebihi sprite; verifikasi screenshot
-  // Balance Lab). Semua radius fisik ikut menyusut: tabrakan, jangkauan melee vs
-  // siege, dan lingkaran debug memakai fungsi yang sama.
-  const raw = Math.max(cat === 'siege' ? 5.2 : cat === 'cavalry' ? 2.9 : 2.0, unitSpacingFor(sim, unitType) * 0.45);
-  return raw * 0.8;
+  // Radius fisik diturunkan dari bbox voxel (spacing = bbox × 1.2 world units),
+  // lalu dikompres 0.8× agar sedikit lebih ramping dari badan visual — jadi
+  // pasukan kecil bisa nyalip/nyisip di celah yang dari bbox memang kosong.
+  // Dulu ada floor per-kategori (infantry 2.0u, cavalry 2.9u, siege 5.2u): untuk
+  // unit ber-bbox kecil (4 voxel ≈ 1.3u) gelembung dorongnya membengkak sampai
+  // 2.4×–3.5× lebar badan, sehingga kerumunan macet/getar walau ruang terlihat
+  // longgar. Unit besar tetap lebar karena spacing-nya memang besar dari bbox.
+  const raw = unitSpacingFor(sim, unitType) * 0.45;
+  return Math.max(0.45, raw * 0.8);
 }
 
 /**
@@ -2540,15 +3101,61 @@ export function formationSpacingScaleFor(sim: Pick<SiegeSimulation, 'themeTextCo
 }
 
 /**
- * Theme-controlled autonomous retreat likelihood (textConfig.retreatChancePct, 0..100).
- * Default 20 = troops only break under extreme morale — retreats should be rare.
+ * Theme-controlled autonomous retreat likelihood (0..100).
+ * Prioritas: unitStats.retreatChancePct per-unit (override tema) > textConfig.retreatChancePct
+ * global tema > default 20 = troops only break under extreme morale — retreats should be rare.
  * 0 = almost never (only near-annihilation), 100 = old jittery behavior.
  */
-export function retreatChancePctFor(sim: Pick<SiegeSimulation, 'themeTextConfig'>): number {
-  const raw = sim.themeTextConfig?.retreatChancePct;
-  const pct =
-    typeof raw === 'number' && Number.isFinite(raw) ? Math.max(0, Math.min(100, raw)) : 20;
-  return pct;
+export function retreatChancePctFor(
+  sim: Pick<SiegeSimulation, 'themeTextConfig' | 'sideUnitStats'> | undefined | null,
+  side?: FactionSide,
+  unitType?: UnitTypeId,
+): number {
+  if (unitType) {
+    const st = getUnitStatsForSide(sim, side, unitType) as { retreatChancePct?: number };
+    const perUnit = st.retreatChancePct;
+    if (typeof perUnit === 'number' && Number.isFinite(perUnit)) {
+      return Math.max(0, Math.min(100, perUnit));
+    }
+  }
+  const raw = sim?.themeTextConfig?.retreatChancePct;
+  return typeof raw === 'number' && Number.isFinite(raw) ? Math.max(0, Math.min(100, raw)) : 20;
+}
+
+/**
+ * Multiplier HP struktur untuk sisi pemilik struktur (sideThemeTextConfig > themeTextConfig > 1).
+ * Dipakai applyThemeStructureHp, placeCityStructure, dan scaling damage artileri.
+ */
+export function structureHpMultFor(
+  sim: Pick<SiegeSimulation, 'themeTextConfig' | 'sideThemeTextConfig'>,
+  ownerSide: FactionSide | undefined,
+): number {
+  const read = (cfg: { structureHpMult?: number } | undefined | null): number => {
+    const raw = cfg?.structureHpMult;
+    return typeof raw === 'number' && Number.isFinite(raw) ? Math.max(1, Math.min(20, raw)) : 1;
+  };
+  const sideCfg = ownerSide ? sim.sideThemeTextConfig?.[ownerSide] : undefined;
+  return read(sideCfg ?? (sim.themeTextConfig as { structureHpMult?: number } | undefined));
+}
+
+/**
+ * Rescale HP bangunan/tembok mengikuti multiplier tema (textConfig.structureHpMult).
+ * Ryan 22 Des: stat unit hasil Balance Lab naik (HA atk 200 dsb) tapi HP benteng masih
+ * tabel lama (tembok 950) → 3 regu kavaleri membongkar benteng dalam hitungan detik.
+ * Baseline: tembok = ±20× serangan trebuchet (atk 200 → tembok 3990, mult 4.2).
+ * Idempoten: rescale selalu dari baseMaxHp; hp saat ini diskalakan proporsional.
+ * Multi-tema: pakai mult tema sisi pemilik struktur (sideThemeTextConfig) > tema utama.
+ */
+export function applyThemeStructureHp(sim: SiegeSimulation): void {
+  for (const st of sim.structures) {
+    const base = st.baseMaxHp ?? (st.baseMaxHp = st.maxHp);
+    const mult = structureHpMultFor(sim, st.ownerSide);
+    const nextMax = Math.round(base * mult);
+    if (nextMax === st.maxHp) continue;
+    const ratio = st.maxHp > 0 ? nextMax / st.maxHp : 1;
+    st.maxHp = nextMax;
+    st.hp = Math.min(nextMax, Math.max(0, Math.round(st.hp * ratio)));
+  }
 }
 
 /** Formation slot spacing (world units) matching the unit's voxel bbox or stats.footprint. */
@@ -2573,11 +3180,20 @@ export function soldierTurnRate(unitType: UnitTypeId): number {
 }
 
 /** Turn `s.heading` toward `desired` at the unit's yaw rate and refresh `s.angle`. Returns the applied heading. */
+/** Deadzone hysteresis around 45° sector boundaries so units never flicker back and forth. */
+function snapFacing8WithHysteresis(current: FacingAngle8, heading: number): FacingAngle8 {
+  const curCenter = worldHeadingFromFacing8(current);
+  const diff = Math.abs(Math.atan2(Math.sin(heading - curCenter), Math.cos(heading - curCenter)));
+  // Half-sector (22.5°) + hysteresis margin (12°) = 34.5° (0.602 rad)
+  if (diff <= 0.602) return current;
+  return facing8FromVector(Math.cos(heading), Math.sin(heading));
+}
+
 function applySoldierTurn(s: Soldier, desired: number, dt: number): number {
   const rate = soldierTurnRate(s.unitType);
   if (!Number.isFinite(rate)) {
     s.heading = desired;
-    s.angle = facing8FromVector(Math.cos(desired), Math.sin(desired));
+    s.angle = snapFacing8WithHysteresis(s.angle, desired);
     return desired;
   }
   const cur = s.heading ?? desired;
@@ -2585,7 +3201,7 @@ function applySoldierTurn(s: Soldier, desired: number, dt: number): number {
   diff = Math.atan2(Math.sin(diff), Math.cos(diff));
   const max = rate * Math.max(0, dt);
   s.heading = cur + Math.max(-max, Math.min(max, diff));
-  s.angle = facing8FromVector(Math.cos(s.heading), Math.sin(s.heading));
+  s.angle = snapFacing8WithHysteresis(s.angle, s.heading);
   return s.heading;
 }
 
@@ -2601,13 +3217,14 @@ export function turnSoldierToward(s: Soldier, dx: number, dy: number, dt: number
   return applySoldierTurn(s, desired, dt);
 }
 
-/** Unit travel vector this frame, constrained by the turn radius (identity for infantry). */
+/** Unit travel vector this frame — strictly locked to the unit's 8-direction
+ *  sprite heading so NO unit may ever move sideways off its own facing vector. */
 export function soldierMoveVector(s: Soldier, dx: number, dy: number, dt: number): { x: number; y: number } {
   const d = Math.hypot(dx, dy);
   if (d < 1e-6) return { x: 0, y: 0 };
-  const heading = turnSoldierToward(s, dx, dy, dt);
-  if (!Number.isFinite(soldierTurnRate(s.unitType))) return { x: dx / d, y: dy / d };
-  return { x: Math.cos(heading), y: Math.sin(heading) };
+  turnSoldierToward(s, dx, dy, dt);
+  const h8 = worldHeadingFromFacing8(s.angle);
+  return { x: Math.cos(h8), y: Math.sin(h8) };
 }
 
 function getOrganicFormationOffset(
@@ -2727,7 +3344,10 @@ export function getMoraleCombatMods(morale: number) {
   return {
     atkMult: 0.80 + (m / 100) * 0.40, // 0.85x at low morale -> 1.20x at 100 morale
     defMult: 0.82 + (m / 100) * 0.36, // 0.86x at low morale -> 1.18x at 100 morale
-    retreatBias: (60 - m) * 0.45, // Positive when morale < 60 => troops break earlier
+    // Ryan 23 Des: retreatBias di-cap +14 — dulu bisa membengkak +21 saat moral
+    // faksi runtuh (menara musuh membunuh 30 menit) sehingga ambang jebol skuad
+    // (~30-37) melebihi moral skuad yang sedang mars (~18-30) = mundur permanen.
+    retreatBias: Math.min(14, (60 - m) * 0.45), // Positive when morale < 60 => troops break earlier
   };
 }
 
@@ -2751,7 +3371,14 @@ function killSoldierWithImpact(
   hitFromY: number,
   heavyImpact = false,
   killer?: { side: FactionSide; unitType: UnitTypeId },
-  impactOpts?: { knockbackMult?: number; bloodScale?: number; radialBlastDistRatio?: number },
+  impactOpts?: {
+    knockbackMult?: number;
+    bloodScale?: number;
+    radialBlastDistRatio?: number;
+    projWeight?: number;
+    /** Impulse serangan dalam kg·m/s (berat proyektil × kecepatan tema). */
+    impulseKgMs?: number;
+  },
 ) {
   if (!victim.alive) return;
   victim.alive = false;
@@ -2782,11 +3409,41 @@ function killSoldierWithImpact(
   const dx = dist > 0.05 ? dx0 / dist : Math.cos(fallbackAng);
   const dy = dist > 0.05 ? dy0 / dist : Math.sin(fallbackAng);
   const isSiege = UNIT_DEFINITIONS[victim.unitType].category === 'siege';
+  // Ryan 21 Des 2026 — Fisika terpental mayat: impulse serangan (kg·m/s) vs massa
+  // korban (kg, stats.massKg dari volume voxel + perlengkapan). Δv fisik = I/m,
+  // lalu gameifikasi monoton (sqrt + cap) supaya rentang panah ↔ batu trebuchet
+  // tetap muat di layar tanpa menghilangkan urutan fisikanya. Dulu: log10(berat)
+  // memampatkan semua proyektil ke 0.45–2.2 (panah ≈ 1/5 batu trebuchet; secara
+  // momentum beda 1:80+) dan massa korban dari bbox — tanpa kecepatan proyektil,
+  // tanpa momentum penyerang melee. Akibatnya mayat horse_archer terpental ~7 m
+  // kena panah 0.22 kg (Δv fisik cuma 0.02 m/s).
+  const victimMass = Math.max(30, getUnitStatsForSide(sim, victim.side, victim.unitType).massKg ?? 85);
+  let impulseKgMs: number;
+  if (impactOpts?.impulseKgMs !== undefined) {
+    // Proyektil: p = berat (kg) × kecepatan mulut senjata (m/s, dari tema)
+    impulseKgMs = Math.max(0.5, impactOpts.impulseKgMs);
+  } else {
+    // Melee: massa penyerang × kecepatan kontak + dorongan senjata. Kavaleri
+    // yang menanduk (heavyImpact) menghantam dengan kecepatan charge penuh —
+    // inilah satu-satunya serangan yang secara fisika layak melemparkan mayat.
+    const atkDef = killer ? UNIT_DEFINITIONS[killer.unitType] : undefined;
+    const atkMass = Math.max(30, atkDef?.stats.massKg ?? 85);
+    const contactMps = atkDef?.category === 'cavalry' ? (heavyImpact ? 3.2 : 1.8) : 0.8;
+    impulseKgMs = atkMass * contactMps + (heavyImpact ? 45 : 22);
+  }
+  const dvMps = impulseKgMs / victimMass;
+  // Ryan 22 Des — proyektil pakai multiplikator 9 (melee tetap 7.5): impuls
+  // ledakan harus terasa melempar. Panah tetap kecil (dv ~0,1 m/s → <2 u/s).
+  const flingMul = impactOpts?.impulseKgMs !== undefined ? 9 : 7.5;
+  let flingU = flingMul * Math.sqrt(Math.max(0, dvMps) / 3) * kbMult * radialFalloff;
+  if (heavyImpact) flingU *= 1.15;
 
   if (isSiege) {
-    victim.deathVx = dx * 8 * kbMult;
-    victim.deathVy = dy * 8 * kbMult;
-    victim.deathVz = 6 * Math.max(0.25, kbMult);
+    // Mesin siege massa ton-an tidak "terbang": hanya goresan geser kecil.
+    const siegeFling = Math.min(2.5, Math.max(0, flingU) * 0.35);
+    victim.deathVx = dx * siegeFling;
+    victim.deathVy = dy * siegeFling;
+    victim.deathVz = Math.min(5, 1 + Math.max(0, flingU) * 0.5);
     victim.deathZ = 0;
     soundFX.playSiegeCollapse();
     if (expScale > 0 && sim.particles.length < 750) {
@@ -2830,15 +3487,20 @@ function killSoldierWithImpact(
     return;
   }
 
-  const baseKnockSpeed = heavyImpact ? 38 + Math.random() * 18 : 22 + Math.random() * 14;
-  const knockSpeed = baseKnockSpeed * kbMult * radialFalloff;
-  victim.deathVx = dx * knockSpeed;
-  victim.deathVy = dy * knockSpeed;
-  victim.deathVz =
-    kbMult <= 0.01
-      ? 2
-      : (heavyImpact ? 24 + Math.random() * 10 : 14 + Math.random() * 8) *
-        Math.max(0.3, Math.min(2.2, Math.sqrt(kbMult) * radialFalloff));
+  if (kbMult <= 0.01) {
+    // knockbackScale 0 (tema) = mayat jatuh di tempat.
+    victim.deathVx = 0;
+    victim.deathVy = 0;
+    victim.deathVz = 2;
+  } else {
+    // Ryan 22 Des — cap 12→22: dulu mayat guard kena batu HA (Δv fisik 10,7 m/s)
+    // cuma bergeser ~3,5 u (≈1 lebar sprite) karena cap memotong impuls sebelum
+    // drag; panah tetap kecil karena sqrt(dv/3) memang menghasilkan <3 u/s.
+    const flingSpeed = Math.min(22, Math.max(0.4, flingU));
+    victim.deathVx = dx * flingSpeed;
+    victim.deathVy = dy * flingSpeed;
+    victim.deathVz = Math.min(18, 1.2 + flingSpeed * 1.3);
+  }
   victim.deathZ = 0.5;
   soundFX.playDeathCry(heavyImpact ? 1.05 : 0.85);
 
@@ -2952,9 +3614,15 @@ function spawnSquadInternal(
     guardX?: number;
     guardY?: number;
     count: number;
+    /** Ryan 24 Des: jumlah TOTAL anggota skuad (untuk initialCount/logika regroup). Default = count. */
+    initialCount?: number;
+    /** Ryan 24 Des: berapa prajurit yang langsung di-spawn (spawn bertahap produksi). Default = count. */
+    soldiersToSpawn?: number;
   },
 ): Squad {
   const { id, name, side, color, unitType, wx, wy, formation, stance, role, count } = params;
+  const totalMembers = params.initialCount ?? count;
+  const soldiersToSpawn = Math.min(params.soldiersToSpawn ?? count, count);
   const def = UNIT_DEFINITIONS[unitType];
   const footprint = unitSpacingFor(sim, unitType);
   // Formation slots follow the unit's horizontal voxel bbox (× 1.2 density).
@@ -2980,7 +3648,7 @@ function spawnSquadInternal(
     defMult: trait.defMult,
     spdMult: trait.spdMult,
     courage: trait.courage,
-    initialCount: count,
+    initialCount: totalMembers,
     guardX: params.guardX ?? resolvedCmd.x,
     guardY: params.guardY ?? resolvedCmd.y,
     targetX: resolvedCmd.x,
@@ -3008,8 +3676,10 @@ function spawnSquadInternal(
         : 1;
   let bestBearerId = -1;
   let bestBearerD2 = Infinity;
-  for (let i = 0; i < count; i++) {
-    const { ox, oy } = getOrganicFormationOffset(i, count, formation, spacing);
+  for (let i = 0; i < soldiersToSpawn; i++) {
+    // Slot formasi dihitung dari index dalam skuad LENGKAP (totalMembers) supaya
+    // prajurit yang keluar belakangan (spawn bertahap) menempati slot yang konsisten.
+    const { ox, oy } = getOrganicFormationOffset(i, totalMembers, formation, spacing);
     const pos = resolveObstacleCollision(
       sim.obstacleGrid,
       resolvedCmd.x + ox,
@@ -3050,6 +3720,73 @@ function spawnSquadInternal(
   }
   squad.bannerSoldierId = bestBearerId;
   return squad;
+}
+
+/**
+ * Ryan 24 Des: tambahkan SATU prajurit ke skuad yang sedang keluar dari barak/
+ * bengkel (spawn produksi bertahap). Prajurit MUNCUL DI TENGAH bangunan produksi
+ * (spawnX/spawnY), lalu berjalan ter-script ke pintu (doorX/doorY) mengabaikan
+ * obstacle sampai keluar — baru AI formasi mengambil alih. Slot formasi
+ * mengikuti index prajurit dalam skuad lengkap supaya formasi akhir identik
+ * dengan spawn instan.
+ */
+function addSquadSoldier(
+  sim: SiegeSimulation,
+  squad: Squad,
+  formationIndex: number,
+  totalMembers: number,
+  spot: ProductionExitSpot,
+): void {
+  const def = UNIT_DEFINITIONS[squad.unitType];
+  const spacing = formationSlotSpacingFor(sim, squad.unitType);
+  const { ox, oy } = getOrganicFormationOffset(formationIndex, totalMembers, squad.formation, spacing);
+  // Jitter menyebar di dalam bangunan (deterministik per index) supaya prajurit
+  // tidak menumpuk di satu titik — TIDAK di-resolve terhadap obstacle supaya
+  // prajurit benar-benar berada di dalam gedung saat "lahir".
+  const jx = (((formationIndex % 7) - 3) * 2.2) + (Math.random() - 0.5) * 3;
+  const jy = ((((formationIndex * 3) % 5) - 2) * 2.2) + (Math.random() - 0.5) * 3;
+  const pos = { x: spot.spawnX + jx, y: spot.spawnY + jy };
+  const fromBuilding = spot.doorX !== spot.exitX || spot.doorY !== spot.exitY || spot.hx > 0;
+  const faceX = fromBuilding ? spot.doorX - pos.x : squad.targetX - pos.x;
+  const faceY = fromBuilding ? spot.doorY - pos.y : squad.targetY - pos.y;
+  const angle =
+    Math.abs(faceX) + Math.abs(faceY) > 2 ? facing8FromVector(faceX, faceY) : 2;
+  sim.soldiers.push({
+    id: sim.nextSoldierId++,
+    squadId: squad.id,
+    side: squad.side,
+    unitType: squad.unitType,
+    wx: pos.x,
+    wy: pos.y,
+    vx: 0,
+    vy: 0,
+    hp: def.stats.hp,
+    maxHp: def.stats.hp,
+    cooldown: Math.random() * 1.0,
+    arrowsLeft: def.stats.ammo ?? 0,
+    offsetX: ox,
+    offsetY: oy,
+    scatterJitterX: (((formationIndex * 29) % 21) - 10) * 1.3,
+    scatterJitterY: (((formationIndex * 53) % 21) - 10) * 1.3,
+    angle,
+    heading: worldHeadingFromFacing8(angle),
+    animState: 'idle',
+    alive: true,
+    deathTime: 0,
+    animSeed: (formationIndex * 13) % 10,
+    buildingExit: fromBuilding
+      ? {
+          doorX: spot.doorX,
+          doorY: spot.doorY,
+          cx: spot.cx,
+          cy: spot.cy,
+          hx: spot.hx,
+          hy: spot.hy,
+          startAt: sim.timeAccumulator,
+          totalDist: Math.max(1, Math.hypot(spot.doorX - pos.x, spot.doorY - pos.y)),
+        }
+      : undefined,
+  });
 }
 
 export function createInitialSiegeSimulation(
@@ -3106,7 +3843,7 @@ export function createInitialSiegeSimulation(
     teamBySide[sl.side] = sl.teamId;
   }
 
-  const obstacleGrid = buildObstacleGrid(structures, ws, landscape.forestZones, teamBySide);
+  const obstacleGrid = buildObstacleGrid(structures, ws, landscape.forestZones, teamBySide, landscape);
   const diffScale = difficulty === 'legendary' ? 1.22 : difficulty === 'hard' ? 1.10 : 1.0;
   const isMars = battleTheme === 'wars_on_mars';
 
@@ -3151,6 +3888,7 @@ export function createInitialSiegeSimulation(
         incomeGold: battleTheme === 'grand_kingdom' ? 10 : 6,
         incomeGoldGross: battleTheme === 'grand_kingdom' ? 10 : 6,
         upkeepGold: 0,
+        repairGoldRate: 0,
         incomeGrain: battleTheme === 'grand_kingdom' ? 9 : 5,
         civilianPop: civ,
         militaryPop: 0,
@@ -3199,7 +3937,8 @@ export function createInitialSiegeSimulation(
   const playerPalace = structures.find((s) => s.type === 'palace' && s.ownerSide === playerSlot.side);
   const enemyPalace = structures.find((s) => s.type === 'palace' && s.ownerSide === firstEnemySlot.side);
 
-  const navGrid = createNavGrid(obstacleGrid);
+  const navGrid = createNavGrid(obstacleGrid, landscape);
+  const treeGrid = buildTreeProximityGrid(landscape);
 
   // Seed lively townsfolk, bazaar merchants, laborers, and rice farmers for both cities!
   const ambientCitizens: AmbientCitizen[] = [];
@@ -3219,17 +3958,59 @@ export function createInitialSiegeSimulation(
     const paddies = own.filter((st) => st.type === 'rice_paddy');
     const palace = own.find((st) => st.type === 'palace');
     const plaza = { x: town.centerX, y: town.centerY };
-    const safePt = palace ? { x: palace.x, y: palace.y + 18 } : plaza;
+    // PLAN-BBOX-1M F10a: titik di dalam zona bbox+1 m bangunan mana pun
+    // (bukan cuma struktur asalnya) tidak boleh jadi waypoint / safePt.
+    // Di kota padat, titik 17 unit dari rumah A bisa jatuh di dalam zona
+    // rumah B (rumah berjarak ~30 unit) — warga jalan ke tembok dan stuck.
+    const CLEAR = 3.33; // 1 m
+    const insideExpanded = (x: number, y: number, st: PlacedStructure) => {
+      const e = getStructureHalfExtents(st);
+      if (!e) return false;
+      return Math.abs(x - (st.x + e.ox)) < e.hx + CLEAR && Math.abs(y - (st.y + e.oy)) < e.hy + CLEAR;
+    };
+    const blockerAt = (x: number, y: number) => own.find((st) => insideExpanded(x, y, st));
+    // Cari titik bersih terdekat dari titik asal (cincin radius membesar,
+    // 8 arah per cincin); bila mentok, kembali ke plaza. Push-out sumbu saja
+    // TIDAK cukup: bila dua zona bbox+1 m bertumpang tindih (mis. istana vs
+    // rumah 30 unit di selatannya), titik berosilasi antar kedua zona dan
+    // jatuh ke plaza — warga malah lari ke plaza jauh, bukan berlindung
+    // dekat istana (harness S9: safePt jadi plaza 928,272, flee 0/20).
+    const clearPt = (pt: { x: number; y: number }): { x: number; y: number } => {
+      if (!blockerAt(pt.x, pt.y)) return { ...pt };
+      for (let r = 4; r <= 40; r += 4) {
+        for (let k = 0; k < 8; k++) {
+          const ang = (k * Math.PI) / 4;
+          const cand = { x: pt.x + Math.cos(ang) * r, y: pt.y + Math.sin(ang) * r };
+          if (!blockerAt(cand.x, cand.y)) return cand;
+        }
+      }
+      return { ...plaza };
+    };
+    // PLAN-BBOX-1M F10c: safePt di luar zona clearance istana, dihitung dari
+    // extents istana (hy 17 + 3,33 + margin 2) — dulu palace.y + 18, hanya
+    // 1 unit dari dinding, di dalam zona clearance: warga yang lari
+    // mengorbit tembok istana dan tidak pernah sampai (harness S9: 0/19).
+    const palaceExt = palace ? getStructureHalfExtents(palace) : null;
+    const safePt = palace
+      ? clearPt({ x: palace.x + (palaceExt?.ox ?? 0), y: palace.y + (palaceExt?.oy ?? 0) + (palaceExt?.hy ?? 17) + CLEAR + 2 })
+      : plaza;
 
     const ptNear = (st: PlacedStructure, seed: number) => {
-      const ang = (seed * 2.399) % (Math.PI * 2);
-      const rad = st.type === 'rice_paddy' ? 16 : 13;
-      return { x: st.x + Math.cos(ang) * rad, y: st.y + Math.sin(ang) * rad };
+      const rad = st.type === 'rice_paddy' ? 16 : 17; // PLAN-BBOX-1M F6: waypoint di luar bbox+1 m (dulu 13 < hx 12/13 + 3.33)
+      // PLAN-BBOX-1M F10a: putar sudut (golden angle) sampai titik bersih
+      // dari SEMUA bangunan dekat; bila mentok, plaza.
+      for (let i = 0; i < 8; i++) {
+        const ang = ((seed + i) * 2.399) % (Math.PI * 2);
+        const pt = { x: st.x + Math.cos(ang) * rad, y: st.y + Math.sin(ang) * rad };
+        if (!blockerAt(pt.x, pt.y)) return pt;
+      }
+      return { ...plaza };
     };
 
     const addCitizen = (role: AmbientCitizen['role'], wps: { x: number; y: number }[], speed: number, idx: number) => {
       if (wps.length < 2) return;
-      const start = wps[0];
+      const cleanWps = wps.map((w) => clearPt(w));
+      const start = cleanWps[0];
       const pal = citizenPalettes[(cid + idx) % citizenPalettes.length];
       ambientCitizens.push({
         id: cid++,
@@ -3239,11 +4020,14 @@ export function createInitialSiegeSimulation(
         wy: start.y,
         safeX: safePt.x,
         safeY: safePt.y,
-        waypoints: wps,
-        wpIdx: 1 % wps.length,
+        waypoints: cleanWps,
+        wpIdx: 1 % cleanWps.length,
         waitTimer: ((idx * 37) % 18) * 0.1,
         speed,
         angle: 0,
+        checkX: start.x,
+        checkY: start.y,
+        stuckTime: 0,
         animSeed: idx % 2,
         tintR: pal[0],
         tintG: pal[1],
@@ -3261,7 +4045,7 @@ export function createInitialSiegeSimulation(
       if (h) wps.push(ptNear(h, i + 1));
       wps.push({ x: town.centerX + ((i % 3) - 1) * 5, y: town.centerY + (((i + 1) % 3) - 1) * 5 });
       if (m) wps.push(ptNear(m, i + 4));
-      if (palace && i % 3 === 0) wps.push({ x: palace.x + ((i % 2) * 2 - 1) * 14, y: palace.y + 18 });
+      if (palace && i % 3 === 0) wps.push({ x: palace.x + ((i % 2) * 2 - 1) * 27, y: palace.y + 18 }); // PLAN-BBOX-1M F6: di luar bbox istana+1 m (hx 22 + 3.33)
       addCitizen(i % 2 === 0 ? 'merchant' : 'townsfolk', wps, 3.6 + (i % 4) * 0.3, i);
     }
 
@@ -3307,11 +4091,9 @@ export function createInitialSiegeSimulation(
       const anchor = scatters[(i * 17 + 5) % Math.max(1, scatters.length)];
       const bx = anchor ? anchor.x : 450 + ((i * 173) % 700);
       const by = anchor ? anchor.y : 450 + ((i * 251) % 700);
-      const wps = [
-        { x: Math.max(90, Math.min(ws - 90, bx - 35)), y: Math.max(90, Math.min(ws - 90, by - 25)) },
-        { x: Math.max(90, Math.min(ws - 90, bx + 40)), y: Math.max(90, Math.min(ws - 90, by - 15)) },
-        { x: Math.max(90, Math.min(ws - 90, bx + 20)), y: Math.max(90, Math.min(ws - 90, by + 35)) },
-      ];
+      // Cincin 6-8 waypoint per crawler: heading menyebar ke banyak arah
+      // (dulu segitiga 3 titik = cuma 3 heading dari 8 arah yang dibake).
+      const wps = ringWaypoints(bx, by, 34, i + 1, ws, 90);
       ambientCitizens.push({
         id: cid++,
         side: 'attacker',
@@ -3389,11 +4171,10 @@ export function createInitialSiegeSimulation(
         const bx = anchor ? anchor.x : 420 + ((wSeed * 193) % 760);
         const by = anchor ? anchor.y : 420 + ((wSeed * 257) % 760);
         const spread = spec.scatterId === 'fauna_deer' ? 52 : 28;
-        const wps = [
-          { x: Math.max(85, Math.min(ws - 85, bx - spread)), y: Math.max(85, Math.min(ws - 85, by - spread * 0.6)) },
-          { x: Math.max(85, Math.min(ws - 85, bx + spread)), y: Math.max(85, Math.min(ws - 85, by - spread * 0.4)) },
-          { x: Math.max(85, Math.min(ws - 85, bx + spread * 0.4)), y: Math.max(85, Math.min(ws - 85, by + spread)) },
-        ];
+        // Cincin 6-8 waypoint dengan fase & radius seeded per hewan: pola jalan
+        // menyebar ke hampir semua 8 arah sprite (dulu segitiga 3 titik = hanya
+        // SE/SW/N padahal atlas membake 8 arah — mubazir).
+        const wps = ringWaypoints(bx, by, spread, wSeed, ws, 85);
         ambientCitizens.push({
           id: cid++,
           side: 'attacker',
@@ -3424,6 +4205,7 @@ export function createInitialSiegeSimulation(
     ...(unitSpacing ? { unitSpacing } : {}),
     map: sourceMap,
     landscape,
+    treeGrid,
     structures,
     obstacleGrid,
     navGrid,
@@ -3503,6 +4285,7 @@ export function createInitialSiegeSimulation(
         tone: 'info',
       },
     ],
+    aiDebugLog: [],
   };
 
   refreshEconomyRates(sim);
@@ -3850,6 +4633,7 @@ function isCitySpotWaterOrForest(
     const my = Math.max(0, Math.min(hs - 1, Math.floor((sy / ws) * hs)));
     const idx = (my * hs + mx) * 4;
     if (masks[idx] > 55 || masks[idx + 2] > 110) return 'water';
+    if (isDeepWaterAt(landscape, sx, sy)) return 'water';
   }
   for (let zi = 0; zi < landscape.forestZones.length; zi++) {
     if (pointInPolygon(wx, wy, landscape.forestZones[zi])) return 'forest';
@@ -3934,6 +4718,7 @@ export function placeCityStructure(
     angle: ang,
     hp: Math.round(spec.maxHp * 0.2),
     maxHp: spec.maxHp,
+    baseMaxHp: spec.maxHp,
     breached: false,
     ownerSide: side,
     isRepairing: false,
@@ -3943,6 +4728,15 @@ export function placeCityStructure(
     buildDuration: spec.buildDuration,
     isExtraBuilt: true,
   };
+  // Bangunan baru dibangun mid-battle: terapkan multiplier HP tema langsung,
+  // agar konsisten dengan struktur lain (applyThemeStructureHp hanya jalan saat tema berubah).
+  {
+    const mult = structureHpMultFor(sim, side);
+    if (mult !== 1) {
+      st.maxHp = Math.round(st.baseMaxHp! * mult);
+      st.hp = Math.round(st.maxHp * 0.2);
+    }
+  }
   sim.structures.push(st);
 
   if (type !== 'rice_paddy') {
@@ -3953,11 +4747,14 @@ export function placeCityStructure(
       sim.landscape.worldSize,
       sim.landscape.forestZones,
       teamBySide,
+      sim.landscape,
     );
     for (let k = 0; k < sim.soldiers.length; k++) {
       const s = sim.soldiers[k];
       if (!s.alive) continue;
       if (Math.abs(s.wx - st.x) < 34 && Math.abs(s.wy - st.y) < 34) {
+        // Ryan 24 Des: jangan usir prajurit yang masih keluar dari bangunan produksi.
+        if (s.buildingExit) continue;
         const pushed = resolveObstacleCollision(sim.obstacleGrid, s.wx, s.wy, 2.2, s.side);
         s.wx = pushed.x;
         s.wy = pushed.y;
@@ -4183,7 +4980,7 @@ function findMergePartner(
   let bestD2 = 600 * 600;
   for (const q of sim.squads) {
     if (q.id === seeker.id || q.side !== seeker.side || q.unitType !== seeker.unitType) continue;
-    if (q.isScoutSquad || q.aiMode === 'retreat_recover') continue;
+    if (q.isScoutSquad || q.aiMode === 'retreat_recover' || q.aiMode === 'deploy_gather') continue;
     const qAlive = livingBySquad.get(q.id) ?? 0;
     if (qAlive <= living) continue; // only merge UP into a bigger squad (no mutual chase)
     const d2 = (q.centerX - seeker.centerX) ** 2 + (q.centerY - seeker.centerY) ** 2;
@@ -4197,25 +4994,24 @@ function findMergePartner(
 
 /** Send a depleted squad back to its own rally point to regroup (merge fallback). */
 function fallbackSquadToRally(sim: SiegeSimulation, sq: Squad, living: number): void {
-  sq.role = 'rally';
+  // Ryan 23 Des: JANGAN overwrite role ke 'rally' — role asli (attack/defend)
+  // dibutuhkan otak pasca-rally untuk menentukan mode pulih. Dulu role selalu
+  // jadi 'rally' + AI tidak punya tombol "Serang" di bendera seperti pemain,
+  // sehingga skuad AI yang habis parkir SELAMANYA di rumah dan tekanan serangan
+  // AI meluruh seiring waktu.
   sq.aiMode = 'rally_gather';
   sq.stance = 'hold';
   sq.manualHold = false;
+  sq.waveStaging = false; // Ryan 23 Des: jangan bawa flag staging saat pulang — bisa nyangkut selamanya.
   sq.attackTargetSquadId = undefined;
   sq.attackTargetStructId = undefined;
-  if (sq.side === 'attacker') {
-    const slot = computeRallySlot(sim, sq.unitType, sim.squads.indexOf(sq));
-    sq.guardX = slot.x;
-    sq.guardY = slot.y;
-    sq.targetX = slot.x;
-    sq.targetY = slot.y;
-  } else {
-    const rp = getFaction(sim, sq.side).rallyPoint;
-    sq.guardX = rp.x;
-    sq.guardY = rp.y;
-    sq.targetX = rp.x;
-    sq.targetY = rp.y;
-  }
+  sq.autoRetreatRally = true;
+  sq.manualRetreat = false;
+  const slot = getSquadRegroupPoint(sim, sq);
+  sq.guardX = slot.x;
+  sq.guardY = slot.y;
+  sq.targetX = slot.x;
+  sq.targetY = slot.y;
   pushBattleLog(sim, `${sq.name} tinggal ${living}/${sq.initialCount} — mundur ke titik kumpul untuk regroup!`, 'info');
 }
 
@@ -4275,6 +5071,22 @@ function computeRallySlot(
   const rawX = Math.max(70, Math.min(maxPos, rx + ux * forwardOffset + px * lateralSlot));
   const rawY = Math.max(70, Math.min(maxPos, ry + uy * forwardOffset + py * lateralSlot));
   return resolveObstacleCollision(sim.obstacleGrid, rawX, rawY, 12, 'attacker');
+}
+
+/** Rally/regroup point ("tempat kumpul") used when a squad retreats or falls back. */
+function getSquadRegroupPoint(sim: SiegeSimulation, sq: Squad): { x: number; y: number } {
+  if (sq.side === 'attacker') {
+    return computeRallySlot(sim, sq.unitType, Math.max(0, sim.squads.indexOf(sq)));
+  }
+  const rp = getFaction(sim, sq.side).rallyPoint;
+  const maxPos = sim.landscape.worldSize - 70;
+  return resolveObstacleCollision(
+    sim.obstacleGrid,
+    Math.max(70, Math.min(maxPos, rp.x)),
+    Math.max(70, Math.min(maxPos, rp.y)),
+    12,
+    sq.side,
+  );
 }
 
 export function setPlayerRallyPoint(sim: SiegeSimulation, wx: number, wy: number) {
@@ -4376,23 +5188,75 @@ export function commandSelectedSquads(
   const clampedX = Math.max(65, Math.min(maxCoord, wx));
   const clampedY = Math.max(65, Math.min(maxCoord, wy));
 
-  // Arrange multi-squad destinations in a compact 2D tactical grid so large groups stay cohesive
+  // Recenter each squad's formation on its actual living troops and measure its
+  // real formation footprint. When multiple squads are bunched at the rally flag
+  // (or after combat), centers can sit far from where the soldiers actually are;
+  // starting a march without recentering made troops run backwards to stale
+  // slots and jam against each other.
+  const squadMeta = selected.map((sq) => {
+    let sx = 0;
+    let sy = 0;
+    let sox = 0;
+    let soy = 0;
+    let n = 0;
+    let hw = 6;
+    let hh = 6;
+    for (let i = 0; i < sim.soldiers.length; i++) {
+      const s = sim.soldiers[i];
+      if (!s.alive || s.squadId !== sq.id) continue;
+      sx += s.wx;
+      sy += s.wy;
+      sox += s.offsetX;
+      soy += s.offsetY;
+      hw = Math.max(hw, Math.abs(s.offsetX));
+      hh = Math.max(hh, Math.abs(s.offsetY));
+      n++;
+    }
+    if (n > 0) {
+      sq.centerX = Math.max(65, Math.min(maxCoord, sx / n - sox / n));
+      sq.centerY = Math.max(65, Math.min(maxCoord, sy / n - soy / n));
+    }
+    sq.waypoints = undefined;
+    sq.pathTargetX = undefined;
+    sq.pathTargetY = undefined;
+    sq.autoRetreatRally = false;
+    sq.manualRetreat = false;
+    const def = UNIT_DEFINITIONS[sq.unitType];
+    const rad = Math.max(def.category === 'siege' ? 4.2 : 1.8, unitSpacingFor(sim, sq.unitType) * 0.3);
+    // Radius needed around a building so EVERY formation slot clears it at rest.
+    const clearance = Math.max(hw, hh) + rad + 6;
+    return { sq, hw, hh, clearance };
+  });
+
+  // Arrange multi-squad destinations in a non-overlapping tactical grid sized to
+  // each squad's formation footprint (fixed 28–32u spacing let wide formations —
+  // artillery/cavalry/loose ranks — overlap permanently and jostle forever).
   const cols = Math.max(1, Math.ceil(Math.sqrt(selected.length)));
   const rows = Math.ceil(selected.length / cols);
-  const spacing = selected.length > 4 ? 32 : 28;
+  const maxW = Math.max(...squadMeta.map((m) => m.hw * 2));
+  const maxH = Math.max(...squadMeta.map((m) => m.hh * 2));
+  const spacingX = Math.max(28, maxW + 16);
+  const spacingY = Math.max(28, maxH + 16);
+  const blockW = (cols - 1) * spacingX;
+  const blockH = (rows - 1) * spacingY;
+  const limitMax = sim.landscape.worldSize - 65;
+  const centerX = Math.max(65 + blockW / 2, Math.min(limitMax - blockW / 2, clampedX));
+  const centerY = Math.max(65 + blockH / 2, Math.min(limitMax - blockH / 2, clampedY));
 
-  selected.forEach((sq, idx) => {
+  squadMeta.forEach(({ sq, clearance }, idx) => {
     const col = idx % cols;
     const row = Math.floor(idx / cols);
-    const ox = (col - (cols - 1) / 2) * spacing;
-    const oy = (row - (rows - 1) / 2) * spacing;
-    const tx = Math.max(65, Math.min(maxCoord, clampedX + ox));
-    const ty = Math.max(65, Math.min(maxCoord, clampedY + oy));
-    const clearDst = shiftCenterClearOfBuildings(sim.obstacleGrid, tx, ty, 12, side, clampedX, clampedY);
+    const ox = (col - (cols - 1) / 2) * spacingX;
+    const oy = (row - (rows - 1) / 2) * spacingY;
+    const tx = Math.max(65, Math.min(maxCoord, centerX + ox));
+    const ty = Math.max(65, Math.min(maxCoord, centerY + oy));
+    const clearDst = shiftCenterClearOfBuildings(sim.obstacleGrid, tx, ty, clearance, side, centerX, centerY);
     const resolved = resolveObstacleCollision(sim.obstacleGrid, clearDst.x, clearDst.y, 8, side);
     sq.targetX = Math.max(65, Math.min(maxCoord, resolved.x));
     sq.targetY = Math.max(65, Math.min(maxCoord, resolved.y));
     sq.stance = insideOwnBase ? 'hold' : 'attack';
+    sq.manualHold = false;
+    if (!insideOwnBase) sq.aiMode = 'advance';
     sq.orderMoveTimer = 3.2;
     sq.attackTargetSquadId = undefined;
     sq.attackTargetStructId = undefined;
@@ -4420,7 +5284,7 @@ export function recruitSkirmishSquad(
   unitType: UnitTypeId,
   role: SquadRole = 'attack',
 ): { ok: boolean; reason?: string } {
-  const catalog = getRecruitCatalog(sim.battleTheme, 'id', sim.themeTextConfig);
+  const catalog = getSideRecruitCatalog(sim, side, 'id');
   const opt = catalog.find((c) => c.unitType === unitType);
   if (!opt) return { ok: false, reason: 'Unit tidak dikenal.' };
 
@@ -4495,7 +5359,7 @@ export function cancelProductionQueueItem(sim: SiegeSimulation, itemId: string):
   const idx = sim.productionQueue.findIndex((q) => q.id === itemId && q.side === 'attacker');
   if (idx === -1) return false;
   const item = sim.productionQueue[idx];
-  const opt = getRecruitCatalog(sim.battleTheme, 'id', sim.themeTextConfig).find((o) => o.unitType === item.unitType);
+  const opt = getSideRecruitCatalog(sim, item.side, 'id').find((o) => o.unitType === item.unitType);
   if (opt) {
     sim.playerEconomy.gold += opt.goldCost;
     sim.playerEconomy.grain += opt.grainCost;
@@ -4503,6 +5367,11 @@ export function cancelProductionQueueItem(sim: SiegeSimulation, itemId: string):
   sim.playerEconomy.civilianPop += item.popCost;
   sim.productionQueue.splice(idx, 1);
   refreshEconomyRates(sim);
+  // Ryan 24 Des: batal di tengah spawn bertahap — skuad sebagian langsung
+  // dilepas memakai prajurit yang sudah keluar (jangan parkir selamanya).
+  if (item.squadId) {
+    releaseDeployingSquad(sim, item);
+  }
   pushBattleLog(
     sim,
     `Produksi ${opt?.shortLabel ?? item.unitType} dibatalkan (emas, pangan & ${item.popCost} warga kembali).`,
@@ -4531,15 +5400,20 @@ export function activateTacticalBuff(
   soundFX.playBattleShout('charge', 1.0);
 }
 
-function finalizeProducedSquad(sim: SiegeSimulation, item: ProductionQueueItem) {
-  const opt = getRecruitCatalog(sim.battleTheme, 'id', sim.themeTextConfig).find((o) => o.unitType === item.unitType);
-  if (!opt) return;
-  const side = item.side;
-
+/**
+ * Ryan 24 Des: titik produksi — prajurit MUNCUL DI TENGAH bangunan
+ * (barak/bengkel/komando), berjalan keluar lewat "pintu" (tepi bangunan arah
+ * staging), lalu berkumpul di sekitar titik keluar sebelum skuad dilepas.
+ */
+function computeProductionExit(
+  sim: SiegeSimulation,
+  side: FactionSide,
+  requires: 'barracks' | 'forge',
+): ProductionExitSpot {
   const producerCandidates = sim.structures.filter(
     (st) =>
       st.ownerSide === side &&
-      st.type === opt.requires &&
+      st.type === requires &&
       !st.breached &&
       st.hp >= st.maxHp * 0.55,
   );
@@ -4573,84 +5447,193 @@ function finalizeProducedSquad(sim: SiegeSimulation, item: ProductionQueueItem) 
     town.centerX,
     town.centerY,
   );
-  const spawnX = Math.max(70, Math.min(maxPos, clearSpawn.x));
-  const spawnY = Math.max(70, Math.min(maxPos, clearSpawn.y));
+  const exitX = Math.max(70, Math.min(maxPos, clearSpawn.x));
+  const exitY = Math.max(70, Math.min(maxPos, clearSpawn.y));
 
+  // Ada gedung produksi: prajurit muncul di TENGAH bangunan, lalu berjalan ke
+  // pintu = titik tepi luar AABB gedung yang menghadap arah staging.
+  if (producer) {
+    const col = getStructureColliderAt(sim, producer);
+    if (col) {
+      const dirX = exitX - col.cx;
+      const dirY = exitY - col.cy;
+      const len = Math.max(0.001, Math.hypot(dirX, dirY));
+      const ux = dirX / len;
+      const uy = dirY / len;
+      const tx = Math.abs(ux) > 1e-6 ? (col.hx + 3) / Math.abs(ux) : Infinity;
+      const ty = Math.abs(uy) > 1e-6 ? (col.hy + 3) / Math.abs(uy) : Infinity;
+      const edge = Math.min(tx, ty);
+      return {
+        spawnX: col.cx,
+        spawnY: col.cy,
+        doorX: col.cx + ux * edge,
+        doorY: col.cy + uy * edge,
+        cx: col.cx,
+        cy: col.cy,
+        hx: col.hx,
+        hy: col.hy,
+        exitX,
+        exitY,
+      };
+    }
+  }
+  // Tanpa gedung/kolider: muncul langsung di titik keluar (perilaku lama).
+  return { spawnX: exitX, spawnY: exitY, doorX: exitX, doorY: exitY, cx: exitX, cy: exitY, hx: 0, hy: 0, exitX, exitY };
+}
+
+/** Cari collider obstacle untuk sebuah struktur (daftar AABB bangunan per-cell). */
+function getStructureColliderAt(sim: SiegeSimulation, st: PlacedStructure): StructureCollider | null {
+  const grid = sim.obstacleGrid;
+  const gx = Math.floor(st.x / grid.cellSize);
+  const gy = Math.floor(st.y / grid.cellSize);
+  for (let dy = -1; dy <= 1; dy++) {
+    for (let dx = -1; dx <= 1; dx++) {
+      const cx = Math.max(0, Math.min(grid.cols - 1, gx + dx));
+      const cy = Math.max(0, Math.min(grid.cols - 1, gy + dy));
+      const list = grid.cells[cy * grid.cols + cx];
+      if (!list) continue;
+      for (let i = 0; i < list.length; i++) {
+        if (list[i].st === st) return list[i];
+      }
+    }
+  }
+  return null;
+}
+
+/**
+ * Ryan 24 Des: mulai skuad produksi — dipanggil saat prajurit PERTAMA keluar.
+ * Skuad lahir dalam mode `deploy_gather`: diam di titik keluar sampai seluruh
+ * anggota keluar (1 prajurit tiap totalTime/count detik), lalu dilepas oleh
+ * releaseDeployingSquad sesuai mode aktif (attack/defend/rally).
+ */
+function beginDeployingSquad(sim: SiegeSimulation, item: ProductionQueueItem): void {
+  const opt = getSideRecruitCatalog(sim, item.side, 'id').find((o) => o.unitType === item.unitType);
+  if (!opt) return;
+  const spot = computeProductionExit(sim, item.side, item.requires);
+  item.exitSpot = spot;
   const seq = sim.nextSquadSeq++;
-  const guardPost = getFortressGuardPost(sim, side, seq);
-  const fState = getFaction(sim, side);
-
-  const newSquad = spawnSquadInternal(sim, {
-    id: `${side === 'attacker' ? 'pr' : side}_${seq}`,
+  const fState = getFaction(sim, item.side);
+  const squad = spawnSquadInternal(sim, {
+    id: `${item.side === 'attacker' ? 'pr' : item.side}_${seq}`,
     name: opt.shortLabel,
-    side,
+    side: item.side,
     color: fState.color,
     unitType: item.unitType,
-    wx: spawnX,
-    wy: spawnY,
+    wx: spot.exitX,
+    wy: spot.exitY,
     formation: opt.defaultFormation,
-    stance: item.role === 'defend' ? 'hold' : 'attack',
+    stance: 'hold',
     role: item.role,
-    guardX: guardPost.x,
-    guardY: guardPost.y,
     count: opt.count,
+    soldiersToSpawn: 0, // prajurit ditambahkan bertahap via addSquadSoldier
   });
+  squad.aiMode = 'deploy_gather';
+  squad.stance = 'hold';
+  squad.targetX = spot.exitX;
+  squad.targetY = spot.exitY;
+  item.squadId = squad.id;
+  item.spawnedCount = 0;
+  // Prajurit pertama keluar sekarang — muncul di tengah bangunan produksi.
+  addSquadSoldier(sim, squad, 0, opt.count, spot);
+  item.spawnedCount = 1;
+}
+
+/**
+ * Ryan 24 Des: keluarkan prajurit berikutnya bila progress produksi sudah cukup.
+ * Misal 5 dtk / 20 unit → interval 0.25 dtk: tiap 0.25 dtk 1 prajurit muncul di
+ * TENGAH barak/bengkel, berjalan keluar lewat pintu, lalu mengisi formasi di
+ * sekitar titik keluar.
+ */
+function pumpDeployingSoldiers(sim: SiegeSimulation, item: ProductionQueueItem): void {
+  const opt = getSideRecruitCatalog(sim, item.side, 'id').find((o) => o.unitType === item.unitType);
+  if (!opt || !item.exitSpot) return;
+  const squad = item.squadId ? sim.squads.find((q) => q.id === item.squadId) : undefined;
+  if (!squad) return;
+  const elapsed = Math.max(0, item.totalTime - Math.max(0, item.remainingTime));
+  const interval = Math.max(0.05, item.totalTime / Math.max(1, opt.count));
+  const shouldOut = Math.min(opt.count, 1 + Math.floor(elapsed / interval));
+  let spawned = item.spawnedCount ?? 1;
+  while (spawned < shouldOut) {
+    addSquadSoldier(sim, squad, spawned, opt.count, item.exitSpot);
+    spawned++;
+  }
+  item.spawnedCount = spawned;
+}
+
+/**
+ * Ryan 24 Des: seluruh anggota sudah keluar — skuad bergerak BERSAMA sesuai
+ * mode aktif produksi (attack → maju, defend → jaga benteng, rally → ke bendera).
+ */
+function releaseDeployingSquad(sim: SiegeSimulation, item: ProductionQueueItem): void {
+  const squad = item.squadId ? sim.squads.find((q) => q.id === item.squadId) : undefined;
+  if (!squad) return;
+  const side = item.side;
+  const opt = getSideRecruitCatalog(sim, side, 'id').find((o) => o.unitType === item.unitType);
+  const squadIdx = sim.squads.indexOf(squad);
 
   if (item.role === 'defend') {
-    newSquad.aiMode = 'defend_base';
-    newSquad.stance = 'hold';
-    newSquad.targetX = guardPost.x;
-    newSquad.targetY = guardPost.y;
+    squad.role = 'defend';
+    squad.aiMode = 'defend_base';
+    squad.stance = 'hold';
+    const guardPost = getFortressGuardPost(sim, side, squadIdx);
+    squad.guardX = guardPost.x;
+    squad.guardY = guardPost.y;
+    squad.targetX = guardPost.x;
+    squad.targetY = guardPost.y;
     if (side === 'attacker') {
       pushBattleLog(
         sim,
-        `${opt.shortLabel} (${newSquad.traitLabel}) siap menjaga benteng!`,
+        `${opt?.shortLabel ?? squad.name} (${squad.traitLabel}) lengkap & siap menjaga benteng!`,
         'info',
       );
       soundFX.playDrum();
     }
   } else if (item.role === 'rally' && side === 'attacker') {
-    const slot = computeRallySlot(sim, item.unitType, seq);
-    newSquad.aiMode = 'rally_gather';
-    newSquad.stance = 'hold';
-    newSquad.manualHold = false;
-    newSquad.guardX = slot.x;
-    newSquad.guardY = slot.y;
-    newSquad.targetX = slot.x;
-    newSquad.targetY = slot.y;
+    const slot = computeRallySlot(sim, item.unitType, squadIdx);
+    squad.role = 'rally';
+    squad.aiMode = 'rally_gather';
+    squad.stance = 'hold';
+    squad.guardX = slot.x;
+    squad.guardY = slot.y;
+    squad.targetX = slot.x;
+    squad.targetY = slot.y;
     pushBattleLog(
       sim,
-      `${opt.shortLabel} (${newSquad.traitLabel}) menuju Bendera Titik Kumpul!`,
+      `${opt?.shortLabel ?? squad.name} (${squad.traitLabel}) lengkap — menuju Bendera Titik Kumpul!`,
       'info',
     );
     soundFX.playDrum();
   } else {
-    newSquad.aiMode = 'advance';
-    newSquad.stance = 'attack';
-    pickAutonomousAttackTarget(sim, newSquad);
+    squad.role = 'attack';
+    squad.aiMode = 'advance';
+    squad.stance = 'attack';
+    squad.attackTargetSquadId = undefined;
+    squad.attackTargetStructId = undefined;
+    pickAutonomousAttackTarget(sim, squad);
     if (side === 'attacker') {
       pushBattleLog(
         sim,
-        `${opt.shortLabel} (${newSquad.traitLabel}) maju menyerang musuh!`,
+        `${opt?.shortLabel ?? squad.name} (${squad.traitLabel}) lengkap — maju menyerang musuh!`,
         'info',
       );
       soundFX.playDrum();
     }
   }
 
-  // Immediately pre-compute gate-first route waypoints so newly spawned squads always display their path & move cleanly out
-  if (Math.hypot(newSquad.targetX - newSquad.centerX, newSquad.targetY - newSquad.centerY) > 18) {
-    newSquad.waypoints = findGateFirstNavPath(
+  // Pre-compute gate-first route waypoints supaya skuad yang baru lengkap selalu
+  // menampilkan jalur & keluar dari gerbang dengan bersih (same as old finalize).
+  if (Math.hypot(squad.targetX - squad.centerX, squad.targetY - squad.centerY) > 18) {
+    squad.waypoints = findGateFirstNavPath(
       sim,
       side,
-      newSquad.centerX,
-      newSquad.centerY,
-      newSquad.targetX,
-      newSquad.targetY,
+      squad.centerX,
+      squad.centerY,
+      squad.targetX,
+      squad.targetY,
     );
-    newSquad.pathTargetX = newSquad.targetX;
-    newSquad.pathTargetY = newSquad.targetY;
-    newSquad.pathNavVersion = sim.navVersion;
+    squad.pathTargetX = squad.targetX;
+    squad.pathTargetY = squad.targetY;
+    squad.pathNavVersion = sim.navVersion;
   }
 }
 
@@ -4733,7 +5716,11 @@ function pickMedicSupportTarget(
       medicAlive++;
       if ((s.arrowsLeft ?? 0) > 0) medicWithSupply++;
     }
-    if (s.side === sq.side && s.hp < s.maxHp * 0.99) {
+    if (
+      s.side === sq.side &&
+      s.hp < s.maxHp * 0.99 &&
+      !(UNIT_DEFINITIONS[s.unitType].category === 'siege' && s.unitType !== 'field_medic')
+    ) {
       woundedBySquad.set(s.squadId, (woundedBySquad.get(s.squadId) ?? 0) + 1);
     }
   }
@@ -4796,10 +5783,28 @@ function autonomousStandoffFor(sim: SiegeSimulation, sq: Squad): number {
   if (sq.unitType === 'heavy_artillery') {
     // Heavy artillery has a 95u minimum range: hold just outside it so it can
     // actually fire at squads too (Balance Lab has no structures to bombard).
+    // In small Balance Lab arenas (400x400), cap standoff so siege engines don't
+    // back straight into the map border away from enemies.
+    if (sim.sandboxMode && sim.landscape.worldSize <= 500) {
+      return Math.min(72, range * 0.65);
+    }
     return Math.min(Math.max(96, range * 0.9), Math.max(96, range - 4));
   }
   if (def.category === 'siege') return Math.min(range * 0.78, 88);
-  if (def.category === 'ranged') return Math.min(range * 0.65, 82);
+  if (def.category === 'ranged') {
+    // If all living soldiers in this ranged squad are out of ammo, charge into
+    // melee instead of holding forever at firing standoff (prevents deadlock/freeze).
+    let hasAmmo = false;
+    for (let i = 0; i < sim.soldiers.length; i++) {
+      const s = sim.soldiers[i];
+      if (s.alive && s.squadId === sq.id && (s.arrowsLeft ?? 0) > 0) {
+        hasAmmo = true;
+        break;
+      }
+    }
+    if (!hasAmmo) return 6;
+    return Math.min(range * 0.65, 82);
+  }
   return 6;
 }
 
@@ -4808,6 +5813,14 @@ function pickAutonomousAttackTarget(
   sq: Squad,
   livingCounts?: Map<string, number>,
 ): void {
+  // Ryan 23 Des: skuad yang ditahan koordinator gelombang selalu mengarah ke
+  // titik stagingnya (sq.targetX/Y sudah dipasang stepAIAttackWaves) sampai
+  // gelombang dilepas — jangan timpa target dengan target otonom.
+  if (sq.waveStaging) {
+    sq.attackTargetSquadId = undefined;
+    sq.attackTargetStructId = undefined;
+    return;
+  }
   const maxCoord = sim.landscape.worldSize - 65;
   const def = UNIT_DEFINITIONS[sq.unitType];
   const enemyTown = findNearestEnemyTown(sim, sq.side, sq.centerX, sq.centerY);
@@ -4851,20 +5864,25 @@ function pickAutonomousAttackTarget(
       const dirX = sq.centerX - sx;
       const dirY = sq.centerY - sy;
       const dist = Math.hypot(dirX, dirY) || 1;
-      const standoff =
-        sq.unitType === 'heavy_artillery'
-          ? Math.min(effectiveRangeFor(sim, sq.unitType) - 4, Math.max(97, dist))
-          : 28;
-      if (
-        sq.unitType === 'heavy_artillery' &&
-        dist <= effectiveRangeFor(sim, sq.unitType) * 0.9 &&
-        dist >= 95
-      ) {
-        sq.targetX = sq.centerX;
-        sq.targetY = sq.centerY;
+      if (sq.unitType === 'heavy_artillery') {
+        // Ryan 22 Des: HA TIDAK PERNAH masuk benteng musuh — mengepung dari luar saja.
+        // Standoff 110u (≥ min range laras 95u + margin) dari struktur utuh TERDEKAT;
+        // zona hold [100..215] = window tembak bangunan. Karena target selalu struktur
+        // terdekat, begitu tembok luar jebol HA bergeser ke cincin berikutnya DARI LUAR
+        // (titik approach selalu di sisi sq → tidak pernah memathfind lewat gerbang).
+        // Dulu: standoff 84u (effectiveRangeFor ter-ciput 88) → menempel tembok &
+        // kondisi hold kosong (95..79) → HA merangsek masuk lewat gerbang jebolan.
+        const standoff = 110;
+        if (dist >= 100 && dist <= 215) {
+          sq.targetX = sq.centerX;
+          sq.targetY = sq.centerY;
+        } else {
+          sq.targetX = Math.max(65, Math.min(maxCoord, sx + (dirX / dist) * standoff));
+          sq.targetY = Math.max(65, Math.min(maxCoord, sy + (dirY / dist) * standoff));
+        }
       } else {
-        sq.targetX = Math.max(65, Math.min(maxCoord, sx + (dirX / dist) * standoff));
-        sq.targetY = Math.max(65, Math.min(maxCoord, sy + (dirY / dist) * standoff));
+        sq.targetX = Math.max(65, Math.min(maxCoord, sx + (dirX / dist) * 28));
+        sq.targetY = Math.max(65, Math.min(maxCoord, sy + (dirY / dist) * 28));
       }
       return;
     }
@@ -4878,8 +5896,9 @@ function pickAutonomousAttackTarget(
     if ((aliveBySquad.get(enemy.id) ?? 0) <= 0) continue;
     const dist = Math.hypot(enemy.centerX - sq.centerX, enemy.centerY - sq.centerY);
     const alreadyTargeted = crowdByTarget.get(enemy.id) ?? 0;
-    // Slight crowding penalty encourages multiple squads to pick distinct nearby enemy squads
-    const score = dist + alreadyTargeted * 68;
+    // Slight crowding penalty encourages multiple squads to pick distinct nearby enemy squads.
+    // Keep it tiny in sandboxMode so armies engage the nearest enemy directly instead of crisscrossing.
+    const score = dist + alreadyTargeted * (sim.sandboxMode ? 12 : 68);
     if (score < bestSquadScore) {
       bestSquadScore = score;
       bestSquad = enemy;
@@ -4914,15 +5933,32 @@ function pickAutonomousAttackTarget(
 
   // Choose nearest enemy squad unless an exposed enemy military building is substantially closer
   if (bestSquad && (!bestStruct || bestSquadScore <= bestStructDist + 110)) {
+    let targetX = bestSquad.centerX;
+    let targetY = bestSquad.centerY;
+    // Scouts roam independently far apart, so their squad centroid can be an empty point.
+    // Always aim at the actual nearest living scout soldier instead.
+    if (bestSquad.isScoutSquad) {
+      let bestSD = Infinity;
+      for (let si = 0; si < sim.soldiers.length; si++) {
+        const s = sim.soldiers[si];
+        if (!s.alive || s.squadId !== bestSquad.id) continue;
+        const sd = Math.hypot(s.wx - sq.centerX, s.wy - sq.centerY);
+        if (sd < bestSD) {
+          bestSD = sd;
+          targetX = s.wx;
+          targetY = s.wy;
+        }
+      }
+    }
     sq.attackTargetSquadId = bestSquad.id;
     sq.attackTargetStructId = undefined;
-    const dirX = sq.centerX - bestSquad.centerX;
-    const dirY = sq.centerY - bestSquad.centerY;
+    const dirX = sq.centerX - targetX;
+    const dirY = sq.centerY - targetY;
     const dist = Math.hypot(dirX, dirY) || 1;
     // Ranged & siege hold at firing standoff; melee/cavalry charge directly into contact
     const standoff = autonomousStandoffFor(sim, sq);
-    sq.targetX = Math.max(65, Math.min(maxCoord, bestSquad.centerX + (dirX / dist) * standoff));
-    sq.targetY = Math.max(65, Math.min(maxCoord, bestSquad.centerY + (dirY / dist) * standoff));
+    sq.targetX = Math.max(65, Math.min(maxCoord, targetX + (dirX / dist) * standoff));
+    sq.targetY = Math.max(65, Math.min(maxCoord, targetY + (dirY / dist) * standoff));
     return;
   }
 
@@ -5059,6 +6095,8 @@ export function promoteSquadToAttack(
   if (sq.morale < 58) sq.morale = 58;
   sq.attackTargetSquadId = undefined;
   sq.attackTargetStructId = undefined;
+  sq.autoRetreatRally = false;
+  sq.manualRetreat = false;
   pickAutonomousAttackTarget(sim, sq);
 
   if (!alreadyAttacking) {
@@ -5077,6 +6115,8 @@ export function setSquadCommandMode(
   const sq = sim.squads.find((s) => s.id === squadId && s.side === 'attacker');
   if (!sq) return false;
   sq.orderMoveTimer = 0;
+  sq.autoRetreatRally = false;
+  sq.manualRetreat = false;
   if (mode === 'attack') {
     promoteSquadToAttack(sim, squadId);
     return true;
@@ -5129,16 +6169,117 @@ export function setSquadCommandMode(
   sq.manualHold = false;
   sq.aiMode = 'retreat_recover';
   sq.stance = 'retreat';
+  sq.manualRetreat = true;
   sq.attackTargetSquadId = undefined;
   sq.attackTargetStructId = undefined;
-  const rally = getFortressGuardPost(sim, sq.side, sq.id.charCodeAt(sq.id.length - 1));
+  const rally = getSquadRegroupPoint(sim, sq);
   sq.guardX = rally.x;
   sq.guardY = rally.y;
+  sq.retreatX = rally.x;
+  sq.retreatY = rally.y;
   sq.targetX = rally.x;
   sq.targetY = rally.y;
-  pushBattleLog(sim, `${sq.name} diperintahkan mundur memulihkan diri di benteng.`, 'info');
+  pushBattleLog(sim, `${sq.name} diperintahkan mundur memulihkan diri di titik kumpul.`, 'info');
   soundFX.playClick();
   return true;
+}
+
+export interface ScreenCommandCamera {
+  /** Kiri-atas viewport dalam ruang iso (camRef). */
+  camX: number;
+  camY: number;
+  /** Zoom kamera (CSS px per unit iso). */
+  zoom: number;
+  /** Ukuran viewport dalam px (clientWidth/clientHeight canvas). */
+  viewW: number;
+  viewH: number;
+}
+
+/**
+ * Ryan 24 Des: perintah mode massal untuk SEMUA skuad player yang TAMPAK di layar.
+ * Dipakai shortcut Y/A/D dan tombol Serang/Bertahan/Kumpul di markas:
+ * - 'rally'  : semua unit di layar jadi selected & mode KUMPUL ke titik yang dipasang.
+ * - 'attack' : semua unit di layar jadi selected & mode SERANG.
+ * - 'defend' : semua unit di layar jadi selected & mode BERTAHAN.
+ * Mengembalikan jumlah skuad yang diperintah.
+ */
+export function commandScreenSquads(
+  sim: SiegeSimulation,
+  cam: ScreenCommandCamera,
+  mode: 'attack' | 'defend' | 'rally',
+): number {
+  const margin = 56;
+  const visibleIds = new Set<string>();
+  for (let i = 0; i < sim.soldiers.length; i++) {
+    const s = sim.soldiers[i];
+    if (!s.alive || s.side !== 'attacker') continue;
+    const iso = worldToIso25D(s.wx, s.wy, sampleHeightAt(sim.landscape, s.wx, s.wy));
+    const sx = (iso.x - cam.camX) * cam.zoom;
+    const sy = (iso.y - cam.camY) * cam.zoom;
+    if (sx < -margin || sy < -margin || sx > cam.viewW + margin || sy > cam.viewH + margin) continue;
+    visibleIds.add(s.squadId);
+  }
+  if (visibleIds.size === 0) return 0;
+
+  let commanded = 0;
+  for (let idx = 0; idx < sim.squads.length; idx++) {
+    const sq = sim.squads[idx];
+    if (sq.side !== 'attacker' || !visibleIds.has(sq.id)) continue;
+    // Skip skuad tanpa prajurit hidup (bangkai skuad tak perlu diperintah)
+    let living = 0;
+    for (let i = 0; i < sim.soldiers.length; i++) {
+      const s = sim.soldiers[i];
+      if (s.alive && s.squadId === sq.id) living++;
+    }
+    if (living <= 0) continue;
+
+    sq.selected = true;
+    sq.manualHold = false;
+    sq.waveStaging = false;
+    sq.orderMoveTimer = 0;
+    sq.attackTargetSquadId = undefined;
+    sq.attackTargetStructId = undefined;
+    if (mode === 'attack') {
+      sq.role = 'attack';
+      sq.aiMode = 'advance';
+      sq.stance = 'attack';
+      if (sq.morale < 58) sq.morale = 58;
+      pickAutonomousAttackTarget(sim, sq);
+    } else if (mode === 'defend') {
+      sq.role = 'defend';
+      sq.aiMode = 'defend_base';
+      sq.stance = 'hold';
+      const guard = getFortressGuardPost(sim, sq.side, sq.id.charCodeAt(sq.id.length - 1));
+      sq.guardX = guard.x;
+      sq.guardY = guard.y;
+      sq.targetX = guard.x;
+      sq.targetY = guard.y;
+    } else {
+      const slot = computeRallySlot(sim, sq.unitType, idx);
+      sq.role = 'rally';
+      sq.aiMode = 'rally_gather';
+      sq.stance = 'hold';
+      sq.guardX = slot.x;
+      sq.guardY = slot.y;
+      sq.targetX = slot.x;
+      sq.targetY = slot.y;
+    }
+    commanded++;
+  }
+  if (commanded <= 0) return 0;
+
+  const modeTag = mode === 'attack' ? 'SERANG' : mode === 'defend' ? 'BERTAHAN' : 'KUMPUL';
+  pushBattleLog(sim, `${commanded} skuadron di layar → mode ${modeTag}!`, 'info');
+  if (mode === 'attack') {
+    soundFX.playDrum();
+    soundFX.playBattleShout('charge', 0.9);
+  } else if (mode === 'defend') {
+    soundFX.playDrum();
+  } else {
+    soundFX.playClick();
+    soundFX.playDrum();
+  }
+  return commanded;
 }
 
 export function getSquadConditionSnapshot(
@@ -5171,7 +6312,9 @@ export function getSquadConditionSnapshot(
   const distToBase = Math.hypot(sq.centerX - ownTown.centerX, sq.centerY - ownTown.centerY);
 
   let targetSummary = lang === 'en' ? 'None' : 'Tidak ada';
-  if (sq.attackTargetSquadId) {
+  if (sq.aiMode === 'deploy_gather') {
+    targetSummary = lang === 'en' ? 'Production Exit Point' : 'Titik Keluar Produksi';
+  } else if (sq.attackTargetSquadId) {
     const tSq = sim.squads.find((q) => q.id === sq.attackTargetSquadId);
     targetSummary = tSq ? tSq.name : lang === 'en' ? 'Enemy Squad' : 'Regu Musuh';
   } else if (sq.attackTargetStructId) {
@@ -5192,7 +6335,18 @@ export function getSquadConditionSnapshot(
   let headline = '';
   let explanation = '';
 
-  if (sq.aiMode === 'rally_gather' || sq.aiMode === 'rally_ready') {
+  if (sq.aiMode === 'deploy_gather') {
+    // Ryan 24 Des: skuad produksi masih mengeluarkan prajurit satu per satu.
+    statusCode = 'advancing';
+    headline =
+      lang === 'en'
+        ? `Deploying (${alive}/${sq.initialCount} out)`
+        : `Keluar bertahap (${alive}/${sq.initialCount})`;
+    explanation =
+      lang === 'en'
+        ? `Troops exit the barracks/forge one by one and gather at the exit. They will move together as one squad once complete.`
+        : `Prajurit keluar dari barak/bengkel satu per satu lalu berkumpul di titik keluar. Setelah lengkap, skuad bergerak bersama sesuai mode aktif.`;
+  } else if (sq.aiMode === 'rally_gather' || sq.aiMode === 'rally_ready') {
     statusCode = 'advancing';
     headline =
       sq.aiMode === 'rally_ready'
@@ -5249,8 +6403,8 @@ export function getSquadConditionSnapshot(
       headline = lang === 'en' ? 'Recovering Morale at Base' : 'Memulihkan Moral di Benteng';
       explanation =
         lang === 'en'
-          ? `Resting & bandaging near fortress (morale ${morale}/76 needed before counter-attack). Double-click to force Attack now.`
-          : `Beristirahat memulihkan moral (${morale}% → butuh ≥76% untuk serang balik otomatis). Klik 2× jika ingin langsung Serang.`;
+          ? `Resting & bandaging near fortress (morale ${morale}/70 needed before counter-attack). Double-click to force Attack now.`
+          : `Beristirahat memulihkan moral (${morale}% → butuh ≥70% untuk serang balik otomatis). Klik 2× jika ingin langsung Serang.`;
     }
   } else if (sq.aiMode === 'defend_base') {
     if (sq.stance === 'attack' || fightingCount > 0) {
@@ -5499,11 +6653,69 @@ export function getWeatherModifiers(weather: WeatherType, timeOfDay: TimeOfDay) 
   return { rangeMult, speedMult, fireMult, accuracyPenalty };
 }
 
+/** Ryan 23 Des: tipe struktur yang bisa diserang unit RANGED dari jarak jauh —
+ *  sama dengan daftar canHit blok serangan bangunan prajurit. Tanpa filter ini
+ *  finder selalu mengembalikan tembok terdekat (yang memang tidak bisa dipukul
+ *  ranged) sehingga pemanah berdiri diam menatap tembok. */
+function canRangedHitStructure(type: StructureType): boolean {
+  return (
+    type === 'gatehouse' ||
+    type === 'palace' ||
+    type === 'barracks' ||
+    type === 'forge' ||
+    type === 'granary' ||
+    type === 'market' ||
+    type === 'house' ||
+    type === 'watchtower' ||
+    type === 'camp' ||
+    type === 'palisade'
+  );
+}
+
 function findNearestEnemyStructureTarget(
   structures: PlacedStructure[],
   wx: number,
   wy: number,
   mySide: FactionSide,
+  isHostileFn: (a: FactionSide, b: FactionSide) => boolean = (a, b) => a !== b,
+  typeOk?: (type: StructureType) => boolean,
+): { st: PlacedStructure; distSq: number } | null {
+  let best: { st: PlacedStructure; distSq: number } | null = null;
+  for (let i = 0; i < structures.length; i++) {
+    const st = structures[i];
+    if (
+      !st.ownerSide ||
+      !isHostileFn(st.ownerSide, mySide) ||
+      st.breached ||
+      st.hp <= 0 ||
+      st.type === 'none' ||
+      st.type === 'moat' ||
+      st.type === 'bridge' ||
+      (typeOk && !typeOk(st.type))
+    ) {
+      continue;
+    }
+    const ext = getStructureHalfExtents(st);
+    const dx = st.x + (ext?.ox ?? 0) - wx;
+    const dy = st.y + (ext?.oy ?? 0) - wy;
+    const d2 = dx * dx + dy * dy;
+    if (!best || d2 < best.distSq) {
+      best = { st, distSq: d2 };
+    }
+  }
+  return best;
+}
+
+/** Ryan 22 Des: seperti findNearestEnemyStructureTarget tapi dengan jendela jarak
+ * [minDistSq..maxDistSq] — dipakai mesin ballistic (HA/trebuchet & direct_artillery/
+ * balista) yang tidak bisa menembak target terlalu dekat (min range fisik laras). */
+function findEnemyStructureTargetInRange(
+  structures: PlacedStructure[],
+  wx: number,
+  wy: number,
+  mySide: FactionSide,
+  minDistSq: number,
+  maxDistSq: number,
   isHostileFn: (a: FactionSide, b: FactionSide) => boolean = (a, b) => a !== b,
 ): { st: PlacedStructure; distSq: number } | null {
   let best: { st: PlacedStructure; distSq: number } | null = null;
@@ -5524,6 +6736,7 @@ function findNearestEnemyStructureTarget(
     const dx = st.x + (ext?.ox ?? 0) - wx;
     const dy = st.y + (ext?.oy ?? 0) - wy;
     const d2 = dx * dx + dy * dy;
+    if (d2 < minDistSq || d2 > maxDistSq) continue;
     if (!best || d2 < best.distSq) {
       best = { st, distSq: d2 };
     }
@@ -5545,6 +6758,135 @@ function getDestroyedRebuildDelay(type: StructureType): number {
     return 14;
   }
   return 10;
+}
+
+// ---------------------------------------------------------------------------
+// Ryan 23 Des — HP POHON & TITIK TEMPUR (pohon lebih megah bisa hancur).
+// Semua pohon lahir dengan TREE_MAX_HP ≈ 1/10 HP tembok istana (wall = 900 → 90).
+// Semua sumber damage area (panah api, ledakan artileri, gulung sabuk melee)
+// mengikis HP pohon di sekitarnya secara GRADASI linear: penuh di titik benturan,
+// mengecil sampai tepi radius. Pohon yang habis HP-nya RUNTUH dan berganti
+// sprite `_breached` (batang tumbang + serasah, di-bake dari collapse kind 'tree').
+// Radius dalam world unit: 1 unit = 0.30 m → 33 unit ≈ 10 m.
+// ---------------------------------------------------------------------------
+/** Radius gerus melee titik tempur ≈ 9 m. */
+const TREE_CLASH_RADIUS = 30;
+/** Damage per sweep (0.5 dtk) di pusat kerusuhan melee → pohon di garis depan roboh dalam ±35 dtk. */
+const TREE_CLASH_HIT = 1.4;
+/** Sweep titik tempur tiap 30 tick (0.5 dtk). */
+const TREE_CLASH_SWEEP_TICKS = 30;
+/** Falloff minimum di tepi radius supaya pohon tepi tetap tergerus sedikit. */
+const TREE_FALLOFF_MIN = 0.15;
+
+/**
+ * Gerus HP semua pohon dalam `radius` dari titik (wx, wy) secara gradasi linear.
+ * `fire` = sumber panah api/ledakan panas → serpihan daun tampil terbakar.
+ * Murni visual: pohon runtuh tidak mengubah nav grid maupun pathfinding.
+ * (Diekspor untuk harness/headless test.)
+ */
+export function damageTreesNear(
+  sim: SiegeSimulation,
+  wx: number,
+  wy: number,
+  radius: number,
+  maxAmount: number,
+  fire = false,
+): void {
+  const trees = sim.landscape.trees;
+  if (!trees.length || maxAmount <= 0 || radius <= 0) return;
+  const r2 = radius * radius;
+  let collapsedAny = false;
+  for (let i = 0; i < trees.length; i++) {
+    const t: LandscapeTree = trees[i];
+    if (t.collapsed || t.hp <= 0) continue;
+    const dx = t.x - wx;
+    const dy = t.y - wy;
+    const d2 = dx * dx + dy * dy;
+    if (d2 >= r2) continue;
+    const falloff = Math.max(TREE_FALLOFF_MIN, 1 - Math.sqrt(d2) / radius);
+    t.hp -= maxAmount * falloff;
+    if (t.hp <= 0) {
+      t.hp = 0;
+      t.collapsed = true;
+      collapsedAny = true;
+      spawnTreeCollapseFx(sim, t.x, t.y, fire);
+    }
+  }
+  if (collapsedAny) {
+    sim.canopyDirty = true;
+    // Suara runtuh dibatasi — satu ledakan bisa menjatuhkan beberapa pohon sekaligus.
+    if (sim.timeAccumulator - (sim.treeCollapseSfxAt ?? -10) > 0.4) {
+      sim.treeCollapseSfxAt = sim.timeAccumulator;
+      soundFX.playSiegeCollapse();
+    }
+  }
+}
+
+/** Serpihan daun + kayu + debu tanah saat pohon runtuh (partikel, tanpa efek gameplay). */
+function spawnTreeCollapseFx(sim: SiegeSimulation, wx: number, wy: number, scorched: boolean) {
+  if (sim.particles.length >= 620) return;
+  const leafR = scorched ? 0.34 : 0.42;
+  const leafG = scorched ? 0.30 : 0.62;
+  const leafB = scorched ? 0.26 : 0.24;
+  // Rambutan daun berhamburan dari mahkota
+  for (let k = 0; k < 9; k++) {
+    const ang = (k / 9) * Math.PI * 2 + Math.random() * 0.6;
+    const spd = 6 + Math.random() * 12;
+    sim.particles.push({
+      wx: wx + Math.cos(ang) * 4,
+      wy: wy + Math.sin(ang) * 4,
+      wz: 8 + Math.random() * 10,
+      vx: Math.cos(ang) * spd,
+      vy: Math.sin(ang) * spd,
+      vz: 8 + Math.random() * 10,
+      life: 0.9 + Math.random() * 0.6,
+      maxLife: 1.5,
+      r: leafR,
+      g: leafG,
+      b: leafB,
+      a: 0.75,
+      size: 1.1 + Math.random() * 0.8,
+      spriteKind: 'smoke',
+    });
+  }
+  // Serpihan kayu pecah dari batang
+  for (let k = 0; k < 6; k++) {
+    const ang = Math.random() * Math.PI * 2;
+    const spd = 10 + Math.random() * 14;
+    sim.particles.push({
+      wx: wx + (Math.random() - 0.5) * 8,
+      wy: wy + (Math.random() - 0.5) * 8,
+      wz: 4 + Math.random() * 6,
+      vx: Math.cos(ang) * spd,
+      vy: Math.sin(ang) * spd,
+      vz: 12 + Math.random() * 12,
+      life: 0.55 + Math.random() * 0.3,
+      maxLife: 0.85,
+      r: scorched ? 0.30 : 0.46,
+      g: scorched ? 0.25 : 0.33,
+      b: scorched ? 0.22 : 0.20,
+      a: 0.95,
+      size: 1.6 + Math.random() * 1.0,
+    });
+  }
+  // Debu tanah saat batang menghantam tanah
+  sim.particles.push({
+    wx,
+    wy,
+    wz: 2,
+    vx: 0,
+    vy: 0,
+    vz: 3,
+    life: 1.1,
+    maxLife: 1.1,
+    r: 0.8,
+    g: 0.74,
+    b: 0.62,
+    a: 0.5,
+    size: 2.4,
+    spriteKind: 'smoke',
+    shrinkFade: true,
+  });
 }
 
 function applyStructureDamage(sim: SiegeSimulation, st: PlacedStructure, amount: number, sourceLabel: string) {
@@ -5618,20 +6960,306 @@ function applyStructureDamage(sim: SiegeSimulation, st: PlacedStructure, amount:
   }
 }
 
+// ---------------------------------------------------------------------------
+// Ryan 23 Des — TELEMETRI AI: ring buffer keputusan AI supaya perilaku AI bisa
+// diaudit langsung dari dalam game (panel "Log AI" di HUD + console.log).
+// ---------------------------------------------------------------------------
+function pushAiDebugLog(sim: SiegeSimulation, line: string): void {
+  const stamped = `[${Math.round(sim.timeAccumulator)}dtk] ${line}`;
+  sim.aiDebugLog.unshift(stamped);
+  if (sim.aiDebugLog.length > 80) sim.aiDebugLog.pop();
+  // Ryan 23 Des (mati): mirror console + arsip ke server dihapus — membebani
+  // FPS (stutter). Panel "Log AI" di HUD tetap tersedia dari ring buffer ini.
+  try {
+    sim.onAiDebugLine?.(stamped);
+  } catch {
+    /* arsip tidak boleh pernah mengganggu simulasi */
+  }
+}
+
+/** Snapshot status satu faksi AI tiap 15 dtk game time: apa yang sedang dikerjakan semua skuadnya. */
+function logAiFactionTelemetry(sim: SiegeSimulation): void {
+  const playerTown = sim.playerTown;
+  for (const f of sim.factions) {
+    if (f.isPlayer || f.eliminated) continue;
+    const squads = sim.squads.filter((sq) => sq.side === f.side);
+    if (squads.length === 0) {
+      pushAiDebugLog(sim, `${f.tag}: 0 skuad (econ gold=${Math.round(f.economy.gold)} grain=${Math.round(f.economy.grain)} civ=${Math.floor(f.economy.civilianPop)} barak=${f.economy.hasBarracks ? '✓' : '✗'} queue=${sim.productionQueue.filter((q) => q.side === f.side).length})`);
+      continue;
+    }
+    const byMode = new Map<string, number>();
+    let nearest = Infinity;
+    let soldierCount = 0;
+    for (const sq of squads) {
+      const key = `${sq.aiMode}${sq.waveStaging ? '+stage' : ''}`;
+      byMode.set(key, (byMode.get(key) ?? 0) + 1);
+      const d = Math.hypot(sq.centerX - playerTown.centerX, sq.centerY - playerTown.centerY);
+      if (d < nearest) nearest = d;
+    }
+    for (let i = 0; i < sim.soldiers.length; i++) {
+      const s = sim.soldiers[i];
+      if (s.alive && s.side === f.side) soldierCount++;
+    }
+    const parts = [...byMode.entries()].sort((a, b) => b[1] - a[1]).map(([k, v]) => `${v} ${k}`);
+    const eco = f.economy;
+    const maxCiv = Math.max(0, Math.round(eco.popCap - eco.militaryPop));
+    pushAiDebugLog(
+      sim,
+      `${f.tag}: ${squads.length} skuad ${soldierCount} prajurit [${parts.join(' | ')}] terdekat=${Math.round(nearest)}u ` +
+        `wave=${f.aiWaveCount > 0 ? 'DILEPAS' : 'membangun'} staging=${squads.filter((sq) => sq.waveStaging).length} ` +
+        `gold=${Math.round(eco.gold)} (gross ${eco.incomeGoldGross} - upkeep ${eco.upkeepGold} = net ${eco.incomeGold}) ` +
+        `grain=${Math.round(eco.grain)} civ=${Math.floor(eco.civilianPop)}/${maxCiv} (cap ${eco.popCap}) ` +
+        `barak=${eco.hasBarracks ? '✓' : '✗'}`,
+    );
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Ryan 23 Des — GELAMBANG SERANGAN AI (wave coordinator).
+// Dulu skuad attack AI berangkat satu-satu begitu selesai dilatih → tiba
+// piecemeal di depan benteng pemain dan habis ditembak 4 menara satu per satu.
+// Sekarang skuad ditahan di titik staging ±330u dari kota musuh (di luar
+// jangkauan menara 128u) sampai minimal AI_WAVE_MIN_SQUADS skuad siap, lalu
+// SEMUA maju bersama. Skuad yang sudah dekat musuh (≤360u) tidak pernah
+// ditahan, dan kalau kota sendiri diserang semua gelombang langsung dilepas.
+// ---------------------------------------------------------------------------
+const AI_WAVE_MIN_SQUADS = 3;
+const AI_WAVE_STAGING_DIST = 330;
+const AI_WAVE_COMMITTED_DIST = 360;
+const AI_WAVE_BASE_THREAT_DIST = 300;
+/** Ryan 23 Des: batas tunggu gelombang — setelah ini dilepas apa adanya (anti-deadlock ekonomi). */
+const AI_WAVE_MAX_WAIT = 45;
+
+/** Koordinator gelombang serangan untuk SATU faksi AI (non-pemain). Dipanggil
+ *  bersama stepEnemyAI (±2.6–4 dtk sekali per faksi). */
+function stepAIAttackWaves(sim: SiegeSimulation, aiFaction: FactionRuntimeState) {
+  const side = aiFaction.side;
+  const enemyTown = findNearestEnemyTown(sim, side, aiFaction.town.centerX, aiFaction.town.centerY);
+
+  // Kota sendiri diancam? Semua tangan ke pertahanan — lepas staging & disarm.
+  let baseUnderThreat = false;
+  for (let i = 0; i < sim.soldiers.length; i++) {
+    const s = sim.soldiers[i];
+    if (!s.alive || !isHostile(sim, s.side, side)) continue;
+    const d2 = (s.wx - aiFaction.town.centerX) ** 2 + (s.wy - aiFaction.town.centerY) ** 2;
+    if (d2 < AI_WAVE_BASE_THREAT_DIST * AI_WAVE_BASE_THREAT_DIST) {
+      baseUnderThreat = true;
+      break;
+    }
+  }
+
+  // Kumpulkan skuad attack yang masih hidup & belum committed (jauh dari musuh).
+  const maxPos = sim.landscape.worldSize - 70;
+  const pool: Squad[] = [];
+  for (const sq of sim.squads) {
+    if (sq.side !== side || sq.isScoutSquad || sq.unitType === 'field_medic') continue;
+    if (sq.role !== 'attack' || sq.aiMode !== 'advance' || sq.stance === 'retreat' || sq.manualHold) {
+      continue;
+    }
+    const dTown = Math.hypot(sq.centerX - enemyTown.centerX, sq.centerY - enemyTown.centerY);
+    // Ryan 23 Des: skuad yang SUDAH menunggu di titik staging selalu masuk pool
+    // walau jaraknya sudah "committed" (≤360u) — kalau tidak, dia keluar dari
+    // daftar dan tidak pernah ikut dilepas (bug patung 330u di battle panjang).
+    if (sq.waveStaging || (!baseUnderThreat && dTown > AI_WAVE_COMMITTED_DIST)) pool.push(sq);
+  }
+
+  const releaseStaged = () => {
+    // Ryan 23 Des: lepas SEMUA skuad staging faksi ini (bukan hanya anggota pool)
+    // — skuad yang sudah tiba di titik staging bisa saja keluar dari filter
+    // "committed" (≤360u) dan kalau tidak dibersihkan dia jadi PATUNG selamanya
+    // di 330u (waveStaging mengunci semua pembaruan target).
+    for (const sq of sim.squads) {
+      if (sq.side !== side || !sq.waveStaging) continue;
+      sq.waveStaging = false;
+      sq.attackTargetSquadId = undefined;
+      sq.attackTargetStructId = undefined;
+      pickAutonomousAttackTarget(sim, sq);
+    }
+  };
+
+  if (baseUnderThreat) {
+    if (pool.some((sq) => sq.waveStaging)) {
+      pushAiDebugLog(sim, `${side}: kota diancam — gelombang dilepas SEMUA ke pertahanan!`);
+    }
+    releaseStaged();
+    aiFaction.aiWaveCount = 0;
+    return;
+  }
+
+  if (aiFaction.aiWaveCount > 0) {
+    // Gelombang sedang bersenjata: semua maju bersama. Disarm ketika seluruh
+    // anggota gelombang sudah committed / gugur → mulai bangun gelombang baru.
+    releaseStaged();
+    if (pool.length === 0) {
+      aiFaction.aiWaveCount = 0;
+      aiFaction.aiWaveWaitSince = undefined;
+      pushAiDebugLog(sim, `${side}: gelombang selesai (committed/gugur) — bangun gelombang berikutnya.`);
+    }
+    return;
+  }
+
+  if (pool.length >= AI_WAVE_MIN_SQUADS) {
+    // Cukup skuad siap → bersenjatakan gelombang: maju SEKALIGUS.
+    aiFaction.aiWaveCount = 1;
+    aiFaction.aiWaveWaitSince = undefined;
+    pushAiDebugLog(sim, `${side}: GELAMBANG DILEPAS — ${pool.length} skuad maju bersama!`);
+    releaseStaged();
+    return;
+  }
+
+  // Ryan 23 Des: ANTI-DEADLOCK — kalau ekonomi AI bangkrut / skuad tidak kunjung
+  // cukup 3, jangan simpan skuad selamanya di staging (dulu: 2 skuad duduk di
+  // 332u sampai battle berakhir tanpa pernah menyerang). Setelah menunggu
+  // AI_WAVE_MAX_WAIT dtk, lepas apa adanya — sedikit tekanan lebih baik daripada nol.
+  const stagedNow = pool.filter((sq) => sq.waveStaging).length;
+  if (stagedNow > 0) {
+    if (aiFaction.aiWaveWaitSince === undefined) aiFaction.aiWaveWaitSince = sim.timeAccumulator;
+    if (sim.timeAccumulator - aiFaction.aiWaveWaitSince >= AI_WAVE_MAX_WAIT) {
+      aiFaction.aiWaveCount = 1;
+      aiFaction.aiWaveWaitSince = undefined;
+      pushAiDebugLog(sim, `${side}: gelombang kecil dilepas paksa — ${stagedNow} skuad menunggu ${AI_WAVE_MAX_WAIT}dtk tanpa bertambah.`);
+      releaseStaged();
+      return;
+    }
+  } else {
+    aiFaction.aiWaveWaitSince = undefined;
+  }
+
+  // Belum cukup: tahan skuad yang masih jauh di titik staging (garis skuad → kota musuh).
+  const stagingNow = pool.length;
+  if (stagingNow > 0 && stagingNow !== (aiFaction.aiLastStagedCount ?? -1)) {
+    pushAiDebugLog(
+      sim,
+      `${side}: menahan ${stagingNow} skuad di staging ±${AI_WAVE_STAGING_DIST}u (butuh ${AI_WAVE_MIN_SQUADS} untuk gelombang).`,
+    );
+  }
+  aiFaction.aiLastStagedCount = stagingNow;
+  for (const sq of pool) {
+    const dTown = Math.hypot(sq.centerX - enemyTown.centerX, sq.centerY - enemyTown.centerY);
+    if (dTown <= AI_WAVE_COMMITTED_DIST) continue;
+    sq.waveStaging = true;
+    sq.stance = 'attack';
+    sq.attackTargetSquadId = undefined;
+    sq.attackTargetStructId = undefined;
+    const dx = sq.centerX - enemyTown.centerX;
+    const dy = sq.centerY - enemyTown.centerY;
+    const d = Math.max(1, Math.hypot(dx, dy));
+    const rawX = enemyTown.centerX + (dx / d) * AI_WAVE_STAGING_DIST;
+    const rawY = enemyTown.centerY + (dy / d) * AI_WAVE_STAGING_DIST;
+    const safe = resolveObstacleCollision(sim.obstacleGrid, rawX, rawY, 12, side);
+    sq.targetX = Math.max(70, Math.min(maxPos, safe.x));
+    sq.targetY = Math.max(70, Math.min(maxPos, safe.y));
+  }
+}
+
 function stepEnemyAI(sim: SiegeSimulation, aiFaction: FactionRuntimeState) {
   const side = aiFaction.side;
   const econ = aiFaction.economy;
+  // Ryan 23 Des: telemetri keputusan rekrut — rate-limit 15 dtk supaya panel log
+  // tidak dibanjiri saat AI memang sedang menahan diri (ekonomi belum cukup).
+  const logSkip = (reason: string) => {
+    if (sim.timeAccumulator - (aiFaction.aiLastSkipLogAt ?? -999) < 15) return;
+    aiFaction.aiLastSkipLogAt = sim.timeAccumulator;
+    pushAiDebugLog(sim, `${side}: tahan rekrut — ${reason}`);
+  };
+  // Ryan 23 Des: NABUNG UNTUK RUMAH saat pop mentok — kuota pop habis dipakai
+  // pasukan sehingga penduduk (dan income) beku selamanya. Satu-satunya jalan
+  // keluar adalah membangun Rumah (+48 kuota) seperti yang dilakukan pemain.
+  // Dulu: begitu kas ≥ 140 langsung direkrut → tidak pernah cukup untuk Rumah
+  // (465) → income beku 1.8/dtk → AI miskin permanen. Darurat di kota sendiri
+  // tetap boleh rekrut pembela.
+  const maxCivNow = Math.max(0, econ.popCap - econ.militaryPop);
+  const popCapped = econ.civilianPop >= maxCivNow - 5;
   const enemyThreatNearBase = sim.soldiers.some(
     (s) =>
       s.alive &&
       isHostile(sim, s.side, side) &&
       Math.hypot(s.wx - aiFaction.town.centerX, s.wy - aiFaction.town.centerY) < 260,
   );
+  if (popCapped && !enemyThreatNearBase) {
+    const houseCost = getCityBuildCost(sim, side, 'house');
+    if (!houseCost.atCap) {
+      const saveTarget = houseCost.gold + 260; // biaya Rumah + cadangan rekrut
+      if (econ.gold < saveTarget) {
+        logSkip(`menghemat Rumah ${Math.round(econ.gold)}/${saveTarget} (pop penuh ${Math.floor(econ.civilianPop)}/${maxCivNow})`);
+        return;
+      }
+    }
+  }
 
   // Respect the exact same civilian population & Money/Goods costs!
   const queuedBySide = sim.productionQueue.filter((q) => q.side === side).length;
-  if (queuedBySide >= 3) return;
-  if (econ.civilianPop < 38) return; // Preserve civilian economy floor!
+  if (queuedBySide >= 3) {
+    logSkip('antrian produksi penuh (3 item)');
+    return;
+  }
+  if (econ.civilianPop < 38) {
+    // Preserve civilian economy floor!
+    logSkip(`penduduk sipil ${Math.floor(econ.civilianPop)} < 38`);
+    return;
+  }
+
+  // Ryan 23 Des: OTAK SAUDAGAR — grain menumpuk (pertumbuhan pop mentok kuota)
+  // sementara kas kosong tidak bisa rekrut apa-apa. Kalau ada mekanik tukar
+  // grain→gold untuk pemain, AI wajib pakai aturan yang sama. Jual 100-grain
+  // per chunk sampai kas cukup untuk unit bagus atau grain mendekati cadangan.
+  if (econ.gold < 140 && econ.grain >= 120) {
+    let sold = 0;
+    let gained = 0;
+    while (econ.gold < 260 && econ.grain >= 120) {
+      const res = tradeGoodsForGold(sim, side, 100);
+      if (!res.ok) break;
+      sold += res.goodsSpent;
+      gained += res.goldGained;
+    }
+    if (sold > 0) {
+      pushAiDebugLog(
+        sim,
+        `${side}: SAUDAGAR — jual ${sold} grain → ${gained} gold (kas kini ${Math.round(econ.gold)}, sisa grain ${Math.round(econ.grain)}).`,
+      );
+    }
+  }
+
+  // Ryan 23 Des: ANTI-KEBANGKRUTAN — battle panjang bisa membuat income bersih
+  // ≤ 0 (upkeep pasukan besar > income penduduk yang menyusut) sehingga kas
+  // membeku selamanya dan AI tidak pernah bisa rekrut lagi. Solusi: bubarukan
+  // skuad paling habis yang sedang di rumah → upkeep turun, kuota pop lepas,
+  // ekonomi pulih, rekrut jalan lagi. Dulu: AI frozen permanen (gold=9) dan
+  // pemain tidak pernah diserang lagi di battle 40+ menit.
+  if (econ.incomeGold <= 0 && econ.gold < 140 && econ.grain < 120) {
+    const aliveBySq = new Map<string, number>();
+    for (let i = 0; i < sim.soldiers.length; i++) {
+      const s = sim.soldiers[i];
+      if (!s.alive) continue;
+      aliveBySq.set(s.squadId, (aliveBySq.get(s.squadId) ?? 0) + 1);
+    }
+    const ownSquads = sim.squads.filter((q) => q.side === side && !q.isScoutSquad);
+    let worstSq: Squad | null = null;
+    let worstRatio = 0.5;
+    for (const sq of ownSquads) {
+      const alive = aliveBySq.get(sq.id) ?? 0;
+      if (alive <= 0) continue;
+      const dHome = Math.hypot(sq.centerX - aiFaction.town.centerX, sq.centerY - aiFaction.town.centerY);
+      if (dHome > 320) continue; // hanya skuad yang aman di rumah
+      const ratio = alive / Math.max(1, sq.initialCount);
+      if (ratio < worstRatio) {
+        worstRatio = ratio;
+        worstSq = sq;
+      }
+    }
+    if (worstSq && ownSquads.length > 3) {
+      const target = worstSq;
+      const disbanded = aliveBySq.get(target.id) ?? 0;
+      sim.soldiers = sim.soldiers.filter((s) => s.squadId !== target.id);
+      sim.squads = sim.squads.filter((q) => q.id !== target.id);
+      refreshEconomyRates(sim);
+      pushAiDebugLog(
+        sim,
+        `${side}: KAS KOSONG (net=${econ.incomeGold}) — ${target.name} (${disbanded} prajurit) DIBUBARKAN agar upkeep & pop pulih.`,
+      );
+      return; // keputusan AI ini dipakai untuk pembubaran
+    }
+  }
 
   // Analyze hostile army composition to counter-recruit intelligently
   let pCav = 0;
@@ -5647,8 +7275,15 @@ function stepEnemyAI(sim: SiegeSimulation, aiFaction: FactionRuntimeState) {
   }
 
   const isMars = sim.battleTheme === 'wars_on_mars';
-  const rangedPick: UnitTypeId = isMars ? 'laser_rifle' : 'archer';
-  const role: SquadRole = enemyThreatNearBase || Math.random() < 0.28 ? 'defend' : 'attack';
+  const rangedPick: UnitTypeId = isMars ? 'special_unit' : 'archer';
+  // Ryan 23 Des: garnisun di-cap 3 — dulu AI menumpuk 5-7 skuad defend_base yang
+  // hanya membakar upkeep di rumah sementara tekanan serangannya tinggal 1 skuad.
+  let defendCount = 0;
+  for (const sq of sim.squads) {
+    if (sq.side === side && (sq.role === 'defend' || sq.aiMode === 'defend_base')) defendCount++;
+  }
+  const wantDefend = enemyThreatNearBase || Math.random() < 0.28;
+  const role: SquadRole = wantDefend && defendCount < 3 ? 'defend' : 'attack';
   const roll = Math.random();
   let pick: UnitTypeId | null = null;
 
@@ -5664,8 +7299,227 @@ function stepEnemyAI(sim: SiegeSimulation, aiFaction: FactionRuntimeState) {
   else if (econ.hasBarracks && econ.gold >= 140 && econ.grain >= 85) pick = 'spearman';
 
   if (pick) {
-    recruitSkirmishSquad(sim, side, pick, role);
+    const res = recruitSkirmishSquad(sim, side, pick, role);
+    if (res.ok) {
+      pushAiDebugLog(
+        sim,
+        `${side}: REKRUT ${pick} role=${role === 'defend' ? 'BERTAHAN' : 'SERANG'} (sisa gold=${Math.round(econ.gold)} grain=${Math.round(econ.grain)} civ=${Math.floor(econ.civilianPop)})`,
+      );
+    } else {
+      logSkip(`rekrut ${pick} gagal: ${res.reason ?? '?'}`);
+    }
+  } else {
+    logSkip(`dana kurang untuk semua unit (gold=${Math.round(econ.gold)} grain=${Math.round(econ.grain)})`);
   }
+}
+
+/**
+ * PLAN-BBOX-1M F6: gerak penduduk kota menghormati bbox bangunan (+1 m).
+ * Dulu warga jalan lurus ke waypoint tanpa cek obstacle sama sekali sehingga
+ * tembus tembok (harness S1: 20543 tick mentah). Sekarang: steer keliling
+ * bangunan (clearance 1 m) + dorong keluar dari collider — pola yang sama
+ * seperti prajurit. Dipakai cabang lari (flee) dan jalan (waypoint).
+ */
+/**
+ * PLAN-BBOX-1M F11: warga mencontek prajurit — hitung ulang jalur warga
+ * lewat findGateFirstNavPath (A* nav grid yang sama dengan prajurit).
+ * Dipanggil hanya saat tujuan berubah / nav grid berubah / warga nyangkut
+ * (stuckFrames), dijeda personalPathAt 0,55 dtk + stagger per id — bukan
+ * tiap tick — supaya 20-40 warga tidak membanjiri A*.
+ */
+function recomputeCitizenPath(
+  sim: SiegeSimulation,
+  c: AmbientCitizen,
+  goalX: number,
+  goalY: number,
+): void {
+  const p = findGateFirstNavPath(sim, c.side, c.wx, c.wy, goalX, goalY);
+  c.personalWps = p;
+  c.personalNavVer = sim.navVersion;
+  c.personalGoalX = goalX;
+  c.personalGoalY = goalY;
+  c.personalPathAt = sim.timeAccumulator + 0.55 + (c.id % 5) * 0.1;
+}
+
+/**
+ * PLAN-BBOX-1M F11: titik tujuan SEGERA warga — cermin persis logika
+ * personalWps prajurit (:9079-9165): tujuan dekat (< 18 unit) atau garis
+ * lurusnya bersih (hasClearNavLine, pad 3,0) langsung ditempuh; bila tidak,
+ * ikuti titik-titik A* (lewati titik yang sudah < 14 unit atau yang
+ * berikutnya sudah segaris bersih), hitung ulang bila nav berubah / tujuan
+ * bergeser > 26 unit. Bila jalur kosong dan masih dijeda throttle, jalan
+ * lurus dulu ke tujuan (sama seperti prajurit) — bukan diam.
+ */
+function citizenPathDest(
+  sim: SiegeSimulation,
+  c: AmbientCitizen,
+  goalX: number,
+  goalY: number,
+): { x: number; y: number } {
+  const goalDist = Math.hypot(goalX - c.wx, goalY - c.wy);
+  const goalClear =
+    goalDist < 18 ||
+    hasClearNavLine(sim.navGrid, c.side, c.wx, c.wy, goalX, goalY, true, 3.0);
+  if (goalClear) {
+    c.personalWps = undefined;
+    return { x: goalX, y: goalY };
+  }
+  if (
+    c.personalWps &&
+    (c.personalNavVer !== sim.navVersion ||
+      c.personalGoalX === undefined ||
+      c.personalGoalY === undefined ||
+      Math.hypot(goalX - c.personalGoalX, goalY - c.personalGoalY) > 26)
+  ) {
+    c.personalWps = undefined;
+  }
+  if (c.personalWps && c.personalWps.length > 0) {
+    while (c.personalWps.length > 0) {
+      if (Math.hypot(c.personalWps[0].x - c.wx, c.personalWps[0].y - c.wy) < 14) {
+        c.personalWps.shift();
+        continue;
+      }
+      if (
+        c.personalWps.length > 1 &&
+        hasClearNavLine(
+          sim.navGrid,
+          c.side,
+          c.wx,
+          c.wy,
+          c.personalWps[1].x,
+          c.personalWps[1].y,
+          c.personalWps.length === 2,
+          3.0,
+        )
+      ) {
+        c.personalWps.shift();
+        continue;
+      }
+      break;
+    }
+  }
+  if (c.personalWps && c.personalWps.length > 0) return c.personalWps[0];
+  if (sim.timeAccumulator >= (c.personalPathAt ?? 0)) {
+    recomputeCitizenPath(sim, c, goalX, goalY);
+    if (c.personalWps && c.personalWps.length > 0) return c.personalWps[0];
+  }
+  return { x: goalX, y: goalY };
+}
+
+function moveCitizenStep(
+  sim: SiegeSimulation,
+  c: AmbientCitizen,
+  destX: number,
+  destY: number,
+  speed: number,
+  dt: number,
+): void {
+  // PLAN-BBOX-1M F11: tujuan segera = titik jalur A* (nyontek prajurit),
+  // bukan tujuan akhir langsung — steer di bawah hanya urusan lokal.
+  const pathDest = citizenPathDest(sim, c, destX, destY);
+  let steered = steerAroundBlockingBuilding(sim.obstacleGrid, c.wx, c.wy, pathDest.x, pathDest.y, 3.33, c.side);
+  // PLAN-BBOX-1M F8b: komit satu sisi bypass sampai penghalang terlewati
+  // (cermin avoidSide/avoidUntil prajurit) — steer tanpa komitmen bisa
+  // bolak-balik sisi tiap tick di sudut rumah sehingga warga bergetar di tempat.
+  const now = sim.timeAccumulator;
+  if (steered.blocked) {
+    const fdx = pathDest.x - c.wx;
+    const fdy = pathDest.y - c.wy;
+    const fLen = Math.hypot(fdx, fdy) || 1;
+    const fx = fdx / fLen;
+    const fy = fdy / fLen;
+    const vx = steered.tx - c.wx;
+    const vy = steered.ty - c.wy;
+    const lat = vx * -fy + vy * fx;
+    if (Math.abs(lat) > 0.5) {
+      if (!c.avoidSide) {
+        c.avoidSide = lat > 0 ? 1 : -1;
+        c.avoidTx = steered.tx;
+        c.avoidTy = steered.ty;
+      }
+      c.avoidUntil = now + 0.4;
+      if (Math.sign(lat) !== c.avoidSide) {
+        // PLAN-BBOX-1M F11: steer bisa bolak-balik antara dua bypass yang
+        // skornya nyaris seri (probe: (599,453) vs (561,467) tiap tick di
+        // mulut gang pasar) — cermin geometris F8b TIDAK cukup, karena titik
+        // cerminnya bisa mengarah ke sisi yang sama sekali lain (tetap ke
+        // arah tembok) sehingga warga berosilasi di tempat. Bila ada titik
+        // bypass tersimpan di sisi yang dikomit dan masih di depan (searah
+        // tujuan) serta belum tercapai, PAKAI titik itu — komit ke titik,
+        // bukan cuma ke sisi. Bila tidak ada, jatuh ke cermin tervalidasi.
+        const stx = c.avoidTx;
+        const sty = c.avoidTy;
+        let useStored = false;
+        if (stx !== undefined && sty !== undefined) {
+          const toStoredX = stx - c.wx;
+          const toStoredY = sty - c.wy;
+          const toGoalX = pathDest.x - c.wx;
+          const toGoalY = pathDest.y - c.wy;
+          const ahead = toStoredX * toGoalX + toStoredY * toGoalY > 0;
+          const notReached = Math.hypot(toStoredX, toStoredY) > 4;
+          useStored = ahead && notReached;
+        }
+        if (useStored) {
+          steered = { tx: stx as number, ty: sty as number, blocked: true };
+        } else {
+          // Cerminkan titik bypass ke sisi yang dikomit (sumbu = garis lurus ke tujuan).
+          const fwd = vx * fx + vy * fy;
+          const px = -fy;
+          const py = fx;
+          const rx = fx * fwd - px * lat;
+          const ry = fy * fwd - py * lat;
+          // PLAN-BBOX-1M F11: cerminan TIDAK BOLEH mendarat di dalam bangunan —
+          // bila gedungnya lebar dan warga menempel dindingnya, titik cermin
+          // jatuh DI DALAM gedung (probe S9: warga id 3/9 terjepit di dinding
+          // barat pasar (585,478), cermin mengarah ke (608,478) di dalam pasar,
+          // push-out membatalkan tiap langkah -> stuck 6 dtk berulang, skip
+          // waypoint 25x). Bila cermin tidak bersih, pakai bypass asli steer.
+          if (isPointClearOfBuildings(sim.obstacleGrid, c.wx + rx, c.wy + ry, 3, c.side)) {
+            steered = { tx: c.wx + rx, ty: c.wy + ry, blocked: true };
+          }
+        }
+      } else {
+        // Steer searah dengan sisi yang dikomit — simpan titiknya sebagai
+        // jangkar komitmen (dipakai bila steer berikutnya berbalik sisi).
+        c.avoidTx = steered.tx;
+        c.avoidTy = steered.ty;
+      }
+    }
+  } else if (c.avoidSide && (c.avoidUntil ?? 0) <= now) {
+    c.avoidSide = undefined;
+    c.avoidTx = undefined;
+    c.avoidTy = undefined;
+  }
+  const dx = steered.tx - c.wx;
+  const dy = steered.ty - c.wy;
+  const dist = Math.hypot(dx, dy);
+  if (dist < 1e-6) return;
+  const step = Math.min(dist, speed * dt);
+  const prevX = c.wx;
+  const prevY = c.wy;
+  const pushed = resolveObstacleCollision(sim.obstacleGrid, c.wx + (dx / dist) * step, c.wy + (dy / dist) * step, 2.2, c.side, 0, undefined, undefined, c.wx, c.wy);
+  c.wx = pushed.x;
+  c.wy = pushed.y;
+  // PLAN-BBOX-1M F11: deteksi nyangkut ala prajurit (:9194-9205) — push-out
+  // kena bangunan ATAU gerakan nyata < 30% langkah (geser menyusuri dinding
+  // saat nabrak nyaris tegak lurus) = 1 stuckFrame; 5 frame berturut-turut
+  // langsung hitung ulang jalur A* (robot mainan: nabrak -> belok), jangan
+  // tunggu timeout 6 detik F10b yang selama ini ke-reset oleh geseran itu.
+  const moved = Math.hypot(c.wx - prevX, c.wy - prevY);
+  if (dist > 4 && (pushed.hitStructure !== null || moved < step * 0.3)) {
+    c.stuckFrames = (c.stuckFrames ?? 0) + 1;
+    if (c.stuckFrames >= 5 && sim.timeAccumulator >= (c.personalPathAt ?? 0)) {
+      recomputeCitizenPath(sim, c, destX, destY);
+      c.stuckFrames = 0;
+    }
+  } else {
+    c.stuckFrames = 0;
+  }
+  // PLAN-BBOX-1M F8a: snap facing dengan hysteresis 0,602 rad yang sama seperti
+  // prajurit (snapFacing8WithHysteresis) — dulu facing8FromVector mentah tiap
+  // tick sehingga sprite bolak-balik antar 2 arah di batas sektor.
+  c.angle = snapFacing8WithHysteresis(c.angle, Math.atan2(dy, dx));
+  c.isMoving = true;
 }
 
 export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
@@ -5744,8 +7598,11 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
   const enemyBroke = sim.factions.some(
     (f) => f.teamId !== sim.playerTeamId && f.economy.gold <= 0 && f.economy.incomeGold < 0,
   );
-  const targetPlayerMorale = Math.max(12, Math.min(100, 60 + overallRatio * 26 + recentRatio * 24 - (playerBroke ? 25 : 0)));
-  const targetEnemyMorale = Math.max(12, Math.min(100, 60 - overallRatio * 26 - recentRatio * 24 - (enemyBroke ? 25 : 0)));
+  const targetPlayerMorale = Math.max(28, Math.min(100, 60 + overallRatio * 26 + recentRatio * 24 - (playerBroke ? 25 : 0)));
+  const targetEnemyMorale = Math.max(28, Math.min(100, 60 - overallRatio * 26 - recentRatio * 24 - (enemyBroke ? 25 : 0)));
+  // Ryan 23 Des: floor 12 → 28. Dulu battle 30+ menit menara membunuh terus
+  // sampai moral faksi mentok 12 → retreatBias membengkak (+21) → SEMUA skuad
+  // serangan jebol di tengah jalan ("maju dikit, balik terus" selamanya).
   sim.playerMorale += (targetPlayerMorale - sim.playerMorale) * Math.min(1, dt * 0.75);
   sim.enemyMorale += (targetEnemyMorale - sim.enemyMorale) * Math.min(1, dt * 0.75);
   for (const f of sim.factions) {
@@ -5776,6 +7633,7 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
   // Enemy-Free Structure Repair & Watchtower Defensive Fire
   let friendlySafeDamaged = 0;
   let friendlyBlockedDamaged = 0;
+  const repairSpendBySide: Partial<Record<FactionSide, number>> = {};
   const safeR2 = REPAIR_SAFE_RADIUS * REPAIR_SAFE_RADIUS;
   const towerR2 = 128 * 128;
 
@@ -6017,9 +7875,28 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
       const distSpeedMult = Math.max(0.22, 1 / (1 + excessDist / 190));
 
       const goldCostRate = (isWallOrGate ? 6.5 : 8.5) * distSpeedMult;
-      const healRate = (isWallOrGate ? 68 : 52) * distSpeedMult;
-      econ.gold = Math.max(0, econ.gold - goldCostRate * dt);
-      st.hp = Math.min(st.maxHp, st.hp + healRate * dt);
+      // Ryan 22 Des: rate perbaikan TIDAK BOLEH melebihi kecepatan serangan satu
+      // regu trebuchet milik sisi pemilik struktur. Cap = 30% × voli teoretis
+      // 1 regu HA (siegeDamage × attackRate × count tema) × structureHpMult.
+      // Default romance: 0,3×52×0,1×4×4,2 ≈ 26 hp/dtk < dps efektif 1 HA (±34,
+      // terukur probe) → 1 trebuchet selalu menang lomba lawan perbaikan.
+      // Biaya emas ikut ×mult agar emas-per-HP tetap.
+      const hpMult = structureHpMultFor(sim, st.ownerSide);
+      const haStats = getUnitStatsForSide(sim, st.ownerSide, 'heavy_artillery');
+      const haCfg = (st.ownerSide ? sim.sideThemeTextConfig?.[st.ownerSide] : undefined) ?? sim.themeTextConfig;
+      const haCount = (haCfg as { units?: Record<string, { count?: number }> } | undefined)?.units?.heavy_artillery?.count ?? 4;
+      const capDps = 0.3 * (haStats.siegeDamage ?? 52) * (haStats.attackRate ?? 0.1) * haCount * hpMult;
+      const healRate = capDps * distSpeedMult;
+      // Only pay what we can afford, and scale the healing to what was paid:
+      // an empty treasury must not repair for free, and HUD can report the drain.
+      const desiredCost = goldCostRate * hpMult * dt;
+      const paid = Math.min(desiredCost, Math.max(0, econ.gold));
+      const payRatio = desiredCost > 0 ? paid / desiredCost : 0;
+      if (paid > 0) {
+        econ.gold = Math.max(0, econ.gold - paid);
+        repairSpendBySide[owner] = (repairSpendBySide[owner] ?? 0) + paid;
+      }
+      st.hp = Math.min(st.maxHp, st.hp + healRate * dt * payRatio);
 
       // Warm golden construction sparks while repairing
       if (Math.random() < 0.14 && sim.particles.length < 620) {
@@ -6048,6 +7925,8 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
           const s = sim.soldiers[k];
           if (!s.alive) continue;
           if (Math.abs(s.wx - st.x) < 38 && Math.abs(s.wy - st.y) < 38) {
+            // Ryan 24 Des: jangan usir prajurit yang masih keluar dari bangunan produksi.
+            if (s.buildingExit) continue;
             const pushed = resolveObstacleCollision(sim.obstacleGrid, s.wx, s.wy, 2.2, s.side);
             s.wx = pushed.x;
             s.wy = pushed.y;
@@ -6071,6 +7950,12 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
     }
   }
 
+  for (const f of sim.factions) {
+    const spent = repairSpendBySide[f.side] ?? 0;
+    const inst = dt > 0 ? spent / dt : 0;
+    f.economy.repairGoldRate = Number((f.economy.repairGoldRate * 0.85 + inst * 0.15).toFixed(2));
+  }
+
   sim.damagedFriendlySafe = friendlySafeDamaged;
   sim.damagedFriendlyBlocked = friendlyBlockedDamaged;
 
@@ -6083,23 +7968,55 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
       const econ = getFaction(sim, item.side).economy;
       const facilityReady = item.requires === 'barracks' ? econ.hasBarracks : econ.hasForge;
       item.pausedByDamage = !facilityReady;
+      // Ryan 24 Des: item yang menunggu prajurit keluar gedung tidak memblokir
+      // item berikutnya di fasilitas yang sama (dan tidak di-decrement lagi).
+      if (item.awaitingExit) continue;
       if (!activeFacilities.has(facKey)) {
         activeFacilities.add(facKey);
         if (facilityReady) {
           item.remainingTime -= dt;
+          // Ryan 24 Des: spawn bertahap — selama progress pelatihan, 1 prajurit
+          // keluar tiap totalTime/count detik dari TENGAH barak/bengkel/komando,
+          // berjalan keluar lewat pintu lalu mengisi formasi di sekitar titik
+          // keluar (mode deploy_gather).
+          if (item.remainingTime > 0) {
+            if (!item.squadId) beginDeployingSquad(sim, item);
+            else pumpDeployingSoldiers(sim, item);
+          }
         }
       }
     }
     for (let i = sim.productionQueue.length - 1; i >= 0; i--) {
-      if (sim.productionQueue[i].remainingTime <= 0) {
-        const finished = sim.productionQueue.splice(i, 1)[0];
-        finalizeProducedSquad(sim, finished);
+      const finished = sim.productionQueue[i];
+      if (finished.remainingTime > 0) continue;
+      // Ryan 24 Des: pastikan seluruh anggota sudah lahir, lalu TUNGU semua
+      // prajurit benar-benar selesai berjalan keluar gedung (buildingExit kosong)
+      // — baru skuad dilepas bergerak bersama sesuai mode aktif.
+      const sq = finished.squadId
+        ? sim.squads.find((q) => q.id === finished.squadId)
+        : undefined;
+      if (sq) {
+        pumpDeployingSoldiers(sim, finished);
+        const stillInside = sim.soldiers.some(
+          (s) => s.alive && s.squadId === sq.id && s.buildingExit,
+        );
+        if (stillInside) {
+          finished.awaitingExit = true;
+          continue;
+        }
       }
+      sim.productionQueue.splice(i, 1);
+      releaseDeployingSquad(sim, finished);
     }
   }
 
   // Step ALL AI Commanders (hostile enemies + any AI allies!)
   const aiInterval = sim.difficulty === 'legendary' ? 2.6 : sim.difficulty === 'hard' ? 3.2 : 4.0;
+  // Ryan 23 Des: snapshot telemetri AI tiap 15 dtk game time (panel Log AI).
+  if (!sim.sandboxMode && sim.timeAccumulator - (sim.aiTelemetryLastAt ?? -15) >= 15) {
+    sim.aiTelemetryLastAt = sim.timeAccumulator;
+    logAiFactionTelemetry(sim);
+  }
   for (const f of sim.factions) {
     if (sim.sandboxMode) break;
     if (f.isPlayer || f.eliminated) continue;
@@ -6107,6 +8024,8 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
     if (f.aiDecisionTimer <= 0) {
       f.aiDecisionTimer = aiInterval + Math.random() * 0.45;
       stepEnemyAI(sim, f);
+      // Ryan 23 Des: koordinator gelombang berjalan bersama keputusan AI.
+      stepAIAttackWaves(sim, f);
     }
   }
   if (!sim.sandboxMode && sim.tick % 240 === 120) {
@@ -6138,8 +8057,8 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
     // Ryan 19 Des: mundur/ngeper harus SANGAT jarang — hanya saat moral ekstrim.
     // Ambang break mengikuti slider tema "Kemungkinan Mundur" (default 20% →
     // ambang dasar ~16 moral; dulu 36 sehingga skuad gampang kabur semua).
-    const retreatPct = retreatChancePctFor(sim);
-    const retreatBase = 6 + retreatPct * 0.5; // 0% → 6, 20% → 16, 100% → 56
+    // Ryan 22 Des: per-unit — unitStats.retreatChancePct override per jenis unit
+    // (slider Balance Lab per-unit), fallback textConfig.retreatChancePct global.
     const applyMorale = (sq: Squad, next: number) => {
       const maxStep = MORALE_MAX_RATE * 2 * psyDt;
       sq.morale = Math.max(
@@ -6151,12 +8070,32 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
       const alive = livingBySquad.get(sq.id) ?? 0;
       if (alive <= 0) continue;
 
+      // Ryan 22 Des: per-unit retreat likelihood — unitStats.retreatChancePct
+      // (override per unit) > textConfig.retreatChancePct global > 20. Dipakai
+      // break/rally threshold di bawah; 0% → 6, 20% → 16, 100% → 56.
+      const retreatPctSq = retreatChancePctFor(sim, sq.side, sq.unitType);
+      // Ryan 23 Des: SKALA GIGIH — dulu 6 + pct×0.5 (20% → ambang 16) bikin skuad
+      // sering jebol & perang kurang habis-habisan. Sekarang 4 + pct×0.3
+      // (20% → ambang ~10, nyaris cuma jebol saat benar-benar hancur).
+      const retreatBaseSq = 4 + retreatPctSq * 0.3;
       const ownFaction = getFaction(sim, sq.side);
       const ownTown = ownFaction.town;
       const armyMorale = ownFaction.morale;
       const moraleMods = ownFaction.teamId === sim.playerTeamId ? playerMoraleMods : enemyMoraleMods;
       const distToOwnTown = Math.hypot(sq.centerX - ownTown.centerX, sq.centerY - ownTown.centerY);
       const survivingRatio = alive / Math.max(1, sq.initialCount);
+
+      // Ryan 24 Des: skuad produksi masih MENGELUARKAN prajurit (deploy_gather) —
+      // diam di titik keluar barak/bengkel sampai lengkap. Lewati seluruh logika
+      // moral/mundur/merge: korban "-50%" palsu saat prajurit belum lengkap tidak
+      // boleh memicu merge/retreat dini. Pelepasan dilakukan releaseDeployingSquad.
+      if (sq.aiMode === 'deploy_gather') {
+        sq.stance = 'hold';
+        sq.manualHold = false;
+        sq.targetX = sq.centerX;
+        sq.targetY = sq.centerY;
+        continue;
+      }
 
       // Estimate local enemy vs friendly presence within 165u
       let localAllies = 0;
@@ -6174,6 +8113,38 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
             if (d2 > 165 * 165) continue;
             if (isHostile(sim, other.side, sq.side)) localEnemies++;
             else localAllies++;
+          }
+        }
+      }
+
+      // "20m x 20m" local support footprint around this squad (10m half-side
+      // each axis): is there ANY other living friendly squad's soldier here?
+      // Retreat/pull-back decisions must not be driven by this one squad's
+      // head-count alone — if another friendly squad is still nearby, hold the line.
+      const SUPPORT_HALF_WORLD = 10 / WORLD_UNIT_METERS;
+      let hasNearbyFriendlySquad = false;
+      {
+        const minX = sq.centerX - SUPPORT_HALF_WORLD;
+        const maxX = sq.centerX + SUPPORT_HALF_WORLD;
+        const minY = sq.centerY - SUPPORT_HALF_WORLD;
+        const maxY = sq.centerY + SUPPORT_HALF_WORLD;
+        const c0x = Math.floor(minX / CELL);
+        const c1x = Math.floor(maxX / CELL);
+        const c0y = Math.floor(minY / CELL);
+        const c1y = Math.floor(maxY / CELL);
+        for (let cyc = c0y; cyc <= c1y && !hasNearbyFriendlySquad; cyc++) {
+          for (let cxc = c0x; cxc <= c1x && !hasNearbyFriendlySquad; cxc++) {
+            const b = buckets.get(((cxc + 512) << 12) | (cyc + 512));
+            if (!b) continue;
+            for (let j = 0; j < b.length; j++) {
+              const other = b[j];
+              if (!other.alive || other.squadId === sq.id) continue;
+              if (isHostile(sim, other.side, sq.side)) continue;
+              if (other.wx >= minX && other.wx <= maxX && other.wy >= minY && other.wy <= maxY) {
+                hasNearbyFriendlySquad = true;
+                break;
+              }
+            }
           }
         }
       }
@@ -6201,8 +8172,17 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
         }
       }
 
-      // Update squad morale (own fortress recovery radius = 250u so outer-wall rally posts recover properly!)
-      if (distToOwnTown < 250 && localEnemies <= Math.max(2, localAllies * 0.85)) {
+      // Update squad morale (own fortress recovery radius = 250u, and the
+      // squad's rally/regroup point counts as a safe recovery spot too).
+      const nearRetreatPoint =
+        sq.aiMode === 'retreat_recover' &&
+        sq.retreatX !== undefined &&
+        sq.retreatY !== undefined &&
+        Math.hypot(sq.centerX - sq.retreatX, sq.centerY - sq.retreatY) <= 80;
+      if (
+        (distToOwnTown < 250 || nearRetreatPoint) &&
+        localEnemies <= Math.max(2, localAllies * 0.85)
+      ) {
         // Recovering in safety near home fortress
         applyMorale(sq, sq.morale + 15 * psyDt);
         if (sq.aiMode === 'retreat_recover') {
@@ -6235,20 +8215,29 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
       // Rally: a broken / scared squad that runs into a solid friendly force snaps back —
       // morale jumps, it regroups and returns to the attack instead of fleeing all the way home.
       {
-        const rallyBreak = Math.max(8, Math.min(72, retreatBase + moraleMods.retreatBias - sq.courage * 0.7));
+        const rallyBreak = Math.max(8, Math.min(72, retreatBaseSq + moraleMods.retreatBias - sq.courage * 0.7));
         const scared = sq.morale < rallyBreak || sq.aiMode === 'retreat_recover';
-        if (nearbyFriendlySquads >= 2 && localEnemies <= localAllies * 1.4 && scared) {
+        if (
+          nearbyFriendlySquads >= 2 &&
+          localEnemies <= localAllies * 1.4 &&
+          scared &&
+          !(sq.aiMode === 'retreat_recover' && sq.manualRetreat)
+        ) {
           applyMorale(sq, sq.morale + 12);
           if (sq.aiMode === 'retreat_recover') {
-            // Cooldown 30 dtk game time sejak terakhir mundur: sekali skuad
-            // memutuskan mundur karena ngeper, dia tetap mundur dulu — tidak
-            // langsung balik menyerang sedetik kemudian lalu ngeper lagi.
-            if (sim.timeAccumulator - (sq.lastRetreatAt ?? -999) < 30) continue;
-            // Jangan tarik balik skuad yang sudah hancur (korban >64%): dia
-            // butuh pulih di benteng, bukan langsung maju lagi.
-            if (survivingRatio < 0.36) continue;
+            if (!hasNearbyFriendlySquad) {
+              // Cooldown 30 dtk game time sejak terakhir mundur: sekali skuad
+              // memutuskan mundur karena ngeper, dia tetap mundur dulu — tidak
+              // langsung balik menyerang sedetik kemudian lalu ngeper lagi.
+              if (sim.timeAccumulator - (sq.lastRetreatAt ?? -999) < 30) continue;
+              // Jangan tarik balik skuad yang sudah hancur (korban >64%): dia
+              // butuh pulih di benteng, bukan langsung maju lagi.
+              if (survivingRatio < 0.36) continue;
+            }
+            sq.manualRetreat = false;
             sq.aiMode = sq.role === 'attack' ? 'advance' : 'defend_base';
             sq.stance = 'attack';
+            sq.waveStaging = false; // Ryan 23 Des: snap-back membersihkan flag staging yang nyangkut.
             sq.lastRallyAt = sim.timeAccumulator;
             sq.attackTargetSquadId = undefined;
             sq.attackTargetStructId = undefined;
@@ -6266,6 +8255,42 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
       }
 
       if (sq.manualHold) {
+        // Ryan 23 Des: PELEPASAN OTOMATIS SKUAD AI yang hold di bendera kumpul
+        // (rally_ready). Blok manualHold ini berada SEBELUM branch rally_ready
+        // di bawah — semua skuad rally_ready memegang manualHold=true sehingga
+        // tanpa pelepasan di sini skuad AI parkir SELAMANYA di rumah (AI tidak
+        // punya tombol "Serang" di bendera seperti pemain).
+        if (!ownFaction.isPlayer && sq.aiMode === 'rally_ready') {
+          if (baseThreat) {
+            // Musuh menjarah kota sendiri: intercept walau masih menunggu.
+            pushAiDebugLog(sim, `${sq.side}: ${sq.name} hentikan tunggu di bendera — intercept penjarah kota!`);
+            sq.stance = 'attack';
+            sq.manualHold = false;
+            sq.waveStaging = false;
+            sq.attackTargetSquadId = undefined;
+            sq.attackTargetStructId = undefined;
+            sq.targetX = baseThreat.wx;
+            sq.targetY = baseThreat.wy;
+            continue;
+          }
+          const heldAtFlag = sim.timeAccumulator - (sq.lastRallyAt ?? sim.timeAccumulator);
+          if (sq.morale >= 70 || heldAtFlag >= 30) {
+            if (sq.role === 'rally') sq.role = 'attack'; // skuad lama (sebelum fix) yang role-nya sudah tertimpa
+            pushAiDebugLog(
+              sim,
+              `${sq.side}: ${sq.name} pulih di bendera (${sq.morale >= 70 ? 'moral ok' : `tunggu ${Math.round(heldAtFlag)}dtk`}) — MAJU LAGI!`,
+            );
+            sq.aiMode = 'advance';
+            sq.stance = 'attack';
+            sq.manualHold = false;
+            sq.waveStaging = false;
+            sq.lastRallyAt = sim.timeAccumulator;
+            sq.attackTargetSquadId = undefined;
+            sq.attackTargetStructId = undefined;
+            pickAutonomousAttackTarget(sim, sq, livingBySquad);
+            continue;
+          }
+        }
         sq.stance = 'hold';
         sq.targetX = sq.centerX;
         sq.targetY = sq.centerY;
@@ -6276,10 +8301,12 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
       // Ryan 19 Des: threshold dari slider "Kemungkinan Mundur" (default 20% =
       // moral ekstrim saja). overwhelmed-by-numbers juga di tengik: butuh odds
       // jauh lebih buruk + korban besar, bukan sekadar 1.7× dan <74% hidup.
-      const breakThreshold = Math.max(8, Math.min(72, retreatBase + moraleMods.retreatBias - sq.courage * 0.7));
-      const oddsGate = 3.4 - retreatPct * 0.017; // 20% → 3.06×, 100% → 1.7× (perilaku lama)
-      const outnumberedBadly = localEnemies >= 10 && localEnemies > localAllies * oddsGate && survivingRatio < 0.55;
-      const shattered = survivingRatio < 0.36 && localEnemies > 4;
+      const breakThreshold = Math.max(8, Math.min(72, retreatBaseSq + moraleMods.retreatBias - sq.courage * 0.7));
+      // Ryan 23 Des: mundur akibat kalah jumlah jauh lebih ekstrem — butuh 12+
+      // musuh lokal, odds ≥ ~4×, DAN korban >60%. Dulu 10 musuh / 3× / 45%.
+      const oddsGate = 4.4 - retreatPctSq * 0.02; // 20% → 4.0×, 100% → 2.4×
+      const outnumberedBadly = localEnemies >= 12 && localEnemies > localAllies * oddsGate && survivingRatio < 0.4;
+      const shattered = survivingRatio < 0.28 && localEnemies > 5;
       // Commitment window 15 dtk setelah rally snap-back: skuad yang baru saja
       // kembali menyerang tidak langsung ngeper lagi oleh fluktuasi moral/odds
       // sesaat — kecuali benar-benar hancur (shattered).
@@ -6289,38 +8316,46 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
         sq.aiMode !== 'retreat_recover' &&
         sq.aiMode !== 'merge_seek' &&
         distToOwnTown > 245 &&
+        !hasNearbyFriendlySquad &&
         (shattered || (!rallyCommit && (sq.morale < breakThreshold || outnumberedBadly)))
       ) {
         sq.aiMode = 'retreat_recover';
         sq.lastRetreatAt = sim.timeAccumulator;
         sq.stance = 'retreat';
+        sq.autoRetreatRally = false;
+        sq.manualRetreat = false;
+        sq.waveStaging = false; // Ryan 23 Des: skuad pulang tidak membawa flag staging.
         sq.attackTargetSquadId = undefined;
         sq.attackTargetStructId = undefined;
-        const rally = getFortressGuardPost(sim, sq.side, sq.id.charCodeAt(sq.id.length - 1));
+        const rally = getSquadRegroupPoint(sim, sq);
         if (sq.role === 'attack') {
           sq.guardX = rally.x;
           sq.guardY = rally.y;
         }
+        sq.retreatX = rally.x;
+        sq.retreatY = rally.y;
         sq.targetX = rally.x;
         sq.targetY = rally.y;
         if (sq.side === 'attacker' && sim.timeAccumulator - sim.lastRetreatLogAt > 7) {
           sim.lastRetreatLogAt = sim.timeAccumulator;
           pushBattleLog(
             sim,
-            `${sq.name} (${sq.traitLabel}) terdesak — mundur ke benteng untuk memulihkan moral!`,
+            `${sq.name} (${sq.traitLabel}) terdesak — mundur ke titik kumpul untuk memulihkan moral!`,
             'alert',
           );
         }
         continue;
       }
 
-      // 2. While retreating / recovering at home fortress
+      // 2. While retreating / recovering at the rally point ("tempat kumpul")
       if (sq.aiMode === 'retreat_recover') {
-        if (distToOwnTown > 245) {
-          sq.stance = 'retreat';
-        } else if (sq.morale >= 76) {
-          // Recovered! Guard threatened fortress or rejoin counter-attack wave
+        if (hasNearbyFriendlySquad && !sq.manualRetreat) {
+          // A friendly squad is nearby (within the 20m x 20m support box):
+          // stop retreating and rejoin the fight instead of running home.
           sq.lastRallyAt = sim.timeAccumulator;
+          sq.waveStaging = false;
+          sq.attackTargetSquadId = undefined;
+          sq.attackTargetStructId = undefined;
           if (baseThreat) {
             sq.aiMode = 'defend_base';
             sq.stance = 'attack';
@@ -6331,7 +8366,38 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
             sq.stance = 'attack';
             pickAutonomousAttackTarget(sim, sq, livingBySquad);
             if (sq.side === 'attacker') {
-              pushBattleLog(sim, `${sq.name} pulih di benteng dan kembali menyerang balik!`, 'info');
+              pushBattleLog(sim, `${sq.name} melihat kawan di dekatnya — berhenti mundur dan kembali menyerang!`, 'info');
+            }
+          } else {
+            sq.aiMode = 'defend_base';
+            sq.stance = 'hold';
+            sq.targetX = sq.guardX;
+            sq.targetY = sq.guardY;
+          }
+          continue;
+        }
+        const retreatGoalX = sq.retreatX ?? sq.guardX;
+        const retreatGoalY = sq.retreatY ?? sq.guardY;
+        const distToRetreatGoal = Math.hypot(sq.centerX - retreatGoalX, sq.centerY - retreatGoalY);
+        if (distToRetreatGoal > 36) {
+          sq.stance = 'retreat';
+          sq.targetX = retreatGoalX;
+          sq.targetY = retreatGoalY;
+        } else if (sq.morale >= 70) {
+          // Recovered! Guard threatened fortress or rejoin counter-attack wave
+          sq.lastRallyAt = sim.timeAccumulator;
+          sq.manualRetreat = false;
+          if (baseThreat) {
+            sq.aiMode = 'defend_base';
+            sq.stance = 'attack';
+            sq.targetX = baseThreat.wx;
+            sq.targetY = baseThreat.wy;
+          } else if (sq.role === 'attack') {
+            sq.aiMode = 'advance';
+            sq.stance = 'attack';
+            pickAutonomousAttackTarget(sim, sq, livingBySquad);
+            if (sq.side === 'attacker') {
+              pushBattleLog(sim, `${sq.name} pulih di titik kumpul dan kembali menyerang balik!`, 'info');
             }
           } else {
             sq.aiMode = 'defend_base';
@@ -6341,8 +8407,8 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
           }
         } else {
           sq.stance = 'hold';
-          sq.targetX = sq.guardX;
-          sq.targetY = sq.guardY;
+          sq.targetX = retreatGoalX;
+          sq.targetY = retreatGoalY;
         }
         continue;
       }
@@ -6351,7 +8417,19 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
       // squad, or fall back to the rally point if none exists (Ryan 18 Des:
       // no button — automatic). Only for attacking squads; morale retreat,
       // rally and guard orders take precedence (their branches continued above).
-      if (sq.aiMode === 'advance' && !sq.manualHold && alive > 0 && alive < sq.initialCount * 0.5) {
+      // Ryan 23 Des: commit window 25 dtk setelah pelepasan dari bendera —
+      // skuad yang baru dilepas TIDAK BOLEH langsung di-yank aturan 50% ini.
+      // Dulu: "MAJU LAGI" → 2 dtk kemudian "habis — pulang regroup" berulang
+      // tiap beberapa detik tanpa skuad itu pernah sampai medan tempur.
+      const releaseCommit = sim.timeAccumulator - (sq.lastRallyAt ?? -999) < 25;
+      if (
+        sq.aiMode === 'advance' &&
+        !sq.manualHold &&
+        alive > 0 &&
+        alive < sq.initialCount * 0.5 &&
+        !releaseCommit &&
+        !hasNearbyFriendlySquad
+      ) {
         const partner = findMergePartner(sim, sq, alive, livingBySquad);
         if (partner) {
           sq.aiMode = 'merge_seek';
@@ -6364,12 +8442,51 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
           sq.targetY = partner.centerY;
           pushBattleLog(sim, `${sq.name} tinggal ${alive}/${sq.initialCount} — mencari ${partner.name} untuk bergabung!`, 'info');
         } else if (!sim.sandboxMode) {
-          fallbackSquadToRally(sim, sq, alive);
+          if (distToOwnTown < 260) {
+            // Ryan 23 Des: sudah di rumah & tidak ada partner merge — jadikan
+            // GARNISUN benteng (defend_base tetap intercept musuh ±275u),
+            // jangan parkir di bendera lalu di-lepas-pulang berulang.
+            sq.aiMode = 'defend_base';
+            sq.stance = 'hold';
+            sq.manualHold = false;
+            sq.waveStaging = false;
+            sq.targetX = sq.guardX;
+            sq.targetY = sq.guardY;
+            pushAiDebugLog(sim, `${sq.side}: ${sq.name} habis (${alive}/${sq.initialCount}) tanpa partner — jaga benteng.`);
+          } else {
+            fallbackSquadToRally(sim, sq, alive);
+            pushAiDebugLog(sim, `${sq.side}: ${sq.name} habis (${alive}/${sq.initialCount}) — pulang regroup, nanti dilepas lagi.`);
+          }
         }
       }
 
       // 2b. Rally Gather -> Rally Ready (only lock ready once BOTH center AND living soldiers arrive near flag)
       if (sq.aiMode === 'rally_gather') {
+        if (sq.autoRetreatRally && hasNearbyFriendlySquad) {
+          // A depleted squad auto-falling back to rally saw friendly squads nearby:
+          // stop retreating and rejoin the fight instead of running to the flag.
+          sq.autoRetreatRally = false;
+          sq.lastRallyAt = sim.timeAccumulator;
+          sq.waveStaging = false;
+          sq.attackTargetSquadId = undefined;
+          sq.attackTargetStructId = undefined;
+          if (baseThreat) {
+            sq.aiMode = 'defend_base';
+            sq.stance = 'attack';
+            sq.targetX = baseThreat.wx;
+            sq.targetY = baseThreat.wy;
+          } else if (sq.role === 'attack') {
+            sq.aiMode = 'advance';
+            sq.stance = 'attack';
+            pickAutonomousAttackTarget(sim, sq, livingBySquad);
+          } else {
+            sq.aiMode = 'defend_base';
+            sq.stance = 'hold';
+            sq.targetX = sq.guardX;
+            sq.targetY = sq.guardY;
+          }
+          continue;
+        }
         sq.stance = 'hold';
         const distToSlot = Math.hypot(sq.centerX - sq.targetX, sq.centerY - sq.targetY);
         // Ready once the center is at the slot and at least 80% of the living
@@ -6393,6 +8510,9 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
             sq.aiMode = 'rally_ready';
             sq.stance = 'hold';
             sq.manualHold = true;
+            sq.autoRetreatRally = false;
+            // Anchor timer tunggu-di-bendera (dipakai pelepasan otomatis AI di bawah).
+            sq.lastRallyAt = sim.timeAccumulator;
             sq.targetX = sq.centerX;
             sq.targetY = sq.centerY;
           }
@@ -6401,6 +8521,41 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
       }
 
       if (sq.aiMode === 'rally_ready') {
+        // Ryan 23 Des: AI tidak punya tombol "Serang" di bendera — skuad AI yang
+        // sudah berkumpul HARUS dilepas otomatis, jangan parkir selamanya.
+        // Lepas saat moral pulih (≥76, aturan sama dengan retreat_recover) atau
+        // setelah menunggu ≥30 dtk game time. Pemain tetap pegang kendali penuh.
+        // Ancaman di kota sendiri selalu diintercept walau masih menunggu.
+        if (!ownFaction.isPlayer) {
+          if (baseThreat) {
+            pushAiDebugLog(sim, `${sq.side}: ${sq.name} hentikan tunggu di bendera — intercept penjarah kota!`);
+            sq.stance = 'attack';
+            sq.manualHold = false;
+            sq.waveStaging = false;
+            sq.attackTargetSquadId = undefined;
+            sq.attackTargetStructId = undefined;
+            sq.targetX = baseThreat.wx;
+            sq.targetY = baseThreat.wy;
+            continue;
+          }
+          const heldAtFlag = sim.timeAccumulator - (sq.lastRallyAt ?? sim.timeAccumulator);
+          if (sq.morale >= 70 || heldAtFlag >= 30) {
+            if (sq.role === 'rally') sq.role = 'attack'; // skuad lama (sebelum fix) yang role-nya sudah tertimpa
+            pushAiDebugLog(
+              sim,
+              `${sq.side}: ${sq.name} pulih di bendera (${sq.morale >= 70 ? 'moral ok' : `tunggu ${Math.round(heldAtFlag)}dtk`}) — MAJU LAGI!`,
+            );
+            sq.aiMode = 'advance';
+            sq.stance = 'attack';
+            sq.manualHold = false;
+            sq.waveStaging = false;
+            sq.lastRallyAt = sim.timeAccumulator;
+            sq.attackTargetSquadId = undefined;
+            sq.attackTargetStructId = undefined;
+            pickAutonomousAttackTarget(sim, sq, livingBySquad);
+            continue;
+          }
+        }
         sq.stance = 'hold';
         sq.manualHold = true;
         continue;
@@ -6458,9 +8613,22 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
     }
   }
 
+  // Pre-bucket living soldiers by squad once (O(N) instead of O(squads * N))
+  const livingMembersBySquad = new Map<string, Soldier[]>();
+  for (let i = 0; i < sim.soldiers.length; i++) {
+    const s = sim.soldiers[i];
+    if (!s.alive) continue;
+    let list = livingMembersBySquad.get(s.squadId);
+    if (!list) {
+      list = [];
+      livingMembersBySquad.set(s.squadId, list);
+    }
+    list.push(s);
+  }
+
   // Commander banner & tactical anchor updates (leashed to living troops + standard-bearer handoff)
   for (const sq of sim.squads) {
-    const members = sim.soldiers.filter((s) => s.squadId === sq.id && s.alive);
+    const members = livingMembersBySquad.get(sq.id) ?? [];
     if (members.length === 0) {
       sq.bannerSoldierId = -1;
       continue;
@@ -6638,6 +8806,8 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
           ? 88
           : 48;
 
+    const prevCenterX = sq.centerX;
+    const prevCenterY = sq.centerY;
     if (inHeavyCombat) {
       // Only pull squad center back to soldiers during heavy melee combat
       const pull = Math.min(1, dt * 2.5);
@@ -6695,18 +8865,25 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
       const cDist = Math.hypot(cdx, cdy);
       if (cDist > 2) {
         const retreatBoost = sq.stance === 'retreat' ? 1.2 : 1.0;
-        // Only throttle squad center when troops lag BEHIND it; if troops are AHEAD toward destination, catch up!
+        // Only throttle squad center when troops lag BEHIND it. Never sprint the
+        // center faster than the soldiers' own cruise speed: the old 1.35×
+        // "anchorAhead" boost (0.72×1.35 = 0.972×) outran the 0.78× soldier
+        // cruise, so any straggler could never catch up.
         const anchorAhead = (anchorX - sq.centerX) * cdx + (anchorY - sq.centerY) * cdy > 0;
         const leashThrottle = anchorAhead
-          ? leashDist > maxLeash * 0.6
-            ? 1.35
-            : 1.0
+          ? 1.0
           : leashDist > maxLeash
             ? 0.22
             : leashDist > maxLeash * 0.78
               ? 0.65
               : 1.0;
-        const cmdSpd = def.stats.speed * 0.72 * 0.25 * mods.speedMult * retreatBoost * leashThrottle * (sq.allyComradeBonus ?? 1);
+        // Formation pace matches the soldier cruise scale (0.78 × 0.25 × speed)
+        // so every unit type actually advances at its declared movement speed.
+        const cmdSpd =
+          def.stats.speed * 0.78 * 0.25 * mods.speedMult * retreatBoost * leashThrottle *
+          (sq.allyComradeBonus ?? 1) *
+          treeSlowFactorAt(sim, sq.centerX, sq.centerY) *
+          roadSpeedFactorAt(sim, sq.centerX, sq.centerY);
         const step = Math.min(cDist, cmdSpd * dt);
         const next = resolveObstacleCollision(
           sim.obstacleGrid,
@@ -6735,6 +8912,8 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
         sq.stance = 'hold';
       }
     }
+    sq.centerVx = (sq.centerX - prevCenterX) / Math.max(dt, 1e-4);
+    sq.centerVy = (sq.centerY - prevCenterY) / Math.max(dt, 1e-4);
 
     // --- Squad-center stuck monitor (rally / merge marches only) ---
     // A center that cannot progress toward a distant destination used to sit
@@ -6860,11 +9039,13 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
 
       // Periodic mid-march re-evaluation: if a closer enemy squad crosses our path, intercept it!
       const squadSalt = sq.id.charCodeAt(sq.id.length - 1) * 20;
-      if (!needNewTarget && def.category !== 'siege' && (sim.tick + squadSalt) % 60 === 0) {
+      // Ryan 23 Des: skuad yang sedang ditahan di titik staging gelombang tidak
+      // boleh terkuras mengintercept musuh yang lewat — tunggu gelombang dilepas.
+      if (!needNewTarget && !sq.waveStaging && def.category !== 'siege' && (sim.tick + squadSalt) % 60 === 0) {
         let closerEnemy: Squad | null = null;
-        let closerDist = Math.min(240, curTargetDist - 42);
+        let closerDist = sim.sandboxMode ? curTargetDist - 24 : Math.min(240, curTargetDist - 42);
         for (const enemy of sim.squads) {
-          if (enemy.side === sq.side || enemy.id === sq.attackTargetSquadId) continue;
+          if (!isHostile(sim, enemy.side, sq.side) || enemy.id === sq.attackTargetSquadId) continue;
           if ((livingBySquad.get(enemy.id) ?? 0) <= 0) continue;
           const d = Math.hypot(enemy.centerX - sq.centerX, enemy.centerY - sq.centerY);
           if (d < closerDist) {
@@ -6895,6 +9076,220 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
 
   const squadMap = new Map(sim.squads.map((s) => [s.id, s]));
   let soldierAstarBudget = 24;
+
+  // Local ally avoidance ("nyalip/nyisip"): if a friendly unit sits directly
+  // in front on our path and is moving slower along that heading, bias the
+  // desired vector to one side so the 8-dir facing picks the adjacent diagonal
+  // and the unit walks around through the free bbox space instead of shoving
+  // the blocker head-on. Symmetric units at the same pace just keep rank (no
+  // weaving); dead-centre passes on the right deterministically.
+  // Rigidly nudge the formation origin (not individual slots) so a wide squad
+  // that stops/passes next to a building does not lose its internal spacing.
+  // Per-slot pushout collapsed neighbors onto the same wall point (artillery
+  // crews then blocked each other at the corner); translating the whole
+  // footprint by the smallest exit vector keeps the formation rigid & spaced.
+  const getSquadFormationShift = (sq: Squad): { x: number; y: number } => {
+    if (sq.formShiftTick === sim.tick) return { x: sq.formShiftX ?? 0, y: sq.formShiftY ?? 0 };
+    // Only when the squad is settled/arriving: during transit, a rigid bbox
+    // shift would swing wide formations wildly around narrow corners; the
+    // per-soldier corner-escape handles moving traffic.
+    const goalDistNow = Math.hypot(sq.targetX - sq.centerX, sq.targetY - sq.centerY);
+    const centerSpdNow = Math.hypot(sq.centerVx ?? 0, sq.centerVy ?? 0);
+    if (goalDistNow > 26 || centerSpdNow > 0.5) {
+      sq.formShiftTick = sim.tick;
+      sq.formShiftX = 0;
+      sq.formShiftY = 0;
+      return { x: 0, y: 0 };
+    }
+    let minOx = Infinity;
+    let maxOx = -Infinity;
+    let minOy = Infinity;
+    let maxOy = -Infinity;
+    let maxRad = 0;
+    let count = 0;
+    for (let i = 0; i < sim.soldiers.length; i++) {
+      const m = sim.soldiers[i];
+      if (!m.alive || m.squadId !== sq.id) continue;
+      count++;
+      if (m.offsetX < minOx) minOx = m.offsetX;
+      if (m.offsetX > maxOx) maxOx = m.offsetX;
+      if (m.offsetY < minOy) minOy = m.offsetY;
+      if (m.offsetY > maxOy) maxOy = m.offsetY;
+      const cat = UNIT_DEFINITIONS[m.unitType].category;
+      const rad = Math.max(cat === 'siege' ? 4.2 : 1.8, unitSpacingFor(sim, m.unitType) * 0.3);
+      if (rad > maxRad) maxRad = rad;
+    }
+    if (count === 0) {
+      sq.formShiftTick = sim.tick;
+      sq.formShiftX = 0;
+      sq.formShiftY = 0;
+      return { x: 0, y: 0 };
+    }
+    const bx0Base = sq.centerX + minOx - maxRad;
+    const bx1Base = sq.centerX + maxOx + maxRad;
+    const by0Base = sq.centerY + minOy - maxRad;
+    const by1Base = sq.centerY + maxOy + maxRad;
+    let sx = 0;
+    let sy = 0;
+    const colliders = sim.obstacleGrid.all;
+    for (let pass = 0; pass < 4; pass++) {
+      const bx0 = bx0Base + sx;
+      const bx1 = bx1Base + sx;
+      const by0 = by0Base + sy;
+      const by1 = by1Base + sy;
+      let moved = false;
+      for (let i = 0; i < colliders.length; i++) {
+        const c = colliders[i];
+        if (c.st.breached || c.st.hp <= 0) continue;
+        if (c.type === 'gatehouse' && areSidesAlliedOnGrid(sim.obstacleGrid, sq.side, c.ownerSide)) continue;
+        const ex0 = c.cx - c.hx;
+        const ex1 = c.cx + c.hx;
+        const ey0 = c.cy - c.hy;
+        const ey1 = c.cy + c.hy;
+        if (bx1 <= ex0 || bx0 >= ex1 || by1 <= ey0 || by0 >= ey1) continue;
+        const pushR = ex1 - bx0 + 6;
+        const pushL = bx1 - ex0 + 6;
+        const pushD = ey1 - by0 + 6;
+        const pushU = by1 - ey0 + 6;
+        let best = pushR;
+        let dx = pushR;
+        let dy = 0;
+        if (pushL < best) {
+          best = pushL;
+          dx = -pushL;
+          dy = 0;
+        }
+        if (pushD < best) {
+          best = pushD;
+          dx = 0;
+          dy = pushD;
+        }
+        if (pushU < best) {
+          best = pushU;
+          dx = 0;
+          dy = -pushU;
+        }
+        sx += dx;
+        sy += dy;
+        moved = true;
+        break;
+      }
+      if (!moved) break;
+    }
+    sq.formShiftTick = sim.tick;
+    sq.formShiftX = sx;
+    sq.formShiftY = sy;
+    return { x: sx, y: sy };
+  };
+
+  // Preview the forward turning arc at the unit's yaw rate. Used by reversing
+  // siege vehicles: after backing up far enough that this arc no longer hits a
+  // building/corner, they can stop reversing and drive forward around it.
+  const canDriveTurnArc = (s: Soldier, desiredHeading: number, rad: number, forwardSpd: number): boolean => {
+    const rate = soldierTurnRate(s.unitType);
+    if (!Number.isFinite(rate)) return true;
+    let heading = s.heading ?? desiredHeading;
+    let angle = s.angle;
+    let x = s.wx;
+    let y = s.wy;
+    const startDiff = Math.atan2(Math.sin(desiredHeading - heading), Math.cos(desiredHeading - heading));
+    const turnTime = Math.abs(startDiff) / Math.max(rate, 1e-3);
+    const horizon = Math.min(4.5, Math.max(0.6, turnTime + 0.25));
+    const dtSim = 0.1;
+    const steps = Math.max(1, Math.ceil(horizon / dtSim));
+    for (let k = 0; k < steps; k++) {
+      const d = Math.atan2(Math.sin(desiredHeading - heading), Math.cos(desiredHeading - heading));
+      const maxTurn = rate * dtSim;
+      heading += Math.max(-maxTurn, Math.min(maxTurn, d));
+      const curCenter = worldHeadingFromFacing8(angle);
+      const snapDiff = Math.abs(Math.atan2(Math.sin(heading - curCenter), Math.cos(heading - curCenter)));
+      if (snapDiff > 0.602) angle = facing8FromVector(Math.cos(heading), Math.sin(heading));
+      const h8 = worldHeadingFromFacing8(angle);
+      const stepLen = forwardSpd * dtSim;
+      const nx = x + Math.cos(h8) * stepLen;
+      const ny = y + Math.sin(h8) * stepLen;
+      const res = resolveObstacleCollision(sim.obstacleGrid, nx, ny, rad, s.side, 0, undefined, undefined, x, y);
+      if (res.hitStructure !== null && Math.hypot(res.x - x, res.y - y) < stepLen * 0.75) return false;
+      x = res.x;
+      y = res.y;
+    }
+    return true;
+  };
+
+  const steerAroundAllies = (
+    s: Soldier,
+    dx: number,
+    dy: number,
+    minDist: number,
+  ): { x: number; y: number } => {
+    const goalLen = Math.hypot(dx, dy);
+    if (goalLen <= minDist) return { x: dx, y: dy };
+    const fwdX = dx / goalLen;
+    const fwdY = dy / goalLen;
+    const rSelf = unitPhysRadiusFor(sim, s.unitType);
+    const sgx = Math.floor(s.wx / CELL);
+    const sgy = Math.floor(s.wy / CELL);
+    let bestW = 0;
+    let bestLat = 0;
+    for (let oy2 = -1; oy2 <= 1; oy2++) {
+      for (let ox2 = -1; ox2 <= 1; ox2++) {
+        const flist = buckets.get(((sgx + ox2 + 512) << 12) | (sgy + oy2 + 512));
+        if (!flist) continue;
+        for (let fj = 0; fj < flist.length; fj++) {
+          const o = flist[fj];
+          if (!o.alive || o.id === s.id || isHostile(sim, o.side, s.side)) continue;
+          const rx = o.wx - s.wx;
+          const ry = o.wy - s.wy;
+          const od = Math.hypot(rx, ry);
+          if (od < 0.001) continue;
+          const rSum = rSelf + unitPhysRadiusFor(sim, o.unitType);
+          // Only a blocker we are actually touching / overlapping and
+          // directly ahead — normal formation neighbours (slot spacing >
+          // collision diameter) never trigger this.
+          if (od > rSum + 0.4) continue;
+          const ahead = rx * fwdX + ry * fwdY;
+          if (ahead <= 0) continue;
+          const lat = rx * -fwdY + ry * fwdX; // >0 = blocker to the left
+          if (Math.abs(lat) > rSum * 0.9) continue;
+          const myFwd = s.vx * fwdX + s.vy * fwdY;
+          const otherFwd = o.vx * fwdX + o.vy * fwdY;
+          if (myFwd > 0.5 && otherFwd > myFwd - 0.8) continue;
+          const w = 1 - Math.abs(lat) / Math.max(0.01, rSum * 0.9);
+          if (w > bestW) {
+            bestW = w;
+            bestLat = lat;
+          }
+        }
+      }
+    }
+    const now = sim.timeAccumulator;
+    let steerLeft = 0;
+    if (bestW > 0) {
+      // Commit to one sidestep side until the blocker is cleared — re-evaluating
+      // the lateral sign mid-pass would flip the unit back and forth in place.
+      if (!s.avoidSide) {
+        s.avoidSide = bestLat > 0.4 ? -1 : bestLat < -0.4 ? 1 : -1;
+      }
+      s.avoidUntil = now + 0.4;
+      steerLeft = s.avoidSide;
+    } else if (s.avoidSide && (s.avoidUntil ?? 0) > now) {
+      steerLeft = s.avoidSide;
+    } else {
+      s.avoidSide = undefined;
+      return { x: dx, y: dy };
+    }
+    const leftX = -fwdY;
+    const leftY = fwdX;
+    // Bearing ~50° off forward so the desired heading clears the 34.5° 8-dir
+    // facing hysteresis and the sprite actually snaps to the diagonal sector.
+    const mix = 1.2;
+    let ndx = fwdX + leftX * steerLeft * mix;
+    let ndy = fwdY + leftY * steerLeft * mix;
+    const nl = Math.hypot(ndx, ndy) || 1;
+    ndx /= nl;
+    ndy /= nl;
+    return { x: ndx * goalLen, y: ndy * goalLen };
+  };
 
   const moveMedicWithGatePath = (
     s: Soldier,
@@ -6994,9 +9389,12 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
       }
     }
 
-    const steered = steerAroundBlockingBuilding(sim.obstacleGrid, s.wx, s.wy, destX, destY, 2.6, s.side);
-    const dx = steered.tx - s.wx + sepX * 8;
-    const dy = steered.ty - s.wy + sepY * 8;
+    const steered = steerAroundBlockingBuilding(sim.obstacleGrid, s.wx, s.wy, destX, destY, 3.33, s.side); // PLAN-BBOX-1M F1: clearance steer 1 m (dulu 2.6)
+    const rawDx = steered.tx - s.wx + sepX * 2;
+    const rawDy = steered.ty - s.wy + sepY * 2;
+    const avoided = steerAroundAllies(s, rawDx, rawDy, 1.8);
+    const dx = avoided.x;
+    const dy = avoided.y;
     const d = Math.hypot(dx, dy) || 1;
     const step = Math.min(d, speed * dt);
     const move = soldierMoveVector(s, dx, dy, dt);
@@ -7042,8 +9440,12 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
   const settledSquads = new Set<string>();
   for (const sq of sim.squads) {
     if (sq.aiMode !== 'rally_gather' && sq.aiMode !== 'rally_ready') continue;
-    const members = sim.soldiers.filter((m) => m.alive && m.squadId === sq.id);
-    if (members.length === 0) continue;
+    // Only a squad that is actually parked at its destination may hold its
+    // stragglers near their slots; while marching, settledStop would freeze
+    // soldiers for the first 12u of every move order.
+    if (Math.hypot(sq.targetX - sq.centerX, sq.targetY - sq.centerY) > 24) continue;
+    const members = livingMembersBySquad.get(sq.id);
+    if (!members || members.length === 0) continue;
     let atRest = 0;
     for (const m of members) {
       const dSlot = Math.hypot(sq.centerX + m.offsetX - m.wx, sq.centerY + m.offsetY - m.wy);
@@ -7072,17 +9474,31 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
           s.deathVx = 0;
           s.deathVy = 0;
         }
-        s.deathVx = (s.deathVx ?? 0) * Math.pow(0.06, dt);
-        s.deathVy = (s.deathVy ?? 0) * Math.pow(0.06, dt);
+        // Ryan 22 Des — terpental mayat terasa: drag udara 0.06^dt terlalu brutal
+        // (kecepatan setengah tiap 0,25 dtk) + saat mendarat velocity horizontal
+        // di-nol-kan, jadi impuls ledakan terpotong di ~3,5 u geseran walau Δv
+        // fisiknya 10+ m/s. Sekarang: drag udara lembut (0.22^dt), mendarat tidak
+        // menghentikan geseran — lanjut dengan gesek tanah lebih kasar (0.10^dt).
+        const grounded = (s.deathZ ?? 0) <= 0 && (s.deathVz ?? 0) === 0;
+        const deathDrag = grounded ? Math.pow(0.10, dt) : Math.pow(0.22, dt);
+        s.deathVx = (s.deathVx ?? 0) * deathDrag;
+        s.deathVy = (s.deathVy ?? 0) * deathDrag;
         s.deathVz = (s.deathVz ?? 0) - 56 * dt;
         const nextZ = (s.deathZ ?? 0) + s.deathVz * dt;
         if (nextZ <= 0) {
           s.deathZ = 0;
           s.deathVz = 0;
-          s.deathVx = 0;
-          s.deathVy = 0;
         } else {
           s.deathZ = nextZ;
+        }
+        // Berhenti bersih saat mendarat & hampir diam (mayat tak "bergetar" abadi).
+        if (
+          (s.deathZ ?? 0) <= 0 &&
+          (s.deathVz ?? 0) === 0 &&
+          Math.hypot(s.deathVx ?? 0, s.deathVy ?? 0) < 0.35
+        ) {
+          s.deathVx = 0;
+          s.deathVy = 0;
         }
       }
       if (
@@ -7132,23 +9548,80 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
     const sq = squadMap.get(s.squadId);
     if (!sq) continue;
     const def = UNIT_DEFINITIONS[s.unitType];
+    const unitStats = getUnitStatsForSide(sim, s.side, s.unitType);
     s.cooldown = Math.max(0, s.cooldown - dt);
+    if (s.hitShake && s.hitShake > 0) s.hitShake = Math.max(0, s.hitShake - dt);
+
+    // Ryan 24 Des: prajurit produksi masih DI DALAM bangunan — berjalan
+    // ter-script ke pintu (mengabaikan obstacle) sampai keluar, baru AI
+    // tempur/formasi mengambil alih. Visual: tentara "keluar dari gedung".
+    if (s.buildingExit) {
+      const bEx = s.buildingExit;
+      const exDx = bEx.doorX - s.wx;
+      const exDy = bEx.doorY - s.wy;
+      const exDist = Math.hypot(exDx, exDy);
+      // Selesai saat sudah dekat pintu ATAU dorongan kerumunan memuncatkannya
+      // keluar AABB gedung (anti-osilasi jalan balik ke pintu).
+      const outsideAabb =
+        Math.abs(s.wx - bEx.cx) > bEx.hx + 1.5 || Math.abs(s.wy - bEx.cy) > bEx.hy + 1.5;
+      const exitTimeout = sim.timeAccumulator - bEx.startAt > 6;
+      if (
+        !Number.isFinite(exDist) ||
+        exDist <= 3.5 ||
+        exDist > 400 ||
+        outsideAabb ||
+        exitTimeout
+      ) {
+        // Sudah di luar / data tak valid — serahkan ke AI normal.
+        s.buildingExit = undefined;
+      } else {
+        // Lari keluar (cepat, ~2x mars) supaya dorongan kerumunan di dalam
+        // gedung tidak melawan arah jalan dan prajurit tak osilasi di pintu.
+        const exitSpd = Math.max(16, def.stats.speed * 0.5);
+        const exitStep = Math.min(exDist, exitSpd * dt);
+        const nx = exDx / exDist;
+        const ny = exDy / exDist;
+        s.wx += nx * exitStep;
+        s.wy += ny * exitStep;
+        s.vx = nx * exitSpd;
+        s.vy = ny * exitSpd;
+        s.heading = Math.atan2(ny, nx);
+        s.angle = facing8FromVector(nx, ny);
+        s.animState = 'idle';
+      }
+      continue;
+    }
 
     const cx = Math.floor(s.wx / CELL);
     const cy = Math.floor(s.wy / CELL);
     const isMedic = s.unitType === 'field_medic';
-    const searchCells = isMedic || def.category === 'ranged' || def.category === 'siege' ? 5 : 3;
+    const isDenseBattle = sim.soldiers.length > 300;
+    // Always give ranged/artillery units an aggro sight radius LARGER than their
+    // firing range — otherwise any enemy 0.1u outside `Range` makes `nearestEnemy`
+    // become null and the soldier freezes in `Anim: rest` forever!
+    const effAttackRange = effectiveRangeFor(sim, s.unitType);
     const senseRange =
-      (isMedic ? 220 : def.category === 'ranged' || s.unitType === 'direct_artillery' ? effectiveRangeFor(sim, s.unitType) : Math.max(def.stats.range, 62)) * mods.rangeMult;
+      (isMedic
+        ? 220
+        : def.category === 'ranged' || def.category === 'siege'
+          ? Math.max(effAttackRange + 80, 180)
+          : Math.max(unitStats.range, 62)) * mods.rangeMult;
+    const maxSearchCells = isDenseBattle ? 6 : 9;
+    const searchCells = isMedic || def.category === 'ranged' || def.category === 'siege'
+      ? Math.min(maxSearchCells, Math.max(isDenseBattle ? 4 : 5, Math.ceil(senseRange / CELL)))
+      : (isDenseBattle ? 2 : 3);
     let nearestEnemy: Soldier | null = null;
     let nearestD2 = senseRange * senseRange;
     let lowestAllyRatio = 0.999;
     let woundedAlly: Soldier | null = null;
     let woundedAllyD2 = Infinity;
 
-    let sepX = 0;
-    let sepY = 0;
-    const spacingScale = formationSpacingScaleFor(sim);
+    const updateSep = !isDenseBattle || ((sim.tick + i) & 3) === 0;
+    let sepX = updateSep ? 0 : (s.cachedSepX ?? 0);
+    let sepY = updateSep ? 0 : (s.cachedSepY ?? 0);
+    let sepChecks = 0;
+    const maxSepChecks = isDenseBattle ? 5 : 999;
+    const spacingScale = formationSpacingScaleFor(sim) * (isDenseBattle ? 0.85 : 1.0);
 
     for (let dy = -searchCells; dy <= searchCells; dy++) {
       for (let dx = -searchCells; dx <= searchCells; dx++) {
@@ -7162,8 +9635,8 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
           const d2 = ddx * ddx + ddy * ddy;
           if (isHostile(sim, other.side, s.side)) {
             if (d2 < nearestD2) {
-              // AI / ranged units must not snipe into unseen darkness
-              if (def.category === 'ranged' || def.category === 'siege') {
+              // AI / ranged units must not snipe into unseen darkness (disabled in Balance Lab sandbox)
+              if (!sim.sandboxMode && (def.category === 'ranged' || def.category === 'siege')) {
                 if (isPlayerTeam(sim, s.side) && sampleFogAt(sim, other.wx, other.wy) < 165) continue;
                 if (!isPlayerTeam(sim, s.side) && d2 > 115 * 115 && sampleFogAt(sim, s.wx, s.wy) < 165) continue;
               }
@@ -7171,7 +9644,12 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
               nearestEnemy = other;
             }
           } else {
-            if (isMedic && other.hp < other.maxHp && d2 <= 220 * 220) {
+            if (
+              isMedic &&
+              other.hp < other.maxHp &&
+              d2 <= 220 * 220 &&
+              !(UNIT_DEFINITIONS[other.unitType].category === 'siege' && other.unitType !== 'field_medic')
+            ) {
               const hpRatio = other.hp / Math.max(1, other.maxHp);
               if (hpRatio < lowestAllyRatio - 0.08 || (Math.abs(hpRatio - lowestAllyRatio) <= 0.08 && d2 < woundedAllyD2)) {
                 lowestAllyRatio = hpRatio;
@@ -7179,20 +9657,24 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
                 woundedAllyD2 = d2;
               }
             }
-            const sepBase = Math.max(
-              24,
-              (unitSpacingFor(sim, s.unitType) + unitSpacingFor(sim, other.unitType)) * 0.9,
-            );
-            const sepDist = Math.max(6, sepBase * spacingScale);
+            if (!updateSep || sepChecks >= maxSepChecks) continue;
+            // Pure particle-contact separation: zero invisible repulsion before visible
+            // collision circles actually touch (eliminates unnatural gliding between allies).
+            const sepDist = unitPhysRadiusFor(sim, s.unitType) + unitPhysRadiusFor(sim, other.unitType);
             const sepD2 = sepDist * sepDist;
             if (d2 < sepD2 && d2 > 0.01) {
               const inv = 1 / Math.sqrt(d2);
               sepX -= ddx * inv;
               sepY -= ddy * inv;
+              sepChecks++;
             }
           }
         }
       }
+    }
+    if (updateSep) {
+      s.cachedSepX = sepX;
+      s.cachedSepY = sepY;
     }
 
     // Individual Autonomous Archer Scout: patrols fog & kites ONLY while still in default hold/defend patrol mode;
@@ -7205,7 +9687,9 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
       // Scouts used raw stats.speed x 1.15 (~26 u/s) — ~6x faster than the
       // troops they scout for, so they visibly rocketed across the map.
       const scoutCruise =
-        def.stats.speed * 0.78 * 0.25 * mods.speedMult * (sq.spdMult ?? 1) * 1.15;
+        def.stats.speed * 0.78 * 0.25 * mods.speedMult * (sq.spdMult ?? 1) * 1.15 *
+        treeSlowFactorAt(sim, s.wx, s.wy) *
+        roadSpeedFactorAt(sim, s.wx, s.wy);
       if (nearestEnemy && nearestD2 < 95 * 95) {
         const awayX = s.wx - nearestEnemy.wx;
         const awayY = s.wy - nearestEnemy.wy;
@@ -7358,9 +9842,23 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
     // Field Medic: must get close (<= 44u, clear line) to heal wounded allies & routes cleanly through gates
     if (isMedic) {
       const home = getFaction(sim, s.side).town;
-      const healRangeSq = 44 * 44;
+      const healRangeSq = 14 * 14; // bandage up-close: dulu 44u (13 m) terasa cheat
       const hasSupply = (s.arrowsLeft ?? 0) > 0;
       const medicOrderMarch = (sq.orderMoveTimer ?? 0) > 0 || sq.stance === 'retreat';
+      // Medics share the same soldier cruise scale as every other unit
+      // (stats.speed × 0.78 × 0.25); previously they moved at raw stats.speed,
+      // ~5× faster than their squad.
+      const medicBoost =
+        (isPlayerTeam(sim, s.side) && sim.timeAccumulator < sim.activeBuffs.attackerSpeedBoostUntil
+          ? 1.35
+          : 1) *
+        (sq.spdMult ?? 1) *
+        (sq.stance === 'retreat' ? 1.24 : 1.0) *
+        (sq.allyComradeBonus ?? 1);
+      const medicCruise =
+        def.stats.speed * 0.78 * 0.25 * mods.speedMult * medicBoost *
+        treeSlowFactorAt(sim, s.wx, s.wy) *
+        roadSpeedFactorAt(sim, s.wx, s.wy);
 
       if (!hasSupply) {
         // Out of medical supply -> return to nearest allied barracks via gate-first pathfinding!
@@ -7392,7 +9890,7 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
             });
           }
         } else {
-          moveMedicWithGatePath(s, sq, bar.x, bar.y, def.stats.speed * 1.08, sepX, sepY);
+          moveMedicWithGatePath(s, sq, bar.x, bar.y, medicCruise * 1.08, sepX, sepY);
         }
       } else if (!medicOrderMarch && nearestEnemy && nearestD2 < 52 * 52) {
         // Backline safety: kite away from approaching enemies toward home/backline via gate-aware path
@@ -7406,7 +9904,7 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
         const maxPos = sim.landscape.worldSize - 65;
         const kiteX = Math.max(65, Math.min(maxPos, s.wx + (mx / mLen) * 65));
         const kiteY = Math.max(65, Math.min(maxPos, s.wy + (my / mLen) * 65));
-        moveMedicWithGatePath(s, sq, kiteX, kiteY, def.stats.speed * 1.05, sepX, sepY);
+        moveMedicWithGatePath(s, sq, kiteX, kiteY, medicCruise * 1.05, sepX, sepY);
       } else if (
         !medicOrderMarch &&
         woundedAlly &&
@@ -7422,7 +9920,7 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
         if (s.cooldown <= 0) {
           s.cooldown = 1.45;
           s.arrowsLeft = Math.max(0, (s.arrowsLeft ?? 0) - 1);
-          const healAmt = 24;
+          const healAmt = 20;
           recordBalanceHeal(sim, s.side, s.unitType, Math.min(healAmt, woundedAlly.maxHp - woundedAlly.hp));
           woundedAlly.hp = Math.min(woundedAlly.maxHp, woundedAlly.hp + healAmt);
           if (sim.particles.length < 700) {
@@ -7452,7 +9950,13 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
           if (nearB) {
             for (let k = 0; k < nearB.length && splash < 2; k++) {
               const ally = nearB[k];
-              if (ally.alive && ally.side === s.side && ally.id !== woundedAlly.id && ally.hp < ally.maxHp) {
+              if (
+                ally.alive &&
+                ally.side === s.side &&
+                ally.id !== woundedAlly.id &&
+                ally.hp < ally.maxHp &&
+                !(UNIT_DEFINITIONS[ally.unitType].category === 'siege' && ally.unitType !== 'field_medic')
+              ) {
                 const ad2 = (ally.wx - woundedAlly.wx) ** 2 + (ally.wy - woundedAlly.wy) ** 2;
                 if (ad2 <= 28 * 28) {
                   recordBalanceHeal(sim, s.side, s.unitType, Math.min(16, ally.maxHp - ally.hp));
@@ -7464,12 +9968,19 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
           }
         }
       } else {
-        // Walk via gatehouse & courtyard alleys to wounded ally or squad support target
-        const tx = !medicOrderMarch && woundedAlly ? woundedAlly.wx : sq.targetX;
-        const ty = !medicOrderMarch && woundedAlly ? woundedAlly.wy : sq.targetY;
+        // March with the squad in its own formation slot; only break formation to
+        // reach a wounded ally when not under a marching order. (Previously medics
+        // walked to sq.targetX/Y — the squad's far destination — so they abandoned
+        // formation, bunched up and jammed with other units.)
+        const followAlly = !medicOrderMarch && woundedAlly !== null;
+        const formShift = getSquadFormationShift(sq);
+        const tx = followAlly ? woundedAlly!.wx : sq.centerX + s.offsetX + formShift.x;
+        const ty = followAlly ? woundedAlly!.wy : sq.centerY + s.offsetY + formShift.y;
+        const stopDist = followAlly ? 14 : 2.2;
         const d = Math.hypot(tx - s.wx, ty - s.wy);
-        if (d > 14) {
-          moveMedicWithGatePath(s, sq, tx, ty, def.stats.speed, sepX, sepY);
+        if (d > stopDist) {
+          const catchUp = followAlly ? 1 : 1 + Math.min(0.35, Math.max(0, d - 6) / 40);
+          moveMedicWithGatePath(s, sq, tx, ty, medicCruise * catchUp, sepX, sepY);
         } else {
           s.vx = 0;
           s.vy = 0;
@@ -7481,9 +9992,63 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
     }
 
     // Both sides' siege engines & melee stormers attack adjacent ENEMY structures (gates, walls, barracks, palace!)
-    if (sq.stance !== 'retreat' && def.category !== 'ranged' && s.cooldown <= 0) {
-      const structTarget = findNearestEnemyStructureTarget(sim.structures, s.wx, s.wy, s.side, (a, b) => isHostile(sim, a, b));
-      const maxHitDist = def.category === 'siege' ? effectiveRangeFor(sim, s.unitType) * mods.rangeMult + 12 : 42;
+    // Ryan 22 Des: PRIORITAS balista/trebuchet = bangunan. Mesin ballistic punya min
+    // range fisik (HA 95u, direct 28u) — target difilter di jendela [minRange..maxRange]
+    // supaya tidak lagi FREEZE menatap tembok yang terlalu dekat (dulu: anim attack
+    // tanpa menembak, tanpa cooldown, tanpa fallback = lock permanen).
+    // Ryan 23 Des: RANGED ikut menyerang bangunan saat skuadnya memang mengincar
+    // area bangunan musuh (tidak sedang mengejar skuad prajurit). Dulu archer/
+    // fire_archer tidak PERNAH bisa merusak struktur → skuad ranged AI tiba di
+    // benteng pemain lalu berdiri diam berkumpul jadi sasaran menara.
+    const rangedStructureSnipe =
+      def.category === 'ranged' &&
+      (s.arrowsLeft ?? 0) > 0 &&
+      !sq.attackTargetSquadId &&
+      // Hanya saat tujuan skuad memang di area bangunan musuh (dekat target),
+      // supaya skuad yang masih mars jauh tidak membakar desa pinggir jalan.
+      Math.hypot(sq.targetX - s.wx, sq.targetY - s.wy) < 190;
+    if (sq.stance !== 'retreat' && (def.category !== 'ranged' || rangedStructureSnipe) && s.cooldown <= 0) {
+      const isBallisticEngine = s.unitType === 'heavy_artillery' || s.unitType === 'direct_artillery';
+      // Ryan 22 Des: untuk serangan BANGUNAN, mesin ballistic pakai range penuh tema
+      // (HA 200, direct 125) — BUKAN effectiveRangeFor yang di-cap 88u (cap itu untuk
+      // duel prajurit). Dulu: HA hanya bisa menembak tembok di jendela 95..100u.
+      const maxHitDist = isBallisticEngine
+        ? def.stats.range * mods.rangeMult + 12
+        : def.category === 'siege'
+          ? effectiveRangeFor(sim, s.unitType) * mods.rangeMult + 12
+          : def.category === 'ranged'
+            ? // Ryan 23 Des: ranged menembak bangunan dari jangkauan tembaknya,
+              // bukan 42u (standoff archer 82u — dulu tidak pernah masuk jendela ini).
+              def.stats.range * mods.rangeMult + 6
+            : 42;
+      const minRangeEngine = s.unitType === 'heavy_artillery' ? 95 : 28;
+      let structTarget: { st: PlacedStructure; distSq: number } | null;
+      if (isBallisticEngine) {
+        // Jendela [minRange..maxRange]: kalau struktur terdekat < minRange, ambil
+        // struktur lain yang masih terjangkau — BUKAN diam menatap.
+        structTarget = findEnemyStructureTargetInRange(
+          sim.structures,
+          s.wx,
+          s.wy,
+          s.side,
+          minRangeEngine * minRangeEngine,
+          maxHitDist * maxHitDist,
+          (a, b) => isHostile(sim, a, b),
+        );
+      } else if (def.category === 'ranged') {
+        // Ryan 23 Des: ranged hanya mengincar struktur yang memang bisa dipukulnya
+        // (gerbang, istana, barak, menara, dsb) — BUKAN tembok terdekat.
+        structTarget = findNearestEnemyStructureTarget(
+          sim.structures,
+          s.wx,
+          s.wy,
+          s.side,
+          (a, b) => isHostile(sim, a, b),
+          canRangedHitStructure,
+        );
+      } else {
+        structTarget = findNearestEnemyStructureTarget(sim.structures, s.wx, s.wy, s.side, (a, b) => isHostile(sim, a, b));
+      }
       if (structTarget && structTarget.distSq <= maxHitDist * maxHitDist) {
         const st = structTarget.st;
         const canHit =
@@ -7558,13 +10123,50 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
               else if (isMars) soundFX.playPlasmaBlast();
               else if (isDirectArtillery) soundFX.playDirectArtillery();
               else soundFX.playSiegeImpact();
+            } else {
+              // Ryan 22 Des: pengaman anti-freeze — mesin tidak seharusnya sampai sini
+              // (target sudah difilter [minRange..maxRange]), tapi jangan pernah lock
+              // tanpa cooldown. Re-check target singkat lalu lanjut.
+              s.cooldown = 0.5;
             }
+          } else if (def.category === 'ranged') {
+            // Ryan 23 Des: tembakan ranged ke bangunan — damage = siegeDamage unit
+            // apa adanya (archer 2 chip; fire_archer 44 anti-struktur), cooldown
+            // lebih lambat dari swing melee, dan tetap memakan 1 amunisi.
+            s.cooldown = s.unitType === 'fire_archer' ? 2.2 : 2.8;
+            s.arrowsLeft = Math.max(0, (s.arrowsLeft ?? 0) - 1);
+            applyStructureDamage(sim, st, def.stats.siegeDamage, def.name.en);
+            if (Math.random() < 0.4 && sim.particles.length < 620) {
+              sim.particles.push({
+                wx: st.x + (Math.random() - 0.5) * 10,
+                wy: st.y + (Math.random() - 0.5) * 10,
+                wz: 8 + Math.random() * 8,
+                vx: (Math.random() - 0.5) * 8,
+                vy: (Math.random() - 0.5) * 8,
+                vz: 12,
+                life: 0.4,
+                maxLife: 0.4,
+                r: 0.95,
+                g: 0.6,
+                b: 0.25,
+                a: 0.85,
+                size: 1.8,
+              });
+            }
+            const rangedStructSfx = resolveUnitAttackSfx(sim, s.unitType);
+            if (rangedStructSfx !== 'auto') playUnitAttackSfx(rangedStructSfx, 1);
           } else {
             s.cooldown = def.category === 'siege' ? 1.25 : 1.05;
+            // Ryan 22 Des: HP benteng naik × structureHpMult (tema). Damage unit
+            // kategori SIEGE ikut diskalakan ×mult agar pace artileri tidak berubah
+            // (dulu: 3 kavaleri membongkar gatehouse 1500 HP dalam hitungan detik).
+            const structMult = def.category === 'siege' ? structureHpMultFor(sim, st.ownerSide) : 1;
             applyStructureDamage(
               sim,
               st,
-              def.category === 'siege' ? def.stats.siegeDamage : Math.max(8, def.stats.siegeDamage),
+              def.category === 'siege'
+                ? def.stats.siegeDamage * structMult
+                : Math.max(8, def.stats.siegeDamage),
               def.name.en,
             );
             if (def.category === 'siege' || Math.random() < 0.22) {
@@ -7599,27 +10201,76 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
     if (
       nearestEnemy &&
       def.category !== 'ranged' &&
-      def.category !== 'siege' &&
-      UNIT_DEFINITIONS[nearestEnemy.unitType].category === 'siege'
+      def.category !== 'siege'
     ) {
-      // Ryan 19 Des: melee vs mesin siege diukur dari PERMUKAAN badan mesin
-      // (radius fisiknya), bukan titik pusat. Floor-nya ring dorong fisika
-      // (radius siege + radius prajurit) supaya prajurit tidak mengintar;
-      // hasilnya mereka berhenti TEPAT pada jarak serang dari badan mesin.
-      const siegePhysR = unitPhysRadiusFor(sim, nearestEnemy.unitType);
       const attackerPhysR = unitPhysRadiusFor(sim, s.unitType);
-      attackReach = Math.max(attackReach + siegePhysR, siegePhysR + attackerPhysR + 0.6);
+      const targetPhysR = unitPhysRadiusFor(sim, nearestEnemy.unitType);
+      if (UNIT_DEFINITIONS[nearestEnemy.unitType].category === 'siege') {
+        // Ryan 19 Des: melee vs mesin siege diukur dari PERMUKAAN badan mesin
+        // (radius fisiknya), bukan titik pusat. Floor-nya ring dorong fisika
+        // (radius siege + radius prajurit) supaya prajurit tidak mengintar;
+        // hasilnya mereka berhenti TEPAT pada jarak serang dari badan mesin.
+        attackReach = Math.max(attackReach + targetPhysR, targetPhysR + attackerPhysR + 0.6);
+      } else {
+        // Floor melee vs melee to physical contact radius so themes with range < 5
+        // never get stuck unable to swing after separation pushes soldiers apart.
+        attackReach = Math.max(attackReach, attackerPhysR + targetPhysR + 0.8);
+      }
     }
     const attackRangeSq = attackReach * attackReach;
-    const minRangeSq = s.unitType === 'heavy_artillery' ? 95 * 95 : 0;
+    const minRangeSq =
+      s.unitType === 'heavy_artillery'
+        ? (sim.sandboxMode ? 24 * 24 : 95 * 95)
+        : 0;
     const marchingOrderActive = (sq.orderMoveTimer ?? 0) > 0;
+    // Organic push-in: ~30% of ranged/infantry soldiers advance slightly inside
+    // max range so units naturally press forward instead of halting on the edge.
+    const wantsCloserStep =
+      def.category === 'ranged' &&
+      (s.arrowsLeft ?? 0) > 0 &&
+      sq.stance === 'attack' &&
+      s.id % 10 < 3 &&
+      nearestD2 > (attackReach * 0.72) ** 2;
+
+    // ── Ryan 21 Des: archer kite-retreat ────────────────────────────────────
+    // Busur kaki hanya bisa melepaskan anak panah ke target dalam FOV ±45° di
+    // depan badan. Saat nyawa < 50% dan musuh menutup < 70% jarak tembak,
+    // pemanah memutar badan dan LARI menjauh — musuh keluar dari FOV sehingga
+    // tidak mungkin menembak sambil mundur. Latch bertahan sampai ia kembali
+    // mendekati jarak tembak maksimum (0.85 × range), lalu menoleh & menembak.
+    if (
+      s.unitType === 'archer' &&
+      sq.stance !== 'retreat' &&
+      !marchingOrderActive &&
+      (s.arrowsLeft ?? 0) > 0
+    ) {
+      if (
+        !s.kiting &&
+        nearestEnemy &&
+        s.hp < s.maxHp * 0.5 &&
+        nearestD2 < (attackReach * 0.7) ** 2
+      ) {
+        s.kiting = true;
+      } else if (
+        s.kiting &&
+        (!nearestEnemy ||
+          s.hp >= s.maxHp * 0.5 ||
+          (s.arrowsLeft ?? 0) <= 0 ||
+          nearestD2 >= (attackReach * 0.85) ** 2)
+      ) {
+        s.kiting = false;
+      }
+    }
+    const kiteRetreat = s.kiting === true && sq.stance !== 'retreat' && !marchingOrderActive;
 
     if (
       sq.stance !== 'retreat' &&
       !marchingOrderActive &&
       nearestEnemy &&
       nearestD2 <= attackRangeSq &&
-      nearestD2 >= minRangeSq
+      nearestD2 >= minRangeSq &&
+      !wantsCloserStep &&
+      !kiteRetreat
     ) {
       const wasAttacking = s.animState === 'attack';
       faceSoldierToward(s, nearestEnemy.wx - s.wx, nearestEnemy.wy - s.wy, dt);
@@ -7630,25 +10281,36 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
         s.cooldown = 0.06 + Math.random() * 1.15;
       }
 
+      // FOV ±45° (Ryan 21 Des): pemanah hanya bisa menembak target di depan
+      // hadapannya (s.heading). Badan mengikuti arah gerak, jadi sambil lari
+      // mundur — musuh ada di belakang — pemanah mekanis TIDAK BISA menembak.
+      let archerFovOk = true;
+      if (s.unitType === 'archer' && nearestEnemy) {
+        const aim = Math.atan2(nearestEnemy.wy - s.wy, nearestEnemy.wx - s.wx);
+        const diff = Math.atan2(Math.sin(aim - (s.heading ?? 0)), Math.cos(aim - (s.heading ?? 0)));
+        archerFovOk = Math.abs(diff) <= Math.PI / 4;
+      }
+
       if (s.cooldown <= 0) {
         const canVolley =
-          s.unitType === 'heavy_artillery' ||
-          s.unitType === 'direct_artillery' ||
-          (def.category === 'ranged' && (s.arrowsLeft ?? 0) > 0);
+          archerFovOk &&
+          (s.unitType === 'heavy_artillery' ||
+            s.unitType === 'direct_artillery' ||
+            (def.category === 'ranged' && (s.arrowsLeft ?? 0) > 0));
         if (canVolley) {
           if (s.unitType === 'heavy_artillery') {
-            s.cooldown = (sim.battleTheme === 'wars_on_mars' ? 5.8 : 6.2) * (0.9 + Math.random() * 0.2);
+            s.cooldown = unitReloadSecondsFor(sim, s.side, s.unitType) * (0.9 + Math.random() * 0.2);
           } else if (s.unitType === 'direct_artillery') {
-            s.cooldown = 1.75 * (0.9 + Math.random() * 0.2);
+            s.cooldown = unitReloadSecondsFor(sim, s.side, s.unitType) * (0.9 + Math.random() * 0.2);
           } else {
             s.arrowsLeft = (s.arrowsLeft ?? 0) - 1;
-            const baseReload = unitReloadSeconds(s.unitType, sim.battleTheme === 'wars_on_mars');
+            const baseReload = unitReloadSecondsFor(sim, s.side, s.unitType);
             // Randomize per-shot cadence around base reload so volleys ripple continuously instead of syncing up
             s.cooldown = baseReload * (0.74 + Math.random() * 0.54);
           }
           if (Math.random() > mods.accuracyPenalty) {
             const isMars = sim.battleTheme === 'wars_on_mars';
-            const isLaser = s.unitType === 'laser_rifle' || (isMars && def.category === 'ranged' && s.unitType !== 'fire_archer');
+            const isLaser = s.unitType === 'special_unit';
             const isFire =
               s.unitType === 'fire_archer' ||
               (isPlayerTeam(sim, s.side) && sim.timeAccumulator < sim.activeBuffs.attackerFireBoostUntil);
@@ -7657,8 +10319,11 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
               side: s.side,
               isFireBuff: isFire,
             });
+            const statScatter = getUnitStatsForSide(sim, s.side, s.unitType).scatter;
             const scatter =
-              spec.areaRadius >= 10 ? 38 : spec.speed >= 250 ? 6 : 16;
+              typeof statScatter === 'number' && statScatter >= 0
+                ? statScatter
+                : spec.areaRadius >= 10 ? 20 : spec.speed >= 250 ? 6 : 16; // 38→20 (22 Des): batu HA tak pernah membunuh; override tema: unitStats.scatter
             const tx = nearestEnemy.wx + (Math.random() - 0.5) * scatter;
             const ty = nearestEnemy.wy + (Math.random() - 0.5) * scatter;
             const kind: Projectile['kind'] =
@@ -7711,12 +10376,17 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
             } else if (kind === 'laser') {
               if (Math.random() < 0.14) soundFX.playLaserRifle(0.85);
             } else if (kind === 'plasma') {
-              soundFX.playPlasmaBlast();
+              if (s.unitType === 'heavy_artillery') soundFX.playSiegeImpact(0.75);
+              else soundFX.playPlasmaBlast();
+            } else if (s.unitType === 'heavy_artillery') {
+              soundFX.playSiegeImpact(0.75);
+            } else if (s.unitType === 'direct_artillery') {
+              soundFX.playDirectArtillery();
             } else if (Math.random() < 0.04) {
               soundFX.playVolley();
             }
             if (kind === 'laser') {
-              // Muzzle flash particle
+              // Muzzle flash particle (kept small to match soldier scale; explosions stay large)
               if (sim.particles.length < 600 && Math.random() < 0.45) {
                 sim.particles.push({
                   wx: s.wx,
@@ -7725,13 +10395,13 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
                   vx: 0,
                   vy: 0,
                   vz: 2,
-                  life: 0.12,
-                  maxLife: 0.12,
+                  life: 0.08,
+                  maxLife: 0.08,
                   r: s.side === 'attacker' ? 0.2 : getFaction(sim, s.side).soldTint[0],
                   g: s.side === 'attacker' ? 0.95 : getFaction(sim, s.side).soldTint[1],
                   b: s.side === 'attacker' ? 1.0 : getFaction(sim, s.side).soldTint[2],
-                  a: 0.95,
-                  size: 2.5,
+                  a: 0.92,
+                  size: 0.9,
                 });
               }
             }
@@ -7741,7 +10411,7 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
           nearestD2 <= (26 * mods.rangeMult) ** 2
         ) {
           // Out of arrows -> fights hand-to-hand.
-          s.cooldown = 0.95;
+          s.cooldown = unitReloadSecondsFor(sim, s.side, s.unitType, 0.95);
           const attackerMoraleMods = isPlayerTeam(sim, s.side) ? playerMoraleMods : enemyMoraleMods;
           const defenderMoraleMods = isPlayerTeam(sim, nearestEnemy.side) ? playerMoraleMods : enemyMoraleMods;
           const victimSq = squadMap.get(nearestEnemy.squadId);
@@ -7757,15 +10427,19 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
               ? 0.70
               : 1;
           const effectiveDef =
-            UNIT_DEFINITIONS[nearestEnemy.unitType].stats.defense *
+            getUnitStatsForSide(sim, nearestEnemy.side, nearestEnemy.unitType).defense *
             (victimSq?.defMult ?? 1) *
             defenderMoraleMods.defMult;
-          const dmg = Math.max(3, (def.stats.attack * 0.42 * atkBonus - effectiveDef * 0.35) * defBuffMult);
+          const dmg = Math.max(3, (unitStats.attack * 0.42 * atkBonus - effectiveDef * 0.35) * defBuffMult);
           recordBalanceDamage(sim, s.side, s.unitType, dmg);
           nearestEnemy.hp -= dmg;
           const meleeSfx = resolveUnitAttackSfx(sim, s.unitType);
           if (meleeSfx !== 'auto') {
             if (Math.random() < 0.35) playUnitAttackSfx(meleeSfx, 0.9);
+          } else if (s.unitType === 'heavy_artillery') {
+            soundFX.playSiegeImpact(0.75);
+          } else if (s.unitType === 'direct_artillery') {
+            soundFX.playDirectArtillery();
           } else if (Math.random() < 0.28) {
             soundFX.playSwordClash(0.8 + Math.random() * 0.4);
           }
@@ -7781,7 +10455,7 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
             });
           }
         } else {
-          s.cooldown = 0.85;
+          s.cooldown = unitReloadSecondsFor(sim, s.side, s.unitType, 0.85);
           const attackerMoraleMods = isPlayerTeam(sim, s.side) ? playerMoraleMods : enemyMoraleMods;
           const defenderMoraleMods = isPlayerTeam(sim, nearestEnemy.side) ? playerMoraleMods : enemyMoraleMods;
           const victimSq = squadMap.get(nearestEnemy.squadId);
@@ -7797,7 +10471,7 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
               ? 0.70
               : 1;
           const effectiveDef =
-            UNIT_DEFINITIONS[nearestEnemy.unitType].stats.defense *
+            getUnitStatsForSide(sim, nearestEnemy.side, nearestEnemy.unitType).defense *
             (victimSq?.defMult ?? 1) *
             defenderMoraleMods.defMult;
           const victimCat = UNIT_DEFINITIONS[nearestEnemy.unitType].category;
@@ -7808,12 +10482,16 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
           } else if (def.category === 'cavalry' && (victimCat === 'ranged' || victimCat === 'siege')) {
             counterMult = 1.35;
           }
-          const dmg = Math.max(3, (def.stats.attack * atkBonus * counterMult - effectiveDef * 0.25) * defBuffMult);
+          const dmg = Math.max(3, (unitStats.attack * atkBonus * counterMult - effectiveDef * 0.25) * defBuffMult);
           recordBalanceDamage(sim, s.side, s.unitType, dmg);
           nearestEnemy.hp -= dmg;
           const meleeSfx = resolveUnitAttackSfx(sim, s.unitType);
           if (meleeSfx !== 'auto') {
             if (Math.random() < 0.35) playUnitAttackSfx(meleeSfx, 0.9);
+          } else if (s.unitType === 'heavy_artillery') {
+            soundFX.playSiegeImpact(0.75);
+          } else if (s.unitType === 'direct_artillery') {
+            soundFX.playDirectArtillery();
           } else if (Math.random() < 0.28) {
             soundFX.playSwordClash(0.8 + Math.random() * 0.4);
           }
@@ -7835,8 +10513,15 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
         }
       }
     } else {
-      const formTargetX = sq.centerX + s.offsetX;
-      const formTargetY = sq.centerY + s.offsetY;
+      const rad = Math.max(def.category === 'siege' ? 4.2 : 1.8, unitSpacingFor(sim, s.unitType) * 0.3);
+      const formShift = getSquadFormationShift(sq);
+      let formTargetX = sq.centerX + s.offsetX + formShift.x;
+      let formTargetY = sq.centerY + s.offsetY + formShift.y;
+      // The rigid formation shift above clears buildings for the whole squad;
+      // here we only keep the target inside the map bounds.
+      const formMaxPos = sim.obstacleGrid.worldSize - 45;
+      formTargetX = Math.max(45, Math.min(formMaxPos, formTargetX));
+      formTargetY = Math.max(45, Math.min(formMaxPos, formTargetY));
       // Squad-settle: stop with the group once most of the rally squad has
       // arrived (see settledSquads above); only applies near the own slot.
       const settledStop =
@@ -7845,25 +10530,33 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
 
       let destX = formTargetX;
       let destY = formTargetY;
+      let isChasingEnemy = false;
 
       const isFollowingFreshOrder = (sq.orderMoveTimer ?? 0) > 0;
       if (
         !isFollowingFreshOrder &&
         nearestEnemy &&
-        (def.category !== 'ranged' || (s.arrowsLeft ?? 0) <= 0) &&
-        def.category !== 'siege' &&
         sq.stance !== 'hold' &&
         sq.stance !== 'retreat'
       ) {
         const distToCmd = Math.hypot(nearestEnemy.wx - sq.centerX, nearestEnemy.wy - sq.centerY);
-        if (distToCmd < sq.cohesionRadius * 2.1) {
+        const maxChaseDist =
+          def.category === 'ranged' || def.category === 'siege'
+            ? Math.max(sq.cohesionRadius * 2.1, 180)
+            : sq.cohesionRadius * 2.1;
+        // Ranged soldiers outside effective range while attacking MUST step forward
+        // instead of freezing in `rest` at Speed 0.0 with Cooldown 0.00s.
+        if (distToCmd < maxChaseDist) {
           destX = nearestEnemy.wx + s.scatterJitterX * 0.22;
           destY = nearestEnemy.wy + s.scatterJitterY * 0.22;
+          isChasingEnemy = true;
         }
-      } else if (sq.stance === 'attack' && Math.hypot(sq.targetX - sq.centerX, sq.targetY - sq.centerY) > 10) {
-        destX += s.scatterJitterX * 0.35;
-        destY += s.scatterJitterY * 0.35;
       }
+      // NOTE: formation-slot march must not add per-soldier scatter jitter.
+      // The old `destX += scatterJitterX * 0.35` (up to ±4.5u) shifted every
+      // soldier's marching target off its slot, causing tight ranks to overlap
+      // and turn-limited units (cavalry/artillery) to veer and get stuck.
+      // Organic variety already comes from the formation slot jitter itself.
 
       const rawGoalX = destX;
       const rawGoalY = destY;
@@ -7911,18 +10604,21 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
           sq.waypoints.length > 1 &&
           hasClearNavLine(sim.navGrid, s.side, s.wx, s.wy, sq.waypoints[0].x, sq.waypoints[0].y, true, 2.5)
         ) {
-          // 2. Funnel around the squad's current A* corner waypoint (small offset so edge soldiers don't clip corners)
+          // 2. Funnel around the squad's current A* corner waypoint. Keep 0.75×
+          // formation offsets: the old 0.14× compressed slots inside each
+          // other's physical diameter (siege engines/artillery are ~14u wide and
+          // jammed into a single point at every corner waypoint).
           const wp0 = sq.waypoints[0];
-          destX = wp0.x + s.offsetX * 0.14;
-          destY = wp0.y + s.offsetY * 0.14;
+          destX = wp0.x + s.offsetX * 0.75;
+          destY = wp0.y + s.offsetY * 0.75;
         } else if (
           sq.recentCornerWp &&
           sq.recentCornerWp.until > sim.timeAccumulator &&
           hasClearNavLine(sim.navGrid, s.side, s.wx, s.wy, sq.recentCornerWp.x, sq.recentCornerWp.y, true, 2.5)
         ) {
           // 3. Stragglers behind a fortress corner route cleanly via the corner waypoint the squad just rounded
-          destX = sq.recentCornerWp.x + s.offsetX * 0.12;
-          destY = sq.recentCornerWp.y + s.offsetY * 0.12;
+          destX = sq.recentCornerWp.x + s.offsetX * 0.75;
+          destY = sq.recentCornerWp.y + s.offsetY * 0.75;
         } else if (
           soldierAstarBudget > 0 &&
           (sim.timeAccumulator >= (s.personalPathAt ?? 0) || (s.stuckFrames ?? 0) >= 3)
@@ -7990,11 +10686,8 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
       // is comparable to the arrival radius, so it flips the desired heading
       // every tick and the soldier vibrates instead of settling. goalDist is
       // the distance to the soldier's own slot (rawGoalX/Y above).
-      const sepScale = goalDist < 12 ? Math.max(0, goalDist / 12) : 1;
-      const dx = destX - s.wx + sepX * 0.55 * sepScale;
-      const dy = destY - s.wy + sepY * 0.55 * sepScale;
-      const dist = Math.hypot(dx, dy);
-
+      let dx = destX - s.wx;
+      let dy = destY - s.wy;
       // Arrival distance grows with the unit's minimum turn radius: a horse
       // whose turn circle (~6.5u at cruise) is wider than the old fixed 1.8u
       // could orbit its slot forever without ever counting as arrived.
@@ -8002,7 +10695,23 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
       const arriveDist = Number.isFinite(turnRate)
         ? Math.max(1.8, Math.min(4, ((def.stats.turnRadius ?? 0) / WORLD_UNIT_METERS) * 0.1))
         : 1.8;
-      if (dist > arriveDist && !settledStop) {
+      // Kite-retreat: tujuan gerak sementara = titik menjauh dari musuh
+      // terdekat (menjaga jarak tembak), bukan slot formasi / arah ke musuh.
+      if (kiteRetreat && nearestEnemy) {
+        const ex = s.wx - nearestEnemy.wx;
+        const ey = s.wy - nearestEnemy.wy;
+        const el = Math.hypot(ex, ey) || 1;
+        dx = (ex / el) * 40;
+        dy = (ey / el) * 40;
+      }
+      if (!kiteRetreat) {
+        const avoided = steerAroundAllies(s, dx, dy, arriveDist);
+        dx = avoided.x;
+        dy = avoided.y;
+      }
+      const dist = Math.hypot(dx, dy);
+
+      if (kiteRetreat || (dist > arriveDist && (!settledStop || isChasingEnemy))) {
         const spdBoost =
           (isPlayerTeam(sim, s.side) && sim.timeAccumulator < sim.activeBuffs.attackerSpeedBoostUntil
             ? 1.35
@@ -8014,37 +10723,322 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
         // at full speed the horse's turn circle is wider than its arrival
         // radius, so it orbits instead of stopping. Slower => tighter turn
         // circle => it can spiral into its slot. Infantry (infinite turn
-        // rate) is unaffected.
-        const approach = Number.isFinite(turnRate)
-          ? Math.min(1, Math.max(0.15, dist / 12))
-          : 1;
-        const spd = def.stats.speed * 0.78 * 0.25 * mods.speedMult * spdBoost * approach;
-        const step = Math.min(dist, spd * dt);
-        const rad = Math.max(def.category === 'siege' ? 4.2 : 1.8, unitSpacingFor(sim, s.unitType) * 0.3);
-        const move = soldierMoveVector(s, dx, dy, dt);
-        // Real velocity (previously never set on this path, so the arrow
-        // renderer always fell back to slot direction and "moving" read 0).
-        s.vx = move.x * spd;
-        s.vy = move.y * spd;
+        // rate) is unaffected. Only apply this when the formation slot itself
+        // is nearly stationary — during a march the slot moves at ~0.92× the
+        // soldier's max speed, so slowing down here made cavalry/artillery
+        // permanently lag behind and oscillate around a point behind their slot.
+        const baseSpd =
+          def.stats.speed * 0.78 * 0.25 * mods.speedMult * spdBoost *
+          treeSlowFactorAt(sim, s.wx, s.wy) *
+          roadSpeedFactorAt(sim, s.wx, s.wy);
+        const slotSpeed = Math.hypot(sq.centerVx ?? 0, sq.centerVy ?? 0);
+        const slowApproach = Number.isFinite(turnRate) && slotSpeed < baseSpd * 0.5;
+        const approach = slowApproach ? Math.min(1, Math.max(0.5, dist / 14)) : 1;
+        // Catch-up boost: a soldier knocked out of its formation slot (crowd
+        // push, turn arc, regrouping after a move order) must be able to close
+        // the gap quickly instead of trailing behind for the whole march at the
+        // old 8% speed margin. Smooth ramp (1.0 → 1.35×) kicks in only when
+        // more than ~6u off-slot, so steady-state formation speed is unchanged.
+        const catchUp = kiteRetreat ? 1 : 1 + Math.min(0.35, Math.max(0, dist - 6) / 40);
+        // Sprint panik saat kite: lari menyelamatkan diri lebih cepat dari langkah mars.
+        const spd = baseSpd * approach * catchUp * (kiteRetreat ? 1.25 : 1);
+        let step = Math.min(dist, spd * dt);
         const prevWx = s.wx;
         const prevWy = s.wy;
-        const next = resolveObstacleCollision(
+        const now = sim.timeAccumulator;
+        const escaping = (s.cornerEscapeUntil ?? 0) > now && s.cornerEscapeAngle !== undefined;
+        const canReverse = def.category === 'siege' && Number.isFinite(turnRate);
+        let spdUsed = spd;
+        let reversing = canReverse && s.reversing === true;
+        if (reversing) {
+          if (now - (s.reverseStartedAt ?? now) > 15) {
+            s.reversing = false;
+            reversing = false;
+          } else if (canDriveTurnArc(s, Math.atan2(dy, dx), rad, baseSpd)) {
+            // Enough room behind us now: the forward turning arc is clear.
+            s.reversing = false;
+            reversing = false;
+          }
+        }
+        let moveX: number;
+        let moveY: number;
+        if (reversing) {
+          // Back straight along the sprite's facing axis (no sideways slide),
+          // capped at 25% of forward speed.
+          const h8 = worldHeadingFromFacing8(s.angle);
+          moveX = -Math.cos(h8);
+          moveY = -Math.sin(h8);
+          spdUsed = baseSpd * 0.25;
+          step = Math.min(dist, spdUsed * dt);
+        } else if (escaping) {
+          const h = worldHeadingFromFacing8(s.cornerEscapeAngle!);
+          moveX = Math.cos(h);
+          moveY = Math.sin(h);
+          s.angle = s.cornerEscapeAngle!;
+          s.heading = h;
+        } else {
+          const move = soldierMoveVector(s, dx, dy, dt);
+          moveX = move.x;
+          moveY = move.y;
+        }
+        let next = resolveObstacleCollision(
           sim.obstacleGrid,
-          s.wx + move.x * step,
-          s.wy + move.y * step,
+          prevWx + moveX * step,
+          prevWy + moveY * step,
           rad,
           s.side,
           s.id % 2 === 0 ? 1 : -1,
           dx,
           dy,
-          s.wx,
-          s.wy,
+          prevWx,
+          prevWy,
         );
+        let movedStep = Math.hypot(next.x - prevWx, next.y - prevWy);
+
+        // Corner pin escape: hysteresis on the 8-dir sprite facing can keep a
+        // unit walking straight into a building/wall corner while the bearing
+        // to its slot is already around the corner (advance -> pushed back ->
+        // advance ... jitter for seconds). When the chosen 8-dir vector is
+        // obstructed or makes no headway, lock onto the nearest 8-dir sector
+        // that slides along the obstruction toward the clear side and hold it
+        // briefly so it actually rounds the corner. Still strictly
+        // sprite-direction movement (no sideways sliding).
+        const goalLen0 = Math.hypot(dx, dy) || 1;
+        const gdx0 = dx / goalLen0;
+        const gdy0 = dy / goalLen0;
+        const forwardStep = ((next.x - prevWx) * gdx0 + (next.y - prevWy) * gdy0) / Math.max(step, 1e-6);
+        const hedged = next.hitStructure !== null || forwardStep < 0.35;
+        if (reversing) {
+          // While backing off: if the rear is blocked too, stop reversing and
+          // let the normal forward/corner-escape logic handle it next frame.
+          const backProg = ((next.x - prevWx) * moveX + (next.y - prevWy) * moveY) / Math.max(step, 1e-6);
+          if ((next.hitStructure !== null && backProg < 0.3) || movedStep < step * 0.25) {
+            s.reversing = false;
+          }
+        } else if (step > 1e-4) {
+          let released = false;
+          if (escaping) {
+            // Hand control back to normal facing only once the direct 8-dir
+            // toward the slot is clear over a short lookahead (a one-step gap
+            // inside the collider clearance margin is not "clear" yet).
+            const desiredAng = Math.atan2(dy, dx);
+            const directIdx = facing8FromVector(Math.cos(desiredAng), Math.sin(desiredAng));
+            const dh = worldHeadingFromFacing8(directIdx);
+            const look = Math.min(dist, Math.max(step * 10, 0.35));
+            const dprobe = resolveObstacleCollision(
+              sim.obstacleGrid,
+              prevWx + Math.cos(dh) * look,
+              prevWy + Math.sin(dh) * look,
+              rad,
+              s.side,
+              0,
+              undefined,
+              undefined,
+              prevWx,
+              prevWy,
+            );
+            const dpm = Math.hypot(dprobe.x - prevWx, dprobe.y - prevWy);
+            if (dprobe.hitStructure === null && dpm >= look * 0.85) {
+              s.cornerEscapeUntil = 0;
+              s.cornerEscapeAngle = undefined;
+              released = true;
+            }
+          }
+          if (released) {
+            // Normal facing resumes next frame.
+          } else if (escaping) {
+            // Committed sidestep must still have clear room ahead; if it is
+            // a dead end as well, drop the commitment so the next frame can
+            // pick another sector (stored preference tried first). Otherwise
+            // keep it alive — sliding along the wall face counts as hedged
+            // (little forward progress toward the slot yet) until the corner
+            // or end of the obstruction is actually cleared.
+            const look = Math.max(step * 4, 0.25);
+            const lp = resolveObstacleCollision(
+              sim.obstacleGrid,
+              prevWx + moveX * look,
+              prevWy + moveY * look,
+              rad,
+              s.side,
+              0,
+              undefined,
+              undefined,
+              prevWx,
+              prevWy,
+            );
+            const lpm = Math.hypot(lp.x - prevWx, lp.y - prevWy);
+            if (lpm < look * 0.35) {
+              s.cornerEscapeUntil = 0;
+            } else {
+              s.cornerEscapeUntil = now + 1.2;
+            }
+          } else if (hedged) {
+            let startedReverse = false;
+            if (canReverse && next.hitStructure !== null && forwardStep < 0.45) {
+              // Nose blocked against a building/corner: back straight along the
+              // sprite's facing axis (max 25% forward speed) to create room for
+              // the minimum turning radius. Reversal keeps s.angle unchanged.
+              const backH = worldHeadingFromFacing8(s.angle);
+              const bmx = -Math.cos(backH);
+              const bmy = -Math.sin(backH);
+              const rSpd = baseSpd * 0.25;
+              const rStep = Math.min(dist, rSpd * dt);
+              const look = Math.max(0.4, rStep * 8);
+              if (rStep > 1e-4) {
+                const lp = resolveObstacleCollision(
+                  sim.obstacleGrid,
+                  prevWx + bmx * look,
+                  prevWy + bmy * look,
+                  rad,
+                  s.side,
+                  0,
+                  undefined,
+                  undefined,
+                  prevWx,
+                  prevWy,
+                );
+                const lpm = Math.hypot(lp.x - prevWx, lp.y - prevWy);
+                if (lpm >= look * 0.45) {
+                  const rp = resolveObstacleCollision(
+                    sim.obstacleGrid,
+                    prevWx + bmx * rStep,
+                    prevWy + bmy * rStep,
+                    rad,
+                    s.side,
+                    0,
+                    undefined,
+                    undefined,
+                    prevWx,
+                    prevWy,
+                  );
+                  const rpm = Math.hypot(rp.x - prevWx, rp.y - prevWy);
+                  if (rpm >= rStep * 0.25) {
+                    s.reversing = true;
+                    s.reverseStartedAt = now;
+                    next = rp;
+                    movedStep = rpm;
+                    moveX = bmx;
+                    moveY = bmy;
+                    spdUsed = rSpd;
+                    step = rStep;
+                    startedReverse = true;
+                  }
+                }
+              }
+            }
+            if (!startedReverse) {
+              {
+                const desiredAng = Math.atan2(dy, dx);
+                const baseIdx = facing8FromVector(Math.cos(desiredAng), Math.sin(desiredAng));
+              const baseCenter = worldHeadingFromFacing8(baseIdx);
+              const desiredOffset = Math.atan2(
+                Math.sin(desiredAng - baseCenter),
+                Math.cos(desiredAng - baseCenter),
+              );
+              const ordered: { idx: FacingAngle8; diff: number; signed: number }[] = [];
+              for (let idx = 0; idx < 8; idx++) {
+                const h = worldHeadingFromFacing8(idx as FacingAngle8);
+                const signed = Math.atan2(Math.sin(h - desiredAng), Math.cos(h - desiredAng));
+                ordered.push({ idx: idx as FacingAngle8, diff: Math.abs(signed), signed });
+              }
+              ordered.sort((a, b) => {
+                if (Math.abs(a.diff - b.diff) > 1e-3) return a.diff - b.diff;
+                const am = Math.sign(a.signed) === Math.sign(desiredOffset) ? 0 : 1;
+                const bm = Math.sign(b.signed) === Math.sign(desiredOffset) ? 0 : 1;
+                return am - bm;
+              });
+              // If we've been sliding around this obstruction, keep the same
+              // side instead of flip-flopping when the slot's bearing crosses 0.
+              if (s.cornerEscapeAngle !== undefined) {
+                const keepIdx = ordered.findIndex((c) => c.idx === s.cornerEscapeAngle);
+                if (keepIdx > 0) {
+                  const [keep] = ordered.splice(keepIdx, 1);
+                  ordered.unshift(keep);
+                }
+              }
+              // Look ahead past the collider clearance margin (a single step
+              // can fit inside the 0.08u pushout cushion even when the sector
+              // is a dead end into the wall). Prefer the sector that slides
+              // with the most actual progress (usually along the obstacle face)
+              // so the unit does not grind into the corner with its 45° x-part.
+              const look = Math.max(step * 6, 0.3);
+              let bestIdx: FacingAngle8 | null = null;
+              let bestScore = -Infinity;
+              let bestNext: { x: number; y: number; hitStructure: PlacedStructure | null } | null = null;
+              let bestMx = 0;
+              let bestMy = 0;
+              let bestPm = 0;
+              for (const cand of ordered) {
+                if (cand.idx === s.angle || cand.diff > Math.PI * 0.75) continue;
+                const h = worldHeadingFromFacing8(cand.idx);
+                const mx = Math.cos(h);
+                const my = Math.sin(h);
+                const lp = resolveObstacleCollision(
+                  sim.obstacleGrid,
+                  prevWx + mx * look,
+                  prevWy + my * look,
+                  rad,
+                  s.side,
+                  0,
+                  undefined,
+                  undefined,
+                  prevWx,
+                  prevWy,
+                );
+                const lpm = Math.hypot(lp.x - prevWx, lp.y - prevWy);
+                if (lpm < look * 0.35) continue;
+                const sp = resolveObstacleCollision(
+                  sim.obstacleGrid,
+                  prevWx + mx * step,
+                  prevWy + my * step,
+                  rad,
+                  s.side,
+                  0,
+                  undefined,
+                  undefined,
+                  prevWx,
+                  prevWy,
+                );
+                const spm = Math.hypot(sp.x - prevWx, sp.y - prevWy);
+                if (spm < step * 0.25) continue;
+                const keepBonus = s.cornerEscapeAngle === cand.idx ? 0.15 : 0;
+                const score = lpm / look - 0.18 * (cand.diff / (Math.PI / 2)) + keepBonus;
+                if (score > bestScore) {
+                  bestScore = score;
+                  bestIdx = cand.idx;
+                  bestNext = sp;
+                  bestMx = mx;
+                  bestMy = my;
+                  bestPm = spm;
+                }
+              }
+              if (bestIdx !== null && bestNext) {
+                const h = worldHeadingFromFacing8(bestIdx);
+                s.angle = bestIdx;
+                s.heading = h;
+                s.cornerEscapeAngle = bestIdx;
+                s.cornerEscapeUntil = now + 1.2;
+                next = bestNext;
+                movedStep = bestPm;
+                moveX = bestMx;
+                moveY = bestMy;
+              }
+            }
+            }
+          } else if (s.cornerEscapeAngle !== undefined) {
+            s.cornerEscapeAngle = undefined;
+          }
+        } else if (escaping) {
+          s.cornerEscapeUntil = 0;
+        }
+        // Real velocity (previously never set on this path, so the arrow
+        // renderer always fell back to slot direction and "moving" read 0).
+        s.vx = moveX * spdUsed;
+        s.vy = moveY * spdUsed;
         s.wx = next.x;
         s.wy = next.y;
 
         // Detect corner pin / zero-progress stalls and trigger fast corner escape
-        const movedStep = Math.hypot(s.wx - prevWx, s.wy - prevWy);
         if (dist > 4 && (next.hitStructure !== null || movedStep < step * 0.3)) {
           s.stuckFrames = (s.stuckFrames ?? 0) + 1;
           if (s.stuckFrames >= 5 && soldierAstarBudget > 0 && sim.timeAccumulator >= (s.personalPathAt ?? 0)) {
@@ -8065,6 +11059,7 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
         s.vx = 0;
         s.vy = 0;
         s.stuckFrames = 0;
+        s.reversing = false;
         s.animState = nearestEnemy ? 'idle' : 'rest';
       }
     }
@@ -8072,6 +11067,35 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
 
   // Symmetric 2-body physics collision resolution so colliding soldiers/squads both yield naturally
   resolveSoldierPhysicsCollisions(sim);
+
+  // Record 20 Hz ghost trail (max 100 pts = 5s) strictly for the clicked Balance Lab unit
+  if (sim.sandboxMode && sim.debugTrailSoldierId != null) {
+    for (let i = 0; i < sim.soldiers.length; i++) {
+      const s = sim.soldiers[i];
+      if (s.id !== sim.debugTrailSoldierId || !s.alive) continue;
+      if (sim.timeAccumulator >= (s.debugTrailNextAt ?? 0)) {
+        if (!s.debugTrail) s.debugTrail = [];
+        const h8 = worldHeadingFromFacing8(s.angle);
+        const prev = s.debugTrail.length > 0 ? s.debugTrail[s.debugTrail.length - 1] : null;
+        if (prev) {
+          const mdx = s.wx - prev.x;
+          const mdy = s.wy - prev.y;
+          const mw = Math.hypot(mdx, mdy);
+          if (mw > 0.05) {
+            const mAng = Math.atan2(mdy, mdx);
+            const errDeg = (Math.abs(Math.atan2(Math.sin(mAng - h8), Math.cos(mAng - h8))) * 180) / Math.PI;
+            if (errDeg > 45 && mw > 0.6) {
+              // reserved for future debug if needed
+            }
+          }
+        }
+        s.debugTrail.push({ x: s.wx, y: s.wy, h: h8 });
+        if (s.debugTrail.length > 100) s.debugTrail.splice(0, s.debugTrail.length - 100);
+        s.debugTrailNextAt = sim.timeAccumulator + 0.05; // 20 samples/sec
+      }
+      break;
+    }
+  }
 
   // Update projectiles
   for (let i = sim.projectiles.length - 1; i >= 0; i--) {
@@ -8148,7 +11172,7 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
                   : 1;
               const armorScale = p.blendMode === 'additive' || p.weight === 0 ? 0.1 : 0.2;
               const armor =
-                UNIT_DEFINITIONS[victim.unitType].stats.defense *
+                getUnitStatsForSide(sim, victim.side, victim.unitType).defense *
                 (victimSq?.defMult ?? 1) *
                 vMoraleMods.defMult *
                 armorScale;
@@ -8158,6 +11182,21 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
               const finalDmg = Math.max(4, (p.damage * falloff - armor) * defBuffMult * shieldMitigation);
               if (p.unitType) recordBalanceDamage(sim, p.side, p.unitType, finalDmg);
               victim.hp -= finalDmg;
+              // Impulse proyektil (kg·m/s) = berat × kecepatan mulut senjata tema (m/s).
+              // Catatan: p.speed runtime = fraksi penerbangan/detik, BUKAN m/s.
+              const muzzleMps = p.unitType
+                ? Math.max(5, resolveUnitProjectileSpec(sim, p.unitType).speed || 38)
+                : 38;
+              const projImpulseKgMs = Math.max(0.05, p.weight || 0.05) * muzzleMps;
+              // Getar kena pukul konsisten fisika terpental: Δv = impulse / massa korban
+              const dvShakeMps =
+                projImpulseKgMs /
+                Math.max(30, getUnitStatsForSide(sim, victim.side, victim.unitType).massKg ?? 85);
+              if (victim.hp > 0) {
+                const hImp = Math.min(2.2, Math.max(0.3, Math.log10(1 + dvShakeMps * 10)));
+                victim.hitShake = Math.max(victim.hitShake ?? 0, 0.10 + 0.07 * hImp);
+                victim.hitShakeMag = Math.max(victim.hitShakeMag ?? 0, Math.min(0.9, (0.8 + 1.0 * hImp) * 0.25));
+              }
               hitCount++;
               // Ryan 19 Des: unit dengan attack/impact SFX kustom (atau 'none')
               // = hanya suara pilihan user; grunt generik tidak bertumpuk.
@@ -8179,9 +11218,11 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
                   isSingleTarget ? p.startY : p.targetY,
                   isHeavyImpact,
                   p.unitType ? { side: p.side, unitType: p.unitType } : undefined,
-                  isSingleTarget
-                    ? undefined
-                    : { radialBlastDistRatio: dist / Math.max(1, impactRadius) },
+                  {
+                    projWeight: p.weight,
+                    impulseKgMs: projImpulseKgMs,
+                    ...(isSingleTarget ? {} : { radialBlastDistRatio: dist / Math.max(1, impactRadius) }),
+                  },
                 );
               }
             }
@@ -8193,20 +11234,62 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
       const expScale = impFx.explosionScale;
       const expRgb: [number, number, number] = impFx.explosionColor ?? [p.color[0], p.color[1], p.color[2]];
 
+      // Projectile travel direction & kinetic energy scaling for dusty impacts
+      const pdx = p.targetX - p.startX;
+      const pdy = p.targetY - p.startY;
+      const pLen = Math.hypot(pdx, pdy) || 1;
+      const pDirX = pdx / pLen;
+      const pDirY = pdy / pLen;
+      const pWeight = Math.max(0.02, p.weight || 0.02);
+      const pSpeed = Math.max(20, p.speed || 40);
+      const kinetic = Math.max(0.01, pWeight * pSpeed * 0.04);
+      // Small bullets/arrows -> ~0.35; heavy artillery/shells -> ~1.5..2.3
+      const energyScale = Math.min(2.3, Math.max(0.32, Math.log10(1 + kinetic * 2.2) * 1.05));
+
+      // Subtle kinetic dust puff for small/light impacts (arrows, rifles, plasma bolts)
+      if (expScale > 0 && p.areaRadius < 6 && p.siegeDamage < 25 && sim.particles.length < 720) {
+        if (Math.random() < 0.55) {
+          const dSz = (0.34 + Math.random() * 0.14) * energyScale * Math.min(1.4, expScale) * 0.8;
+          sim.particles.push({
+            wx: p.targetX + (Math.random() - 0.5) * 2.4,
+            wy: p.targetY + (Math.random() - 0.5) * 2.4,
+            wz: 2,
+            vx: (pDirX * (5 + Math.random() * 5) + (Math.random() - 0.5) * 4) * 0.4,
+            vy: (pDirY * (5 + Math.random() * 5) + (Math.random() - 0.5) * 4) * 0.4,
+            vz: (4 + Math.random() * 4) * 0.4,
+            life: (0.42 + Math.random() * 0.25) * 2.0,
+            maxLife: 1.34,
+            r: 0.82,
+            g: 0.76,
+            b: 0.64,
+            a: 0.36,
+            size: dSz,
+            spriteKind: 'smoke',
+            windX: pDirX * 1.8,
+            windY: pDirY * 1.8,
+            drag: 1.1,
+            swirlPhase: Math.random() * Math.PI * 2,
+            swirlSpeed: (Math.random() < 0.5 ? -1 : 1) * (0.9 + Math.random() * 0.7),
+            shrinkFade: true,
+          });
+        }
+      }
+
       // Ryan 19 Des: SUARA KENA (Impact SFX) — sekali per proyektil saat mengenai.
       const impactSfxId = resolveUnitImpactSfx(sim, p.unitType);
       if (impactSfxId !== 'auto' && impactSfxId !== 'none') {
         playUnitAttackSfx(impactSfxId, 1);
       } else if (impactSfxId === 'auto' && (p.areaRadius >= 6 || p.siegeDamage >= 25)) {
-        // Default 'auto': proyektil besar/berat boom ledakan saat kena; panah
-        // kecil senyap (grunt korban generik yang mengisi).
-        soundFX.playSiegeImpact();
+        // Default 'auto': heavier projectiles trigger a deeper, longer rumble!
+        soundFX.playSiegeImpact(energyScale);
       }
 
       if ((p.blendMode === 'additive' && hitCount > 0) || (expScale > 1.15 && hitCount > 0 && p.areaRadius < 6)) {
-        // Ryan 19 Des: laser impact generik hanya untuk proyektil tanpa suara kustom.
+        // Ryan 19 Des: laser impact generik hanya untuk proyektil laser kecil (bukan artileri/tank additive).
         if (
           p.blendMode === 'additive' &&
+          p.areaRadius < 6 &&
+          p.siegeDamage < 25 &&
           resolveUnitAttackSfx(sim, p.unitType) === 'auto' &&
           impactSfxId === 'auto' &&
           Math.random() < 0.2
@@ -8235,32 +11318,69 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
         }
       }
 
+      // Ryan 23 Des: POHON ikut kena benturan — gradasi radius tergantung jenis
+      // proyektil. Panah api & plasma = radius lebar + serpihan terbakar; ledakan
+      // artileri = radius area ×2 dengan damage siege; anak panah biasa hanya
+      // menggerus tipis (1 unit ≈ 0.3 m, jadi radius 26-30 ≈ 8-9 m).
+      {
+        let treeRadius = 4.5;
+        let treeDmg = Math.min(7, Math.max(2.5, p.damage * 0.5));
+        let treeFire = false;
+        if (p.kind === 'fire_arrow') {
+          treeRadius = Math.max(26, p.areaRadius * 2);
+          treeDmg = Math.max(22, p.siegeDamage * 0.8);
+          treeFire = true;
+        } else if (p.kind === 'plasma' || p.blendMode === 'additive') {
+          treeRadius = Math.max(30, p.areaRadius * 2);
+          treeDmg = Math.max(30, p.siegeDamage * 0.9);
+          treeFire = true;
+        } else if (p.areaRadius >= 6 || p.siegeDamage >= 25) {
+          treeRadius = Math.max(28, p.areaRadius * 2);
+          treeDmg = Math.max(20, p.siegeDamage * 0.75);
+        }
+        damageTreesNear(sim, p.targetX, p.targetY, treeRadius, treeDmg, treeFire);
+      }
+
       if (p.areaRadius >= 6 || p.siegeDamage >= 25) {
         const wall = findNearestEnemyStructureTarget(sim.structures, p.targetX, p.targetY, p.side, (a, b) => isHostile(sim, a, b));
         if (wall && wall.distSq < 900) {
-          applyStructureDamage(sim, wall.st, p.siegeDamage, p.kind === 'plasma' ? 'Artileri Plasma' : 'Artileri Berat');
+          // Ryan 22 Des: damage artileri (kategori siege) ikut ×structureHpMult —
+          // pace artileri vs benteng tetap walau HP struktur naik ×mult.
+          const srcCat = p.unitType ? UNIT_DEFINITIONS[p.unitType as UnitTypeId]?.category : undefined;
+          const pMult = srcCat === 'siege' ? structureHpMultFor(sim, wall.st.ownerSide) : 1;
+          applyStructureDamage(sim, wall.st, p.siegeDamage * pMult, p.kind === 'plasma' ? 'Artileri Plasma' : 'Artileri Berat');
         }
         if (expScale > 0 && sim.particles.length < 750) {
-          const puffCount = Math.min(12, Math.max(2, Math.round((p.areaRadius >= 10 ? 5 : 3) * expScale)));
+          const puffScale = Math.min(2.4, Math.max(0.65, expScale * energyScale)) * 0.8;
+          const puffCount = Math.min(16, Math.max(3, Math.round((p.areaRadius >= 10 ? 6 : 4) * (puffScale / 0.8))));
           for (let f = 0; f < puffCount; f++) {
             const ang = (f / puffCount) * Math.PI * 2 + Math.random() * 0.5;
-            const spd = (6 + Math.random() * 14) * Math.max(0.7, expScale);
-            const isFire = f < Math.ceil(puffCount * 0.55);
+            const spd = (6 + Math.random() * 14) * Math.max(0.7, puffScale) * 0.5;
+            const isFire = f < Math.ceil(puffCount * 0.45);
+            // Dust puffs drift slowly along the projectile's direction of travel (0.8x area, 2x slower fade/drift).
+            const forwardBias = (isFire ? 3 : 8 + Math.random() * 6) * 0.4;
+            const lifeDur = (isFire ? 0.45 : 1.05 + 0.35 * energyScale) + Math.random() * 0.45;
             sim.particles.push({
-              wx: p.targetX + (Math.random() - 0.5) * 6,
-              wy: p.targetY + (Math.random() - 0.5) * 6,
+              wx: p.targetX + (Math.random() - 0.5) * 4.8 * Math.min(1.8, energyScale),
+              wy: p.targetY + (Math.random() - 0.5) * 4.8 * Math.min(1.8, energyScale),
               wz: 2 + Math.random() * 3,
-              vx: Math.cos(ang) * spd,
-              vy: Math.sin(ang) * spd,
-              vz: (isFire ? 10 : 14) + Math.random() * 12,
-              life: (isFire ? 0.45 : 0.85) + Math.random() * 0.45,
-              maxLife: isFire ? 0.8 : 1.3,
-              r: isFire && impFx.explosionColor ? expRgb[0] : 1,
-              g: isFire && impFx.explosionColor ? expRgb[1] : 1,
-              b: isFire && impFx.explosionColor ? expRgb[2] : 1,
-              a: isFire ? 0.92 : 0.65,
-              size: (isFire ? 0.9 : 1.1) * Math.min(2.0, Math.max(0.6, expScale)),
+              vx: Math.cos(ang) * spd + pDirX * forwardBias,
+              vy: Math.sin(ang) * spd + pDirY * forwardBias,
+              vz: ((isFire ? 9 : 11) + Math.random() * 10 * Math.min(1.6, energyScale)) * 0.45,
+              life: lifeDur * 2.0,
+              maxLife: (isFire ? 0.8 : 1.45 + 0.35 * energyScale) * 2.0,
+              r: isFire ? (impFx.explosionColor ? expRgb[0] : 1) : 0.78 + Math.random() * 0.1,
+              g: isFire ? (impFx.explosionColor ? expRgb[1] : 1) : 0.72 + Math.random() * 0.08,
+              b: isFire ? (impFx.explosionColor ? expRgb[2] : 1) : 0.60 + Math.random() * 0.08,
+              a: isFire ? 0.92 : 0.68,
+              size: (isFire ? 0.85 : 1.15) * Math.min(2.3, Math.max(0.55, puffScale)),
               spriteKind: isFire ? 'fire' : 'smoke',
+              windX: pDirX * (isFire ? 1.25 : 3.25),
+              windY: pDirY * (isFire ? 1.25 : 3.25),
+              drag: isFire ? 0.9 : 1.05,
+              swirlPhase: Math.random() * Math.PI * 2,
+              swirlSpeed: (Math.random() < 0.5 ? -1 : 1) * (0.6 + Math.random() * 0.8),
+              shrinkFade: true,
             });
           }
           const emberCount = Math.min(18, Math.max(2, Math.round(7 * expScale)));
@@ -8286,6 +11406,20 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
         }
       }
       sim.projectiles.splice(i, 1);
+    }
+  }
+
+  // Ryan 23 Des: TITIK TEMPUR → HP POHON. Tiap 0.5 dtk, prajurit yang sedang
+  // adu jarak dekat (anim attack, kategori melee/cavalry) menggerus HP pohon
+  // di sekitarnya secara gradasi (radius ≈ 9 m) — hutan di tepi garis tempur
+  // perlahan roboh makin lama makin banyak.
+  if (sim.tick % TREE_CLASH_SWEEP_TICKS === 0) {
+    for (let i = 0; i < sim.soldiers.length; i++) {
+      const s = sim.soldiers[i];
+      if (!s.alive || s.animState !== 'attack') continue;
+      const cat = UNIT_DEFINITIONS[s.unitType].category;
+      if (cat !== 'infantry' && cat !== 'cavalry') continue;
+      damageTreesNear(sim, s.wx, s.wy, TREE_CLASH_RADIUS, TREE_CLASH_HIT, false);
     }
   }
 
@@ -8335,12 +11469,19 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
     }
   }
 
-  // Update particles
+  // Update particles (supports velocity drag, directional wind drift, and swirling dust)
   for (let i = sim.particles.length - 1; i >= 0; i--) {
     const pt = sim.particles[i];
-    pt.wx += pt.vx * dt;
-    pt.wy += pt.vy * dt;
+    if (pt.drag && pt.drag > 0) {
+      const damp = Math.max(0, 1 - pt.drag * dt);
+      pt.vx *= damp;
+      pt.vy *= damp;
+      pt.vz *= damp;
+    }
+    pt.wx += (pt.vx + (pt.windX ?? 0)) * dt;
+    pt.wy += (pt.vy + (pt.windY ?? 0)) * dt;
     pt.wz += pt.vz * dt;
+    if (pt.swirlSpeed) pt.swirlPhase = (pt.swirlPhase ?? 0) + pt.swirlSpeed * dt;
     pt.life -= dt;
     if (pt.life <= 0) {
       sim.particles.splice(i, 1);
@@ -8363,8 +11504,12 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
     if ((sim.tick + i) % 8 === 0) {
       const cx = Math.floor(c.wx / CELL);
       const cy = Math.floor(c.wy / CELL);
-      for (let dy = -2; dy <= 2 && !danger; dy++) {
-        for (let dx = -2; dx <= 2 && !danger; dx++) {
+      // PLAN-BBOX-1M F10d: jendela +-3 sel (84 unit), bukan +-2 (56 unit):
+      // radius bahaya 68 unit > 2 sel (CELL 28) sehingga musuh 57-68 unit
+      // jauhnya searah sumbu (3 sel) lolos dari pencarian dan warga berhenti
+      // lari di tengah jalan (probe: stuck di dSafe ~58).
+      for (let dy = -3; dy <= 3 && !danger; dy++) {
+        for (let dx = -3; dx <= 3 && !danger; dx++) {
           const b = buckets.get(((cx + dx + 512) << 12) | (cy + dy + 512));
           if (!b) continue;
           for (let k = 0; k < b.length; k++) {
@@ -8377,16 +11522,16 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
         }
       }
     }
-    if (danger) {
+    // PLAN-BBOX-1M F10d: latch mode lari (lihat field fleeing).
+    if ((sim.tick + i) % 8 === 0) c.fleeing = danger;
+    if (danger || c.fleeing) {
       const dx = c.safeX - c.wx;
       const dy = c.safeY - c.wy;
       const dist = Math.hypot(dx, dy);
       if (dist > 6) {
-        const step = Math.min(dist, c.speed * 1.65 * dt);
-        c.wx += (dx / dist) * step;
-        c.wy += (dy / dist) * step;
-        c.angle = facing8FromVector(dx, dy);
-        c.isMoving = true;
+        moveCitizenStep(sim, c, c.safeX, c.safeY, c.speed * 1.65, dt);
+        // PLAN-BBOX-1M F10b: warga yang lari tidak membawa timer stuck lama.
+        c.checkX = c.wx; c.checkY = c.wy; c.stuckTime = 0;
       } else {
         c.isMoving = false;
       }
@@ -8407,12 +11552,30 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
       c.wpIdx = (c.wpIdx + 1) % c.waypoints.length;
       c.waitTimer = c.role === 'farmer' ? 1.8 : 0.9 + ((c.id * 13) % 7) * 0.25;
       c.isMoving = false;
+      c.checkX = c.wx; c.checkY = c.wy; c.stuckTime = 0;
     } else {
-      const step = Math.min(dist, c.speed * dt);
-      c.wx += (dx / dist) * step;
-      c.wy += (dy / dist) * step;
-      c.angle = facing8FromVector(dx, dy);
-      c.isMoving = true;
+      // PLAN-BBOX-1M F10b: timeout stuck — bila tidak maju >=2 unit selama
+      // 6 detik (mis. waypoint jatuh di zona bangunan / sudut tembok),
+      // lewati waypoint ini daripada jalan di tempat selamanya.
+      const moved = Math.hypot(c.wx - (c.checkX ?? c.wx), c.wy - (c.checkY ?? c.wy));
+      let skipped = false;
+      if (moved >= 2) {
+        c.checkX = c.wx;
+        c.checkY = c.wy;
+        c.stuckTime = 0;
+      } else {
+        c.stuckTime = (c.stuckTime ?? 0) + dt;
+        if (c.stuckTime >= 6) {
+          c.wpIdx = (c.wpIdx + 1) % c.waypoints.length;
+          c.waitTimer = 0;
+          c.stuckTime = 0;
+          c.checkX = c.wx;
+          c.checkY = c.wy;
+          c.isMoving = false;
+          skipped = true;
+        }
+      }
+      if (!skipped) moveCitizenStep(sim, c, wp.x, wp.y, c.speed, dt);
     }
   }
 
@@ -8590,7 +11753,15 @@ export function createBalanceLabMap(): FortressMapData {
     heightmap: flat,
     noAutoNature: true,
     splines: [],
-    townBounds: [],
+    // Small home bounds aligned with each side's lab corner (attacker bottom-left
+    // rally/gate, defender top-right). Without these the engine falls back to the
+    // default 1000-map castle bounds, making move orders inside the 400u lab get
+    // misclassified as "inside own base" and sending retreat/defend posts to the
+    // wrong corner.
+    townBounds: [
+      { minX: 30, minY: 235, maxX: 160, maxY: 370, centerX: 95, centerY: 302 },
+      { minX: 240, minY: 30, maxX: 370, maxY: 165, centerX: 305, centerY: 98 },
+    ],
     placedStructures: [],
     battleSlots: [
       {
@@ -8678,6 +11849,22 @@ export function createBalanceLabSimulation(opts: {
   sim.sandboxFirstBloodAt = undefined;
   sim.balanceStats = {};
   sim.structures = [];
+  // Rebuild the obstacle/nav grids from the now-empty structure list.
+  // createInitialSiegeSimulation derived a full default castle from the empty
+  // Balance Lab map (invisible walls/camp/palisade) and baked it into both
+  // grids; clearing sim.structures alone left phantom colliders that pinned
+  // and jittered squads on otherwise empty ground.
+  const labTeamBySide: Record<string, number> = {};
+  for (const f of sim.factions) labTeamBySide[f.side] = f.teamId;
+  sim.obstacleGrid = buildObstacleGrid(
+    [],
+    sim.landscape.worldSize,
+    sim.landscape.forestZones,
+    labTeamBySide,
+    sim.landscape,
+  );
+  rebuildNavGrid(sim.navGrid, sim.obstacleGrid);
+  sim.navVersion += 1;
   sim.squads = [];
   sim.soldiers = [];
   sim.ambientCitizens = [];
@@ -8724,6 +11911,7 @@ export function createBalanceLabSimulation(opts: {
     f.economy.incomeGoldGross = 0;
     f.economy.incomeGrain = 0;
     f.economy.upkeepGold = 0;
+    f.economy.repairGoldRate = 0;
     f.economy.civilianPop = 0;
     f.economy.militaryPop = 0;
     f.economy.hasBarracks = true;
@@ -8960,19 +12148,63 @@ export function buildWebGLFrameData(
   viewportH: number,
   showTrajectories = true,
   zoom = 1,
+  extraAtlases?: PixelSpriteAtlas[],
 ) {
   const sprites: SpriteDrawItem[] = [];
   const shadows: SpriteDrawItem[] = [];
   const useSepShadows = atlas.hasSeparatedShadows();
+  const resolveSideAtlas = (side?: FactionSide): { a: PixelSpriteAtlas; idx: number } => {
+    const idx = (side && sim.sideAtlasIndex?.[side]) || 0;
+    if (idx > 0 && extraAtlases && extraAtlases[idx - 1]) {
+      return { a: extraAtlases[idx - 1], idx };
+    }
+    return { a: atlas, idx: 0 };
+  };
+  const townBlendRadius = Math.max(40, sim.townBlendRadius ?? 220);
+  const hasTownFloraBlend = Boolean(extraAtlases && extraAtlases.length > 0 && sim.townAtlasIndex?.some((v) => v > 0));
+  const resolveWorldAtlas = (wx: number, wy: number): { a: PixelSpriteAtlas; idx: number } => {
+    if (!hasTownFloraBlend || !sim.townAtlasIndex || !extraAtlases) {
+      return { a: atlas, idx: 0 };
+    }
+    let bestIdx = 0;
+    let bestWeight = 0;
+    const tbList = sim.landscape.townBounds;
+    for (let i = 0; i < tbList.length && i < sim.townAtlasIndex.length; i++) {
+      const aIdx = sim.townAtlasIndex[i] ?? 0;
+      if (aIdx <= 0 || !extraAtlases[aIdx - 1]) continue;
+      const tb = tbList[i];
+      const dx = Math.max(tb.minX - wx, wx - tb.maxX, 0);
+      const dy = Math.max(tb.minY - wy, wy - tb.maxY, 0);
+      const dist = Math.max(dx, dy);
+      if (dist >= townBlendRadius) continue;
+      // Smoothstep falloff matching TERRAIN_FS blend zone
+      const t = Math.max(0, Math.min(1, dist / townBlendRadius));
+      const w = 1 - t * t * (3 - 2 * t);
+      if (w > bestWeight) {
+        bestWeight = w;
+        bestIdx = aIdx;
+      }
+    }
+    if (bestIdx <= 0 || bestWeight <= 0.02) return { a: atlas, idx: 0 };
+    // Deterministic hash per prop position so flora transitions organically without flickering
+    const s = Math.sin(wx * 12.9898 + wy * 78.233) * 43758.5453;
+    const h = s - Math.floor(s);
+    if (h < Math.min(1, bestWeight * 1.15)) {
+      return { a: extraAtlases[bestIdx - 1], idx: bestIdx };
+    }
+    return { a: atlas, idx: 0 };
+  };
   const pushShadow = (
     key: string,
     isoX: number,
     isoY: number,
     alpha = 1,
     scale = 1,
+    srcAtlas: PixelSpriteAtlas = atlas,
+    atlasIndex = 0,
   ) => {
-    if (!useSepShadows) return;
-    const sr = atlas.getGroundShadowSprite(key);
+    if (!srcAtlas.hasSeparatedShadows()) return;
+    const sr = srcAtlas.getGroundShadowSprite(key);
     if (!sr) return;
     const sw = sr.w * scale;
     const sh = sr.h * scale;
@@ -8991,6 +12223,7 @@ export function buildWebGLFrameData(
       tintB: 1,
       tintA: alpha,
       emissive: 0,
+      atlasIndex,
       // Ryan 19 Des: hanya bangunan & pohon yang boleh menggelapkan sprite lewat
       // data tinggi bayangan; caster bergerak (unit_/scatter_ kecil, warga) cukup
       // menggelapkan tanah — bayangan mesin siege dulu menggelapkan badannya
@@ -9002,13 +12235,22 @@ export function buildWebGLFrameData(
   const lines: LineDrawItem[] = [];
   const projLines: LineDrawItem[] = [];
   const torchesWorld: { x: number; y: number }[] = [];
-  const animFrame = Math.floor(sim.timeAccumulator * 4) % 4;
+  // Ryan 24 Des: semua animasi aset dipercepat 3x (12fps tick).
+  // Tick MENTAH (tanpa % 8) agar getUnitSprite/getStructureSprite bisa modulo
+  // frame count aslinya. Dulu tick di-wrap % 8 dulu: aset 6 frame jadi
+  // 0,1,2,3,4,5,0,1 | 0,1,... (frame 0-1 dobel tiap siklus) — animasi patah.
+  const animTick = Math.floor(sim.timeAccumulator * 12);
+  const animFrame = animTick % 8; // banner/tree: siklus tetap 8 tick
+  // Fauna (scatter 2 frame langkah) pakai tick 4fps: 2 frame bergantian tiap
+  // 0,25 dtk (siklus 0,5 dtk). Tick mentah; getScatterSprite yang modulo.
+  const scatterTick = Math.floor(sim.timeAccumulator * 4);
   const viewWorldW = viewportW / Math.max(0.25, zoom);
   const viewWorldH = viewportH / Math.max(0.25, zoom);
   const uiScale = 1 + (zoom - 1) * 0.45;
 
   // 1. Animated multi-tree forest groves from continuous landscape (4-frame wind sway + spatial phase wave)
-  const treeBaseTick = Math.floor(sim.timeAccumulator * 1.4);
+  // Ryan 24 Des: animasi aset 3x.
+  const treeBaseTick = Math.floor(sim.timeAccumulator * 4.2);
   for (let i = 0; i < sim.landscape.trees.length; i++) {
     const t = sim.landscape.trees[i];
     // Fast conservative iso frustum reject before height/fog/atlas lookups
@@ -9023,7 +12265,9 @@ export function buildWebGLFrameData(
     }
     const treePhase = Math.abs(Math.floor(t.x * 0.09 + t.y * 0.05)) % 8;
     const treeFrame = (treeBaseTick + treePhase) % 8;
-    const r = atlas.getTreeSprite(t.variant, t.flip, t.sizeTier, treeFrame);
+    const { a: tAtlas, idx: tAtlasIdx } = resolveWorldAtlas(t.x, t.y);
+    // Ryan 23 Des: pohon yang HP-nya habis dirender sebagai varian runtuh (statis).
+    const r = tAtlas.getTreeSprite(t.variant, t.flip, t.sizeTier, t.collapsed ? 0 : treeFrame, t.collapsed);
     const tFog = sampleFogAt(sim, t.x, t.y);
     const tFogMul = tFog < 80 ? 0.24 : tFog < 180 ? 0.72 : 1.0;
     sprites.push({
@@ -9042,11 +12286,18 @@ export function buildWebGLFrameData(
       tintB: t.tint * tFogMul,
       tintA: 1,
       emissive: 0,
+      atlasIndex: tAtlasIdx,
     });
-    if (useSepShadows) {
+    if (tAtlas.hasSeparatedShadows()) {
       const v6 = Math.abs(t.variant) % 6;
       const shIdx = v6 >= 4 ? v6 : (Math.abs(t.variant) % 4) + (t.flip ? 4 : 0) + (t.sizeTier === 1 ? 8 : 0);
-      pushShadow(`tree_${shIdx}`, iso.x, iso.y, tFogMul);
+      // Pohon runtuh pakai bayangan varian _breached; kalau atlas belum punya
+      // rect itu (atlas lama), jatuh ke bayangan pohon utuh supaya bayangan
+      // TIDAK hilang (Ryan 23 Des).
+      const breachedShKey = `tree_${v6}_breached`;
+      const shKey = t.collapsed && tAtlas.getGroundShadowSprite(breachedShKey) ? breachedShKey : `tree_${shIdx}`;
+      // Bayangan tetap dirender penuh di area fog of war (Ryan 24 Des)
+      pushShadow(shKey, iso.x, iso.y, 1, 1, tAtlas, tAtlasIdx);
     }
   }
 
@@ -9057,7 +12308,8 @@ export function buildWebGLFrameData(
     if (flatIsoX < camX - 28 || flatIsoX > camX + viewWorldW + 28) continue;
     const flatIsoY = (sc.x + sc.y) * 0.56;
     if (flatIsoY < camY - 28 || flatIsoY > camY + viewWorldH + 96) continue;
-    const r = atlas.getScatterSprite(sc.kind);
+    const { a: scAtlas, idx: scAtlasIdx } = resolveWorldAtlas(sc.x, sc.y);
+    const r = scAtlas.getScatterSprite(sc.kind);
     if (!r) continue;
     const h = sampleHeightAt(sim.landscape, sc.x, sc.y);
     const iso = worldToIso25D(sc.x, sc.y, h);
@@ -9082,14 +12334,15 @@ export function buildWebGLFrameData(
       tintB: sc.tint * scFogMul,
       tintA: 1,
       emissive: 0,
+      atlasIndex: scAtlasIdx,
     });
-    if (useSepShadows) {
-      pushShadow(`scatter_${sc.kind}`, iso.x, iso.y, scFogMul);
+    if (scAtlas.hasSeparatedShadows()) {
+      pushShadow(`scatter_${sc.kind}`, iso.x, iso.y, 1, 1, scAtlas, scAtlasIdx);
     }
   }
 
   // 2. 4-Angle Fortress & Town Structures + Ownership Flags + Repair/Damage Bars
-  const structFrame = Math.floor(sim.timeAccumulator * 4) % 4;
+  const structFrame = animTick;
   for (const st of sim.structures) {
     if (st.type === 'none' || st.type === 'moat') continue;
     const rawH = sampleHeightAt(sim.landscape, st.x, st.y);
@@ -9110,7 +12363,11 @@ export function buildWebGLFrameData(
     ) {
       torchesWorld.push({ x: st.x, y: st.y });
     }
-    const r = atlas.getStructureSprite(st.type, st.angle, Boolean(st.breached), structFrame);
+    const { a: stAtlas, idx: stAtlasIdx } = resolveSideAtlas(st.ownerSide);
+    // Per-structure phase offset (from coordinates) so sway/blink cycles are
+    // spread out — neighbouring buildings never wobble in perfect sync.
+    const structPhase = (Math.floor(st.x * 12.9) + Math.floor(st.y * 7.7)) % 8;
+    const r = stAtlas.getStructureSprite(st.type, st.angle, Boolean(st.breached), structFrame + structPhase);
     const ext = getStructureHalfExtents(st);
     const isBuilding = Boolean(st.isUnderConstruction);
     const buildProg = Math.max(0, Math.min(1, st.buildProgress ?? 0));
@@ -9118,38 +12375,72 @@ export function buildWebGLFrameData(
     const stFog = sampleFogAt(sim, st.x, st.y);
     const stFogMul = stFog < 80 ? 0.24 : stFog < 180 ? 0.72 : 1.0;
     const drawH = r.h;
-    sprites.push({
-      sortY:
-        st.type === 'bridge'
-          ? iso.y - 45
-          : st.type === 'rice_paddy'
-            ? iso.y - 75
-            : iso.y + (ext?.sortOffset ?? 0),
-      depth: iso.y + h * 1.70 + (st.type === 'bridge' || st.type === 'rice_paddy' ? -8.0 : 0),
-      x: iso.x - r.w * r.anchorX,
-      y: iso.y - drawH * r.anchorY,
-      w: r.w,
-      h: drawH,
-      u0: r.u0,
-      v0: r.v0,
-      u1: r.u1,
-      v1: r.v1,
-      tintR: (1 + repairPulse * 0.8) * stFogMul,
-      tintG: (1 + repairPulse * 0.65) * stFogMul,
-      tintB: (1 - repairPulse * 0.2) * stFogMul,
-      tintA: isBuilding ? 0.58 + 0.34 * buildProg : 1,
-      emissive: st.type === 'forge' && !st.breached && stFog >= 180 ? 0.25 : repairPulse * stFogMul,
-      floor: st.type === 'bridge' || st.type === 'rice_paddy',
-    });
-    if (useSepShadows && !isBuilding && st.type !== 'bridge' && st.type !== 'rice_paddy') {
+    const pushStructSprite = (u0: number, u1: number, sx: number, sw: number, sortY: number, depth: number) => {
+      sprites.push({
+        sortY,
+        depth,
+        x: sx,
+        y: iso.y - drawH * r.anchorY,
+        w: sw,
+        h: drawH,
+        u0,
+        v0: r.v0,
+        u1,
+        v1: r.v1,
+        tintR: (1 + repairPulse * 0.8) * stFogMul,
+        tintG: (1 + repairPulse * 0.65) * stFogMul,
+        tintB: (1 - repairPulse * 0.2) * stFogMul,
+        tintA: isBuilding ? 0.58 + 0.34 * buildProg : 1,
+        emissive: st.type === 'forge' && !st.breached && stFog >= 180 ? 0.25 : repairPulse * stFogMul,
+        floor: st.type === 'bridge' || st.type === 'rice_paddy',
+        atlasIndex: stAtlasIdx,
+      });
+    };
+    if (st.type === 'gatehouse' && ext) {
+      // PLAN-BBOX-1M F9: gerbang diemisikan sebagai 6 strip vertikal (ganti
+      // split-2 F7) — tiap strip sortY/depth sendiri dari titik tanah di
+      // tengah stripnya. Batas strip dari geometri sprite terukur
+      // (computeGatehouseStrips): lubang di UV ~[0.25,0.57] horizontal /
+      // ~[0.43,0.75] vertikal, pusat bergeser +/-0.10 dari anchorX. F7 memakai
+      // setengah collider (+/-17 unit) sehingga rentang sortY hanya 19 unit
+      // iso padahal sprite membentang ~42 unit iso — gerbang berperilaku
+      // hampir seperti satu sprite; strip ini memakai rentang penuh.
+      const horizGate = ext.hx >= ext.hy;
+      const x0 = iso.x - r.w * r.anchorX;
+      const sortOff = ext?.sortOffset ?? 0;
+      const uSpan = r.u1 - r.u0;
+      for (const strip of computeGatehouseStrips(r.w, r.anchorX, horizGate)) {
+        const ax = horizGate ? st.x + strip.axisOffset : st.x;
+        const ay = horizGate ? st.y : st.y + strip.axisOffset;
+        const gIso = worldToIso25D(ax, ay, h);
+        pushStructSprite(
+          r.u0 + strip.u0 * uSpan,
+          r.u0 + strip.u1 * uSpan,
+          x0 + strip.u0 * r.w,
+          (strip.u1 - strip.u0) * r.w,
+          gIso.y + sortOff,
+          gIso.y + h * 1.70,
+        );
+      }
+    } else {
+      pushStructSprite(
+        r.u0,
+        r.u1,
+        iso.x - r.w * r.anchorX,
+        r.w,
+        st.type === 'bridge' ? iso.y - 45 : st.type === 'rice_paddy' ? iso.y - 75 : iso.y + (ext?.sortOffset ?? 0),
+        iso.y + h * 1.70 + (st.type === 'bridge' || st.type === 'rice_paddy' ? -8.0 : 0),
+      );
+    }
+    if (stAtlas.hasSeparatedShadows() && !isBuilding && st.type !== 'bridge' && st.type !== 'rice_paddy') {
       const brKey = `struct_${st.type}_${st.angle}_breached`;
-      const shKey = st.breached && atlas.getGroundShadowSprite(brKey) ? brKey : `struct_${st.type}_${st.angle}`;
-      pushShadow(shKey, iso.x, iso.y, stFogMul);
+      const shKey = st.breached && stAtlas.getGroundShadowSprite(brKey) ? brKey : `struct_${st.type}_${st.angle}`;
+      pushShadow(shKey, iso.x, iso.y, 1, 1, stAtlas, stAtlasIdx);
     }
 
     // Faction ownership pennants atop Palaces & Gatehouses tinted per faction color
     if ((st.type === 'palace' || st.type === 'gatehouse') && !st.breached && st.ownerSide) {
-      const b = atlas.getBannerSprite(st.ownerSide, animFrame);
+      const b = stAtlas.getBannerSprite(st.ownerSide, animFrame);
       const bTint = getFaction(sim, st.ownerSide).bannerTint;
       sprites.push({
         sortY: iso.y + 4,
@@ -9163,6 +12454,7 @@ export function buildWebGLFrameData(
         u1: b.u1,
         v1: b.v1,
         tintR: stFogMul * bTint[0],
+        atlasIndex: stAtlasIdx,
         tintG: stFogMul * bTint[1],
         tintB: stFogMul * bTint[2],
         tintA: 1,
@@ -9242,15 +12534,22 @@ export function buildWebGLFrameData(
 
     const deadAgeSec = sim.timeAccumulator - s.deathTime;
     const unitFrame = s.alive
-      ? (animFrame + s.animSeed) % 4
+      ? animTick + s.animSeed
       : deadAgeSec < 0.25
         ? 0
         : Math.min(3, 1 + Math.floor((deadAgeSec - 0.25) * 6));
-    const r = atlas.getUnitSprite(
+    const { a: sAtlas, idx: sAtlasIdx } = resolveSideAtlas(s.side);
+    // Artileri beroda memutar klip `walk` saat benar-benar bergerak (vx/vy);
+    // saat berhenti kembali ke `idle`. Ambang kecil supaya getaran posisi
+    // tidak membuat sprite flicker antara walk dan idle.
+    const isSiegeEngine = s.unitType === 'heavy_artillery' || s.unitType === 'direct_artillery';
+    const siegeMoving =
+      isSiegeEngine && s.animState === 'idle' && Math.hypot(s.vx, s.vy) > 0.6;
+    const r = sAtlas.getUnitSprite(
       s.unitType,
       s.side,
       s.angle,
-      s.alive ? s.animState : 'death',
+      s.alive ? (siegeMoving ? 'walk' : s.animState) : 'death',
       unitFrame,
     );
 
@@ -9258,11 +12557,30 @@ export function buildWebGLFrameData(
     const isSiegeWreck = !s.alive && (s.unitType === 'heavy_artillery' || s.unitType === 'direct_artillery');
     const deadMul = s.alive ? 1 : isSiegeWreck ? 0.56 : 0.76;
     const drawH = r.h;
+    const jAmp = s.alive && s.hitShake && s.hitShake > 0 ? Math.min(0.9, (s.hitShakeMag ?? 0.4) * Math.min(1, s.hitShake / 0.12)) : 0;
+    const jx = jAmp > 0 ? (Math.random() - 0.5) * 2 * jAmp : 0;
+    const jy = jAmp > 0 ? (Math.random() - 0.5) * 2 * jAmp : 0;
+    // Ryan 24 Des: prajurit produksi yang masih berjalan keluar dari gedung —
+    // gradasi transparan → penuh mengikuti progress jalan keluar (muncul dari
+    // dalam bangunan seperti "materialisasi", bukan pop langsung solid).
+    let spawnFade = 1;
+    if (s.alive && s.buildingExit) {
+      const bEx = s.buildingExit;
+      const outsideAabb =
+        Math.abs(s.wx - bEx.cx) > bEx.hx + 1.5 || Math.abs(s.wy - bEx.cy) > bEx.hy + 1.5;
+      if (outsideAabb) {
+        spawnFade = 1;
+      } else {
+        const remain = Math.hypot(bEx.doorX - s.wx, bEx.doorY - s.wy);
+        const progress = 1 - Math.min(1, remain / Math.max(1, bEx.totalDist));
+        spawnFade = Math.max(0.16, Math.min(0.96, 0.16 + progress * 0.92));
+      }
+    }
     sprites.push({
       sortY: s.alive ? iso.y : iso.y - 1000,
       depth: iso.y + h * 1.70 + (s.alive ? 0 : -0.3),
-      x: iso.x - r.w * r.anchorX,
-      y: iso.y - drawH * r.anchorY,
+      x: iso.x + jx - r.w * r.anchorX,
+      y: iso.y + jy - drawH * r.anchorY,
       w: r.w,
       h: drawH,
       u0: r.u0,
@@ -9272,18 +12590,21 @@ export function buildWebGLFrameData(
       tintR: fTint[0] * deadMul,
       tintG: fTint[1] * deadMul,
       tintB: fTint[2] * deadMul,
-      tintA: corpseAlpha,
+      tintA: corpseAlpha * spawnFade,
       emissive: 0,
       xray: s.alive,
       footX: footIso.x,
       footY: footIso.y,
       shadowMinCasterH: 29 / 255,
+      atlasIndex: sAtlasIdx,
     });
-    if (useSepShadows && (s.alive || isSiegeWreck)) {
+    // Ryan: bangkai prajurit juga dapat bayangan tanah (sebelumnya hanya unit
+    // hidup & reruntuhan mesin siege) — ikut corpseAlpha agar pudar bersama mayat.
+    if (sAtlas.hasSeparatedShadows()) {
       const uBase = `unit_${normalizeUnitTypeId(s.unitType)}_${s.angle}`;
       const brKey = `${uBase}_breached`;
-      const shKey = !s.alive && atlas.getGroundShadowSprite(brKey) ? brKey : uBase;
-      pushShadow(shKey, iso.x, iso.y, s.alive ? 1 : corpseAlpha);
+      const shKey = !s.alive && sAtlas.getGroundShadowSprite(brKey) ? brKey : uBase;
+      pushShadow(shKey, iso.x, iso.y, (s.alive ? 1 : corpseAlpha) * spawnFade, 1, sAtlas, sAtlasIdx);
     }
   }
 
@@ -9300,17 +12621,21 @@ export function buildWebGLFrameData(
     ) {
       continue;
     }
-    const frame = c.isMoving ? (animFrame + c.animSeed) % 4 : 0;
+    const { a: cAtlas, idx: cAtlasIdx } = resolveSideAtlas(c.side);
+    const frame = c.isMoving ? animTick + c.animSeed : 0;
+    // Fauna (customScatterId) selalu memutar klip walk (bergerak maupun diam),
+    // dan 2 frame stride-nya bergantian di tick 4fps.
+    const scatterFrame = scatterTick + c.animSeed;
     const r =
       (c.customScatterId
-        ? atlas.getScatterSprite(`${c.customScatterId}_${c.angle}_${frame}`) ??
-          atlas.getScatterSprite(c.customScatterId)
+        ? cAtlas.getScatterSprite(`${c.customScatterId}_${c.angle}_${scatterFrame}`) ??
+          cAtlas.getScatterSprite(c.customScatterId)
         : null) ??
-      atlas.getUnitSprite(c.visualType, c.side, c.angle, c.isMoving ? 'idle' : 'rest', frame);
+      cAtlas.getUnitSprite(c.visualType, c.side, c.angle, c.isMoving ? 'idle' : 'rest', frame);
     const scale = c.customScatterId ? 1.0 : 0.88;
     const cw = r.w * scale;
     const ch = r.h * scale;
-    const hoverY = c.role === 'drone' ? Math.sin(sim.timeAccumulator * 4 + c.animSeed) * 1.5 - 3 : 0;
+    const hoverY = c.role === 'drone' ? Math.sin(sim.timeAccumulator * 12 + c.animSeed) * 1.5 - 3 : 0;
     const cFog = sampleFogAt(sim, c.wx, c.wy);
     const cFogMul = cFog < 80 ? 0.24 : cFog < 180 ? 0.72 : 1.0;
     sprites.push({
@@ -9318,6 +12643,7 @@ export function buildWebGLFrameData(
       depth: iso.y + h * 1.70,
       x: iso.x - cw * r.anchorX,
       y: iso.y - ch * r.anchorY + hoverY,
+      atlasIndex: cAtlasIdx,
       w: cw,
       h: ch,
       u0: r.u0,
@@ -9334,7 +12660,7 @@ export function buildWebGLFrameData(
       const shKey = c.customScatterId
         ? `scatter_${c.customScatterId}`
         : `unit_${normalizeUnitTypeId(c.visualType)}_${c.angle}`;
-      pushShadow(shKey, iso.x, iso.y + hoverY, cFogMul, scale);
+      pushShadow(shKey, iso.x, iso.y + hoverY, 1, scale);
     }
   }
 
@@ -9463,17 +12789,7 @@ export function buildWebGLFrameData(
         lastUy = dy / segLen;
         hasDir = true;
 
-        // Subtle 1px dark shadow line underneath + crisp thin color line on top
-        lines.push({
-          x0: p0.x,
-          y0: p0.y + 1,
-          x1: p1.x,
-          y1: p1.y + 1,
-          r: 0.05,
-          g: 0.06,
-          b: 0.09,
-          a: shadowAlpha,
-        });
+        // Clean thin color line (no dark shadow line underneath)
         lines.push({
           x0: p0.x,
           y0: p0.y,
@@ -9500,8 +12816,6 @@ export function buildWebGLFrameData(
         const rx = endPt.x - lastUx * headLen - perpX * headSpread;
         const ry = endPt.y - lastUy * headLen - perpY * headSpread;
 
-        lines.push({ x0: endPt.x, y0: endPt.y + 1, x1: lx, y1: ly + 1, r: 0.05, g: 0.06, b: 0.09, a: shadowAlpha });
-        lines.push({ x0: endPt.x, y0: endPt.y + 1, x1: rx, y1: ry + 1, r: 0.05, g: 0.06, b: 0.09, a: shadowAlpha });
         lines.push({ x0: endPt.x, y0: endPt.y, x1: lx, y1: ly, r, g, b, a: tipAlpha });
         lines.push({ x0: endPt.x, y0: endPt.y, x1: rx, y1: ry, r, g, b, a: tipAlpha });
       }
@@ -9589,7 +12903,7 @@ export function buildWebGLFrameData(
     }
   }
 
-  const bannerFrame = Math.floor(sim.timeAccumulator * 6) % 4;
+  const bannerFrame = Math.floor(sim.timeAccumulator * 18) % 4;
   for (const sq of sim.squads) {
     let bearer = sq.bannerSoldierId >= 0 ? soldierById.get(sq.bannerSoldierId) : undefined;
     if (!bearer) {
@@ -9601,7 +12915,8 @@ export function buildWebGLFrameData(
 
     const h = sampleHeightAt(sim.landscape, bearer.wx, bearer.wy);
     const iso = worldToIso25D(bearer.wx, bearer.wy, h);
-    const b = atlas.getBannerSprite(sq.side, bannerFrame);
+    const { a: bAtlas, idx: bAtlasIdx } = resolveSideAtlas(sq.side);
+    const b = bAtlas.getBannerSprite(sq.side, bannerFrame);
     const bTint = getFaction(sim, sq.side).bannerTint;
     sprites.push({
       sortY: iso.y + 1,
@@ -9619,6 +12934,7 @@ export function buildWebGLFrameData(
       tintB: bTint[2],
       tintA: 1,
       emissive: 0.1,
+      atlasIndex: bAtlasIdx,
     });
 
     // Selected squad gold bracket highlight + tactical psychology strip above banners
@@ -9680,7 +12996,7 @@ export function buildWebGLFrameData(
     lines.push({ x0: sx, y0: sy, x1: sx, y1: sy - poleH, r: 0.95, g: 0.86, b: 0.55, a: 0.98 });
     const flagW = Math.round(12 * uiScale);
     const flagH = Math.round(7 * uiScale);
-    const wave = Math.sin(sim.timeAccumulator * 6) * 1.5 * uiScale;
+    const wave = Math.sin(sim.timeAccumulator * 18) * 1.5 * uiScale;
     rects.push({
       x: sx,
       y: sy - poleH,
@@ -9822,19 +13138,25 @@ export function buildWebGLFrameData(
   for (const pt of sim.particles) {
     const h = sampleHeightAt(sim.landscape, pt.wx, pt.wy);
     const iso = worldToIso25D(pt.wx, pt.wy, h + pt.wz);
-    const fadeAlpha = Math.max(0, Math.min(1, (pt.life / pt.maxLife) * pt.a));
+    const lifeRatio = Math.max(0, Math.min(1, pt.life / pt.maxLife));
+    const fadeAlpha = lifeRatio * pt.a;
     const ptFog = sampleFogAt(sim, pt.wx, pt.wy);
     const ptFogMul = ptFog < 80 ? 0.24 : ptFog < 180 ? 0.72 : 1.0;
     if (pt.spriteKind) {
       const fx = atlas.getScatterSprite(pt.spriteKind === 'fire' ? 'fx_fire' : 'fx_smoke');
       if (fx) {
-        const fw = fx.w * pt.size;
-        const fh = fx.h * pt.size;
+        // Dust shrinks gently as it fades out and tumbles along a subtle rotating wind eddy
+        const sizeScale = pt.shrinkFade ? 0.28 + 0.72 * lifeRatio : 1.0;
+        const fw = fx.w * pt.size * sizeScale;
+        const fh = fx.h * pt.size * sizeScale;
+        const swirlR = pt.swirlSpeed ? (1 - lifeRatio) * 3.5 * Math.min(1.8, pt.size) : 0;
+        const swX = swirlR ? Math.cos(pt.swirlPhase ?? 0) * swirlR : 0;
+        const swY = swirlR ? Math.sin(pt.swirlPhase ?? 0) * swirlR * 0.5 : 0;
         sprites.push({
           sortY: iso.y + 6,
           depth: iso.y + h * 1.70 + 2,
-          x: iso.x - fw * fx.anchorX,
-          y: iso.y - fh * fx.anchorY,
+          x: iso.x + swX - fw * fx.anchorX,
+          y: iso.y + swY - fh * fx.anchorY,
           w: fw,
           h: fh,
           u0: fx.u0,
@@ -9910,8 +13232,8 @@ export function buildWebGLFrameData(
       const cr = isSiege ? 1.0 : pr ? 0.25 : 1.0;
       const cg = isSiege ? 0.82 : pr ? 0.95 : 0.38;
       const cb = isSiege ? 0.15 : pr ? 0.55 : 0.30;
-      rects.push({ x: cx - rx, y: cy - ry, w: rx * 2, h: ry * 2, r: cr, g: cg, b: cb, a: isSiege ? 0.26 : 0.13, circle: true });
-      const SEG = 14;
+      rects.push({ x: cx - rx, y: cy - ry, w: rx * 2, h: ry * 2, r: cr, g: cg, b: cb, a: isSiege ? 0.14 : 0.07, circle: true });
+      const SEG = 24;
       for (let k = 0; k < SEG; k++) {
         const t0 = (k / SEG) * Math.PI * 2;
         const t1 = ((k + 1) / SEG) * Math.PI * 2;
@@ -9923,11 +13245,379 @@ export function buildWebGLFrameData(
           r: cr,
           g: cg,
           b: cb,
-          a: isSiege ? 0.95 : 0.7,
+          a: isSiege ? 0.56 : 0.38,
         });
+      }
+
+      // Debug attack-range arrow per unit along facing heading (shrinks to 26 when ranged runs out of ammo)
+      const uDef = UNIT_DEFINITIONS[s.unitType];
+      const outOfAmmo = uDef.category === 'ranged' && (s.arrowsLeft ?? 0) <= 0;
+      const atkRangeW = outOfAmmo ? 26 : effectiveRangeFor(sim, s.unitType);
+      const heading = s.heading ?? worldHeadingFromFacing8(s.angle);
+      const tx = s.wx + Math.cos(heading) * atkRangeW;
+      const ty = s.wy + Math.sin(heading) * atkRangeW;
+      const tipIso = worldToIso25D(tx, ty, sampleHeightAt(sim.landscape, tx, ty));
+      const tipX = (tipIso.x - camX) * zoom;
+      const tipY = (tipIso.y - camY) * zoom;
+      const dx = tipX - cx;
+      const dy = tipY - cy;
+      const len = Math.hypot(dx, dy);
+      if (len > 3) {
+        const ux = dx / len;
+        const uy = dy / len;
+        const head = Math.max(3.5, Math.min(6.5, len * 0.2));
+        const ar = outOfAmmo ? 1.0 : pr ? 0.25 : 1.0;
+        const ag = outOfAmmo ? 0.45 : pr ? 0.92 : 0.78;
+        const ab = outOfAmmo ? 0.2 : pr ? 1.0 : 0.22;
+        lines.push({ x0: cx, y0: cy, x1: tipX, y1: tipY, r: ar, g: ag, b: ab, a: 0.26 });
+        lines.push({ x0: tipX, y0: tipY, x1: tipX - ux * head - uy * head * 0.48, y1: tipY - uy * head + ux * head * 0.48, r: ar, g: ag, b: ab, a: 0.42 });
+        lines.push({ x0: tipX, y0: tipY, x1: tipX - ux * head + uy * head * 0.48, y1: tipY - uy * head - ux * head * 0.48, r: ar, g: ag, b: ab, a: 0.42 });
       }
     }
   }
 
+  // Ghost movement trail (20 Hz, max 100 pts = 5s) strictly for the clicked unit in Balance Lab
+  if (sim.sandboxMode && sim.debugTrailSoldierId != null) {
+    for (let i = 0; i < sim.soldiers.length; i++) {
+      const s = sim.soldiers[i];
+      if (s.id !== sim.debugTrailSoldierId) continue;
+      const trail = s.debugTrail;
+      if (trail && trail.length > 0) {
+        const pts: { x: number; y: number; wx: number; wy: number; h: number }[] = [];
+        for (let k = 0; k < trail.length; k++) {
+          const tp = trail[k];
+          const ti = worldToIso25D(tp.x, tp.y, sampleHeightAt(sim.landscape, tp.x, tp.y));
+          pts.push({ x: (ti.x - camX) * zoom, y: (ti.y - camY) * zoom, wx: tp.x, wy: tp.y, h: tp.h });
+        }
+        if (s.alive) {
+          const ci = worldToIso25D(s.wx, s.wy, sampleHeightAt(sim.landscape, s.wx, s.wy));
+          pts.push({ x: (ci.x - camX) * zoom, y: (ci.y - camY) * zoom, wx: s.wx, wy: s.wy, h: worldHeadingFromFacing8(s.angle) });
+        }
+        const n = pts.length;
+        for (let k = 0; k < n; k++) {
+          const t = n > 1 ? k / (n - 1) : 1;
+          const alpha = 0.25 + t * 0.75;
+          const p = pts[k];
+          let lr = 0.25, lg = 0.95, lb = 0.55; // green = moving strictly along sprite vector
+          if (k + 1 < n) {
+            const p2 = pts[k + 1];
+            const mw = Math.hypot(p2.wx - p.wx, p2.wy - p.wy);
+            if (mw > 0.05) {
+              const mAng = Math.atan2(p2.wy - p.wy, p2.wx - p.wx);
+              const err = Math.abs(Math.atan2(Math.sin(mAng - p2.h), Math.cos(mAng - p2.h)));
+              if (err > 0.35) { lr = 1.0; lg = 0.22; lb = 0.22; } // RED = real sliding (>20 deg off sprite heading)!
+            }
+            lines.push({ x0: p.x, y0: p.y, x1: p2.x, y1: p2.y, r: lr, g: lg, b: lb, a: alpha });
+          }
+          // Keep w < 3 so webgl25d dynamicGlow doesn't bloom debug dots into a bright white ball
+          rects.push({ x: p.x - 1, y: p.y - 1, w: 2, h: 2, r: lr, g: lg, b: lb, a: alpha });
+        }
+      }
+      break;
+    }
+  }
+
   return { shadows, sprites, rects, lines, projLines, torchesWorld };
+}
+
+// ===== SANDBOX COMPAT (23 Des 2026) =====
+// Sandbox helpers (ex-sandbox, merged into battle2 24 Des 2026).
+// They call the non-exported spawnSquadInternal, so they live in this
+// file; do not move them to a separate module without exporting it.
+// sandbox-siege-shim.txt — SANDBOX COMPAT helpers (23 Des 2026).
+// These 5 functions lived in the sandbox engine copy (20 Des) and were dropped
+// when battle2 refactored them away (createBalanceLabSimulation etc.).
+// SandboxView still calls them. This file is a SNIPPET, not compiled directly:
+// scripts/sync-from-battle2.mjs appends it to src/engine/siegeEngine.ts
+// (where spawnSquadInternal/getFaction/createInitialSiegeSimulation live).
+// DO NOT edit the appended copy by hand — edit this file, then re-run the sync.
+export function createCustomSandboxSimulation(opts: {
+  worldSize?: number;
+  battleTheme?: BattleThemeId;
+  weather?: WeatherType;
+  timeOfDay?: TimeOfDay;
+  playerColor?: string;
+  enemyColor?: string;
+  splines?: FortressMapData['splines'];
+  structures?: PlacedStructure[];
+  terrainGen?: TerrainGenOptions;
+  treeDensity?: number;
+}): SiegeSimulation {
+  const ws = Math.max(600, Math.min(2400, opts.worldSize ?? 1200));
+  const map: FortressMapData = {
+    id: 'battlesandbox_studio',
+    title: 'Battle Sandbox',
+    description: 'Custom diorama sandbox battlefield.',
+    gridSize: 32,
+    worldSize: ws,
+    terrain: [],
+    structures: [],
+    attackerSpawn: { x: ws * 0.25, y: ws * 0.5 },
+    defenderSpawn: { x: ws * 0.75, y: ws * 0.5 },
+    // Pola Balance Lab (createBalanceLabMap): townBounds eksplisit kecil
+    // sejajar titik home tiap faksi — BUKAN kota hantu makeDefaultTown di
+    // pojok peta (penyerang (272,928), bertahan (928,272) untuk ws=1200).
+    // Sandbox: sejajar titik spawn (ws*0.25 / ws*0.75, ws*0.5), ukuran
+    // absolut sama dengan Lab (~130x135). Dampak: KUMPUL tanpa titik jatuh
+    // ke rallyPoint dekat spawn (bukan pojok peta); order di dalam kota
+    // sendiri diklasifikasi terhadap kota yang benar. Tim C/D (slot 2/3)
+    // sengaja tidak diisi -> fallback makeDefaultTown (tidak ada spawn tetap).
+    townBounds: [
+      { minX: ws * 0.25 - 65, minY: ws * 0.5 - 67, maxX: ws * 0.25 + 65, maxY: ws * 0.5 + 67, centerX: ws * 0.25, centerY: ws * 0.5 },
+      { minX: ws * 0.75 - 65, minY: ws * 0.5 - 67, maxX: ws * 0.75 + 65, maxY: ws * 0.5 + 67, centerX: ws * 0.75, centerY: ws * 0.5 },
+    ],
+    splines: opts.splines ?? [],
+    placedStructures: opts.structures ?? [],
+    terrainGen: opts.terrainGen,
+    treeDensity: opts.treeDensity,
+    battleSlots: [
+      { side: 'attacker', teamId: 0, factionId: 'team_a', name: 'Tim A', tag: 'A', color: opts.playerColor ?? '#E06853', actorName: 'Commander A', isPlayer: true },
+      { side: 'defender', teamId: 1, factionId: 'team_b', name: 'Tim B', tag: 'B', color: opts.enemyColor ?? '#6FA5F2', actorName: 'Commander B', isPlayer: false },
+      { side: 'faction_2', teamId: 2, factionId: 'team_c', name: 'Tim C', tag: 'C', color: '#54C77B', actorName: 'Commander C', isPlayer: false },
+      { side: 'faction_3', teamId: 3, factionId: 'team_d', name: 'Tim D', tag: 'D', color: '#E6BA64', actorName: 'Commander D', isPlayer: false },
+    ],
+  };
+  const sim = createInitialSiegeSimulation(
+    map,
+    'attacker',
+    opts.playerColor ?? '#E06853',
+    opts.enemyColor ?? '#6FA5F2',
+    undefined,
+    opts.weather ?? 'clear',
+    opts.timeOfDay ?? 'noon',
+    'normal',
+    opts.battleTheme ?? 'three_kingdoms',
+  );
+  sim.sandboxMode = true;
+  sim.showUnitArrows = false;
+  sim.sandboxStarted = false;
+  sim.sandboxWinner = null;
+  sim.sandboxStopped = false;
+  sim.paused = true;
+  // Start with a completely blank battlefield (no auto-spawned fog scouts, no default structures)
+  sim.squads = [];
+  sim.soldiers = [];
+  sim.scoutRespawnTimers = [0, 0, 0];
+  if (!opts.structures || opts.structures.length === 0) {
+    sim.structures = [];
+  }
+  // Samakan dengan createBalanceLabSimulation: createInitialSiegeSimulation
+  // menurunkan kastil default penuh dari map kosong dan memanggangnya ke
+  // obstacle + nav grid; mengosongkan sim.structures saja menyisakan collider
+  // hantu (tembok/gatehouse tak kasat mata di tengah peta, x448..864 y160..608)
+  // yang menjepit skuad — jalan di tempat / berdesakan (Bug A + Bug C).
+  // Bangun ulang kedua grid dari daftar struktur saat ini.
+  {
+    const sbxTeamBySide: Record<string, number> = {};
+    for (const f of sim.factions) sbxTeamBySide[f.side] = f.teamId;
+    sim.obstacleGrid = buildObstacleGrid(
+      sim.structures,
+      sim.landscape.worldSize,
+      sim.landscape.forestZones,
+      sbxTeamBySide,
+      sim.landscape,
+    );
+    rebuildNavGrid(sim.navGrid, sim.obstacleGrid);
+    sim.navVersion += 1;
+  }
+  sim.fogBytes.fill(255);
+  sim.fogDirty = true;
+  return sim;
+}
+
+/** Spawn a free sandbox squad anywhere on the map with optional general label, morale & power-ups. */
+export function spawnSandboxSquadAt(
+  sim: SiegeSimulation,
+  opts: {
+    side: FactionSide;
+    unitType: UnitTypeId;
+    wx: number;
+    wy: number;
+    count: number;
+    formation?: FormationType;
+    label?: string;
+    subtitle?: string;
+    showBalloon?: boolean;
+    morale?: number;
+    atkMult?: number;
+    defMult?: number;
+    spdMult?: number;
+    teamOrder?: 'hold' | 'rally' | 'attack';
+    orderPoint?: { x: number; y: number };
+  },
+): Squad {
+  const fState = getFaction(sim, opts.side);
+  const seq = sim.nextSquadSeq++;
+  const order = opts.teamOrder ?? 'attack';
+  const pt = opts.orderPoint;
+  const squad = spawnSquadInternal(sim, {
+    id: `sbx_${opts.side}_${seq}`,
+    name: opts.label || opts.unitType,
+    side: opts.side,
+    color: fState.color,
+    unitType: opts.unitType,
+    wx: opts.wx,
+    wy: opts.wy,
+    formation: opts.formation ?? 'line',
+    stance: order === 'attack' ? 'attack' : 'hold',
+    role: order === 'hold' ? 'defend' : order === 'rally' ? 'rally' : 'attack',
+    guardX: pt ? pt.x : opts.wx,
+    guardY: pt ? pt.y : opts.wy,
+    count: Math.max(1, Math.min(200, Math.round(opts.count))),
+  });
+  squad.customLabel = opts.label;
+  squad.customSubtitle = opts.subtitle;
+  squad.showBalloon = opts.showBalloon ?? Boolean(opts.label);
+  squad.moraleOverride = opts.morale;
+  if (typeof opts.atkMult === 'number') squad.atkMult = opts.atkMult;
+  if (typeof opts.defMult === 'number') squad.defMult = opts.defMult;
+  if (typeof opts.spdMult === 'number') squad.spdMult = opts.spdMult;
+  if (order === 'hold') {
+    squad.aiMode = 'defend_base';
+    squad.manualHold = true;
+    squad.targetX = pt ? pt.x : opts.wx;
+    squad.targetY = pt ? pt.y : opts.wy;
+  } else if (order === 'rally') {
+    squad.aiMode = 'rally_gather';
+    squad.manualHold = false;
+    squad.rallyUnreachable = false;
+    squad.targetX = pt ? pt.x : fState.rallyPoint.x;
+    squad.targetY = pt ? pt.y : fState.rallyPoint.y;
+  } else {
+    squad.aiMode = 'advance';
+    squad.manualHold = false;
+    if (pt) {
+      sim.sandboxAttackPoints = { ...(sim.sandboxAttackPoints ?? {}), [opts.side]: { x: pt.x, y: pt.y } };
+      squad.targetX = pt.x;
+      squad.targetY = pt.y;
+    } else {
+      squad.targetX = opts.wx;
+      squad.targetY = opts.wy;
+    }
+  }
+  sim.fogBytes.fill(255);
+  sim.fogDirty = true;
+  return squad;
+}
+
+/** Apply a sandbox team-wide order (Tahan/Kumpul/Serang) and optional waypoint to every squad of a side. */
+export function applySandboxTeamOrder(
+  sim: SiegeSimulation,
+  side: FactionSide,
+  order: 'hold' | 'rally' | 'attack',
+  point?: { x: number; y: number },
+): void {
+  const fState = getFaction(sim, side);
+  if (point) {
+    fState.rallyPoint = { x: point.x, y: point.y };
+    if (side === 'attacker') {
+      sim.playerRallyPoint = { x: point.x, y: point.y };
+    }
+    if (order === 'attack') {
+      sim.sandboxAttackPoints = { ...(sim.sandboxAttackPoints ?? {}), [side]: { x: point.x, y: point.y } };
+    }
+  }
+  for (const sq of sim.squads) {
+    if (sq.side !== side) continue;
+    sq.attackTargetSquadId = undefined;
+    sq.attackTargetStructId = undefined;
+    if (order === 'hold') {
+      sq.role = 'defend';
+      sq.aiMode = 'defend_base';
+      sq.stance = 'hold';
+      sq.manualHold = true;
+      sq.guardX = point ? point.x : sq.centerX;
+      sq.guardY = point ? point.y : sq.centerY;
+      sq.targetX = sq.guardX;
+      sq.targetY = sq.guardY;
+    } else if (order === 'rally') {
+      sq.role = 'rally';
+      sq.aiMode = 'rally_gather';
+      sq.stance = 'hold';
+      sq.manualHold = false;
+      sq.rallyUnreachable = false;
+      const rx = point ? point.x : fState.rallyPoint.x;
+      const ry = point ? point.y : fState.rallyPoint.y;
+      sq.guardX = rx;
+      sq.guardY = ry;
+      sq.targetX = rx;
+      sq.targetY = ry;
+    } else {
+      sq.role = 'attack';
+      sq.aiMode = 'advance';
+      sq.stance = 'attack';
+      sq.manualHold = false;
+      if (point) {
+        sq.targetX = point.x;
+        sq.targetY = point.y;
+      }
+    }
+  }
+}
+
+/** Place a single sandbox structure freely anywhere on the map with rotation 0..3 and optional ruined/destroyed state. */
+export function placeSandboxStructure(
+  sim: SiegeSimulation,
+  type: StructureType,
+  side: FactionSide,
+  wx: number,
+  wy: number,
+  angle: FacingAngle = 0,
+  breached = false,
+): PlacedStructure | null {
+  // PLAN-AIR-DALAM F4: struktur tidak bisa ditaruh di air dalam.
+  if (isDeepWaterAt(sim.landscape, wx, wy)) return null;
+  const maxHp =
+    type === 'palace' ? 3000 : type === 'gatehouse' ? 1800 : type === 'watchtower' ? 1200 : type.startsWith('wall_') ? 900 : 600;
+  const st: PlacedStructure = {
+    id: `sbx_st_${sim.structures.length}_${Date.now()}`,
+    type,
+    x: wx,
+    y: wy,
+    angle,
+    hp: breached ? 0 : maxHp,
+    maxHp,
+    breached,
+    ownerSide: side,
+  };
+  sim.structures.push(st);
+  // PLAN-BBOX-1M F4: struktur runtime harus masuk grid — sebelumnya nav +
+  // obstacle grid basi sehingga skuad jalan menembus bangunan baru di Sandbox
+  // (harness S4: 3391 tick mentah). Sama seperti placeCityStructure.
+  {
+    const teamBySide: Record<string, number> = {};
+    for (const f of sim.factions) teamBySide[f.side] = f.teamId;
+    sim.obstacleGrid = buildObstacleGrid(
+      sim.structures,
+      sim.landscape.worldSize,
+      sim.landscape.forestZones,
+      teamBySide,
+      sim.landscape,
+    );
+    rebuildNavGrid(sim.navGrid, sim.obstacleGrid);
+    sim.navVersion += 1;
+  }
+  return st;
+}
+
+/** Place an entire FortressTemplate rotated by angle (0..3 -> 0/90/180/270 deg) at (wx, wy). */
+export function placeSandboxTemplate(
+  sim: SiegeSimulation,
+  template: { structures: FortressTemplateStructure[] },
+  side: FactionSide,
+  wx: number,
+  wy: number,
+  angle: FacingAngle = 0,
+  breached = false,
+): PlacedStructure[] {
+  // Pakai helper kanonik yang sama dengan game utama (skirmishGenerator):
+  // rotasi posisi + tukar wall_h<->wall_v di rotasi ganjil + sudut -rot.
+  // Duplikasi math lama di sini salah di dua hal: tembok tidak bertukar tipe
+  // (wall_h tetap wall_h setelah 90°) dan sudut memakai +rot (cermin).
+  const placed: PlacedStructure[] = [];
+  for (const s of rotateTemplateStructures(template.structures, angle)) {
+    const st = placeSandboxStructure(sim, s.type, side, wx + s.lx, wy + s.ly, s.angle, breached);
+    if (st) placed.push(st);
+  }
+  return placed;
 }

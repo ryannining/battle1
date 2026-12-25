@@ -6,9 +6,10 @@ import {
   Crown,
   Dices,
   Globe,
+  Maximize2,
+  Minimize2,
   Moon,
   Mountain,
-  Music,
   Play,
   Rocket,
   Shield,
@@ -17,20 +18,26 @@ import {
   Sunset,
   Swords,
   Box,
+  Boxes,
+  Hammer,
+  ScanSearch,
   Wind,
+  Wrench,
 } from 'lucide-react';
 
+import { BuildConfigPanel } from './components/BuildConfigPanel';
 import { OfficerPortrait } from './components/HistoricalArt';
 import { SiegeBattleView } from './components/SiegeBattleView';
 import { CAMPAIGN_PACKS } from './data/campaigns';
-import { buildContinuousLandscape } from './engine/landscapeGenerator';
+import { buildContinuousLandscape, type ContinuousLandscape } from './engine/landscapeGenerator';
 import { generateSkirmishMap, randomSeedCode } from './engine/skirmishGenerator';
 import { soundFX } from './lib/audio';
 import { listFortressTemplates } from './lib/fortressTemplates';
 import { resolveThemeFactionsAndActors } from './lib/voxelPortrait';
+import { fetchCachedThemeData, precacheThemes, preloadThemeData } from './lib/themeCache';
+import { computeThemeBalance, THEME_BALANCE_MODES } from './lib/themeBalance';
 import {
   activateServerVoxelTheme,
-  fetchServerVoxelTheme,
   listServerVoxelThemes,
   readLocalThemeBakeSettings,
   readLocalThemePTSettings,
@@ -38,6 +45,7 @@ import {
   readLocalThemeUiTheme,
   resolveThemeTerrainPalette,
   applyThemeUiTheme,
+  battleThemeIdForVoxelTheme,
   type VoxelThemeData,
   type VoxelThemeSummary,
 } from './lib/voxelThemes';
@@ -53,6 +61,7 @@ import type {
   LanguageMode,
   SkirmishBiome,
   SkirmishDifficulty,
+  ThemeBalanceMode,
   TimeOfDay,
   WeatherType,
 } from './types/game';
@@ -61,11 +70,24 @@ import type {
 // The editor is lazy-loaded and never rendered in launch mode, so its chunk is
 // never fetched (and is stripped from launch/ by scripts/build-launch.sh).
 const LAUNCH_MODE = import.meta.env.VITE_LAUNCH_MODE === '1';
+// Panel Tools membuka alat di tab baru tanpa meninggalkan halaman utama game:
+// ?screen=studio -> Tema & Benteng, ?screen=balance -> Balance Lab, ?screen=sandbox -> Battle Sandbox.
+const INITIAL_URL_SCREEN: GameScreen = (() => {
+  if (typeof window === 'undefined' || LAUNCH_MODE) return 'TITLE_MENU';
+  const s = new URLSearchParams(window.location.search).get('screen');
+  if (s === 'studio') return 'VOXEL_GENERATOR';
+  if (s === 'balance') return 'BALANCE_LAB';
+  if (s === 'sandbox') return 'SANDBOX';
+  return 'TITLE_MENU';
+})();
 const VoxelGeneratorView = React.lazy(() =>
   import('./components/VoxelGeneratorView').then((m) => ({ default: m.VoxelGeneratorView })),
 );
 const BalanceLabView = React.lazy(() =>
   import('./components/BalanceLabView').then((m) => ({ default: m.BalanceLabView })),
+);
+const SandboxView = React.lazy(() =>
+  import('./components/SandboxView').then((m) => ({ default: m.SandboxView })),
 );
 
 class AppErrorBoundary extends React.Component<
@@ -135,10 +157,12 @@ const DIFFICULTY_OPTIONS: { id: SkirmishDifficulty; label: string }[] = [
 // Ukuran JSON peta terukur ~535-565KB (1v1) s/d ~787KB (4 kubu) — muat di
 // localStorage (~5MB). Cache hanya dipakai bila kunci konfigurasinya cocok
 // persis; kalau rusak/penuh, game tetap jalan (generate ulang, cache dilewati).
-const MAP_CACHE_KEY = 'battle1_map_cache_v1';
+// v2: rute jalan diubah (keluar gerbang lalu mengitari benteng) — cache lama dibuang.
+const MAP_CACHE_KEY = 'battle1_map_cache_v2';
 function mapConfigKey(cfg: {
   seed: string;
   biome: SkirmishBiome;
+  lakeCount: number;
   battleTheme: BattleThemeId;
   playerSidePos: 'left' | 'right' | 'random';
   // factionId sengaja TIDAK masuk kunci: ia hanya mengubah label/warna pratinjau,
@@ -167,12 +191,65 @@ function saveMapCache(key: string, map: FortressMapData): void {
   }
 }
 
+// Indikator progres saat pratinjau peta sedang disusun (di worker latar).
+function PreviewBuildOverlay({ lang, progress }: { lang: LanguageMode; progress: number }) {
+  const pct = Math.max(0, Math.min(100, Math.round(progress * 100)));
+  return (
+    <div className="absolute inset-0 z-10 flex flex-col items-center justify-center gap-2 bg-[#140F09]/85 px-4 text-center pointer-events-none">
+      <div className="text-xs font-bold text-[#F5DFAD]">
+        {lang === 'id' ? 'Menyusun peta...' : 'Building map...'} {pct}%
+      </div>
+      <div className="w-48 h-1.5 rounded-full bg-[#3A2A17] overflow-hidden">
+        <div className="h-full bg-[#E6BA64] transition-[width] duration-150" style={{ width: `${pct}%` }} />
+      </div>
+      <div className="text-[10px] text-[#B6A489]">
+        {lang === 'id' ? 'Pohon & rincian medan sedang dibuat.' : 'Generating trees and terrain details.'}
+      </div>
+    </div>
+  );
+}
+
 export default function App() {
   const [battleTheme, setBattleTheme] = useState<BattleThemeId>('three_kingdoms');
   const basePack = CAMPAIGN_PACKS[0];
-  const [screen, setScreen] = useState<GameScreen>('TITLE_MENU');
+  const [screen, setScreen] = useState<GameScreen>(INITIAL_URL_SCREEN);
   const [lang, setLang] = useState<LanguageMode>('id');
-  const [musicMuted, setMusicMuted] = useState<boolean>(soundFX.musicMuted);
+  const [isFullscreen, setIsFullscreen] = useState<boolean>(false);
+
+  useEffect(() => {
+    const syncFs = () => {
+      const d = document as Document & { webkitFullscreenElement?: Element | null };
+      setIsFullscreen(Boolean(d.fullscreenElement || d.webkitFullscreenElement));
+    };
+    document.addEventListener('fullscreenchange', syncFs);
+    document.addEventListener('webkitfullscreenchange', syncFs);
+    return () => {
+      document.removeEventListener('fullscreenchange', syncFs);
+      document.removeEventListener('webkitfullscreenchange', syncFs);
+    };
+  }, []);
+
+  const toggleFullscreen = () => {
+    soundFX.playClick();
+    const d = document as Document & {
+      webkitFullscreenElement?: Element | null;
+      webkitExitFullscreen?: () => Promise<void> | void;
+    };
+    const el = document.documentElement as HTMLElement & {
+      webkitRequestFullscreen?: () => Promise<void> | void;
+    };
+    try {
+      if (d.fullscreenElement || d.webkitFullscreenElement) {
+        if (d.exitFullscreen) void d.exitFullscreen();
+        else if (d.webkitExitFullscreen) void d.webkitExitFullscreen();
+      } else {
+        if (el.requestFullscreen) void el.requestFullscreen();
+        else if (el.webkitRequestFullscreen) void el.webkitRequestFullscreen();
+      }
+    } catch {
+      /* ignore browser fullscreen rejection */
+    }
+  };
 
   // Offline Skirmish Configuration (2..4 factions + team format + fortress templates)
   const [matchFormat, setMatchFormat] = useState<BattleMatchFormat>('1v1');
@@ -185,9 +262,23 @@ export default function App() {
     'open_frontier_outpost',
     'iron_citadel',
   ]);
+  const [slotThemeIds, setSlotThemeIds] = useState<string[]>(['', '', '', '']);
+  const [themeBalanceMode, setThemeBalanceMode] = useState<ThemeBalanceMode>('composite');
+  const [terrainBlendRadius, setTerrainBlendRadius] = useState<number>(220);
+  const [guestThemeDataMap, setGuestThemeDataMap] = useState<Record<string, VoxelThemeData>>({});
+  const [cacheProgress, setCacheProgress] = useState<{ done: number; total: number } | null>(null);
   const [fortressTemplates, setFortressTemplates] = useState<FortressTemplate[]>(() => listFortressTemplates());
   const [biome, setBiome] = useState<SkirmishBiome>('river_valley');
+  const [lakeCount, setLakeCount] = useState<number>(1);
   const [seed, setSeed] = useState<string>('GUAN-208');
+  // Kepadatan pohon 0..2 (slider 0..200%). Pratinjau di-debounce karena
+  // buildContinuousLandscape ~1.3 dtk; battle memakai nilai akhir langsung.
+  const [treeDensity, setTreeDensity] = useState<number>(1);
+  const [previewTreeDensity, setPreviewTreeDensity] = useState<number>(1);
+  useEffect(() => {
+    const id = window.setTimeout(() => setPreviewTreeDensity(treeDensity), 250);
+    return () => window.clearTimeout(id);
+  }, [treeDensity]);
   const [difficulty, setDifficulty] = useState<SkirmishDifficulty>('normal');
   const [playerSidePos, setPlayerSidePos] = useState<'left' | 'right' | 'random'>('left');
   const [weather, setWeather] = useState<WeatherType>('clear');
@@ -198,6 +289,7 @@ export default function App() {
   const [voxelThemes, setVoxelThemes] = useState<VoxelThemeSummary[]>([
     { id: 'default', name: 'Default', updatedAt: 0, entryCount: 36, builtin: true },
   ]);
+  const [themesReady, setThemesReady] = useState(false);
   const [activeVoxelThemeId, setActiveVoxelThemeId] = useState<string>('default');
   const [activeThemeData, setActiveThemeData] = useState<VoxelThemeData | null>(null);
   const [confirmUnbakedModal, setConfirmUnbakedModal] = useState<boolean>(false);
@@ -206,11 +298,15 @@ export default function App() {
     () => voxelThemes.find((t) => t.id === activeVoxelThemeId),
     [voxelThemes, activeVoxelThemeId],
   );
+  // Launch build: semua tema sudah dibundel bersama atlasnya, jadi warning bake
+  // tidak ditampilkan dan tidak memblokir Mulai Skirmish.
   const needsAtlasBakeWarning =
+    !LAUNCH_MODE &&
     battleTheme === 'three_kingdoms' &&
     Boolean(selectedThemeSummary) &&
     selectedThemeSummary?.atlasUpToDate === false;
   const missingAtlasFile =
+    !LAUNCH_MODE &&
     battleTheme === 'three_kingdoms' &&
     Boolean(selectedThemeSummary) &&
     !selectedThemeSummary?.hasBakedAtlas;
@@ -260,6 +356,26 @@ export default function App() {
   const activeFactions = resolvedCast.factions;
   const activeOfficers = resolvedCast.officers;
 
+  // Resolve factions/generals/portraits per slot based on each slot's chosen theme (falls back to main theme cast).
+  const slotCasts = useMemo(() => {
+    return [0, 1, 2, 3].map((idx) => {
+      const tid = slotThemeIds[idx];
+      if (!tid || tid === activeVoxelThemeId) {
+        return { factions: activeFactions, officers: activeOfficers, bakeSettings: activeBakeSettings };
+      }
+      const gData = guestThemeDataMap[tid];
+      if (!gData) {
+        return { factions: activeFactions, officers: activeOfficers, bakeSettings: activeBakeSettings };
+      }
+      const cast = resolveThemeFactionsAndActors(gData, tid, basePack.factions, basePack.officers);
+      const localBake = readLocalThemeBakeSettings(tid);
+      const gBake = normalizeVoxelBakeSettings(
+        localBake ? { ...(gData.bakeSettings ?? gData.textConfig?.bakeSettings ?? {}), ...localBake } : (gData.bakeSettings ?? gData.textConfig?.bakeSettings),
+      );
+      return { factions: cast.factions, officers: cast.officers, bakeSettings: gBake };
+    });
+  }, [slotThemeIds, activeVoxelThemeId, guestThemeDataMap, activeFactions, activeOfficers, activeBakeSettings, basePack.factions, basePack.officers]);
+
   useEffect(() => {
     if (screen === 'TITLE_MENU') {
       setFortressTemplates(listFortressTemplates());
@@ -267,21 +383,24 @@ export default function App() {
   }, [screen]);
 
   useEffect(() => {
-    if (activeFactions.length === 0) return;
-    if (!activeFactions.some((f) => f.id === playerFactionId)) {
-      setPlayerFactionId(activeFactions[0].id);
+    const pFacs = slotCasts[0]?.factions ?? activeFactions;
+    const eFacs = slotCasts[1]?.factions ?? activeFactions;
+    if (pFacs.length > 0 && !pFacs.some((f) => f.id === playerFactionId)) {
+      setPlayerFactionId(pFacs[0].id);
     }
-    if (!activeFactions.some((f) => f.id === enemyFactionId)) {
-      setEnemyFactionId((activeFactions[1] ?? activeFactions[0]).id);
+    if (eFacs.length > 0 && !eFacs.some((f) => f.id === enemyFactionId)) {
+      setEnemyFactionId((eFacs[1] ?? eFacs[0]).id);
     }
     setSlotFactionIds((prev) =>
-      [0, 1, 2, 3].map((i) =>
-        activeFactions.some((f) => f.id === prev[i])
+      [0, 1, 2, 3].map((i) => {
+        const sFacs = slotCasts[i]?.factions ?? activeFactions;
+        if (sFacs.length === 0) return prev[i];
+        return sFacs.some((f) => f.id === prev[i])
           ? prev[i]
-          : activeFactions[i % activeFactions.length].id,
-      ),
+          : sFacs[i % sFacs.length].id;
+      }),
     );
-  }, [activeFactions, playerFactionId, enemyFactionId]);
+  }, [activeFactions, slotCasts, playerFactionId, enemyFactionId]);
 
   const battleSlots = useMemo<BattleSlotSpec[]>(() => {
     const teamConfig: Record<BattleMatchFormat, { sides: FactionSide[]; teams: number[] }> = {
@@ -295,29 +414,72 @@ export default function App() {
     const cfg = teamConfig[matchFormat];
     const fallbackPalette = ['#B83A2A', '#2B4C7E', '#2E6F40', '#9A5B25'];
     return cfg.sides.map((side, idx) => {
+      const sc = slotCasts[idx] ?? { factions: activeFactions, officers: activeOfficers, bakeSettings: activeBakeSettings };
+      const pSc = slotCasts[0] ?? { factions: activeFactions, officers: activeOfficers, bakeSettings: activeBakeSettings };
       const fid =
         idx === 0
           ? playerFactionId
           : matchFormat === '1v1' && idx === 1
             ? enemyFactionId
-            : slotFactionIds[idx] ?? activeFactions[idx % activeFactions.length].id;
-      const fac = activeFactions.find((f) => f.id === fid) ?? activeFactions[idx % activeFactions.length];
-      const ruler = activeOfficers.find((o) => o.id === fac.rulerOfficerId);
-      const color = idx > 0 && fac.id === playerFactionId ? fallbackPalette[idx] : fac.color || fallbackPalette[idx];
+            : slotFactionIds[idx] ?? sc.factions[idx % sc.factions.length].id;
+      const fac = sc.factions.find((f) => f.id === fid) ?? sc.factions[idx % sc.factions.length];
+      const ruler = sc.officers.find((o) => o.id === fac.rulerOfficerId) ?? sc.officers[0];
+      const pFac = pSc.factions.find((f) => f.id === playerFactionId) ?? pSc.factions[0];
+      const isSameAsPlayer = idx > 0 && slotThemeIds[idx] === slotThemeIds[0] && fac.id === playerFactionId;
+      const color = isSameAsPlayer ? fallbackPalette[idx] : fac.color || fallbackPalette[idx];
       return {
         side,
         teamId: cfg.teams[idx],
         factionId: fac.id,
         name: fac.name,
-        tag: idx > 0 && fac.hanzi === (activeFactions.find((f) => f.id === playerFactionId)?.hanzi) ? `${fac.hanzi}${idx + 1}` : fac.hanzi,
+        tag: idx > 0 && !slotThemeIds[idx] && fac.hanzi === pFac?.hanzi ? `${fac.hanzi}${idx + 1}` : fac.hanzi,
         color,
         actorName: ruler?.name ?? fac.name,
         actorTitle: ruler?.title[lang === 'en' ? 'en' : 'id'],
         templateId: slotTemplateIds[idx],
+        themeId: slotThemeIds[idx] && slotThemeIds[idx] !== activeVoxelThemeId ? slotThemeIds[idx] : undefined,
         isPlayer: idx === 0,
       };
     });
-  }, [matchFormat, playerFactionId, enemyFactionId, slotFactionIds, slotTemplateIds, activeFactions, activeOfficers, lang]);
+  }, [matchFormat, playerFactionId, enemyFactionId, slotFactionIds, slotTemplateIds, slotThemeIds, activeVoxelThemeId, activeFactions, activeOfficers, activeBakeSettings, slotCasts, lang]);
+
+  const hasGuestThemes = useMemo(
+    () => battleSlots.some((sl) => Boolean(sl.themeId && sl.themeId !== activeVoxelThemeId)),
+    [battleSlots, activeVoxelThemeId],
+  );
+
+  // Pre-warm guest theme data in memory cache whenever user selects a guest theme
+  useEffect(() => {
+    const guestIds = Array.from(
+      new Set(
+        battleSlots
+          .map((sl) => sl.themeId)
+          .filter((tid): tid is string => Boolean(tid && tid !== activeVoxelThemeId)),
+      ),
+    );
+    if (guestIds.length === 0) return;
+    let cancelled = false;
+    for (const tid of guestIds) {
+      if (guestThemeDataMap[tid]) continue;
+      preloadThemeData(tid);
+      void fetchCachedThemeData(tid)
+        .then((data) => {
+          if (cancelled || !data) return;
+          setGuestThemeDataMap((prev) => (prev[tid] ? prev : { ...prev, [tid]: data }));
+        })
+        .catch(() => {});
+    }
+    return () => { cancelled = true; };
+  }, [battleSlots, activeVoxelThemeId, guestThemeDataMap]);
+
+  const guestBalanceBySlot = useMemo(() => {
+    return battleSlots.map((sl) => {
+      if (!sl.themeId || sl.themeId === activeVoxelThemeId) return null;
+      const gData = guestThemeDataMap[sl.themeId];
+      if (!gData) return null;
+      return computeThemeBalance(activeThemeWithLocal, gData, themeBalanceMode);
+    });
+  }, [battleSlots, activeVoxelThemeId, guestThemeDataMap, activeThemeWithLocal, themeBalanceMode]);
 
   const templatesById = useMemo(
     () => Object.fromEntries(fortressTemplates.map((t) => [t.id, t])),
@@ -331,6 +493,7 @@ export default function App() {
       mapConfigKey({
         seed,
         biome,
+        lakeCount,
         battleTheme,
         playerSidePos,
         slots: battleSlots.map((sl) => ({
@@ -340,7 +503,7 @@ export default function App() {
         })),
         templateVersions: fortressTemplates.map((t) => `${t.id}@${t.updatedAt ?? 0}`).join(','),
       }),
-    [seed, biome, battleTheme, playerSidePos, battleSlots, fortressTemplates],
+    [seed, biome, lakeCount, battleTheme, playerSidePos, battleSlots, fortressTemplates],
   );
   // Peta yang sedang dipakai: dari cache bila kuncinya cocok, kalau tidak
   // generate sekali lalu simpan ke cache. Ganti pengaturan di menu TIDAK
@@ -353,6 +516,7 @@ export default function App() {
       playerSidePos,
       battleSlots,
       templatesById,
+      lakeCount,
     });
     saveMapCache(pendingMapKey, fresh);
     return fresh;
@@ -370,6 +534,7 @@ export default function App() {
     const key = mapConfigKey({
       seed: nextSeed,
       biome,
+      lakeCount,
       battleTheme,
       playerSidePos,
       slots: battleSlots.map((sl) => ({
@@ -383,6 +548,7 @@ export default function App() {
       playerSidePos,
       battleSlots,
       templatesById,
+      lakeCount,
     });
     setCustomBattleMap(null);
     setGeneratedMap(fresh);
@@ -391,36 +557,62 @@ export default function App() {
   };
   const playerIsOnLeft =
     (generatedMap.townBounds?.[0]?.centerX ?? 0) <= (generatedMap.townBounds?.[1]?.centerX ?? 1);
-  const activeMap = customBattleMap ?? generatedMap;
+  // Always inject current battleSlots (with per-slot themeId) so SiegeBattleView receives multi-theme selections without needing a full map regen.
+  const activeMap = useMemo<FortressMapData>(() => {
+    const base = customBattleMap ?? generatedMap;
+    return {
+      ...base,
+      battleSlots,
+      treeDensity,
+    };
+  }, [customBattleMap, generatedMap, battleSlots, treeDensity]);
 
+  const playerCast = slotCasts[0] ?? { factions: activeFactions, officers: activeOfficers, bakeSettings: activeBakeSettings };
+  const enemyCast = slotCasts[1] ?? { factions: activeFactions, officers: activeOfficers, bakeSettings: activeBakeSettings };
   const playerFaction =
-    activeFactions.find((f) => f.id === playerFactionId) ?? activeFactions[0];
+    playerCast.factions.find((f) => f.id === playerFactionId) ?? playerCast.factions[0];
   const enemyFaction =
-    activeFactions.find((f) => f.id === enemyFactionId) ?? activeFactions[1] ?? activeFactions[0];
+    enemyCast.factions.find((f) => f.id === enemyFactionId) ?? enemyCast.factions[1] ?? enemyCast.factions[0];
 
   const playerOfficers = useMemo(() => {
-    const own = activeOfficers.filter((o) => o.factionId === playerFaction.id);
-    return own.length > 0 ? own : activeOfficers.slice(0, 3);
-  }, [activeOfficers, playerFaction.id]);
+    const own = playerCast.officers.filter((o) => o.factionId === playerFaction.id);
+    return own.length > 0 ? own : playerCast.officers.slice(0, 3);
+  }, [playerCast.officers, playerFaction.id]);
 
   useEffect(() => {
-    if (screen !== 'TITLE_MENU') return;
+    // Tool tab baru (?screen=studio / ?screen=balance) juga butuh daftar tema
+    // + tema aktif sebelum view-nya dipasang; precache tetap hanya di menu.
+    if (screen !== 'TITLE_MENU' && screen !== 'VOXEL_GENERATOR' && screen !== 'BALANCE_LAB') return;
     let cancelled = false;
     void listServerVoxelThemes()
       .then((res) => {
         if (cancelled) return;
         setVoxelThemes(res.themes);
+        const validIds = new Set(res.themes.map((t) => t.id));
+        const resolvedActiveId =
+          activeVoxelThemeId !== 'default' && validIds.has(activeVoxelThemeId)
+            ? activeVoxelThemeId
+            : res.activeThemeId;
         setActiveVoxelThemeId((prev) =>
-          battleTheme === 'wars_on_mars'
-            ? 'mars'
-            : battleTheme === 'grand_kingdom'
-              ? 'grand_kingdom'
-              : prev !== 'default'
-                ? prev
-                : res.activeThemeId,
+          prev !== 'default' && validIds.has(prev) ? prev : res.activeThemeId,
         );
+        setThemesReady(true);
+        // Background precache all themes (data + pre-baked atlas) while on main menu
+        if (screen === 'TITLE_MENU' && res.themes.length > 0) {
+          void precacheThemes(res.themes, {
+            priorityThemeId: resolvedActiveId,
+            battleTheme,
+            shouldCancel: () => cancelled,
+            onProgress: (done, total) => {
+              if (!cancelled) setCacheProgress({ done, total });
+            },
+          });
+        }
       })
-      .catch(() => { /* fallback to default */ });
+      .catch(() => {
+        if (!cancelled) setThemesReady(true);
+        /* fallback to default */
+      });
     return () => {
       cancelled = true;
     };
@@ -430,7 +622,7 @@ export default function App() {
   useEffect(() => {
     if (screen !== 'TITLE_MENU') return;
     let cancelled = false;
-    void fetchServerVoxelTheme(activeVoxelThemeId)
+    void fetchCachedThemeData(activeVoxelThemeId)
       .catch(() => null)
       .then((data) => {
         if (cancelled) return;
@@ -443,13 +635,65 @@ export default function App() {
   }, [screen, activeVoxelThemeId]);
 
   // Live 2D Tactical Preview Canvas for the Auto-Generated Twin-Fortress Map & Towns
-  // buildContinuousLandscape ~2 detik: hanya dihitung ulang saat peta berubah,
-  // bukan tiap ganti faksi/bahasa seperti dulu (effect preview menjalankannya
-  // tiap kali deps berubah). Hasilnya sama, hanya tidak dihitung berulang.
-  const previewLandscape = useMemo(
-    () => buildContinuousLandscape(generatedMap),
-    [generatedMap],
-  );
+  // Landscape pratinjau dibuat di Web Worker agar halaman tidak membeku saat
+  // dibuka / saat slider jumlah pohon digeser. Progresnya ditampilkan di overlay.
+  const [previewLandscape, setPreviewLandscape] = useState<ContinuousLandscape | null>(null);
+  const [previewProgress, setPreviewProgress] = useState<number>(0);
+  const previewWorkerRef = useRef<Worker | null>(null);
+  const previewJobRef = useRef<number>(0);
+  useEffect(() => {
+    const map = { ...generatedMap, treeDensity: previewTreeDensity };
+    setPreviewProgress(0);
+    let cancelled = false;
+    const runSync = () => {
+      // Fallback bila Worker tidak tersedia: beri kesempatan overlay tampil dulu.
+      window.setTimeout(() => {
+        if (cancelled) return;
+        const land = buildContinuousLandscape(map);
+        if (cancelled) return;
+        setPreviewLandscape(land);
+        setPreviewProgress(1);
+      }, 0);
+    };
+    if (typeof Worker === 'undefined') {
+      runSync();
+      return () => { cancelled = true; };
+    }
+    let worker: Worker;
+    try {
+      worker = new Worker(new URL('./engine/landscapeWorker.ts', import.meta.url), { type: 'module' });
+    } catch {
+      runSync();
+      return () => { cancelled = true; };
+    }
+    previewWorkerRef.current?.terminate();
+    previewWorkerRef.current = worker;
+    const jobId = ++previewJobRef.current;
+    worker.onmessage = (e: MessageEvent<{ jobId: number; type: 'progress' | 'done'; fraction?: number; landscape?: ContinuousLandscape }>) => {
+      const msg = e.data;
+      if (cancelled || msg.jobId !== jobId) return;
+      if (msg.type === 'progress' && typeof msg.fraction === 'number') {
+        setPreviewProgress(msg.fraction);
+      } else if (msg.type === 'done' && msg.landscape) {
+        setPreviewLandscape(msg.landscape);
+        setPreviewProgress(1);
+        worker.terminate();
+        if (previewWorkerRef.current === worker) previewWorkerRef.current = null;
+      }
+    };
+    worker.onerror = () => {
+      if (cancelled) return;
+      worker.terminate();
+      if (previewWorkerRef.current === worker) previewWorkerRef.current = null;
+      runSync();
+    };
+    worker.postMessage({ jobId, map });
+    return () => {
+      cancelled = true;
+      worker.terminate();
+      if (previewWorkerRef.current === worker) previewWorkerRef.current = null;
+    };
+  }, [generatedMap, previewTreeDensity]);
 
   useEffect(() => {
     if (screen !== 'TITLE_MENU') return;
@@ -461,6 +705,11 @@ export default function App() {
     const w = canvas.width;
     const h = canvas.height;
     const landscape = previewLandscape;
+    if (!landscape) {
+      ctx.fillStyle = '#1B140C';
+      ctx.fillRect(0, 0, w, h);
+      return;
+    }
     const hs = landscape.heightSize;
     const sx = w / hs;
     const sy = h / hs;
@@ -480,6 +729,7 @@ export default function App() {
     );
 
     // Render heightmap shading + rivers + roads + trenches
+    const deepWaterLevel = landscape.deepWaterLevel ?? -3;
     for (let y = 0; y < hs; y++) {
       for (let x = 0; x < hs; x++) {
         const idx = y * hs + x;
@@ -489,7 +739,7 @@ export default function App() {
         const road = landscape.terrainMasks[mIdx + 1];
         const trench = landscape.terrainMasks[mIdx + 2];
 
-        if (water > 55) {
+        if (water > 55 || elev < deepWaterLevel) {
           ctx.fillStyle = activeTerrainPalette?.waterDeep ?? (battleTheme === 'wars_on_mars' ? '#245873' : '#336C80');
         } else if (trench > 75) {
           ctx.fillStyle = battleTheme === 'wars_on_mars' ? '#4A2419' : '#4B3725';
@@ -509,6 +759,26 @@ export default function App() {
     // Draw ALL Fortress territories (2..4 fortresses on dynamic worldSize)
     const ws = landscape.worldSize;
     const slotBySide = new Map(battleSlots.map((sl) => [sl.side, sl]));
+    // Draw soft radial terrain blend preview around fortresses using a guest theme
+    landscape.townBounds.forEach((tb, idx) => {
+      const sl = battleSlots[idx];
+      if (!sl?.themeId || sl.themeId === activeVoxelThemeId) return;
+      const gData = guestThemeDataMap[sl.themeId];
+      const gPal = resolveThemeTerrainPalette(gData);
+      const blendCol = gPal?.soilDry ?? gPal?.grassPrimary;
+      if (!blendCol) return;
+      const cx = (tb.centerX / ws) * w;
+      const cy = (tb.centerY / ws) * h;
+      const innerR = Math.max(tb.maxX - tb.minX, tb.maxY - tb.minY) * 0.48 * (w / ws);
+      const outerR = innerR + terrainBlendRadius * (w / ws);
+      const grad = ctx.createRadialGradient(cx, cy, innerR * 0.4, cx, cy, outerR);
+      grad.addColorStop(0, `${blendCol}99`);
+      grad.addColorStop(0.6, `${blendCol}55`);
+      grad.addColorStop(1, `${blendCol}00`);
+      ctx.fillStyle = grad;
+      ctx.fillRect(0, 0, w, h);
+    });
+
     landscape.townBounds.forEach((tb, idx) => {
       const sl = battleSlots[idx];
       const col = sl?.color ?? (idx === 0 ? '#E6BA64' : '#6FA5F2');
@@ -546,19 +816,22 @@ export default function App() {
       }
     }
 
-    // Labels for each Fortress
+    // Labels for each Fortress (Latin/ASCII only, no Hanzi)
     ctx.font = 'bold 10px sans-serif';
     landscape.townBounds.forEach((tb, idx) => {
       const sl = battleSlots[idx];
+      const shortName = (sl?.name ?? (idx === 0 ? 'P1' : `AI${idx}`)).slice(0, 10).toUpperCase();
       const label = idx === 0
-        ? `${sl?.tag ?? 'P1'} ${lang === 'id' ? 'ANDA' : 'YOU'}`
-        : `${sl?.tag ?? `K${idx + 1}`}${sl?.teamId === 0 ? (lang === 'id' ? ' SEKUTU' : ' ALLY') : ''}`;
+        ? (lang === 'id' ? 'ANDA' : 'YOU')
+        : sl?.teamId === 0
+          ? `${shortName} (${lang === 'id' ? 'SEKUTU' : 'ALLY'})`
+          : shortName;
       ctx.fillStyle = idx === 0 ? '#F5DFAD' : sl?.teamId === 0 ? '#9AE6B4' : '#B8D5FF';
       const lx = Math.max(4, Math.min(w - 58, (tb.minX / ws) * w));
       const ly = Math.max(12, (tb.minY / ws) * h - 5);
       ctx.fillText(label, lx, ly);
     });
-  }, [previewLandscape, screen, battleSlots, battleTheme, activeTerrainPalette, lang]);
+  }, [previewLandscape, screen, battleSlots, battleTheme, activeTerrainPalette, activeVoxelThemeId, guestThemeDataMap, terrainBlendRadius, lang]);
 
   const handleRandomize = () => {
     const nextSeed = randomSeedCode();
@@ -573,6 +846,15 @@ export default function App() {
         {/* 1. OFFLINE TWIN-FORTRESS SKIRMISH SETUP */}
         {screen === 'TITLE_MENU' && (
           <div className="relative w-full h-full flex flex-col justify-between p-5 bg-[var(--ui-bg)] overflow-y-auto">
+            {LAUNCH_MODE && (
+              <>
+                <div
+                  className="absolute inset-0 pointer-events-none bg-cover bg-center"
+                  style={{ backgroundImage: "url('./benteng-hero.webp')" }}
+                />
+                <div className="absolute inset-0 pointer-events-none bg-gradient-to-b from-black/70 via-black/40 to-black/80" />
+              </>
+            )}
             <div
               className="absolute inset-0 pointer-events-none opacity-45"
               style={{
@@ -581,8 +863,11 @@ export default function App() {
               }}
             />
 
-            {/* Header */}
-            <header className="relative z-10 flex items-center justify-between gap-4 border-b border-[#594126] pb-3">
+            {/* Header: judul + Layar Penuh + Bahasa dalam satu panel di atas panel game */}
+            <header
+              className={`relative z-10 max-w-6xl w-full mx-auto imperial-panel rounded-sm flex items-center justify-between gap-4 ${LAUNCH_MODE ? 'px-3 py-2' : 'px-4 py-3'}`}
+              style={LAUNCH_MODE ? { background: 'rgba(24, 17, 11, 0.78)', backdropFilter: 'blur(2px)' } : undefined}
+            >
               <div className="flex items-center gap-3">
                 <span
                   className={`w-9 h-9 flex items-center justify-center rounded-sm border font-display text-sm font-bold ${
@@ -593,18 +878,18 @@ export default function App() {
                         : 'bg-[#78261E] border-[#E6BA64] text-[#F5DFAD]'
                   }`}
                 >
-                  {activeVoxelThemeId !== 'default' && activeFactions[0]?.hanzi
-                    ? activeFactions[0].hanzi.slice(0, 3)
-                    : battleTheme === 'wars_on_mars'
-                      ? '火'
-                      : battleTheme === 'grand_kingdom'
-                        ? '皇'
-                        : '漢'}
+                  {battleTheme === 'wars_on_mars' ? (
+                    <Rocket className="w-5 h-5" />
+                  ) : battleTheme === 'grand_kingdom' ? (
+                    <Crown className="w-5 h-5" />
+                  ) : (
+                    <Swords className="w-5 h-5" />
+                  )}
                 </span>
                 <div>
-                  <h1 className="font-display text-xl font-bold text-[#F5DFAD]">
+                  <h1 className={`font-display font-bold text-[#F5DFAD] leading-tight whitespace-nowrap ${LAUNCH_MODE ? 'text-base' : 'text-lg'}`}>
                     {LAUNCH_MODE
-                      ? 'Benteng Majapahit'
+                      ? 'Voxel Siege Battle'
                       : activeVoxelThemeId !== 'default' && activeThemeWithLocal?.name
                       ? `${activeThemeWithLocal.name}: Twin-Fortress Skirmish`
                       : battleTheme === 'wars_on_mars'
@@ -618,114 +903,87 @@ export default function App() {
                       ? (lang === 'en' ? 'Twin-Fortress Skirmish · Offline' : 'Skirmish 2 Benteng · Offline')
                       : activeVoxelThemeId !== 'default' && activeThemeWithLocal?.name
                       ? lang === 'en'
-                        ? `Active Voxel Theme · ${activeThemeWithLocal.entries.length} Voxel Assets & Voxel Actors · SNES MIDI`
-                        : `Tema Voxel Aktif · ${activeThemeWithLocal.entries.length} Aset Voxel & Aktor Voxel · Musik SNES MIDI`
+                        ? `Active Voxel Theme · ${activeThemeWithLocal.entries.length} Voxel Assets & Voxel Actors`
+                        : `Tema Voxel Aktif · ${activeThemeWithLocal.entries.length} Aset Voxel & Aktor Voxel`
                       : battleTheme === 'wars_on_mars'
                         ? lang === 'en'
-                          ? '2189 AD · Martian Regolith · Laser Riflemen & Plasma Mortars · SNES MIDI Synth'
-                          : '2189 M · Medan Mars · Pasukan Senapan Laser & Mortir Plasma · Musik SNES MIDI'
+                          ? '2189 AD · Martian Regolith · Laser Riflemen & Plasma Mortars'
+                          : '2189 M · Medan Mars · Pasukan Senapan Laser & Mortir Plasma'
                         : battleTheme === 'grand_kingdom'
                           ? lang === 'en'
-                            ? '190 AD · Double-Ringed Imperial Citadels, Winding Rivers & Dense Forests · SNES MIDI'
-                            : '190 M · Benteng Agung Berlapis, Sungai Meliuk & Hutan Lebat · Musik SNES MIDI'
+                            ? '190 AD · Double-Ringed Imperial Citadels, Winding Rivers & Dense Forests'
+                            : '190 M · Benteng Agung Berlapis, Sungai Meliuk & Hutan Lebat'
                           : lang === 'en'
-                            ? 'Offline 2.5D Isometric Skirmish RTS · Auto-Generated Maps & Towns · SNES MIDI Synth'
-                            : 'Skirmish 2 Benteng Offline 2.5D · Peta & Kota Otomatis · Musik SNES MIDI'}
+                            ? 'Offline 2.5D Isometric Skirmish RTS · Auto-Generated Maps & Towns'
+                            : 'Skirmish 2 Benteng Offline 2.5D · Peta & Kota Otomatis'}
                   </p>
                 </div>
               </div>
 
               <div className="flex items-center gap-2">
-                {!LAUNCH_MODE && (
                 <button
-                  onClick={() => {
-                    const nextMuted = !soundFX.musicMuted;
-                    soundFX.musicMuted = nextMuted;
-                    setMusicMuted(nextMuted);
-                    if (!nextMuted) {
-                      soundFX.playMusic(
-                        battleTheme === 'wars_on_mars'
-                          ? 'menu_mars'
-                          : battleTheme === 'grand_kingdom'
-                            ? 'menu_grand_kingdom'
-                            : 'menu_three_kingdoms',
-                      );
-                    }
-                  }}
-                  className={`imperial-btn px-2.5 py-1.5 text-xs rounded-sm flex items-center gap-1.5 ${
-                    musicMuted ? 'opacity-60' : 'text-[#E6BA64]'
-                  }`}
-                  title={lang === 'id' ? 'Musik SNES MIDI' : 'SNES MIDI Music'}
+                  onClick={toggleFullscreen}
+                  title={isFullscreen ? (lang === 'id' ? 'Keluar layar penuh' : 'Exit fullscreen') : (lang === 'id' ? 'Layar penuh' : 'Fullscreen')}
+                  className={`imperial-btn rounded-sm flex items-center gap-1 whitespace-nowrap shrink-0 ${LAUNCH_MODE ? 'px-2 py-1 text-[11px]' : 'px-3 py-1.5 text-xs'}`}
                 >
-                  <Music className="w-3.5 h-3.5" />
-                  <span>{musicMuted ? 'BGM Off' : 'SNES MIDI'}</span>
+                  {isFullscreen ? <Minimize2 className="w-3.5 h-3.5 text-[#D4A13E]" /> : <Maximize2 className="w-3.5 h-3.5 text-[#D4A13E]" />}
+                  <span>
+                    {LAUNCH_MODE
+                      ? (isFullscreen ? (lang === 'id' ? 'Keluar' : 'Exit') : 'Full')
+                      : (isFullscreen ? (lang === 'id' ? 'Keluar Full' : 'Exit Full') : (lang === 'id' ? 'Layar Penuh' : 'Fullscreen'))}
+                  </span>
                 </button>
-                )}
                 <button
                   onClick={() => setLang((l) => (l === 'id' ? 'en' : 'id'))}
-                  className="imperial-btn px-3 py-1.5 text-xs rounded-sm flex items-center gap-1.5"
+                  className={`imperial-btn rounded-sm flex items-center gap-1 whitespace-nowrap shrink-0 ${LAUNCH_MODE ? 'px-2 py-1 text-[11px]' : 'px-3 py-1.5 text-xs'}`}
                 >
                   <Globe className="w-3.5 h-3.5" />
-                  <span>{lang === 'id' ? 'Bahasa: ID' : 'Lang: EN'}</span>
+                  <span>{LAUNCH_MODE ? (lang === 'id' ? 'ID' : 'EN') : (lang === 'id' ? 'Bahasa: ID' : 'Lang: EN')}</span>
                 </button>
-                {!LAUNCH_MODE && (
-                  <button
-                    onClick={() => {
-                      soundFX.playClick();
-                      setCustomBattleMap(null);
-                      setScreen('VOXEL_GENERATOR');
-                    }}
-                    className="imperial-btn px-3 py-1.5 text-xs rounded-sm flex items-center gap-1.5"
-                  >
-                    <Box className="w-3.5 h-3.5 text-[#D4A13E]" />
-                    <span>{lang === 'id' ? 'Tema & Benteng' : 'Theme & Fortress Studio'}</span>
-                  </button>
-                )}
-                <a
-                  href="/testrender.html"
-                  className="imperial-btn px-3 py-1.5 text-xs rounded-sm flex items-center gap-1.5"
-                >
-                  <Box className="w-3.5 h-3.5 text-[#D4A13E]" />
-                  <span>Test Render</span>
-                </a>
               </div>
             </header>
 
-            {/* Main Skirmish Setup Grid */}
-            <main className="relative z-10 max-w-6xl w-full mx-auto grid grid-cols-12 gap-5 my-auto py-4">
-              {/* Left 7 Cols: Theme, Factions, Biome, Environment, Difficulty */}
-              <section className="col-span-12 lg:col-span-7 imperial-panel p-5 rounded-sm space-y-4">
+            {/* Main Skirmish Setup Grid (side-by-side at >= 768px so itch.io embeds fit without scrolling) */}
+            <main className={`relative z-10 max-w-6xl w-full mx-auto grid grid-cols-12 my-auto ${LAUNCH_MODE ? 'gap-2 py-1.5' : 'gap-5 py-4'}`}>
+              {/* Left Col: Theme, Factions, Biome, Environment, Difficulty */}
+              <section
+                className={`col-span-12 ${LAUNCH_MODE ? 'md:col-span-6 p-2.5 space-y-1.5' : 'lg:col-span-7 p-5 space-y-4'} imperial-panel rounded-sm`}
+                style={LAUNCH_MODE ? { background: 'rgba(24, 17, 11, 0.78)', backdropFilter: 'blur(2px)' } : undefined}
+              >
                 {/* Unified Theme Selector & Fortress Side Position */}
-                <div className="flex items-center justify-between gap-3 pb-3 border-b border-[#47331F] flex-wrap">
+                <div className={`flex items-center justify-between gap-2 flex-wrap ${LAUNCH_MODE ? 'pb-0' : 'pb-3 border-b border-[#47331F]'}`}>
                   <div className="flex items-center gap-2 flex-1 min-w-[240px]">
                     <Box className="w-4 h-4 text-[#D4A13E] shrink-0" />
                     <span className="text-xs font-display font-bold text-[#F5DFAD] shrink-0">
                       {lang === 'id' ? 'Tema Aktif:' : 'Active Theme:'}
                     </span>
-                    {LAUNCH_MODE ? (
-                      <span className="text-xs text-[#F5DFAD] flex-1 min-w-0">
-                        {selectedThemeSummary?.name ?? activeThemeWithLocal?.name ?? 'Benteng Majapahit'}
-                      </span>
-                    ) : (
+                    {voxelThemes.length > 1 ? (
                     <select
                       value={activeVoxelThemeId}
                       onChange={(e) => {
                         const nextId = e.target.value;
-                        setBattleTheme('three_kingdoms');
+                        setBattleTheme(battleThemeIdForVoxelTheme(nextId));
                         setActiveVoxelThemeId(nextId);
-                        void activateServerVoxelTheme(nextId).catch(() => { /* ignore */ });
+                        // Launch build has no server: skip the activate call and just
+                        // swap the bundled theme data/atlas from voxel-themes/.
+                        if (!LAUNCH_MODE) void activateServerVoxelTheme(nextId).catch(() => { /* ignore */ });
                         soundFX.playClick();
                       }}
-                      className="imperial-inset px-2.5 py-1.5 text-xs rounded-sm text-[#F5DFAD] flex-1 min-w-[160px]"
+                      className="imperial-select px-2.5 py-1.5 text-xs rounded-sm text-[#F5DFAD] flex-1 min-w-[140px] font-medium"
+                      title={LAUNCH_MODE ? (lang === 'id' ? 'Pilih tema skirmish' : 'Choose skirmish theme') : undefined}
                     >
                       {voxelThemes.map((t) => (
                         <option key={t.id} value={t.id}>
-                          {t.name} ({t.id === 'default' && t.entryCount === 0 ? 'builtin' : `${t.entryCount} aset`}){t.atlasUpToDate === false ? ' ⚠' : ''}
+                          {LAUNCH_MODE ? t.name : `${t.name} (${t.id === 'default' && t.entryCount === 0 ? 'builtin' : `${t.entryCount} aset`})${t.atlasUpToDate === false ? ' ⚠' : ''}`}
                         </option>
                       ))}
                     </select>
+                    ) : (
+                      <span className="text-xs text-[#F5DFAD] flex-1 min-w-0">
+                        {selectedThemeSummary?.name ?? activeThemeWithLocal?.name ?? 'Benteng Majapahit'}
+                      </span>
                     )}
-                    {selectedThemeSummary && (
+                    {!LAUNCH_MODE && selectedThemeSummary && (
                       <span
                         className={`text-[10px] px-1.5 py-0.5 rounded-sm border font-semibold shrink-0 ${
                           selectedThemeSummary.atlasUpToDate === true
@@ -736,6 +994,24 @@ export default function App() {
                         {selectedThemeSummary.atlasUpToDate === true
                           ? (lang === 'id' ? 'Atlas Siap' : 'Atlas Ready')
                           : (lang === 'id' ? '⚠ Belum Dibake' : '⚠ Unbaked Atlas')}
+                      </span>
+                    )}
+                    {!LAUNCH_MODE && cacheProgress && cacheProgress.total > 0 && (
+                      <span
+                        className={`text-[10px] px-1.5 py-0.5 rounded-sm border font-medium shrink-0 ${
+                          cacheProgress.done >= cacheProgress.total
+                            ? 'border-[#3B6B8A] bg-[#142530] text-[#9ED6F5]'
+                            : 'border-[#5C5346] bg-[#231E18] text-[#D6C5AA]'
+                        }`}
+                        title={
+                          lang === 'id'
+                            ? 'Status precache data & atlas tema di memory'
+                            : 'In-memory theme data & atlas precache status'
+                        }
+                      >
+                        {cacheProgress.done >= cacheProgress.total
+                          ? (lang === 'id' ? `Cache ${cacheProgress.total}/${cacheProgress.total}` : `Cached ${cacheProgress.total}/${cacheProgress.total}`)
+                          : (lang === 'id' ? `Precache ${cacheProgress.done}/${cacheProgress.total}...` : `Caching ${cacheProgress.done}/${cacheProgress.total}...`)}
                       </span>
                     )}
                   </div>
@@ -771,6 +1047,38 @@ export default function App() {
                   )}
                 </div>
 
+                {LAUNCH_MODE && voxelThemes.length > 1 && (
+                  <div className="flex items-center gap-2 text-xs">
+                    <span className="font-display font-bold text-[#9BB4D6] shrink-0 text-[11px]">
+                      {lang === 'id' ? 'Tema Lawan:' : 'Guest Theme:'}
+                    </span>
+                    <select
+                      value={slotThemeIds[1]}
+                      onChange={(e) => {
+                        const val = e.target.value;
+                        if (val) preloadThemeData(val);
+                        setSlotThemeIds((p) => [p[0], val, p[2], p[3]]);
+                        soundFX.playClick();
+                      }}
+                      className="imperial-select px-2.5 py-1 text-xs rounded-sm text-[#DCEBFF] flex-1 min-w-0 font-medium"
+                    >
+                      <option value="">
+                        {lang === 'id' ? 'Ikut Tema Utama' : 'Same as Main Theme'}
+                      </option>
+                      {voxelThemes.map((t) => (
+                        <option key={t.id} value={t.id}>
+                          {t.name}
+                        </option>
+                      ))}
+                    </select>
+                    {guestBalanceBySlot[1] && (
+                      <span className="text-[10px] text-[#9BE6B5] shrink-0 font-mono-num">
+                        ⚖ ×{guestBalanceBySlot[1].hpMultiplier.toFixed(2)}
+                      </span>
+                    )}
+                  </div>
+                )}
+
                 {LAUNCH_MODE && (
                   <button
                     type="button"
@@ -778,9 +1086,9 @@ export default function App() {
                       setLaunchSettingsOpen((v) => !v);
                       soundFX.playClick();
                     }}
-                    className="w-full imperial-btn px-3 py-2 text-xs rounded-sm flex items-center justify-between"
+                    className="w-full imperial-btn px-3 py-1.5 text-xs rounded-sm flex items-center justify-between"
                   >
-                    <span>{lang === 'id' ? 'Pengaturan' : 'Settings'}</span>
+                    <span>{lang === 'id' ? 'Pengaturan Lanjutan' : 'More Settings'}</span>
                     <span>{launchSettingsOpen ? '▴ Tutup' : '▾ Buka'}</span>
                   </button>
                 )}
@@ -833,32 +1141,32 @@ export default function App() {
                           </span>
                         </div>
                         <div className="grid grid-cols-3 gap-1.5">
-                          {activeFactions.map((fac) => {
-                            const ruler = activeOfficers.find((o) => o.id === fac.rulerOfficerId);
+                          {playerCast.factions.map((fac) => {
+                            const ruler = playerCast.officers.find((o) => o.id === fac.rulerOfficerId);
                             const selected = playerFaction.id === fac.id;
                             return (
                               <button
                                 key={fac.id}
                                 onClick={() => {
                                   setPlayerFactionId(fac.id);
-                                  if (enemyFaction.id === fac.id) {
-                                    const other = activeFactions.find((f) => f.id !== fac.id);
+                                  if (enemyFaction.id === fac.id && !slotThemeIds[0] && !slotThemeIds[1]) {
+                                    const other = enemyCast.factions.find((f) => f.id !== fac.id);
                                     if (other) setEnemyFactionId(other.id);
                                   }
                                 }}
-                                className={`p-2 rounded-sm border text-left transition-colors ${
+                                className={`p-1.5 rounded-sm border text-center transition-colors ${
                                   selected
                                     ? 'bg-[#3D2918] border-[#E6BA64]'
                                     : 'bg-[#1D150F] border-[#4A3622] hover:border-[#8C6A3F]'
                                 }`}
                               >
-                                <div className={LAUNCH_MODE ? 'flex flex-col items-start gap-1' : 'flex items-center gap-1.5'}>
-                                  {ruler && <OfficerPortrait officer={ruler} size={34} bakeSettings={activeBakeSettings} accentColor={fac.color} />}
-                                  <div className="min-w-0">
-                                    <div className="font-display text-xs font-bold text-[#F5DFAD] leading-tight break-words">
-                                      {fac.hanzi} {fac.name}
+                                <div className="flex flex-col items-center gap-1">
+                                  {ruler && <OfficerPortrait officer={ruler} size={32} bakeSettings={playerCast.bakeSettings} accentColor={fac.color} />}
+                                  <div className="w-full min-w-0">
+                                    <div className="font-display text-[10px] font-bold text-[#F5DFAD] leading-tight truncate">
+                                      {fac.name}
                                     </div>
-                                    <div className="text-[10px] text-[#B6A489] leading-tight break-words">{ruler?.name}</div>
+                                    <div className="text-[9px] text-[#B6A489] leading-tight truncate">{ruler?.name}</div>
                                   </div>
                                 </div>
                               </button>
@@ -871,15 +1179,43 @@ export default function App() {
                             const val = e.target.value;
                             setSlotTemplateIds((p) => [val, p[1], p[2], p[3]]);
                           }}
-                          className="w-full imperial-inset px-2 py-1 text-[11px] rounded-sm text-[#F5DFAD]"
+                          className="w-full imperial-select px-2 py-1 text-[11px] rounded-sm text-[#F5DFAD]"
                           title={lang === 'id' ? 'Template Benteng Anda' : 'Your Fortress Template'}
                         >
                           {fortressTemplates.map((t) => (
                             <option key={t.id} value={t.id}>
-                              {LAUNCH_MODE ? t.name : `Template: ${t.name}`}
+                              {t.name}
                             </option>
                           ))}
                         </select>
+                        {voxelThemes.length > 1 && (
+                          <div className="space-y-1">
+                            <select
+                              value={slotThemeIds[0]}
+                              onChange={(e) => {
+                                const val = e.target.value;
+                                if (val) preloadThemeData(val);
+                                setSlotThemeIds((p) => [val, p[1], p[2], p[3]]);
+                              }}
+                              className="w-full imperial-select px-2 py-1 text-[10px] rounded-sm text-[#E8C885]"
+                              title={lang === 'id' ? 'Tema Istana Anda' : 'Your Fortress Theme'}
+                            >
+                              <option value="">
+                                {lang === 'id' ? 'Ikut Tema Utama' : 'Follow Main Theme'}
+                              </option>
+                              {voxelThemes.map((t) => (
+                                <option key={t.id} value={t.id}>
+                                  {t.name}
+                                </option>
+                              ))}
+                            </select>
+                            {guestBalanceBySlot[0] && (
+                              <div className="text-[10px] text-[#9BE6B5] px-1">
+                                ⚖ HP ×{guestBalanceBySlot[0].hpMultiplier.toFixed(2)} · ATK ×{guestBalanceBySlot[0].atkMultiplier.toFixed(2)}
+                              </div>
+                            )}
+                          </div>
+                        )}
                       </div>
 
                       <div className="space-y-2">
@@ -892,26 +1228,26 @@ export default function App() {
                           </span>
                         </div>
                         <div className="grid grid-cols-3 gap-1.5">
-                          {activeFactions.map((fac) => {
-                            const ruler = activeOfficers.find((o) => o.id === fac.rulerOfficerId);
+                          {enemyCast.factions.map((fac) => {
+                            const ruler = enemyCast.officers.find((o) => o.id === fac.rulerOfficerId);
                             const selected = enemyFaction.id === fac.id;
                             return (
                               <button
                                 key={fac.id}
                                 onClick={() => setEnemyFactionId(fac.id)}
-                                className={`p-2 rounded-sm border text-left transition-colors ${
+                                className={`p-1.5 rounded-sm border text-center transition-colors ${
                                   selected
                                     ? 'bg-[#1D2E47] border-[#6FA5F2]'
                                     : 'bg-[#1D150F] border-[#4A3622] hover:border-[#6C88B2]'
                                 }`}
                               >
-                                <div className={LAUNCH_MODE ? 'flex flex-col items-start gap-1' : 'flex items-center gap-1.5'}>
-                                  {ruler && <OfficerPortrait officer={ruler} size={34} bakeSettings={activeBakeSettings} accentColor={fac.color} />}
-                                  <div className="min-w-0">
-                                    <div className="font-display text-xs font-bold text-[#E6F0FF] leading-tight break-words">
-                                      {fac.hanzi} {fac.name}
+                                <div className="flex flex-col items-center gap-1">
+                                  {ruler && <OfficerPortrait officer={ruler} size={32} bakeSettings={enemyCast.bakeSettings} accentColor={fac.color} />}
+                                  <div className="w-full min-w-0">
+                                    <div className="font-display text-[10px] font-bold text-[#E6F0FF] leading-tight truncate">
+                                      {fac.name}
                                     </div>
-                                    <div className="text-[10px] text-[#9BB4D6] leading-tight break-words">{ruler?.name}</div>
+                                    <div className="text-[9px] text-[#9BB4D6] leading-tight truncate">{ruler?.name}</div>
                                   </div>
                                 </div>
                               </button>
@@ -924,21 +1260,50 @@ export default function App() {
                             const val = e.target.value;
                             setSlotTemplateIds((p) => [p[0], val, p[2], p[3]]);
                           }}
-                          className="w-full imperial-inset px-2 py-1 text-[11px] rounded-sm text-[#DCEBFF]"
+                          className="w-full imperial-select px-2 py-1 text-[11px] rounded-sm text-[#DCEBFF]"
                           title={lang === 'id' ? 'Template Benteng Musuh' : 'Enemy Fortress Template'}
                         >
                           {fortressTemplates.map((t) => (
                             <option key={t.id} value={t.id}>
-                              {LAUNCH_MODE ? t.name : `Template: ${t.name}`}
+                              {t.name}
                             </option>
                           ))}
                         </select>
+                        {voxelThemes.length > 1 && (
+                          <div className="space-y-1">
+                            <select
+                              value={slotThemeIds[1]}
+                              onChange={(e) => {
+                                const val = e.target.value;
+                                if (val) preloadThemeData(val);
+                                setSlotThemeIds((p) => [p[0], val, p[2], p[3]]);
+                              }}
+                              className="w-full imperial-select px-2 py-1 text-[10px] rounded-sm text-[#B8D5FF]"
+                              title={lang === 'id' ? 'Tema Istana Musuh' : 'Enemy Fortress Theme'}
+                            >
+                              <option value="">
+                                {lang === 'id' ? 'Ikut Tema Utama' : 'Follow Main Theme'}
+                              </option>
+                              {voxelThemes.map((t) => (
+                                <option key={t.id} value={t.id}>
+                                  {t.name}
+                                </option>
+                              ))}
+                            </select>
+                            {guestBalanceBySlot[1] && (
+                              <div className="text-[10px] text-[#9BE6B5] px-1">
+                                ⚖ HP ×{guestBalanceBySlot[1].hpMultiplier.toFixed(2)} · ATK ×{guestBalanceBySlot[1].atkMultiplier.toFixed(2)}
+                              </div>
+                            )}
+                          </div>
+                        )}
                       </div>
                     </div>
                   ) : (
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                       {battleSlots.map((sl, idx) => {
-                        const ruler = activeOfficers.find((o) => o.factionId === sl.factionId) ?? activeOfficers[0];
+                        const sc = slotCasts[idx] ?? { factions: activeFactions, officers: activeOfficers, bakeSettings: activeBakeSettings };
+                        const ruler = sc.officers.find((o) => o.factionId === sl.factionId) ?? sc.officers[0];
                         const isAlly = sl.teamId === 0;
                         return (
                           <div
@@ -957,7 +1322,7 @@ export default function App() {
                                   <OfficerPortrait
                                     officer={ruler}
                                     size={30}
-                                    bakeSettings={activeBakeSettings}
+                                    bakeSettings={sc.bakeSettings}
                                     accentColor={sl.color}
                                   />
                                 )}
@@ -975,7 +1340,7 @@ export default function App() {
                             </div>
                             <div className="grid grid-cols-2 gap-1.5">
                               <select
-                                value={idx === 0 ? playerFactionId : slotFactionIds[idx]}
+                                value={sc.factions.some((f) => f.id === (idx === 0 ? playerFactionId : slotFactionIds[idx])) ? (idx === 0 ? playerFactionId : slotFactionIds[idx]) : sc.factions[0]?.id ?? ''}
                                 onChange={(e) => {
                                   const v = e.target.value;
                                   if (idx === 0) setPlayerFactionId(v);
@@ -983,9 +1348,9 @@ export default function App() {
                                 }}
                                 className="imperial-inset px-1.5 py-1 text-[10px] rounded-sm text-[#F5DFAD]"
                               >
-                                {activeFactions.map((fac) => (
+                                {sc.factions.map((fac) => (
                                   <option key={fac.id} value={fac.id}>
-                                    {fac.hanzi} {fac.name}
+                                    {fac.name}
                                   </option>
                                 ))}
                               </select>
@@ -1004,9 +1369,70 @@ export default function App() {
                                 ))}
                               </select>
                             </div>
+                            {voxelThemes.length > 1 && (
+                              <div className="space-y-1">
+                                <select
+                                  value={slotThemeIds[idx] ?? ''}
+                                  onChange={(e) => {
+                                    const v = e.target.value;
+                                    if (v) preloadThemeData(v);
+                                    setSlotThemeIds((p) => p.map((old, pi) => (pi === idx ? v : old)));
+                                  }}
+                                  className="w-full imperial-select px-1.5 py-1 text-[10px] rounded-sm text-[#E8C885]"
+                                  title={lang === 'id' ? 'Tema Istana' : 'Fortress Theme'}
+                                >
+                                  <option value="">
+                                    {lang === 'id' ? 'Ikut Tema Utama' : 'Follow Main Theme'}
+                                  </option>
+                                  {voxelThemes.map((t) => (
+                                    <option key={t.id} value={t.id}>
+                                      {t.name}
+                                    </option>
+                                  ))}
+                                </select>
+                                {guestBalanceBySlot[idx] && (
+                                  <div className="text-[10px] text-[#9BE6B5] px-1">
+                                    ⚖ HP ×{guestBalanceBySlot[idx]!.hpMultiplier.toFixed(2)} · ATK ×{guestBalanceBySlot[idx]!.atkMultiplier.toFixed(2)}
+                                  </div>
+                                )}
+                              </div>
+                            )}
                           </div>
                         );
                       })}
+                    </div>
+                  )}
+                  {hasGuestThemes && (
+                    <div className="mt-2 p-2.5 rounded-sm border border-[#4E6B52] bg-[#162118] flex flex-wrap items-center justify-between gap-3">
+                      <div className="flex items-center gap-2">
+                        <span className="text-[10px] font-bold text-[#9BE6B5] uppercase tracking-wide shrink-0">
+                          {lang === 'id' ? 'Rumus Keadilan:' : 'Fairness Formula:'}
+                        </span>
+                        <select
+                          value={themeBalanceMode}
+                          onChange={(e) => setThemeBalanceMode(e.target.value as ThemeBalanceMode)}
+                          className="imperial-inset px-2 py-1 text-[10px] rounded-sm text-[#E8F8EC]"
+                        >
+                          {THEME_BALANCE_MODES.map((m) => (
+                            <option key={m.id} value={m.id}>
+                              {lang === 'id' ? m.labelId : m.labelEn}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                      <label className="flex items-center gap-2 text-[10px] text-[#CFEAD6]">
+                        <span>{lang === 'id' ? 'Radius Blend Terrain:' : 'Terrain Blend Radius:'}</span>
+                        <input
+                          type="range"
+                          min={60}
+                          max={420}
+                          step={10}
+                          value={terrainBlendRadius}
+                          onChange={(e) => setTerrainBlendRadius(Number(e.target.value))}
+                          className="w-24 accent-[#59C48A]"
+                        />
+                        <span className="font-mono text-[#9BE6B5] w-8 text-right">{terrainBlendRadius}</span>
+                      </label>
                     </div>
                   )}
                 </div>
@@ -1041,6 +1467,26 @@ export default function App() {
                         )}
                       </button>
                     ))}
+                  </div>
+                  <label className="flex items-center justify-between gap-2 text-[11px] text-[#D6C5AA] pt-1">
+                    <span>
+                      {lang === 'id' ? 'Danau' : 'Lakes'}:{' '}
+                      <span className="font-mono text-[#59C4E6]">{lakeCount}</span>
+                    </span>
+                    <input
+                      type="range"
+                      min={0}
+                      max={6}
+                      step={1}
+                      value={lakeCount}
+                      onChange={(e) => setLakeCount(Number(e.target.value))}
+                      className="w-28 accent-[#59C4E6]"
+                    />
+                  </label>
+                  <div className="text-[10px] text-[#B6A489] leading-snug">
+                    {lang === 'id'
+                      ? '0 = tanpa danau. Danau ditempatkan otomatis di luar benteng dan jalur spawn.'
+                      : '0 = no lakes. Lakes are placed automatically away from fortresses and spawn lanes.'}
                   </div>
                 </div>
 
@@ -1170,7 +1616,7 @@ export default function App() {
                       }}
                       className={
                         LAUNCH_MODE
-                          ? 'imperial-btn-primary w-full justify-center px-6 py-3 text-base rounded-sm flex items-center gap-2 font-display font-bold'
+                          ? 'imperial-btn-primary w-full justify-center px-4 py-2 text-sm rounded-sm flex items-center gap-2 font-display font-bold'
                           : 'imperial-btn-primary px-6 py-2.5 text-sm rounded-sm flex items-center gap-2 font-display font-bold'
                       }
                     >
@@ -1181,41 +1627,55 @@ export default function App() {
                           : (lang === 'id' ? 'Mulai Skirmish 2 Benteng' : 'Start Twin-Fortress Skirmish')}
                       </span>
                     </button>
-                    {!LAUNCH_MODE && (
-                      <button
-                        type="button"
-                        onClick={() => {
-                          if (missingAtlasFile) {
-                            soundFX.playClick();
-                            setConfirmUnbakedModal(true);
-                            return;
-                          }
-                          soundFX.playClick();
-                          setScreen('BALANCE_LAB');
-                        }}
-                        className="imperial-btn px-4 py-2.5 text-xs rounded-sm flex items-center gap-1.5 shrink-0"
-                        title={
-                          lang === 'id'
-                            ? 'Sandbox uji balance pertempuran 3 panel'
-                            : '3-panel battle balance sandbox'
-                        }
+                    {LAUNCH_MODE && (
+                      <a
+                        href="./panduan.html"
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="imperial-btn w-full justify-center px-4 py-2 text-xs rounded-sm flex items-center gap-2"
                       >
-                        <Swords className="w-4 h-4" />
-                        <span>{lang === 'id' ? 'Balance Lab' : 'Balance Lab'}</span>
-                      </button>
+                        <span>{lang === 'id' ? 'Panduan' : 'Guide'}</span>
+                      </a>
                     )}
-                    <div className="text-[11px] text-[#B6A489] leading-snug">
-                      {lang === 'id'
-                        ? 'Rekrut pasukan dari Barak/Bengkel, hancurkan Markas Utama musuh, & perbaiki benteng saat aman.'
-                        : 'Recruit troops from Barracks/Armory, destroy enemy Command Citadel, and repair walls when clear.'}
-                    </div>
+                    {!LAUNCH_MODE && (
+                      <div className="text-[11px] text-[#B6A489] leading-snug">
+                        {lang === 'id'
+                          ? 'Rekrut pasukan dari Barak/Bengkel, hancurkan Markas Utama musuh, & perbaiki benteng saat aman.'
+                          : 'Recruit troops from Barracks/Armory, destroy enemy Command Citadel, and repair walls when clear.'}
+                      </div>
+                    )}
                   </div>
                 </div>
               </section>
 
-              {/* Right 5 Cols: Seed Control + Live Auto-Generated Map & Towns Preview */}
-              <section className="col-span-12 lg:col-span-5 imperial-panel p-4 rounded-sm flex flex-col justify-between gap-3">
-                <div className="space-y-2.5">
+              {/* Right Col: Seed Control + Live Auto-Generated Map & Towns Preview */}
+              <section
+                className={`col-span-12 ${LAUNCH_MODE ? 'md:col-span-6 p-2.5 gap-1.5' : 'lg:col-span-5 p-4 gap-3'} imperial-panel rounded-sm flex flex-col justify-between`}
+                style={LAUNCH_MODE ? { background: 'rgba(24, 17, 11, 0.78)', backdropFilter: 'blur(2px)' } : undefined}
+              >
+                <div className={LAUNCH_MODE ? 'space-y-1.5' : 'space-y-2.5'}>
+                  {LAUNCH_MODE ? (
+                    <div className="relative imperial-inset p-1 rounded-sm">
+                      <canvas
+                        ref={previewCanvasRef}
+                        width={340}
+                        height={260}
+                        className="w-full h-[210px] md:h-[250px] block pixel-canvas"
+                      />
+                      {(!previewLandscape || previewProgress < 1) && (
+                        <PreviewBuildOverlay lang={lang} progress={previewProgress} />
+                      )}
+                      <button
+                        onClick={handleRandomize}
+                        className="absolute top-2 right-2 imperial-btn-primary px-2 py-1 text-[11px] rounded-sm flex items-center gap-1 shadow-md"
+                        title={lang === 'id' ? 'Acak Peta & Kota' : 'Randomize Map'}
+                      >
+                        <Dices className="w-3.5 h-3.5" />
+                        <span>{lang === 'id' ? 'Acak Peta' : 'Random Map'}</span>
+                      </button>
+                    </div>
+                  ) : (
+                  <>
                   <div className="flex items-center justify-between gap-2">
                     <h2 className="font-display text-sm font-bold text-[#F5DFAD]">
                       {lang === 'id' ? 'Pratinjau Peta & Kota Otomatis' : 'Auto-Generated Map & Towns'}
@@ -1269,17 +1729,49 @@ export default function App() {
                     />
                   </div>
 
-                  <div className="imperial-inset p-1.5 rounded-sm">
+                  <div className="flex items-center gap-2">
+                    <label className="text-xs text-[#B6A489] shrink-0">
+                      {lang === 'id' ? 'Jumlah Pohon:' : 'Tree Count:'}
+                    </label>
+                    <input
+                      type="range"
+                      min={0}
+                      max={200}
+                      step={10}
+                      value={Math.round(treeDensity * 100)}
+                      onChange={(e) => {
+                        setCustomBattleMap(null);
+                        setTreeDensity(Number(e.target.value) / 100);
+                      }}
+                      className="flex-1 accent-[#E6BA64]"
+                      title={
+                        lang === 'id'
+                          ? 'Jumlah pohon di peta (0% = tanpa pohon, 100% = default)'
+                          : 'Number of trees on map (0% = none, 100% = default)'
+                      }
+                    />
+                    <span className="font-mono-num text-xs text-[#F5DFAD] w-10 text-right">
+                      {Math.round(treeDensity * 100)}%
+                    </span>
+                  </div>
+
+                  <div className="relative imperial-inset p-1 rounded-sm">
                     <canvas
                       ref={previewCanvasRef}
                       width={340}
                       height={260}
                       className="w-full h-[250px] block pixel-canvas"
                     />
+                    {(!previewLandscape || previewProgress < 1) && (
+                      <PreviewBuildOverlay lang={lang} progress={previewProgress} />
+                    )}
                   </div>
+                  </>
+                  )}
                 </div>
 
-                <div className="grid grid-cols-3 gap-2 text-[11px] text-[#C7B497] border-t border-[#47331F] pt-2.5">
+                {!LAUNCH_MODE && (
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-[11px] text-[#C7B497] border-t border-[#47331F] pt-2.5">
                   <div>
                     <div className="text-[#E6BA64] font-bold">
                       {generatedMap.worldSize ?? 1600}×{generatedMap.worldSize ?? 1600}
@@ -1298,15 +1790,117 @@ export default function App() {
                     </div>
                     <div>{lang === 'id' ? 'Jembatan Sungai' : 'Bridges'}</div>
                   </div>
+                  <div>
+                    <div className="text-[#9BE6B5] font-bold">{previewLandscape ? previewLandscape.trees.length : '…'}</div>
+                    <div>{lang === 'id' ? 'Pohon' : 'Trees'}</div>
+                  </div>
                 </div>
+                )}
               </section>
             </main>
 
+            {/* Panel Tools + Konfigurasi Build: semua alat bantu di halaman utama.
+                Semua tombol Panel Tools buka di tab baru supaya halaman ini tetap. */}
+            {!LAUNCH_MODE && (
+              <div className="relative z-10 max-w-6xl w-full mx-auto grid grid-cols-1 lg:grid-cols-2 gap-2 mb-2 items-stretch">
+                <section className="imperial-panel rounded-sm px-4 py-3 h-full">
+                <div className="flex items-center justify-center gap-2 mb-2">
+                  <Wrench className="w-4 h-4 text-[#D4A13E]" />
+                  <h2 className="font-display text-sm font-bold text-[#F5DFAD]">Panel Tools</h2>
+                </div>
+                <div className="flex flex-wrap items-center justify-center gap-2">
+                  <a
+                    href="?screen=studio"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    onClick={() => soundFX.playClick()}
+                    className="imperial-btn px-3 py-1.5 text-xs rounded-sm flex items-center gap-1.5"
+                  >
+                    <Box className="w-3.5 h-3.5 text-[#D4A13E]" />
+                    <span>{lang === 'id' ? 'Tema & Benteng' : 'Theme & Fortress Studio'}</span>
+                  </a>
+                  <a
+                    href="?screen=balance"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    onClick={(e) => {
+                      if (missingAtlasFile) {
+                        e.preventDefault();
+                        soundFX.playClick();
+                        setConfirmUnbakedModal(true);
+                        return;
+                      }
+                      soundFX.playClick();
+                    }}
+                    className="imperial-btn px-3 py-1.5 text-xs rounded-sm flex items-center gap-1.5"
+                    title={
+                      lang === 'id'
+                        ? 'Sandbox uji balance pertempuran 3 panel'
+                        : '3-panel battle balance sandbox'
+                    }
+                  >
+                    <Swords className="w-3.5 h-3.5 text-[#D4A13E]" />
+                    <span>Balance Lab</span>
+                  </a>
+                  <a
+                    href="/voxelgenerator4.html"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="imperial-btn px-3 py-1.5 text-xs rounded-sm flex items-center gap-1.5"
+                  >
+                    <Boxes className="w-3.5 h-3.5 text-[#D4A13E]" />
+                    <span>VoxelRenderer</span>
+                  </a>
+                  <a
+                    href="/atlas-inspector.html"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="imperial-btn px-3 py-1.5 text-xs rounded-sm flex items-center gap-1.5"
+                  >
+                    <ScanSearch className="w-3.5 h-3.5 text-[#D4A13E]" />
+                    <span>Atlas Inspector</span>
+                  </a>
+                  <a
+                    href="/battleforge/"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="imperial-btn px-3 py-1.5 text-xs rounded-sm flex items-center gap-1.5"
+                  >
+                    <Hammer className="w-3.5 h-3.5 text-[#D4A13E]" />
+                    <span>Battleforge</span>
+                  </a>
+                  <button
+                    type="button"
+                    onClick={() => setScreen('SANDBOX')}
+                    className="imperial-btn px-3 py-1.5 text-xs rounded-sm flex items-center gap-1.5"
+                  >
+                    <Swords className="w-3.5 h-3.5 text-[#D4A13E]" />
+                    <span>Battle Sandbox</span>
+                  </button>
+                  <a
+                    href="./panduan.html"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="imperial-btn px-3 py-1.5 text-xs rounded-sm flex items-center gap-1.5"
+                  >
+                    <span>{lang === 'id' ? 'Panduan' : 'Guide'}</span>
+                  </a>
+                </div>
+                </section>
+                <BuildConfigPanel
+                  lang={lang}
+                  themes={voxelThemes}
+                  themesReady={themesReady}
+                  activeThemeId={activeVoxelThemeId}
+                />
+              </div>
+            )}
+
             <footer className="relative z-10 text-center text-[11px] text-[#8F7C62]">
-              {LAUNCH_MODE ? 'Benteng Majapahit · Skirmish Offline' : 'WebGL 2.5D Isometric Heightmap & Spline Engine · 4-Angle Micro-Scale Troops · Offline Skirmish AI'}
+              {LAUNCH_MODE ? 'Voxel Siege Battle · Offline Skirmish' : 'WebGL 2.5D Isometric Heightmap & Spline Engine · 4-Angle Micro-Scale Troops · Offline Skirmish AI'}
             </footer>
 
-            {confirmUnbakedModal && (
+            {!LAUNCH_MODE && confirmUnbakedModal && (
               <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4">
                 <div className="imperial-panel max-w-md w-full p-5 rounded-sm border border-[#D4A13E] space-y-3">
                   <div className="flex items-center gap-2 text-[#F5C56B]">
@@ -1339,16 +1933,15 @@ export default function App() {
                       {lang === 'id' ? 'Tutup' : 'Close'}
                     </button>
                     {!LAUNCH_MODE && (
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setConfirmUnbakedModal(false);
-                          setScreen('VOXEL_GENERATOR');
-                        }}
+                      <a
+                        href="?screen=studio"
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        onClick={() => setConfirmUnbakedModal(false)}
                         className="imperial-btn-primary px-4 py-1.5 text-xs rounded-sm font-bold"
                       >
                         {lang === 'id' ? 'Buka Tema & Benteng untuk Bake' : 'Open Theme & Fortress to Bake'}
-                      </button>
+                      </a>
                     )}
                   </div>
                 </div>
@@ -1371,6 +1964,8 @@ export default function App() {
             initialTime={timeOfDay}
             voxelThemeId={activeVoxelThemeId}
             battleTheme={battleTheme}
+            themeBalanceMode={themeBalanceMode}
+            terrainBlendRadius={terrainBlendRadius}
             lang={lang}
             onExitBattle={() => {
               soundFX.stopMusic();
@@ -1381,30 +1976,49 @@ export default function App() {
 
         {/* 2b. BALANCE LAB SANDBOX */}
         {screen === 'BALANCE_LAB' && !LAUNCH_MODE && (
+          themesReady ? (
+            <React.Suspense fallback={null}>
+              <BalanceLabView
+                initialThemeId={activeVoxelThemeId}
+                lang={lang}
+                onBack={() => setScreen('TITLE_MENU')}
+              />
+            </React.Suspense>
+          ) : (
+            <div className="min-h-screen bg-[#1D1712] text-[#C7B497] flex items-center justify-center text-xs">
+              {lang === 'id' ? 'Memuat tema…' : 'Loading themes…'}
+            </div>
+          )
+        )}
+
+        {/* 2c. BATTLE SANDBOX */}
+        {screen === 'SANDBOX' && !LAUNCH_MODE && (
           <React.Suspense fallback={null}>
-            <BalanceLabView
-              initialThemeId={activeVoxelThemeId}
-              lang={lang}
-              onBack={() => setScreen('TITLE_MENU')}
-            />
+            <SandboxView onBack={() => setScreen('TITLE_MENU')} />
           </React.Suspense>
         )}
 
         {/* 3. UNIFIED THEME & FORTRESS STUDIO (MULTI-TAB) */}
         {(screen === 'VOXEL_GENERATOR' || screen === 'FORTRESS_EDITOR') && !LAUNCH_MODE && (
-          <React.Suspense fallback={null}>
-            <VoxelGeneratorView
-              lang={lang}
-              initialThemeId={activeVoxelThemeId}
-              initialTab={screen === 'FORTRESS_EDITOR' ? 'fortress' : 'assets'}
-              onThemeChanged={setActiveVoxelThemeId}
-              onTestBattle={(editedMap) => {
-                setCustomBattleMap(editedMap);
-                setScreen('SIEGE_BATTLE');
-              }}
-              onBack={() => setScreen('TITLE_MENU')}
-            />
-          </React.Suspense>
+          themesReady ? (
+            <React.Suspense fallback={null}>
+              <VoxelGeneratorView
+                lang={lang}
+                initialThemeId={activeVoxelThemeId}
+                initialTab={screen === 'FORTRESS_EDITOR' ? 'fortress' : 'assets'}
+                onThemeChanged={setActiveVoxelThemeId}
+                onTestBattle={(editedMap) => {
+                  setCustomBattleMap(editedMap);
+                  setScreen('SIEGE_BATTLE');
+                }}
+                onBack={() => setScreen('TITLE_MENU')}
+              />
+            </React.Suspense>
+          ) : (
+            <div className="min-h-screen bg-[#1D1712] text-[#C7B497] flex items-center justify-center text-xs">
+              {lang === 'id' ? 'Memuat tema…' : 'Loading themes…'}
+            </div>
+          )
         )}
       </div>
     </AppErrorBoundary>

@@ -6,7 +6,9 @@ import type {
   PlacedStructure,
   SplinePoint,
   StructureType,
+  TerrainGenOptions,
 } from '../types/game';
+import { DEFAULT_TERRAIN_GEN } from '../types/game';
 
 // Catmull-Rom spline sampling for natural organic rivers, roads, and trenches (NO grid!)
 export function sampleSpline(points: SplinePoint[], samplesPerSeg = 16): SplinePoint[] {
@@ -19,6 +21,52 @@ export function sampleSpline(points: SplinePoint[], samplesPerSeg = 16): SplineP
     const p3 = points[Math.min(points.length - 1, i + 2)];
     for (let s = 0; s < samplesPerSeg; s++) {
       const t = s / samplesPerSeg;
+      const t2 = t * t;
+      const t3 = t2 * t;
+      const x =
+        0.5 *
+        (2 * p1.x +
+          (-p0.x + p2.x) * t +
+          (2 * p0.x - 5 * p1.x + 4 * p2.x - p3.x) * t2 +
+          (-p0.x + 3 * p1.x - 3 * p2.x + p3.x) * t3);
+      const y =
+        0.5 *
+        (2 * p1.y +
+          (-p0.y + p2.y) * t +
+          (2 * p0.y - 5 * p1.y + 4 * p2.y - p3.y) * t2 +
+          (-p0.y + 3 * p1.y - 3 * p2.y + p3.y) * t3);
+      const w =
+        p1.width != null && p2.width != null
+          ? p1.width + (p2.width - p1.width) * (t * t * (3 - 2 * t))
+          : p1.width ?? p2.width;
+      out.push(w != null ? { x, y, width: w } : { x, y });
+    }
+  }
+  out.push(points[points.length - 1]);
+  return out;
+}
+
+/**
+ * Sampling spline dengan jarak antar titik sampel kira-kira `targetSpacing`.
+ * Dipakai untuk jalan yang punya banyak titik kontrol (setelah dirapatkan tiap
+ * ~22 unit): tetap halus tetapi jumlah titik sampel tidak meledak (dulu 16x lipat).
+ */
+export function sampleSplineAdaptive(
+  points: SplinePoint[],
+  targetSpacing = 10,
+  maxPerSeg = 16,
+): SplinePoint[] {
+  if (points.length < 2) return points;
+  const out: SplinePoint[] = [];
+  for (let i = 0; i < points.length - 1; i++) {
+    const p0 = points[Math.max(0, i - 1)];
+    const p1 = points[i];
+    const p2 = points[i + 1];
+    const p3 = points[Math.min(points.length - 1, i + 2)];
+    const segLen = Math.hypot(p2.x - p1.x, p2.y - p1.y);
+    const n = Math.max(1, Math.min(maxPerSeg, Math.ceil(segLen / targetSpacing)));
+    for (let s = 0; s < n; s++) {
+      const t = s / n;
       const t2 = t * t;
       const t3 = t2 * t;
       const x =
@@ -149,18 +197,92 @@ function hash2d(ix: number, iy: number): number {
   return n - Math.floor(n);
 }
 
-function smoothNoise(x: number, y: number): number {
+function smoothNoise(x: number, y: number, seed = 0): number {
   const ix = Math.floor(x);
   const iy = Math.floor(y);
   const fx = x - ix;
   const fy = y - iy;
   const u = fx * fx * (3 - 2 * fx);
   const v = fy * fy * (3 - 2 * fy);
-  const a = hash2d(ix, iy);
-  const b = hash2d(ix + 1, iy);
-  const c = hash2d(ix, iy + 1);
-  const d = hash2d(ix + 1, iy + 1);
+  const ox = seed * 104729;
+  const oy = seed * 7919;
+  const a = hash2d(ix + ox, iy + oy);
+  const b = hash2d(ix + 1 + ox, iy + oy);
+  const c = hash2d(ix + ox, iy + 1 + oy);
+  const d = hash2d(ix + 1 + ox, iy + 1 + oy);
   return a * (1 - u) * (1 - v) + b * u * (1 - v) + c * (1 - u) * v + d * u * v;
+}
+
+/** Ambang default air dalam (unit dunia, -0,9 m) — dinaikkan dari -6 agar danau lebih luas. */
+export const DEFAULT_WATER_LEVEL = -3;
+
+/** Seed string (mis. "AB12CD" dari tombol Acak Kontur) -> integer untuk generator. */
+export function terrainSeedFromString(seed: string): number {
+  let h = 2166136261;
+  for (let i = 0; i < seed.length; i++) {
+    h ^= seed.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return Math.abs(h) % 100000;
+}
+
+/** true bila titik (wx, wy) berada di air dalam (tinggi < ambang). Sampling sel terdekat, sama seperti roadMaskAt. */
+export function isDeepWaterAt(landscape: ContinuousLandscape, wx: number, wy: number): boolean {
+  const { heightSize, worldSize, heightmap } = landscape;
+  const hx = Math.max(0, Math.min(heightSize - 1, Math.floor((wx / worldSize) * (heightSize - 1))));
+  const hy = Math.max(0, Math.min(heightSize - 1, Math.floor((wy / worldSize) * (heightSize - 1))));
+  return heightmap[hy * heightSize + hx] < (landscape.deepWaterLevel ?? DEFAULT_WATER_LEVEL);
+}
+
+/** Sungai prosedural: random walk dari satu tepi ke tepi seberang, menghindar kota (margin 48). */
+function genProceduralRiver(seed: number, worldSize: number, width: number, towns: FortressBounds[]): { width: number; pts: SplinePoint[] } {
+  const rnd = (a: number, b: number) => hash2d(a + seed * 104729, b + seed * 7919);
+  const vertical = rnd(1, 7) > 0.5;
+  let x = vertical ? 60 + rnd(2, 7) * (worldSize - 120) : 60;
+  let y = vertical ? 60 : 60 + rnd(3, 7) * (worldSize - 120);
+  let ang = vertical ? Math.PI / 2 : 0;
+  const pts: SplinePoint[] = [{ x, y, width }];
+  const step = 46;
+  for (let i = 0; i < 40; i++) {
+    let nx = x + Math.cos(ang) * step;
+    let ny = y + Math.sin(ang) * step;
+    let ok = false;
+    for (let attempt = 0; attempt < 4 && !ok; attempt++) {
+      const inTown = towns.some((tb) => nx > tb.minX - 48 && nx < tb.maxX + 48 && ny > tb.minY - 48 && ny < tb.maxY + 48);
+      const out = nx < 30 || nx > worldSize - 30 || ny < 30 || ny > worldSize - 30;
+      if (!inTown && !out) { ok = true; break; }
+      ang += 0.7;
+      nx = x + Math.cos(ang) * step;
+      ny = y + Math.sin(ang) * step;
+    }
+    if (!ok) break;
+    x = nx;
+    y = ny;
+    pts.push({ x, y, width });
+    ang += (rnd(10 + i, 21) - 0.5) * 0.55;
+    if (x < 40 || x > worldSize - 40 || y < 40 || y > worldSize - 40) break;
+  }
+  return { width, pts };
+}
+
+/**
+ * HP pohon di lapangan — Ryan 23 Des.
+ * ≈ 1/10 HP tembok istana (wall_h/wall_v = 900) supaya rumpun pohon di tepi
+ * medan tempur ikut roboh oleh panah api, ledakan artileri & pertempuran melee.
+ * 1 world unit = 0.30 m (WORLD_UNIT_METERS), jadi radius damage 30 unit ≈ 9 m.
+ */
+export const TREE_MAX_HP = 90;
+
+export interface LandscapeTree {
+  x: number;
+  y: number;
+  variant: number;
+  flip: boolean;
+  sizeTier: 0 | 1;
+  tint: number;
+  hp: number;
+  maxHp: number;
+  collapsed: boolean;
 }
 
 export interface ContinuousLandscape {
@@ -173,7 +295,11 @@ export interface ContinuousLandscape {
   sampledTrenches: { width: number; pts: SplinePoint[] }[];
   sampledMoats: { width: number; pts: SplinePoint[] }[];
   forestZones: SplinePoint[][];
-  trees: { x: number; y: number; variant: number; flip: boolean; sizeTier: 0 | 1; tint: number }[];
+  /** PLAN-AIR-DALAM: ambang air dalam efektif yang dipakai saat landscape ini dibangun. */
+  deepWaterLevel: number;
+  /** PLAN-AIR-DALAM: opsi generator (sudah di-resolve + di-clamp) yang membangun landscape ini. */
+  terrainGen: TerrainGenOptions;
+  trees: LandscapeTree[];
   scatters: {
     x: number;
     y: number;
@@ -183,23 +309,239 @@ export interface ContinuousLandscape {
   townBounds: FortressBounds[];
 }
 
-export function buildContinuousLandscape(map: FortressMapData): ContinuousLandscape {
+interface SplineSegEntry {
+  ax: number;
+  ay: number;
+  bx: number;
+  by: number;
+  wa: number;
+  wb: number;
+}
+
+/** Grid spasial segmen spline (jalan/sungai/parit/moat) supaya query jarak per sel
+ *  peta & per calon pohon tidak memindai semua segmen spline (dulu belasan juta
+ *  kali per build). */
+class SplineSegmentGrid {
+  private static CELL = 64;
+  private cells = new Map<number, SplineSegEntry[]>();
+
+  constructor(splines: { width: number; pts: SplinePoint[] }[], pad = 0) {
+    const cell = SplineSegmentGrid.CELL;
+    for (const sp of splines) {
+      const pts = sp.pts;
+      for (let i = 0; i < pts.length - 1; i++) {
+        const a = pts[i];
+        const b = pts[i + 1];
+        const e: SplineSegEntry = {
+          ax: a.x,
+          ay: a.y,
+          bx: b.x,
+          by: b.y,
+          wa: a.width ?? sp.width,
+          wb: b.width ?? sp.width,
+        };
+        const maxW = Math.max(e.wa, e.wb) + pad;
+        const x0 = Math.floor((Math.min(a.x, b.x) - maxW) / cell);
+        const x1 = Math.floor((Math.max(a.x, b.x) + maxW) / cell);
+        const y0 = Math.floor((Math.min(a.y, b.y) - maxW) / cell);
+        const y1 = Math.floor((Math.max(a.y, b.y) + maxW) / cell);
+        for (let cy = y0; cy <= y1; cy++) {
+          for (let cx = x0; cx <= x1; cx++) {
+            const key = (cx + 512) * 1024 + (cy + 512);
+            let arr = this.cells.get(key);
+            if (!arr) {
+              arr = [];
+              this.cells.set(key, arr);
+            }
+            arr.push(e);
+          }
+        }
+      }
+    }
+  }
+
+  private near(px: number, py: number): SplineSegEntry[] | undefined {
+    const cell = SplineSegmentGrid.CELL;
+    const cx = Math.floor(px / cell);
+    const cy = Math.floor(py / cell);
+    return this.cells.get((cx + 512) * 1024 + (cy + 512));
+  }
+
+  /** Kekuatan tumpang tindih di titik (0..1); 1 = tepat di tengah jalur, 0 = di luar lebar. */
+  influenceAt(px: number, py: number): number {
+    const list = this.near(px, py);
+    if (!list) return 0;
+    let best = 0;
+    for (const s of list) {
+      const dx = s.bx - s.ax;
+      const dy = s.by - s.ay;
+      const len2 = dx * dx + dy * dy;
+      let t = len2 > 0 ? ((px - s.ax) * dx + (py - s.ay) * dy) / len2 : 0;
+      t = t < 0 ? 0 : t > 1 ? 1 : t;
+      const ex = px - (s.ax + dx * t);
+      const ey = py - (s.ay + dy * t);
+      const d2 = ex * ex + ey * ey;
+      const w = s.wa + (s.wb - s.wa) * t;
+      if (d2 < w * w) {
+        const f = 1 - Math.sqrt(d2) / w;
+        if (f > best) best = f;
+      }
+    }
+    return best;
+  }
+
+  /** true bila titik berada dalam jarak `extra` dari tepi jalur. */
+  hitsWithin(px: number, py: number, extra: number): boolean {
+    const list = this.near(px, py);
+    if (!list) return false;
+    for (const s of list) {
+      const dx = s.bx - s.ax;
+      const dy = s.by - s.ay;
+      const len2 = dx * dx + dy * dy;
+      let t = len2 > 0 ? ((px - s.ax) * dx + (py - s.ay) * dy) / len2 : 0;
+      t = t < 0 ? 0 : t > 1 ? 1 : t;
+      const ex = px - (s.ax + dx * t);
+      const ey = py - (s.ay + dy * t);
+      const lim = s.wa + (s.wb - s.wa) * t + extra;
+      if (ex * ex + ey * ey <= lim * lim) return true;
+    }
+    return false;
+  }
+}
+
+export type LandscapeProgressFn = (fraction: number) => void;
+
+export function buildContinuousLandscape(
+  map: FortressMapData,
+  onProgress?: LandscapeProgressFn,
+): ContinuousLandscape {
+  const report = (fraction: number) => {
+    if (onProgress) onProgress(Math.max(0, Math.min(1, fraction)));
+  };
   const worldSize = map.worldSize ?? 1000;
   const heightSize = map.heightSize ?? 128;
   const splines: LandscapeSpline[] = map.splines ?? deriveSplinesFromLegacyMap(map);
 
-  const sampledRivers = splines
-    .filter((s) => s.kind === 'river')
-    .map((s) => ({ width: s.width, pts: sampleSpline(s.points, 18) }));
+  // PLAN-AIR-DALAM: opsi generator (danau/laut/air dalam) — resolve + clamp.
+  const gen: Required<TerrainGenOptions> = { ...DEFAULT_TERRAIN_GEN, ...(map.terrainGen ?? {}) };
+  gen.seed = Math.floor(gen.seed ?? 0);
+  gen.waterLevel = Math.max(-10, Math.min(-3, gen.waterLevel));
+  gen.lakeCount = Math.max(0, Math.min(6, Math.round(gen.lakeCount)));
+  gen.lakeRadius = Math.max(40, Math.min(200, gen.lakeRadius));
+  gen.lakeDepth = Math.max(4, Math.min(20, gen.lakeDepth));
+  gen.islandWidth = Math.max(40, Math.min(300, gen.islandWidth));
+  gen.hillHeight = Math.max(0, Math.min(2, gen.hillHeight));
+  gen.riverCount = Math.max(0, Math.min(2, Math.round(gen.riverCount)));
+  gen.riverWidth = Math.max(10, Math.min(40, gen.riverWidth));
+  // Hash lokal ber-seed untuk semua hash2d di dalam fungsi ini (pohon/scatter/danau/sungai).
+  const sh = (a: number, b: number) => hash2d(a + gen.seed * 104729, b + gen.seed * 7919);
+
+  // Batas kota dipakai lebih awal (penghindar danau & sungai prosedural).
+  const townBounds: FortressBounds[] =
+    map.townBounds
+      ? map.townBounds
+      : [
+          {
+            minX: 425,
+            minY: 125,
+            maxX: 890,
+            maxY: 645,
+            centerX: 657,
+            centerY: 385,
+          },
+        ];
+
+  // PLAN-AIR-DALAM: sungai prosedural (random walk menghindar kota).
+  const procRivers: { width: number; pts: SplinePoint[] }[] = [];
+  for (let ri = 0; ri < gen.riverCount; ri++) {
+    procRivers.push(genProceduralRiver(gen.seed * 31 + ri * 17 + 5, worldSize, gen.riverWidth, townBounds));
+  }
+
+  // PLAN-AIR-DALAM: danau prosedural — blob metaball (beberapa lobe bertumpuk
+  // per danau, seeded) supaya bentuknya organik/tidak bulat, menjauhi
+  // kota/pad benteng & titik spawn supaya benteng & pasukan awal tetap kering.
+  interface LakeLobe { x: number; y: number; r: number }
+  interface LakeBlob { x: number; y: number; r: number; lobes: LakeLobe[] }
+  const makeLakeBlob = (cx: number, cy: number, radius: number, li: number): LakeBlob => {
+    const lobes: LakeLobe[] = [];
+    const hsh = (a: number, b: number) => sh(li * 37 + a, b);
+    // Inti agak bergeser dari pusat supaya tidak simetris.
+    lobes.push({
+      x: cx + (hsh(1, 67) - 0.5) * radius * 0.35,
+      y: cy + (hsh(2, 73) - 0.5) * radius * 0.35,
+      r: radius * (0.70 + hsh(3, 79) * 0.25),
+    });
+    const lobeCount = 5 + Math.floor(hsh(4, 83) * 3); // 5..7 lobe
+    const rot = hsh(5, 89) * Math.PI * 2;
+    for (let k = 0; k < lobeCount; k++) {
+      const ang = rot + (k / lobeCount) * Math.PI * 2 + (hsh(10 + k * 7, 97) - 0.5) * 1.1;
+      const dist = radius * (0.40 + hsh(11 + k * 7, 101) * 0.45); // 0.40..0.85 R
+      const lr = radius * (0.40 + hsh(12 + k * 7, 103) * 0.35); // 0.40..0.75 R
+      lobes.push({ x: cx + Math.cos(ang) * dist, y: cy + Math.sin(ang) * dist, r: lr });
+    }
+    // Lengan/teluk tambahan (probabilistik) supaya siluet jauh dari bulat.
+    if (hsh(6, 107) > 0.35) {
+      const ang = rot + hsh(7, 109) * Math.PI * 2;
+      const dist = radius * (0.80 + hsh(8, 113) * 0.25);
+      lobes.push({
+        x: cx + Math.cos(ang) * dist,
+        y: cy + Math.sin(ang) * dist,
+        r: radius * (0.30 + hsh(9, 127) * 0.18),
+      });
+    }
+    return { x: cx, y: cy, r: radius * 1.75, lobes };
+  };
+  const lakes: LakeBlob[] = [];
+  {
+    const lakeOuterR = gen.lakeRadius * 1.75;
+    const padRect = { minX: 400, minY: 100, maxX: 910, maxY: 665 };
+    const avoid: { x: number; y: number; r: number }[] = [
+      ...townBounds.map((tb) => ({ x: (tb.minX + tb.maxX) / 2, y: (tb.minY + tb.maxY) / 2, r: Math.max(tb.maxX - tb.minX, tb.maxY - tb.minY) / 2 + lakeOuterR + 60 })),
+      { x: (padRect.minX + padRect.maxX) / 2, y: (padRect.minY + padRect.maxY) / 2, r: Math.max(padRect.maxX - padRect.minX, padRect.maxY - padRect.minY) / 2 + lakeOuterR + 60 },
+      { x: map.attackerSpawn.x, y: map.attackerSpawn.y, r: lakeOuterR + 60 },
+      { x: map.defenderSpawn.x, y: map.defenderSpawn.y, r: lakeOuterR + 60 },
+    ];
+    // Margin agar seluruh lobe (termasuk lengan) tetap di dalam batas peta —
+    // kalau menembus border heightmap, kontur poligon terpotong garis lurus.
+    const lakeMargin = Math.min(lakeOuterR + 8, worldSize * 0.44);
+    const span = Math.max(40, worldSize - lakeMargin * 2);
+    for (let li = 0; li < gen.lakeCount; li++) {
+      let placed = false;
+      for (let attempt = 0; attempt < 40 && !placed; attempt++) {
+        const cx = lakeMargin + sh(li * 7 + attempt * 13 + 1, 11) * span;
+        const cy = lakeMargin + sh(li * 7 + attempt * 13 + 1, 29) * span;
+        const clear =
+          avoid.every((a) => Math.hypot(cx - a.x, cy - a.y) > a.r) &&
+          lakes.every((l) => Math.hypot(cx - l.x, cy - l.y) > (l.r + lakeOuterR) * 0.9);
+        if (clear) {
+          lakes.push(makeLakeBlob(cx, cy, gen.lakeRadius, li));
+          placed = true;
+        }
+      }
+    }
+  }
+
+  const sampledRivers = [
+    ...splines
+      .filter((s) => s.kind === 'river')
+      .map((s) => ({ width: s.width, pts: sampleSplineAdaptive(s.points, 10, 18) })),
+    ...procRivers.map((r) => ({ width: r.width, pts: sampleSplineAdaptive(r.pts, 10, 18) })),
+  ];
   const sampledRoads = splines
     .filter((s) => s.kind === 'road')
-    .map((s) => ({ width: s.width, pts: sampleSpline(s.points, 16) }));
+    .map((s) => ({ width: s.width, pts: sampleSplineAdaptive(s.points, 9, 16) }));
   const sampledTrenches = splines
     .filter((s) => s.kind === 'trench')
-    .map((s) => ({ width: s.width, pts: sampleSpline(s.points, 14) }));
+    .map((s) => ({ width: s.width, pts: sampleSplineAdaptive(s.points, 10, 14) }));
   const sampledMoats = splines
     .filter((s) => s.kind === 'moat')
     .map((s) => ({ width: s.width, pts: sampleSpline(s.points, 10) }));
+  const TREE_PATH_CLEARANCE = 10;
+  const roadGrid = new SplineSegmentGrid(sampledRoads, TREE_PATH_CLEARANCE);
+  const riverGrid = new SplineSegmentGrid(sampledRivers, TREE_PATH_CLEARANCE);
+  const moatGrid = new SplineSegmentGrid(sampledMoats, TREE_PATH_CLEARANCE);
+  const trenchGrid = new SplineSegmentGrid(sampledTrenches, TREE_PATH_CLEARANCE);
+  report(0.03);
   const forestZones = splines
     .filter((s) => s.kind === 'forest_zone' && s.points.length >= 3)
     .map((s) => sampleClosedSpline(s.points, 10));
@@ -207,7 +549,9 @@ export function buildContinuousLandscape(map: FortressMapData): ContinuousLandsc
   const heightmap = new Float32Array(heightSize * heightSize);
   const terrainMasks = new Uint8Array(heightSize * heightSize * 4);
 
+  const heightProgressStep = Math.max(1, Math.floor(heightSize / 24));
   for (let iy = 0; iy < heightSize; iy++) {
+    if (iy % heightProgressStep === 0) report(0.03 + 0.47 * (iy / heightSize));
     for (let ix = 0; ix < heightSize; ix++) {
       const wx = (ix / (heightSize - 1)) * worldSize;
       const wy = (iy / (heightSize - 1)) * worldSize;
@@ -215,8 +559,8 @@ export function buildContinuousLandscape(map: FortressMapData): ContinuousLandsc
 
       // Base heightmap: user sculpted or procedural rolling Chinese hills
       let h = map.heightmap?.[idx] ?? (
-        smoothNoise(wx * 0.006, wy * 0.006) * 12 +
-        smoothNoise(wx * 0.018, wy * 0.018) * 4
+        (smoothNoise(wx * 0.006, wy * 0.006, gen.seed) * 12 +
+          smoothNoise(wx * 0.018, wy * 0.018, gen.seed) * 4) * gen.hillHeight
       );
 
       // Level fortress & outer moat terrace so walls and courtyard roads sit crisp & continuous
@@ -232,45 +576,69 @@ export function buildContinuousLandscape(map: FortressMapData): ContinuousLandsc
       let waterMask = 0;
       let roadMask = 0;
       let trenchMask = 0;
-      let grassMask = Math.max(0, Math.min(255, Math.round(smoothNoise(wx * 0.025 + 9, wy * 0.025) * 255)));
+      let grassMask = Math.max(0, Math.min(255, Math.round(smoothNoise(wx * 0.025 + 9, wy * 0.025, gen.seed) * 255)));
       if (forestZones.length > 0 && forestZones.some((fz) => pointInPolygon(wx, wy, fz))) {
         grassMask = 255;
       }
 
-      for (const rd of sampledRoads) {
-        const d = distanceToSpline(wx, wy, rd.pts);
-        if (d < rd.width) {
-          roadMask = Math.max(roadMask, Math.round((1 - d / rd.width) * 255));
-        }
+      const roadFactor = roadGrid.influenceAt(wx, wy);
+      if (roadFactor > 0) {
+        roadMask = Math.max(roadMask, Math.round(roadFactor * 255));
       }
       const crossingFlatten = 1 - (roadMask / 255) * 0.75;
 
-      for (const r of sampledRivers) {
-        const { dist: d, width: w } = distanceAndWidthToSpline(wx, wy, r.pts, r.width);
-        if (d < w) {
-          const factor = 1 - d / w;
-          waterMask = Math.max(waterMask, Math.round(factor * 255));
-          h -= factor * 2.0 * crossingFlatten;
-        }
+      const riverFactor = riverGrid.influenceAt(wx, wy);
+      if (riverFactor > 0) {
+        waterMask = Math.max(waterMask, Math.round(riverFactor * 255));
+        h -= riverFactor * 2.0 * crossingFlatten;
       }
 
-      for (const m of sampledMoats) {
-        const d = distanceToSpline(wx, wy, m.pts);
-        if (d < m.width) {
-          const factor = 1 - d / m.width;
-          waterMask = Math.max(waterMask, Math.round(factor * 245));
-          h -= factor * 1.4 * crossingFlatten;
-        }
+      const moatFactor = moatGrid.influenceAt(wx, wy);
+      if (moatFactor > 0) {
+        waterMask = Math.max(waterMask, Math.round(moatFactor * 245));
+        h -= moatFactor * 1.4 * crossingFlatten;
       }
 
-      for (const tr of sampledTrenches) {
-        const d = distanceToSpline(wx, wy, tr.pts);
-        if (d < tr.width) {
-          const factor = 1 - d / tr.width;
-          trenchMask = Math.max(trenchMask, Math.round(factor * 255));
-          h -= factor * 1.4;
+      const trenchFactor = trenchGrid.influenceAt(wx, wy);
+      if (trenchFactor > 0) {
+        trenchMask = Math.max(trenchMask, Math.round(trenchFactor * 255));
+        h -= trenchFactor * 1.4;
+      }
+
+      // PLAN-AIR-DALAM: laut tepi peta (mode pulau) — sabuk tepi turun ke -lakeDepth.
+      if (gen.islandMode) {
+        const edge = Math.min(wx, wy, worldSize - wx, worldSize - wy);
+        if (edge < gen.islandWidth) {
+          const t = 1 - edge / gen.islandWidth;
+          const f = t * t * (3 - 2 * t);
+          h = h * (1 - f) + -gen.lakeDepth * f;
         }
       }
+      // PLAN-AIR-DALAM: danau prosedural — blob metaball: jumlahkan kontribusi
+      // semua lobe lalu saturasi halus (1 - exp(-k*sum)) supaya pantai organik
+      // tanpa sambungan tajam antar-lobe.
+      let lakeSum = 0;
+      for (let li = 0; li < lakes.length; li++) {
+        const lobes = lakes[li].lobes;
+        for (let bi = 0; bi < lobes.length; bi++) {
+          const lb = lobes[bi];
+          const dx = wx - lb.x;
+          const dy = wy - lb.y;
+          const d2 = (dx * dx + dy * dy) / (lb.r * lb.r);
+          if (d2 < 1) {
+            const k = 1 - d2;
+            lakeSum += k * k;
+          }
+        }
+      }
+      if (lakeSum > 0) {
+        const f = 1 - Math.exp(-lakeSum * 2.5);
+        h = h * (1 - f) + -gen.lakeDepth * f;
+      }
+
+      // Danau TIDAK ditulis ke mask R (supaya shader terrain tidak mengecat air);
+      // poligon danau dibentuk terpisah di renderer dengan scan heightmap < waterLevel.
+      // Mask R tetap hanya untuk sungai & parit dari spline.
 
       heightmap[idx] = h;
       terrainMasks[idx * 4 + 0] = waterMask;
@@ -279,26 +647,18 @@ export function buildContinuousLandscape(map: FortressMapData): ContinuousLandsc
       terrainMasks[idx * 4 + 3] = grassMask;
     }
   }
-
-  const townBounds: FortressBounds[] =
-    map.townBounds
-      ? map.townBounds
-      : [
-          {
-            minX: 425,
-            minY: 125,
-            maxX: 890,
-            maxY: 645,
-            centerX: 657,
-            centerY: 385,
-          },
-        ];
+  report(0.5);
 
   const structures = map.placedStructures ?? [];
 
   // Lush dense forests (hutan) + riverbank sakura/willow belts + city courtyard gardens
-  const trees: { x: number; y: number; variant: number; flip: boolean; sizeTier: 0 | 1; tint: number }[] = [];
+  const trees: LandscapeTree[] = [];
+  /** Semua pohon lahir dengan HP penuh (TREE_MAX_HP ≈ 1/10 HP tembok istana). */
+  const pushTree = (t: { x: number; y: number; variant: number; flip: boolean; sizeTier: 0 | 1; tint: number }) => {
+    trees.push({ ...t, hp: TREE_MAX_HP, maxHp: TREE_MAX_HP, collapsed: false });
+  };
   if (map.noAutoNature) {
+    report(1);
     return {
       worldSize,
       heightSize,
@@ -309,6 +669,8 @@ export function buildContinuousLandscape(map: FortressMapData): ContinuousLandsc
       sampledTrenches,
       sampledMoats,
       forestZones,
+      deepWaterLevel: gen.waterLevel,
+      terrainGen: gen,
       trees,
       scatters: [],
       townBounds,
@@ -316,15 +678,32 @@ export function buildContinuousLandscape(map: FortressMapData): ContinuousLandsc
   }
   const margin = 48;
   const span = Math.max(200, worldSize - margin * 2);
+  const treeDensity = Math.max(0, Math.min(2, map.treeDensity ?? 1));
 
-  const canPlaceTree = (tx: number, ty: number, minTreeSpacing: number, allowTown = false): boolean => {
-    if (tx < margin || tx > worldSize - margin || ty < margin || ty > worldSize - margin) return false;
+  // Pohon tidak boleh tumbuh di dekat jalan/sungai/parit/moat (textarea spline asli).
+  const isOnPathOrWater = (tx: number, ty: number): boolean =>
+    roadGrid.hitsWithin(tx, ty, TREE_PATH_CLEARANCE) ||
+    riverGrid.hitsWithin(tx, ty, TREE_PATH_CLEARANCE) ||
+    moatGrid.hitsWithin(tx, ty, TREE_PATH_CLEARANCE) ||
+    trenchGrid.hitsWithin(tx, ty, TREE_PATH_CLEARANCE);
+
+  const canPlaceTree = (
+    tx: number,
+    ty: number,
+    minTreeSpacing: number,
+    allowTown = false,
+    allowEdge = false,
+  ): boolean => {
+    const edgeMargin = allowEdge ? 12 : margin;
+    if (tx < edgeMargin || tx > worldSize - edgeMargin || ty < edgeMargin || ty > worldSize - edgeMargin) return false;
     const ix = Math.floor((tx / worldSize) * (heightSize - 1));
     const iy = Math.floor((ty / worldSize) * (heightSize - 1));
     const maskIdx = (iy * heightSize + ix) * 4;
     if (terrainMasks[maskIdx] > 24) return false; // water
+    if (heightmap[iy * heightSize + ix] < gen.waterLevel) return false; // danau
     if (terrainMasks[maskIdx + 1] > 28) return false; // road
     if (terrainMasks[maskIdx + 2] > 28) return false; // trench
+    if (isOnPathOrWater(tx, ty)) return false; // exact road/river/moat/trench clearance
     if (!allowTown) {
       const inAnyTown = townBounds.some(
         (tb) => tx > tb.minX - 28 && tx < tb.maxX + 28 && ty > tb.minY - 28 && ty < tb.maxY + 28,
@@ -351,7 +730,9 @@ export function buildContinuousLandscape(map: FortressMapData): ContinuousLandsc
       for (let ox = -3; ox <= 3; ox++) {
         const nx = Math.max(0, Math.min(heightSize - 1, ix + ox));
         const ny = Math.max(0, Math.min(heightSize - 1, iy + oy));
-        if (terrainMasks[(ny * heightSize + nx) * 4] > 60) return true;
+        const nIdx = ny * heightSize + nx;
+        if (terrainMasks[nIdx * 4] > 60) return true;
+        if (heightmap[nIdx] < gen.waterLevel) return true;
       }
     }
     return false;
@@ -359,53 +740,57 @@ export function buildContinuousLandscape(map: FortressMapData): ContinuousLandsc
 
   // 1) Real dense woodland forests — several nuclei, each a thick patch of trees
   //    (tighter spacing + more trees per nucleus so hutan reads as a solid green mass)
-  const forestCount = worldSize >= 1800 ? 18 : worldSize >= 1400 ? 14 : 6;
+  // Kepadatan pohon dari slider menu: skala linear jumlah pohon (0..2 = 0..200%).
+  const densityScale = Math.sqrt(treeDensity);
+  const forestCount = Math.round((worldSize >= 1800 ? 18 : worldSize >= 1400 ? 14 : 6) * densityScale);
   for (let g = 0; g < forestCount; g++) {
-    const gx = hash2d(g * 13 + 5, 71) * span + margin;
-    const gy = hash2d(g * 13 + 5, 97) * span + margin;
+    if (forestCount > 0) report(0.5 + 0.18 * (g / forestCount));
+    const gx = sh(g * 13 + 5, 71) * span + margin;
+    const gy = sh(g * 13 + 5, 97) * span + margin;
     const groveVariant = g % 5 === 0 ? 1 : g % 4 === 3 ? 3 : g % 2 === 0 ? 0 : 2;
-    const treesInForest = worldSize >= 1400 ? 90 : 55;
+    const treesInForest = Math.round((worldSize >= 1400 ? 90 : 55) * densityScale);
     const forestRadius = worldSize >= 1400 ? 150 : 125;
     const treeSpacing = 14;
     for (let k = 0; k < treesInForest; k++) {
-      const ang = hash2d(g * 97 + k, 19) * Math.PI * 2;
-      const rad = Math.sqrt(hash2d(g * 97 + k, 53)) * forestRadius;
+      const ang = sh(g * 97 + k, 19) * Math.PI * 2;
+      const rad = Math.sqrt(sh(g * 97 + k, 53)) * forestRadius;
       const tx = gx + Math.cos(ang) * rad;
       const ty = gy + Math.sin(ang) * rad;
       if (!canPlaceTree(tx, ty, treeSpacing)) continue;
       const nearW = isNearWater(tx, ty);
-      const variant = nearW ? 1 : hash2d(g * 97 + k, 223) < 0.78 ? groveVariant : (groveVariant + 2) % 4;
-      trees.push({
+      const variant = nearW ? 1 : sh(g * 97 + k, 223) < 0.78 ? groveVariant : (groveVariant + 2) % 4;
+      pushTree({
         x: tx,
         y: ty,
         variant,
-        flip: hash2d(g * 97 + k, 131) > 0.5,
-        sizeTier: hash2d(g * 97 + k, 157) > 0.38 ? 1 : 0,
-        tint: 0.90 + hash2d(g * 97 + k, 181) * 0.14,
+        flip: sh(g * 97 + k, 131) > 0.5,
+        sizeTier: sh(g * 97 + k, 157) > 0.38 ? 1 : 0,
+        tint: 0.90 + sh(g * 97 + k, 181) * 0.14,
       });
     }
   }
 
+  report(0.69);
   // 2) Riverbank willow/sakura ribbons + outer woodland scatter
-  const outerAttempts = worldSize >= 1400 ? 220 : 90;
+  const outerAttempts = Math.round((worldSize >= 1400 ? 220 : 90) * treeDensity);
   for (let i = 0; i < outerAttempts; i++) {
-    const tx = hash2d(i, 11) * span + margin;
-    const ty = hash2d(i, 37) * span + margin;
+    const tx = sh(i, 11) * span + margin;
+    const ty = sh(i, 37) * span + margin;
     if (!canPlaceTree(tx, ty, 22)) continue;
     const nearW = isNearWater(tx, ty);
     const variant = nearW ? 1 : [0, 2, 0, 2, 3][i % 5];
-    trees.push({
+    pushTree({
       x: tx,
       y: ty,
       variant,
-      flip: hash2d(i, 131) > 0.5,
-      sizeTier: hash2d(i, 157) > 0.45 ? 1 : 0,
-      tint: 0.91 + hash2d(i, 181) * 0.13,
+      flip: sh(i, 131) > 0.5,
+      sizeTier: sh(i, 157) > 0.45 ? 1 : 0,
+      tint: 0.91 + sh(i, 181) * 0.13,
     });
   }
 
   // 3) Lush courtyard & plaza garden trees inside each fortified city (clear of walls, avenues & buildings)
-  townBounds.forEach((tb, idx) => {
+  if (treeDensity > 0) townBounds.forEach((tb, idx) => {
     const candidates: { x: number; y: number; variant: number; flip: boolean; sizeTier: 0 | 1; tint: number }[] = [
       { x: tb.minX + 24, y: tb.minY + 102, variant: 1, flip: false, sizeTier: 0, tint: 1.0 },
       { x: tb.maxX - 24, y: tb.minY + 102, variant: 2, flip: true, sizeTier: 0, tint: 0.97 },
@@ -415,10 +800,12 @@ export function buildContinuousLandscape(map: FortressMapData): ContinuousLandsc
       { x: tb.maxX - 58, y: tb.maxY - 58, variant: (idx + 1) % 3, flip: idx % 2 === 1, sizeTier: 0, tint: 0.98 },
     ];
     for (const c of candidates) {
-      if (canPlaceTree(c.x, c.y, 18, true)) trees.push(c);
+      if (treeDensity < 1 && sh(c.x + 7, c.y + 11) >= treeDensity) continue;
+      if (canPlaceTree(c.x, c.y, 18, true)) pushTree(c);
     }
   });
 
+  report(0.73);
   // Dense impassable forest groves inside closed forest_zone splines
   for (let zi = 0; zi < forestZones.length; zi++) {
     const poly = forestZones[zi];
@@ -429,30 +816,29 @@ export function buildContinuousLandscape(map: FortressMapData): ContinuousLandsc
       if (p.x > maxX) maxX = p.x;
       if (p.y > maxY) maxY = p.y;
     }
-    const step = 15;
+    const step = treeDensity > 1 ? 15 / Math.sqrt(treeDensity) : 15;
+    const zoneKeep = Math.min(1, treeDensity);
     for (let fy = Math.max(8, minY); fy <= Math.min(worldSize - 8, maxY); fy += step) {
       for (let fx = Math.max(8, minX); fx <= Math.min(worldSize - 8, maxX); fx += step) {
-        const jx = fx + (hash2d(fx, fy + 17) - 0.5) * 11;
-        const jy = fy + (hash2d(fx + 31, fy) - 0.5) * 11;
+        const jx = fx + (sh(fx, fy + 17) - 0.5) * 11;
+        const jy = fy + (sh(fx + 31, fy) - 0.5) * 11;
         if (!pointInPolygon(jx, jy, poly)) continue;
-        const ix = Math.max(0, Math.min(heightSize - 1, Math.floor((jx / worldSize) * (heightSize - 1))));
-        const iy = Math.max(0, Math.min(heightSize - 1, Math.floor((jy / worldSize) * (heightSize - 1))));
-        const mIdx = (iy * heightSize + ix) * 4;
-        if (terrainMasks[mIdx] > 24 || terrainMasks[mIdx + 1] > 28) continue;
-        if (trees.some((tr) => Math.hypot(tr.x - jx, tr.y - jy) < 10)) continue;
-        const roll = hash2d(jx + zi * 7, jy);
-        trees.push({
+        if (zoneKeep < 1 && sh(jx * 3 + zi, jy * 5) >= zoneKeep) continue;
+        if (!canPlaceTree(jx, jy, 10, false, true)) continue;
+        const roll = sh(jx + zi * 7, jy);
+        pushTree({
           x: jx,
           y: jy,
           variant: roll < 0.25 ? 0 : roll < 0.5 ? 2 : roll < 0.66 ? 4 : roll < 0.82 ? 5 : roll < 0.93 ? 1 : 3,
-          flip: hash2d(jy, jx) > 0.5,
-          sizeTier: hash2d(jx * 2, jy * 2) > 0.4 ? 1 : 0,
-          tint: 0.86 + hash2d(jx, jy) * 0.16,
+          flip: sh(jy, jx) > 0.5,
+          sizeTier: sh(jx * 2, jy * 2) > 0.4 ? 1 : 0,
+          tint: 0.86 + sh(jx, jy) * 0.16,
         });
       }
     }
   }
 
+  report(0.78);
   // 4) Dense natural riverside trees framing river headwaters & mouths all the way to map borders
   for (let ri = 0; ri < sampledRivers.length; ri++) {
     const rv = sampledRivers[ri];
@@ -462,27 +848,20 @@ export function buildContinuousLandscape(map: FortressMapData): ContinuousLandsc
       const ep = endPts[ei];
       const cx = Math.max(12, Math.min(worldSize - 12, ep.x));
       const cy = Math.max(12, Math.min(worldSize - 12, ep.y));
-      for (let k = 0; k < 56; k++) {
-        const ang = hash2d(ri * 101 + ei * 53 + k, 29) * Math.PI * 2;
-        const rad = 16 + Math.sqrt(hash2d(ri * 101 + ei * 53 + k, 73)) * 118;
+      const riverTreeAttempts = Math.round(56 * treeDensity);
+      for (let k = 0; k < riverTreeAttempts; k++) {
+        const ang = sh(ri * 101 + ei * 53 + k, 29) * Math.PI * 2;
+        const rad = 16 + Math.sqrt(sh(ri * 101 + ei * 53 + k, 73)) * 118;
         const tx = cx + Math.cos(ang) * rad;
         const ty = cy + Math.sin(ang) * rad;
-        if (tx < 8 || tx > worldSize - 8 || ty < 8 || ty > worldSize - 8) continue;
-        const ix = Math.max(0, Math.min(heightSize - 1, Math.floor((tx / worldSize) * (heightSize - 1))));
-        const iy = Math.max(0, Math.min(heightSize - 1, Math.floor((ty / worldSize) * (heightSize - 1))));
-        const mIdx = (iy * heightSize + ix) * 4;
-        if (terrainMasks[mIdx] > 24 || terrainMasks[mIdx + 1] > 28) continue;
-        if (townBounds.some((tb) => tx > tb.minX - 28 && tx < tb.maxX + 28 && ty > tb.minY - 28 && ty < tb.maxY + 28)) {
-          continue;
-        }
-        if (trees.some((tr) => Math.hypot(tr.x - tx, tr.y - ty) < 11)) continue;
-        trees.push({
+        if (!canPlaceTree(tx, ty, 11, false, true)) continue;
+        pushTree({
           x: tx,
           y: ty,
           variant: k % 4 === 0 ? 1 : k % 3 === 0 ? 2 : 0,
-          flip: hash2d(tx, ty) > 0.5,
-          sizeTier: hash2d(ty, tx) > 0.35 ? 1 : 0,
-          tint: 0.87 + hash2d(tx + k, ty) * 0.15,
+          flip: sh(tx, ty) > 0.5,
+          sizeTier: sh(ty, tx) > 0.35 ? 1 : 0,
+          tint: 0.87 + sh(tx + k, ty) * 0.15,
         });
       }
     }
@@ -493,13 +872,16 @@ export function buildContinuousLandscape(map: FortressMapData): ContinuousLandsc
   const scatterMargin = 38;
   const scatterSpan = Math.max(200, worldSize - scatterMargin * 2);
   const scatterAttempts = worldSize >= 1400 ? 1550 : 700;
+  const scatterProgressStep = Math.max(1, Math.floor(scatterAttempts / 16));
   for (let i = 0; i < scatterAttempts; i++) {
-    const sx = hash2d(i + 41, 211) * scatterSpan + scatterMargin;
-    const sy = hash2d(i + 41, 307) * scatterSpan + scatterMargin;
+    if (i % scatterProgressStep === 0) report(0.82 + 0.17 * (i / scatterAttempts));
+    const sx = sh(i + 41, 211) * scatterSpan + scatterMargin;
+    const sy = sh(i + 41, 307) * scatterSpan + scatterMargin;
     const ix = Math.max(0, Math.min(heightSize - 1, Math.floor((sx / worldSize) * (heightSize - 1))));
     const iy = Math.max(0, Math.min(heightSize - 1, Math.floor((sy / worldSize) * (heightSize - 1))));
     const mIdx = (iy * heightSize + ix) * 4;
     if (terrainMasks[mIdx] > 20 || terrainMasks[mIdx + 1] > 28 || terrainMasks[mIdx + 2] > 24) continue;
+    if (heightmap[iy * heightSize + ix] < gen.waterLevel) continue; // danau
     const inTown = townBounds.some((tb) => sx > tb.minX - 18 && sx < tb.maxX + 18 && sy > tb.minY - 18 && sy < tb.maxY + 18);
     if (inTown) continue;
     const nearStruct = structures.some((st) => Math.hypot(st.x - sx, st.y - sy) < (st.type === 'rice_paddy' ? 42 : 28));
@@ -509,7 +891,7 @@ export function buildContinuousLandscape(map: FortressMapData): ContinuousLandsc
 
     const elev = heightmap[iy * heightSize + ix];
     const grassness = terrainMasks[mIdx + 3] / 255;
-    const roll = hash2d(i, 409);
+    const roll = sh(i, 409);
     let kind: ContinuousLandscape['scatters'][number]['kind'];
     if (elev > 14 && roll < 0.52) {
       kind = roll < 0.18 ? 'rock_boulder' : roll < 0.34 ? 'rock_cluster' : 'rock_small';
@@ -525,9 +907,10 @@ export function buildContinuousLandscape(map: FortressMapData): ContinuousLandsc
     } else {
       kind = 'grass_tall';
     }
-    scatters.push({ x: sx, y: sy, kind, tint: 0.88 + hash2d(i, 503) * 0.18 });
+    scatters.push({ x: sx, y: sy, kind, tint: 0.88 + sh(i, 503) * 0.18 });
   }
 
+  report(1);
   return {
     worldSize,
     heightSize,
@@ -538,6 +921,8 @@ export function buildContinuousLandscape(map: FortressMapData): ContinuousLandsc
     sampledTrenches,
     sampledMoats,
     forestZones,
+    deepWaterLevel: gen.waterLevel,
+    terrainGen: gen,
     trees,
     scatters,
     townBounds,
@@ -643,7 +1028,8 @@ export function deriveSplinesFromLegacyMap(map: FortressMapData): LandscapeSplin
 
 export function derivePlacedStructuresFromMap(map: FortressMapData): PlacedStructure[] {
   if (map.placedStructures && map.placedStructures.length > 0) {
-    return map.placedStructures.map((s) => ({ ...s }));
+    // baseMaxHp = acuan rescale HP oleh multiplier tema (textConfig.structureHpMult).
+    return map.placedStructures.map((s) => ({ ...s, baseMaxHp: s.baseMaxHp ?? s.maxHp }));
   }
 
   const out: PlacedStructure[] = [];
@@ -671,6 +1057,7 @@ export function derivePlacedStructuresFromMap(map: FortressMapData): PlacedStruc
       angle,
       hp: maxHp,
       maxHp,
+      baseMaxHp: maxHp,
       breached: false,
       ownerSide,
     });

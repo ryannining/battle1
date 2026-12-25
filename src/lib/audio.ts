@@ -1,6 +1,7 @@
 // Synthesized Web Audio FX + SNES-style MIDI Music Engine
 import {
   SnesMidiEngine,
+  getBuiltinSong,
   normalizeCustomMidiSong,
   type SnesMidiSong,
   type SnesTrackId,
@@ -58,6 +59,19 @@ class SoundEngine {
   private voiceStarts: number[] = [];
   private _muted = false;
   private _musicMuted = false;
+  private _musicVolume = 0.5;
+  /** Playback bed trim (-6 dB) so hot baked .wav tracks sit behind SFX without re-baking. */
+  private static readonly MUSIC_WAV_TRIM = 0.5;
+  private _sfxVolume = 0.85;
+  private sfxGain: GainNode | null = null;
+  private sfxReverbSend: GainNode | null = null;
+  private musicWavGain: GainNode | null = null;
+  private activeWavSource: AudioBufferSourceNode | null = null;
+  private activeWavKey: string | null = null;
+  private wavBufferCache = new Map<string, AudioBuffer | null>();
+  private wavPlaySeq = 0;
+  private compressor: DynamicsCompressorNode | null = null;
+  private recordDest: MediaStreamAudioDestinationNode | null = null;
   private themeMusic: Partial<Record<ThemeMusicSlot, SnesMidiSong>> = {};
   private themeSfx: ThemeSfxPack = {};
   private themeAudioTag = 'default';
@@ -190,6 +204,9 @@ class SoundEngine {
   public set muted(val: boolean) {
     this._muted = val;
     this.midi.setMuted(val || this._musicMuted);
+    if (this.musicWavGain && this.ctx) {
+      this.musicWavGain.gain.setTargetAtTime(val || this._musicMuted ? 0 : this._musicVolume * SoundEngine.MUSIC_WAV_TRIM, this.ctx.currentTime, 0.03);
+    }
   }
 
   public get musicMuted(): boolean {
@@ -199,6 +216,34 @@ class SoundEngine {
   public set musicMuted(val: boolean) {
     this._musicMuted = val;
     this.midi.setMuted(this._muted || val);
+    if (this.musicWavGain && this.ctx) {
+      this.musicWavGain.gain.setTargetAtTime(this._muted || val ? 0 : this._musicVolume * SoundEngine.MUSIC_WAV_TRIM, this.ctx.currentTime, 0.03);
+    }
+  }
+
+  public get musicVolume(): number {
+    return this._musicVolume;
+  }
+
+  public set musicVolume(val: number) {
+    const v = Math.max(0, Math.min(1, Number.isFinite(val) ? val : 0.5));
+    this._musicVolume = v;
+    this.midi.setVolume(v);
+    if (this.musicWavGain && this.ctx && !this._muted && !this._musicMuted) {
+      this.musicWavGain.gain.setTargetAtTime(v * SoundEngine.MUSIC_WAV_TRIM, this.ctx.currentTime, 0.03);
+    }
+  }
+
+  public get sfxVolume(): number {
+    return this._sfxVolume;
+  }
+
+  public set sfxVolume(val: number) {
+    const v = Math.max(0, Math.min(1, Number.isFinite(val) ? val : 0.85));
+    this._sfxVolume = v;
+    if (this.sfxGain && this.ctx) {
+      this.sfxGain.gain.setTargetAtTime(v, this.ctx.currentTime, 0.02);
+    }
   }
 
   /**
@@ -207,11 +252,12 @@ class SoundEngine {
    * TERSENDAT (dropout). Semua SFX pertempuran melewati anggaran global ini
    * (≈26 voice/dtk); horn/drum/click (suara perintah/UI yang jarang) bebas.
    */
-  private admitVoice(maxPerSec = 26): boolean {
+  private admitVoice(maxPerWindow = 14): boolean {
     const now = performance.now();
     const arr = this.voiceStarts;
-    while (arr.length > 0 && now - arr[0] > 1000) arr.shift();
-    if (arr.length >= maxPerSec) return false;
+    // 500ms sliding window (effective ~28/s) so bursts recover quickly instead of causing silence gaps
+    while (arr.length > 0 && now - arr[0] > 500) arr.shift();
+    if (arr.length >= maxPerWindow) return false;
     arr.push(now);
     return true;
   }
@@ -228,7 +274,29 @@ class SoundEngine {
       this.ctx.resume().catch(() => {});
     }
     if (this.ctx) {
+      if (!this.compressor) {
+        const comp = this.ctx.createDynamicsCompressor();
+        comp.threshold.value = -14;
+        comp.knee.value = 18;
+        comp.ratio.value = 6;
+        comp.attack.value = 0.004;
+        comp.release.value = 0.16;
+        comp.connect(this.ctx.destination);
+        this.compressor = comp;
+      }
+      if (!this.sfxGain) {
+        this.sfxGain = this.ctx.createGain();
+        this.sfxGain.gain.value = this._sfxVolume;
+        this.sfxGain.connect(this.compressor);
+      if (!this.recordDest && typeof this.ctx.createMediaStreamDestination === 'function') {
+        this.recordDest = this.ctx.createMediaStreamDestination();
+        this.compressor.connect(this.recordDest);
+      }
+      }
+      // Keep SFX bus zero-ConvolverNode so the audio thread never stalls during heavy battles
+      this.sfxReverbSend = null;
       this.midi.bindContext(this.ctx, this.getNoiseBuffer(this.ctx));
+      this.midi.setVolume(this._musicVolume);
     }
     return this.ctx;
   }
@@ -238,20 +306,135 @@ class SoundEngine {
     if (!ctx) return;
     this.midi.setMuted(this._muted || this._musicMuted);
     const slot = this.resolveThemeMusicSlot(trackId);
-    const custom = this.themeMusic[slot];
-    if (custom) {
-      this.midi.playCustomSong(custom, `custom:${this.themeAudioTag}:${slot}`);
+    const wavKey = `${this.themeAudioTag}:${slot}`;
+
+    if (this.activeWavSource && this.activeWavKey === wavKey) {
       return;
     }
-    this.midi.play(trackId);
+
+    // Ryan 22 Des 2026: MIDI live OFF — game selalu pakai WAV hasil baking.
+    // Kalau WAV slot ini belum ada, musik diam (tidak fallback ke MIDI live).
+    this.midi.stop();
+    if (this.wavBufferCache.has(wavKey)) {
+      const cached = this.wavBufferCache.get(wavKey);
+      if (cached) {
+        this.startWavBuffer(ctx, cached, wavKey, slot !== 'victory' && slot !== 'defeat');
+      }
+      return;
+    }
+
+    // Cari audio hasil baking (server .wav; static launch .ogg lalu fallback .wav).
+    const seq = ++this.wavPlaySeq;
+    this.stopWavMusic();
+    if (typeof fetch === 'undefined') return;
+    const staticBase = `./voxel-themes/${encodeURIComponent(this.themeAudioTag)}.music.${slot}`;
+    const urls = [
+      `/api/voxel-themes/${encodeURIComponent(this.themeAudioTag)}/music/${slot}.wav`,
+      `${staticBase}.ogg`,
+      `${staticBase}.wav`,
+    ];
+    const fetchFirstAudio = async (): Promise<Response | null> => {
+      for (const url of urls) {
+        try {
+          const res = await fetch(url);
+          if (res.ok) return res;
+        } catch {
+          /* try next */
+        }
+      }
+      return null;
+    };
+    void fetchFirstAudio()
+      .then((res) => (res ? res.arrayBuffer() : null))
+      .then((ab) => (ab ? ctx.decodeAudioData(ab) : null))
+      .then((buf) => {
+        this.wavBufferCache.set(wavKey, buf);
+        if (buf && seq === this.wavPlaySeq) {
+          this.midi.stop();
+          this.startWavBuffer(ctx, buf, wavKey, slot !== 'victory' && slot !== 'defeat');
+        }
+      })
+      .catch(() => {
+        this.wavBufferCache.set(wavKey, null);
+      });
+  }
+
+  private startWavBuffer(ctx: AudioContext, buf: AudioBuffer, key: string, loop: boolean) {
+    this.stopWavMusic();
+    this.midi.stop();
+    if (!this.musicWavGain) {
+      this.musicWavGain = ctx.createGain();
+      this.musicWavGain.connect(ctx.destination);
+    }
+    const targetGain = this._muted || this._musicMuted ? 0 : this._musicVolume * SoundEngine.MUSIC_WAV_TRIM;
+    this.musicWavGain.gain.setValueAtTime(targetGain, ctx.currentTime);
+    const src = ctx.createBufferSource();
+    src.buffer = buf;
+    src.loop = loop;
+    src.connect(this.musicWavGain);
+    src.start(0);
+    src.onended = () => {
+      if (this.activeWavSource === src) {
+        this.activeWavSource = null;
+        this.activeWavKey = null;
+      }
+    };
+    this.activeWavSource = src;
+    this.activeWavKey = key;
+  }
+
+  private stopWavMusic() {
+    if (this.activeWavSource) {
+      try { this.activeWavSource.stop(); } catch { /* ignore */ }
+      try { this.activeWavSource.disconnect(); } catch { /* ignore */ }
+      this.activeWavSource = null;
+      this.activeWavKey = null;
+    }
   }
 
   public stopMusic() {
+    this.wavPlaySeq++;
+    this.stopWavMusic();
     this.midi.stop();
   }
 
   public isMusicPlaying(): boolean {
-    return this.midi.isPlaying();
+    return Boolean(this.activeWavSource) || this.midi.isPlaying();
+  }
+
+  /**
+   * Renders all 4 theme music slots offline to 16-bit PCM stereo WAV and uploads
+   * them to `data/voxel-themes/<themeId>.music.<slot>.wav` via server.ts.
+   */
+  public async bakeThemeMusicToServer(
+    themeId: string,
+    onProgress?: (slot: ThemeMusicSlot, idx: number, total: number) => void,
+  ): Promise<{ saved: string[]; totalBytes: number }> {
+    const slots: ThemeMusicSlot[] = ['menu', 'battle', 'victory', 'defeat'];
+    const fallbackTracks: Record<ThemeMusicSlot, SnesTrackId> = {
+      menu: 'menu_three_kingdoms',
+      battle: 'battle_three_kingdoms',
+      victory: 'victory',
+      defeat: 'defeat',
+    };
+    const saved: string[] = [];
+    let totalBytes = 0;
+    for (let i = 0; i < slots.length; i++) {
+      const slot = slots[i];
+      onProgress?.(slot, i + 1, slots.length);
+      const song = this.themeMusic[slot] ?? getBuiltinSong(fallbackTracks[slot]);
+      const { dataUrl, bytes } = await SnesMidiEngine.renderSongToWavDataUrl(song, 32000);
+      const res = await fetch(`/api/voxel-themes/${encodeURIComponent(themeId)}/music/${slot}.wav`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ wavDataUrl: dataUrl }),
+      });
+      if (!res.ok) throw new Error(`Gagal simpan ${slot}.wav (HTTP ${res.status})`);
+      this.wavBufferCache.delete(`${themeId}:${slot}`);
+      saved.push(`${slot}.wav`);
+      totalBytes += bytes;
+    }
+    return { saved, totalBytes };
   }
 
   private getNoiseBuffer(ctx: AudioContext): AudioBuffer {
@@ -268,14 +451,71 @@ class SoundEngine {
     return buf;
   }
 
+  /** Return a live MediaStream carrying SFX routed through the master compressor for MediaRecorder. */
+  public getRecordAudioStream(): MediaStream | null {
+    this.ensureContext(true);
+    return this.recordDest?.stream ?? null;
+  }
+
+  /** Cinematic sub-bass punch (120Hz -> 34Hz) for heavy artillery hits, collapses & hero charges. */
+  public playSubBassPunch(intensity = 1.0, pan = 0) {
+    const ctx = this.ensureContext();
+    if (!ctx) return;
+    const now = ctx.currentTime;
+    const peak = Math.max(0.08, Math.min(0.45, 0.28 * intensity));
+    const osc = ctx.createOscillator();
+    osc.type = 'sine';
+    osc.frequency.setValueAtTime(122, now);
+    osc.frequency.exponentialRampToValueAtTime(34, now + 0.38);
+    const env = ctx.createGain();
+    env.gain.setValueAtTime(0.001, now);
+    env.gain.linearRampToValueAtTime(peak, now + 0.012);
+    env.gain.exponentialRampToValueAtTime(0.001, now + 0.44);
+    osc.connect(env);
+    this.connectWithPan(ctx, env, pan);
+    osc.start(now);
+    osc.stop(now + 0.46);
+  }
+
+  /** Dramatic hero/start stinger (horn chord + sub-bass + war drum). */
+  public playHeroStinger() {
+    this.playSubBassPunch(0.95, 0);
+    this.playDrum();
+    const ctx = this.ensureContext();
+    if (!ctx) return;
+    const now = ctx.currentTime;
+    const notes = [196, 293.66, 392]; // G3, D4, G4 power chord
+    notes.forEach((freq, i) => {
+      const osc = ctx.createOscillator();
+      osc.type = 'sawtooth';
+      const filt = ctx.createBiquadFilter();
+      filt.type = 'lowpass';
+      filt.frequency.setValueAtTime(920, now);
+      filt.frequency.exponentialRampToValueAtTime(420, now + 0.9);
+      const env = ctx.createGain();
+      env.gain.setValueAtTime(0.001, now + i * 0.025);
+      env.gain.linearRampToValueAtTime(0.085, now + i * 0.025 + 0.05);
+      env.gain.exponentialRampToValueAtTime(0.001, now + 0.95);
+      osc.frequency.setValueAtTime(freq, now + i * 0.025);
+      osc.connect(filt);
+      filt.connect(env);
+      this.connectWithPan(ctx, env, (i - 1) * 0.25);
+      osc.start(now + i * 0.025);
+      osc.stop(now + 1.0);
+    });
+  }
+
   private connectWithPan(ctx: AudioContext, node: AudioNode, pan: number) {
+    const dest: AudioNode = this.sfxGain ?? ctx.destination;
     if (typeof ctx.createStereoPanner === 'function') {
       const panner = ctx.createStereoPanner();
       panner.pan.value = Math.max(-0.85, Math.min(0.85, pan));
       node.connect(panner);
-      panner.connect(ctx.destination);
+      panner.connect(dest);
+      if (this.sfxReverbSend) panner.connect(this.sfxReverbSend);
     } else {
-      node.connect(ctx.destination);
+      node.connect(dest);
+      if (this.sfxReverbSend) node.connect(this.sfxReverbSend);
     }
   }
 
@@ -348,43 +588,50 @@ class SoundEngine {
     }
   }
 
-  public playSiegeImpact() {
+  public playSiegeImpact(energyScale = 1) {
     if (!this.admitVoice()) return;
     const sMs = performance.now();
-    if (sMs - this.lastSiegeHitMs < 90) return;
+    if (sMs - this.lastSiegeHitMs < 110) return;
     this.lastSiegeHitMs = sMs;
-    if (this.playThemeSfxPatch('heavyArtillery', 1.0, 0)) return;
+    const e = Math.max(0.45, Math.min(2.4, Number.isFinite(energyScale) ? energyScale : 1));
+    if (this.playThemeSfxPatch('heavyArtillery', Math.min(1.25, 0.75 + 0.25 * e), (1 - e) * 0.12)) return;
     const ctx = this.ensureContext();
     if (!ctx) return;
     const now = ctx.currentTime;
+    const out = this.sfxGain ?? ctx.destination;
 
-    // Sub-bass impact boom
-    const osc = ctx.createOscillator();
-    const gain = ctx.createGain();
-    osc.type = 'triangle';
-    osc.frequency.setValueAtTime(108, now);
-    osc.frequency.exponentialRampToValueAtTime(26, now + 0.42);
-    gain.gain.setValueAtTime(0.28, now);
-    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.44);
-    osc.connect(gain);
-    gain.connect(ctx.destination);
-    osc.start(now);
-    osc.stop(now + 0.46);
+    // Deep cinematic sub-bass cannon/boulder thump — heavier projectiles rumble deeper & longer
+    const subDur = 0.34 + 0.36 * e;
+    const sub = ctx.createOscillator();
+    const sg = ctx.createGain();
+    sub.type = 'sine';
+    sub.frequency.setValueAtTime(Math.max(58, 108 - 18 * e), now);
+    sub.frequency.exponentialRampToValueAtTime(Math.max(18, 28 - 4 * e), now + subDur);
+    sg.gain.setValueAtTime(Math.min(0.55, 0.26 + 0.14 * e), now);
+    sg.gain.exponentialRampToValueAtTime(0.001, now + subDur + 0.04);
+    sub.connect(sg);
+    sg.connect(out);
+    if (this.sfxReverbSend) sg.connect(this.sfxReverbSend);
+    sub.start(now);
+    sub.stop(now + subDur + 0.06);
 
-    // Stone/debris crunch burst
+    // Heavy stone/earth debris roar routed through compressor & battlefield reverb
+    const roarDur = 0.28 + 0.42 * e;
     const crunch = ctx.createBufferSource();
     crunch.buffer = this.getNoiseBuffer(ctx);
     const lp = ctx.createBiquadFilter();
     lp.type = 'lowpass';
-    lp.frequency.setValueAtTime(1400, now);
-    lp.frequency.exponentialRampToValueAtTime(240, now + 0.34);
+    lp.Q.value = 1.4;
+    lp.frequency.setValueAtTime(Math.max(900, 2200 - 320 * e), now);
+    lp.frequency.exponentialRampToValueAtTime(Math.max(120, 210 - 30 * e), now + roarDur);
     const cg = ctx.createGain();
-    cg.gain.setValueAtTime(0.18, now);
-    cg.gain.exponentialRampToValueAtTime(0.001, now + 0.36);
+    cg.gain.setValueAtTime(Math.min(0.42, 0.18 + 0.10 * e), now);
+    cg.gain.exponentialRampToValueAtTime(0.001, now + roarDur + 0.04);
     crunch.connect(lp);
     lp.connect(cg);
-    cg.connect(ctx.destination);
-    crunch.start(now, Math.random() * 0.2, 0.38);
+    cg.connect(out);
+    if (this.sfxReverbSend) cg.connect(this.sfxReverbSend);
+    crunch.start(now, Math.random() * 0.2, Math.min(0.49, roarDur + 0.06));
   }
 
   public playDirectArtillery() {
@@ -395,32 +642,48 @@ class SoundEngine {
   public playVolley() {
     if (!this.admitVoice()) return;
     const vMs = performance.now();
-    if (vMs - this.lastVolleyMs < 55) return;
+    if (vMs - this.lastVolleyMs < 75) return;
     this.lastVolleyMs = vMs;
     if (this.playThemeSfxPatch('ranged', 0.9, (Math.random() - 0.5) * 1.1)) return;
     const ctx = this.ensureContext();
     if (!ctx) return;
     const now = ctx.currentTime;
+    const pan = (Math.random() - 0.5) * 1.1;
 
-    // Multi-arrow air whoosh chorus
-    for (let i = 0; i < 3; i++) {
-      const start = now + i * 0.025;
+    // 1. Crisp bowstring twang transient
+    const twang = ctx.createOscillator();
+    twang.type = 'triangle';
+    const tf = 190 + Math.random() * 65;
+    twang.frequency.setValueAtTime(tf, now);
+    twang.frequency.exponentialRampToValueAtTime(tf * 0.48, now + 0.065);
+    const tg = ctx.createGain();
+    tg.gain.setValueAtTime(0.001, now);
+    tg.gain.linearRampToValueAtTime(0.11, now + 0.003);
+    tg.gain.exponentialRampToValueAtTime(0.001, now + 0.075);
+    twang.connect(tg);
+    this.connectWithPan(ctx, tg, pan);
+    twang.start(now);
+    twang.stop(now + 0.085);
+
+    // 2. Dual sweeping stereo air-whistle whoosh (tighter CPU than 3 voices, richer pitch arc)
+    for (let i = 0; i < 2; i++) {
+      const start = now + i * 0.022;
       const src = ctx.createBufferSource();
       src.buffer = this.getNoiseBuffer(ctx);
       const bp = ctx.createBiquadFilter();
       bp.type = 'bandpass';
-      bp.frequency.setValueAtTime(1900 + i * 320, start);
-      bp.frequency.exponentialRampToValueAtTime(620, start + 0.13);
-      bp.Q.value = 3.2;
+      bp.frequency.setValueAtTime(2400 + i * 520 + Math.random() * 300, start);
+      bp.frequency.exponentialRampToValueAtTime(680, start + 0.16);
+      bp.Q.value = 4.2;
 
       const g = ctx.createGain();
       g.gain.setValueAtTime(0.001, start);
-      g.gain.linearRampToValueAtTime(0.055, start + 0.02);
-      g.gain.exponentialRampToValueAtTime(0.001, start + 0.14);
+      g.gain.linearRampToValueAtTime(0.085, start + 0.018);
+      g.gain.exponentialRampToValueAtTime(0.001, start + 0.17);
       src.connect(bp);
       bp.connect(g);
-      this.connectWithPan(ctx, g, (Math.random() - 0.5) * 1.1);
-      src.start(start, Math.random() * 0.3, 0.16);
+      this.connectWithPan(ctx, g, (Math.random() - 0.5) * 1.25);
+      src.start(start, Math.random() * 0.3, 0.19);
     }
   }
 
@@ -537,7 +800,7 @@ class SoundEngine {
   public playSwordClash(intensity = 1.0) {
     if (!this.admitVoice()) return;
     const ms = performance.now();
-    const minGap = 65 + Math.random() * 45;
+    const minGap = 75 + Math.random() * 35;
     if (ms - this.lastClashMs < minGap) return;
     this.lastClashMs = ms;
     if (this.playThemeSfxPatch('melee', intensity, (Math.random() - 0.5) * 1.3)) return;
@@ -800,32 +1063,41 @@ class SoundEngine {
     if (!ctx) return;
 
     const now = ctx.currentTime;
-    const boom = ctx.createOscillator();
-    boom.type = 'triangle';
-    boom.frequency.setValueAtTime(98, now);
-    boom.frequency.exponentialRampToValueAtTime(28, now + 0.38);
-    const bg = ctx.createGain();
-    bg.gain.setValueAtTime(0.22, now);
-    bg.gain.exponentialRampToValueAtTime(0.001, now + 0.4);
-    boom.connect(bg);
-    bg.connect(ctx.destination);
-    boom.start(now);
-    boom.stop(now + 0.42);
+    const out = this.sfxGain ?? ctx.destination;
 
-    const crack = ctx.createBufferSource();
-    crack.buffer = this.getNoiseBuffer(ctx);
-    const bp = ctx.createBiquadFilter();
-    bp.type = 'bandpass';
-    bp.frequency.setValueAtTime(1100, now);
-    bp.frequency.exponentialRampToValueAtTime(320, now + 0.32);
-    bp.Q.value = 1.6;
-    const cg = ctx.createGain();
-    cg.gain.setValueAtTime(0.18, now);
-    cg.gain.exponentialRampToValueAtTime(0.001, now + 0.34);
-    crack.connect(bp);
-    bp.connect(cg);
-    cg.connect(ctx.destination);
-    crack.start(now, Math.random() * 0.2, 0.36);
+    // 1. Deep structural sub drop routed through compressor & battlefield reverb
+    const boom = ctx.createOscillator();
+    boom.type = 'sine';
+    boom.frequency.setValueAtTime(86, now);
+    boom.frequency.exponentialRampToValueAtTime(22, now + 0.55);
+    const bg = ctx.createGain();
+    bg.gain.setValueAtTime(0.36, now);
+    bg.gain.exponentialRampToValueAtTime(0.001, now + 0.58);
+    boom.connect(bg);
+    bg.connect(out);
+    if (this.sfxReverbSend) bg.connect(this.sfxReverbSend);
+    boom.start(now);
+    boom.stop(now + 0.6);
+
+    // 2. Dual staggered stone/timber debris crunches
+    for (let i = 0; i < 2; i++) {
+      const start = now + i * 0.09;
+      const crack = ctx.createBufferSource();
+      crack.buffer = this.getNoiseBuffer(ctx);
+      const lp = ctx.createBiquadFilter();
+      lp.type = 'lowpass';
+      lp.Q.value = 1.6;
+      lp.frequency.setValueAtTime(1900 - i * 500, start);
+      lp.frequency.exponentialRampToValueAtTime(240, start + 0.38);
+      const cg = ctx.createGain();
+      cg.gain.setValueAtTime(0.24 - i * 0.06, start);
+      cg.gain.exponentialRampToValueAtTime(0.001, start + 0.4);
+      crack.connect(lp);
+      lp.connect(cg);
+      cg.connect(out);
+      if (this.sfxReverbSend) cg.connect(this.sfxReverbSend);
+      crack.start(start, Math.random() * 0.2, 0.42);
+    }
   }
 
   public playClick() {
