@@ -12,6 +12,10 @@ export interface SavedRenderSettings {
   bilinearFilter?: boolean;
   terrainDetail?: boolean;
   grassShader?: boolean;
+  /** Global brightness 0..100, default 50. */
+  brightness?: number;
+  /** ACES filmic tone mapping in game engine (default true). */
+  acesToneMap?: boolean;
   voxelTerrain?: boolean;
   showTrajectories?: boolean;
   zEffects?: Partial<ZBufferEffects>;
@@ -27,6 +31,10 @@ export function loadSavedRenderSettings(): SavedRenderSettings {
     if (typeof parsed.bilinearFilter === 'boolean') out.bilinearFilter = parsed.bilinearFilter;
     if (typeof parsed.terrainDetail === 'boolean') out.terrainDetail = parsed.terrainDetail;
     if (typeof parsed.grassShader === 'boolean') out.grassShader = parsed.grassShader;
+    if (typeof parsed.brightness === 'number' && Number.isFinite(parsed.brightness)) {
+      out.brightness = Math.max(0, Math.min(100, Math.round(parsed.brightness)));
+    }
+    if (typeof parsed.acesToneMap === 'boolean') out.acesToneMap = parsed.acesToneMap;
     if (typeof parsed.voxelTerrain === 'boolean') out.voxelTerrain = parsed.voxelTerrain;
     if (typeof parsed.showTrajectories === 'boolean') out.showTrajectories = parsed.showTrajectories;
     if (parsed.zEffects && typeof parsed.zEffects === 'object') {
@@ -53,6 +61,8 @@ export function saveRenderSettings(settings: {
   bilinearFilter: boolean;
   terrainDetail: boolean;
   grassShader?: boolean;
+  brightness?: number;
+  acesToneMap?: boolean;
   voxelTerrain: boolean;
   zEffects: ZBufferEffects;
 }): void {

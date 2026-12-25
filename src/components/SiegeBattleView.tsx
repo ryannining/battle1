@@ -251,6 +251,8 @@ interface SavedRenderSettings {
   bilinearFilter?: boolean;
   terrainDetail?: boolean;
   grassShader?: boolean;
+  brightness?: number;
+  acesToneMap?: boolean;
   voxelTerrain?: boolean;
   showTrajectories?: boolean;
   zEffects?: Partial<ZBufferEffects>;
@@ -266,6 +268,10 @@ function loadSavedRenderSettings(): SavedRenderSettings {
     if (typeof parsed.bilinearFilter === 'boolean') out.bilinearFilter = parsed.bilinearFilter;
     if (typeof parsed.terrainDetail === 'boolean') out.terrainDetail = parsed.terrainDetail;
     if (typeof parsed.grassShader === 'boolean') out.grassShader = parsed.grassShader;
+    if (typeof parsed.brightness === 'number' && Number.isFinite(parsed.brightness)) {
+      out.brightness = Math.max(0, Math.min(100, Math.round(parsed.brightness)));
+    }
+    if (typeof parsed.acesToneMap === 'boolean') out.acesToneMap = parsed.acesToneMap;
     if (typeof parsed.voxelTerrain === 'boolean') out.voxelTerrain = parsed.voxelTerrain;
     if (typeof parsed.showTrajectories === 'boolean') out.showTrajectories = parsed.showTrajectories;
     if (parsed.zEffects && typeof parsed.zEffects === 'object') {
@@ -593,6 +599,12 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
   const [grassShader, setGrassShader] = useState<boolean>(savedRenderSettings.grassShader ?? true);
   const grassShaderRef = useRef<boolean>(grassShader);
   grassShaderRef.current = grassShader;
+  const [brightness, setBrightness] = useState<number>(savedRenderSettings.brightness ?? 50);
+  const brightnessRef = useRef<number>(brightness);
+  brightnessRef.current = brightness;
+  const [acesToneMap, setAcesToneMap] = useState<boolean>(savedRenderSettings.acesToneMap ?? true);
+  const acesToneMapRef = useRef<boolean>(acesToneMap);
+  acesToneMapRef.current = acesToneMap;
   const [voxelTerrain, setVoxelTerrain] = useState<boolean>(savedRenderSettings.voxelTerrain ?? true);
   const voxelTerrainRef = useRef<boolean>(voxelTerrain);
   voxelTerrainRef.current = voxelTerrain;
@@ -613,12 +625,12 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
     try {
       window.localStorage.setItem(
         RENDER_SETTINGS_STORAGE_KEY,
-        JSON.stringify({ resScale, bilinearFilter, terrainDetail, grassShader, voxelTerrain, showTrajectories, zEffects }),
+        JSON.stringify({ resScale, bilinearFilter, terrainDetail, grassShader, brightness, acesToneMap, voxelTerrain, showTrajectories, zEffects }),
       );
     } catch {
       // ignore storage quota/privacy errors
     }
-  }, [resScale, bilinearFilter, terrainDetail, grassShader, voxelTerrain, showTrajectories, zEffects]);
+  }, [resScale, bilinearFilter, terrainDetail, grassShader, brightness, acesToneMap, voxelTerrain, showTrajectories, zEffects]);
   // On small screens the command drawer starts closed so the map is visible
   // first; on desktop it keeps the old default-open behaviour.
   const [commandDrawerOpen, setCommandDrawerOpen] = useState<boolean>(
@@ -1550,6 +1562,8 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
             terrainBlendRadius,
             terrainDetail: terrainDetailRef.current,
             grassShader: grassShaderRef.current,
+            brightness: brightnessRef.current,
+            aaaSettings: { acesToneMap: acesToneMapRef.current },
             voxelTerrain: voxelTerrainRef.current,
             terrainLowRes: true,
             bakeSettings: themeBakeSettingsRef.current,
@@ -2415,6 +2429,34 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
                 Bilinear
               </button>
             </div>
+          </div>
+
+          <div className="space-y-1.5 border-t border-[#4B3923] pt-2">
+            <div className="flex items-center gap-2">
+              <span className="text-[11px] font-bold text-[#D6C5AA] w-20 shrink-0">
+                {lang === 'id' ? 'Kecerahan' : 'Brightness'}
+              </span>
+              <input
+                type="range"
+                min={0}
+                max={100}
+                step={1}
+                value={brightness}
+                onChange={(e) => setBrightness(Number(e.target.value))}
+                className="flex-1 accent-[#D4A13E]"
+              />
+              <span className="text-[10px] font-mono-num text-[#B6A489] w-8 text-right shrink-0">{brightness}%</span>
+            </div>
+            <button
+              onClick={() => {
+                setAcesToneMap((v) => !v);
+                soundFX.playClick();
+              }}
+              className="w-full flex items-center justify-between px-2 py-1 text-[10px] rounded-sm bg-[#241B12] hover:bg-[#312519] border border-[#4B3923] text-[#E9DEC7]"
+            >
+              <span>{lang === 'id' ? 'Tone Mapping ACES' : 'ACES Tone Mapping'}</span>
+              <span className={acesToneMap ? 'text-emerald-400 font-bold' : 'text-[#8C7B65]'}>{acesToneMap ? 'ON' : 'OFF'}</span>
+            </button>
           </div>
 
           <div className="grid grid-cols-2 gap-1.5">

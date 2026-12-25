@@ -120,6 +120,8 @@ export const TerrainBakePreview: React.FC<Props> = ({ palette, zoomPct, fakeVoxe
       terrainDetail, // checkbox "Detail Noise Tanah" → blok noise shader ON/OFF
       grassShader, // checkbox "Shader Rumput" → garis rumput ON/OFF
       voxelTerrain: fakeVoxel, // checkbox "Fake Voxel" → terasering ON/OFF
+      // Baking/preview tidak memakai ACES; tone mapping + brightness hanya di engine game.
+      aaaSettings: { acesToneMap: false },
       torchesWorld: [],
       shadows: [],
       sprites: [],

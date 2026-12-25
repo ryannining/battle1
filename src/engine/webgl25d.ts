@@ -60,6 +60,160 @@ export function screenIsoToWorld(
   return est;
 }
 
+export interface TerrainAaaSettings {
+  giBounce: number;
+  creviceAo: number;
+  cliffShadow: number;
+  shoreFoam: number;
+  waterCaustics: number;
+  grassOverhang: number;
+  acesToneMap: boolean;
+}
+
+export const DEFAULT_TERRAIN_AAA: TerrainAaaSettings = {
+  giBounce: 0.8,
+  creviceAo: 1,
+  cliffShadow: 1,
+  shoreFoam: 1,
+  waterCaustics: 0.9,
+  grassOverhang: 1.45,
+  acesToneMap: true,
+};
+
+/**
+ * Bakes cliff cast shadow (R), crevice AO (G), hemisphere sky exposure (B) and
+ * normalized distance to shore (A) into an RGBA8 map. Ported from terrainv3.
+ */
+export function computeTerrainGiMap(
+  landscape: ContinuousLandscape,
+  light: { sunAzimuth: number; sunElevation: number },
+): Uint8Array {
+  const cl = (v: number, a: number, b: number) => Math.max(a, Math.min(b, v));
+  const hs = landscape.heightSize;
+  const ws = landscape.worldSize;
+  const hm = landscape.heightmap;
+  const masks = landscape.terrainMasks;
+  const wl = landscape.deepWaterLevel;
+  const cellWorld = ws / Math.max(1, hs - 1);
+  const n = hs * hs;
+  const rawShadow = new Float32Array(n);
+  const smoothShadow = new Float32Array(n);
+  const aoArr = new Float32Array(n);
+  const skyArr = new Float32Array(n);
+  const azRad = (light.sunAzimuth * Math.PI) / 180;
+  const elRad = (cl(light.sunElevation, 12, 86) * Math.PI) / 180;
+  const dirX = Math.cos(azRad);
+  const dirY = Math.sin(azRad);
+  const heightPerCellSlope = Math.tan(elRad) * (cellWorld / 2.35);
+  const marchSteps = 22;
+  const aoDirs = [[1, 0], [-1, 0], [0, 1], [0, -1], [0.7071, 0.7071], [-0.7071, 0.7071], [0.7071, -0.7071], [-0.7071, -0.7071]];
+  for (let y = 0; y < hs; y++) {
+    for (let x = 0; x < hs; x++) {
+      const idx = y * hs + x;
+      const hOrigin = Math.max(hm[idx], wl + 0.05);
+      let maxOccl = 0;
+      for (let s = 1; s <= marchSteps; s++) {
+        const distCells = s * 0.85;
+        const sx = x + dirX * distCells;
+        const sy = y + dirY * distCells;
+        if (sx < 0 || sx > hs - 1 || sy < 0 || sy > hs - 1) break;
+        const ix0 = Math.floor(sx);
+        const iy0 = Math.floor(sy);
+        const ix1 = Math.min(hs - 1, ix0 + 1);
+        const iy1 = Math.min(hs - 1, iy0 + 1);
+        const fx = sx - ix0;
+        const fy = sy - iy0;
+        const hSample =
+          (hm[iy0 * hs + ix0] * (1 - fx) + hm[iy0 * hs + ix1] * fx) * (1 - fy) +
+          (hm[iy1 * hs + ix0] * (1 - fx) + hm[iy1 * hs + ix1] * fx) * fy;
+        const excess = hSample - (hOrigin + distCells * heightPerCellSlope);
+        if (excess > 0) {
+          const weighted = Math.min(1, excess / (0.55 + distCells * 0.14)) * (1 - (s / (marchSteps + 2)) * 0.35);
+          if (weighted > maxOccl) maxOccl = weighted;
+          if (maxOccl >= 0.98) break;
+        }
+      }
+      rawShadow[idx] = 1 - maxOccl;
+      let occSum = 0;
+      let skySum = 0;
+      for (let d = 0; d < 8; d++) {
+        let bestAngle = 0;
+        for (let r = 1; r <= 3; r++) {
+          const nx = cl(Math.round(x + aoDirs[d][0] * r * 1.15), 0, hs - 1);
+          const ny = cl(Math.round(y + aoDirs[d][1] * r * 1.15), 0, hs - 1);
+          const dh = hm[ny * hs + nx] - hOrigin;
+          if (dh > 0.05) {
+            const slope = dh / (r * 2.4);
+            if (slope > bestAngle) bestAngle = slope;
+          }
+        }
+        const ho = bestAngle / (1 + bestAngle);
+        occSum += ho;
+        skySum += 1 - ho;
+      }
+      aoArr[idx] = cl(1 - (occSum / 8) * 1.35, 0.28, 1);
+      skyArr[idx] = cl(skySum / 8, 0.2, 1);
+    }
+  }
+  for (let y = 0; y < hs; y++) {
+    for (let x = 0; x < hs; x++) {
+      const i = y * hs + x;
+      smoothShadow[i] =
+        rawShadow[i] * 0.44 +
+        (rawShadow[y * hs + Math.max(0, x - 1)] +
+          rawShadow[y * hs + Math.min(hs - 1, x + 1)] +
+          rawShadow[Math.max(0, y - 1) * hs + x] +
+          rawShadow[Math.min(hs - 1, y + 1) * hs + x]) *
+          0.14;
+    }
+  }
+  const INF = 1e6;
+  const distToShore = new Float32Array(n);
+  const isW = (i: number) => hm[i] < wl || masks[i * 4] > 90;
+  for (let y = 0; y < hs; y++) {
+    for (let x = 0; x < hs; x++) {
+      const idx = y * hs + x;
+      const wHere = isW(idx);
+      let edge = false;
+      if (x > 0 && isW(idx - 1) !== wHere) edge = true;
+      if (x < hs - 1 && isW(idx + 1) !== wHere) edge = true;
+      if (y > 0 && isW(idx - hs) !== wHere) edge = true;
+      if (y < hs - 1 && isW(idx + hs) !== wHere) edge = true;
+      distToShore[idx] = edge ? 0 : INF;
+    }
+  }
+  for (let y = 0; y < hs; y++) {
+    for (let x = 0; x < hs; x++) {
+      const i = y * hs + x;
+      let b = distToShore[i];
+      if (x > 0) b = Math.min(b, distToShore[i - 1] + 1);
+      if (y > 0) b = Math.min(b, distToShore[i - hs] + 1);
+      if (x > 0 && y > 0) b = Math.min(b, distToShore[i - hs - 1] + 1.414);
+      if (x < hs - 1 && y > 0) b = Math.min(b, distToShore[i - hs + 1] + 1.414);
+      distToShore[i] = b;
+    }
+  }
+  for (let y = hs - 1; y >= 0; y--) {
+    for (let x = hs - 1; x >= 0; x--) {
+      const i = y * hs + x;
+      let b = distToShore[i];
+      if (x < hs - 1) b = Math.min(b, distToShore[i + 1] + 1);
+      if (y < hs - 1) b = Math.min(b, distToShore[i + hs] + 1);
+      if (x < hs - 1 && y < hs - 1) b = Math.min(b, distToShore[i + hs + 1] + 1.414);
+      if (x > 0 && y < hs - 1) b = Math.min(b, distToShore[i + hs - 1] + 1.414);
+      distToShore[i] = b;
+    }
+  }
+  const out = new Uint8Array(n * 4);
+  for (let i = 0; i < n; i++) {
+    out[i * 4] = cl(Math.round(smoothShadow[i] * 255), 0, 255);
+    out[i * 4 + 1] = cl(Math.round(aoArr[i] * 255), 0, 255);
+    out[i * 4 + 2] = cl(Math.round(skyArr[i] * 255), 0, 255);
+    out[i * 4 + 3] = cl(Math.round(Math.min(1, distToShore[i] / 12) * 255), 0, 255);
+  }
+  return out;
+}
+
 export interface SpriteDrawItem {
   sortY: number;
   depth?: number;
@@ -181,6 +335,7 @@ uniform sampler2D uFogExploreTex;
 uniform sampler2D uHeightTex;
 uniform sampler2D uShadowLightTex;
 uniform sampler2D uCanopyTex;
+uniform sampler2D uGiTex;
 uniform vec2 uViewport;
 // Ukuran piksel FBO tempat terrain benar-benar digambar (bisa setengah viewport).
 // Dipakai hanya untuk sampling light buffer berbasis gl_FragCoord.
@@ -237,6 +392,16 @@ uniform float uMinTerrainZ; // tinggi terrain minimum (dasar laut terdalam)
 uniform float uHideDeepBed; // 1 = terrain di dasar terdalam (tertutup air) tidak dirender
 uniform sampler2D uWaterFieldTex; // field danau (0=land, 1=basin) — gate shader air sungai vs danau
 
+// AAA Upgrade Uniforms
+uniform float uAaaEnabled;
+uniform float uAaaGiBounce;
+uniform float uAaaCreviceAo;
+uniform float uAaaCliffShadow;
+uniform float uAaaShoreFoam;
+uniform float uAaaCaustics;
+uniform float uAaaGrassOverhang;
+uniform float uAaaAces;
+
 out vec4 outColor;
 
 float hash(vec2 p) {
@@ -254,6 +419,24 @@ float noise(vec2 p) {
     mix(hash(i + vec2(0.0, 1.0)), hash(i + vec2(1.0, 1.0)), u.x),
     u.y
   );
+}
+
+float causticPattern(vec2 p, float t) {
+  vec2 a = p * 0.55 + vec2(t * 0.42, -t * 0.31);
+  vec2 b = p * 0.62 - vec2(t * 0.36, t * 0.48);
+  float c1 = sin(a.x * 2.1 + cos(a.y * 2.3 + t * 0.9));
+  float c2 = cos(b.y * 2.2 + sin(b.x * 1.9 - t * 0.8));
+  float ridge = 1.0 - abs(c1 + c2) * 0.5;
+  return pow(clamp(ridge, 0.0, 1.0), 3.2);
+}
+
+vec3 acesFilmic(vec3 x) {
+  float a = 2.51;
+  float b = 0.03;
+  float c = 2.43;
+  float d = 0.59;
+  float e = 0.14;
+  return clamp((x * (a * x + b)) / (x * (c * x + d) + e), 0.0, 1.0);
 }
 
 float quantizeTerrainHeight(vec2 wp, float voxH) {
@@ -304,6 +487,7 @@ void main() {
   float stepDrop = 0.0;
   float riserFrac = 0.0;
   float topContactAO = 1.0;
+  float topEdgeRim = 0.0;
   const float VOX_W = 1.8;
   const float VOX_H = 1.5;
 
@@ -376,16 +560,24 @@ void main() {
         // Soft inner contour Contact AO from taller uphill neighbors (-X / -Y) + gentle lip bevel
         float hUpX = quantizeTerrainHeight(colCenter - vec2(VOX_W, 0.0), VOX_H);
         float hUpY = quantizeTerrainHeight(colCenter - vec2(0.0, VOX_W), VOX_H);
+        float hDnX = quantizeTerrainHeight(colCenter + vec2(VOX_W, 0.0), VOX_H);
+        float hDnY = quantizeTerrainHeight(colCenter + vec2(0.0, VOX_W), VOX_H);
         vec2 localUv = fract(hitPos / VOX_W);
         if (hUpX > colH + 0.1) {
-          float aoX = smoothstep(0.0, 0.55, localUv.x);
-          topContactAO *= mix(0.93, 1.0, aoX);
+          float aoX = smoothstep(0.0, 0.62, localUv.x);
+          topContactAO *= mix(0.84, 1.0, aoX);
           hitNormal = normalize(mix(vec3(0.28, 0.0, 0.96), hitNormal, smoothstep(0.0, 0.30, localUv.x)));
         }
         if (hUpY > colH + 0.1) {
-          float aoY = smoothstep(0.0, 0.55, localUv.y);
-          topContactAO *= mix(0.91, 1.0, aoY);
+          float aoY = smoothstep(0.0, 0.62, localUv.y);
+          topContactAO *= mix(0.82, 1.0, aoY);
           hitNormal = normalize(mix(vec3(0.0, 0.28, 0.96), hitNormal, smoothstep(0.0, 0.30, localUv.y)));
+        }
+        if (colH > hDnX + 0.1 && localUv.x > 0.72) {
+          topEdgeRim = max(topEdgeRim, smoothstep(0.72, 1.0, localUv.x));
+        }
+        if (colH > hDnY + 0.1 && localUv.y > 0.72) {
+          topEdgeRim = max(topEdgeRim, smoothstep(0.72, 1.0, localUv.y));
         }
         foundHit = true;
         break;
@@ -423,6 +615,7 @@ void main() {
 
   vec2 sampleUv = clamp(hitPos / max(1.0, uWorldSize), 0.0, 1.0);
   vec4 mask = texture(uMaskTex, sampleUv);
+  vec4 giData = texture(uGiTex, sampleUv);
   float bedSmooth = flatWater ? smoothBedAt(flatWaterPos) : smoothBedAt(hitPos);
   // Terrain yang tertutup penuh air di kedalaman minimum (dasar terdalam) tidak
   // perlu dirender: polygon air opak sudah menutupinya. Hanya dilewati saat air tampil.
@@ -543,6 +736,7 @@ void main() {
   meadow += (n4 - 0.5) * 0.06 * dCon + fineGrain * 0.85;
 
   vec3 ground = mix(soil, meadow, grassBlend) + fineGrain * (1.0 - grassBlend * 0.25);
+  vec3 topGrassSample = meadow;
 
   // Road & Stone Courtyard Paver spline blending across all generated Fortresses
   bool insideFortress = false;
@@ -626,18 +820,69 @@ void main() {
     ground = mix(ground, trailColor, clamp(tAmt * trailOpacity, 0.0, 0.82));
   }
 
-  // Fake-voxel terrace edges keep the same surface albedo as top voxels; beveled normals + soft AA prevent harsh black steps
+  // Slope-based Grey Rocky Cliff Stone on sharp terrain inclines (both Smooth & Voxel modes)
+  float slopeFlat = clamp(normalize(vNormal).z, 0.0, 1.0);
+  float slopeRock = 1.0 - smoothstep(0.76, 0.935, slopeFlat);
+  if (slopeRock > 0.01) {
+    vec3 greyStoneBase = mix(vec3(0.44, 0.46, 0.50), colCliff * vec3(0.88, 0.91, 0.95), 0.35);
+    float rockFacet = uTerrainDetail > 0.5
+      ? (n2 * 0.55 + n3 * 0.45 - 0.5) * 0.22 + (n4 - 0.5) * 0.08
+      : (floor(noise(hitPos * 0.16) * 4.0) / 4.0 - 0.5) * 0.10;
+    float rockStrata = 1.0 - (uTerrainDetail > 0.5 ? 0.14 : 0.06) * (1.0 - smoothstep(0.0, 0.18, abs(fract(hitZ / 2.2) - 0.5)));
+    vec3 steepStone = greyStoneBase * (1.0 + rockFacet) * rockStrata;
+    ground = mix(ground, steepStone, clamp(slopeRock * 0.95, 0.0, 0.95));
+  }
+
+  // Stepped Voxel Cliff Faces, Rock Strata & Overhanging Grass Lip (AAA)
   if (uVoxelTerrain > 0.5 && hitFace > 0) {
-    float isCliff = smoothstep(2.0 * VOX_H, 3.2 * VOX_H, stepDrop);
+    float isCliff = smoothstep(1.6 * VOX_H, 3.0 * VOX_H, stepDrop);
     if (isCliff > 0.01) {
-      float strata = uTerrainDetail > 0.5 ? hash(vec2(floor(hitPos.x / VOX_W) + floor(hitPos.y / VOX_W), floor(hitZ / VOX_H))) : 0.5;
-      vec3 cliffStone = mix(colCliff * 1.10, colCliff * 0.88, strata);
-      ground = mix(ground, cliffStone, isCliff * 0.50);
+      vec2 rockBlock = vec2(floor(hitPos.x / (VOX_W * 1.5)) + floor(hitPos.y / (VOX_W * 1.5)), floor(hitZ / (VOX_H * 1.25)));
+      float strata = hash(rockBlock);
+      float crack = 1.0 - smoothstep(0.0, 0.16, abs(fract(hitZ / (VOX_H * 1.6)) - 0.5));
+      vec3 cliffGrey = mix(vec3(0.46, 0.48, 0.52), colCliff * vec3(0.90, 0.92, 0.96), 0.42);
+      vec3 cliffStone = cliffGrey * mix(1.12, 0.82, strata);
+      cliffStone *= 1.0 - crack * 0.14 * uAaaEnabled;
+      ground = mix(ground, cliffStone, isCliff * 0.95);
+
+      // Overhanging Grass/Moss Cap on top cliff edge
+      if (uAaaEnabled > 0.5 && uAaaGrassOverhang > 0.01) {
+        float colNoise = hash(vec2(floor(hitPos.x / VOX_W), floor(hitPos.y / VOX_W)));
+        float lipDepth = (0.22 + 0.26 * colNoise) * uAaaGrassOverhang;
+        float onLip = 1.0 - smoothstep(max(0.05, lipDepth - 0.16), lipDepth + 0.10, riserFrac);
+        float lipShadow = 1.0 - smoothstep(lipDepth, lipDepth + 0.28, riserFrac);
+        float lipAmt = onLip * isCliff * grassBlend * clamp(uAaaGrassOverhang, 0.0, 1.0);
+        ground *= mix(1.0, 0.78, lipShadow * isCliff * grassBlend * 0.75);
+        ground = mix(ground, topGrassSample * 0.92, lipAmt * 0.92);
+      }
     }
     float baseShadow = 1.0 - smoothstep(0.55, 0.98, fract(riserFrac));
-    ground *= mix(0.94, 1.0, baseShadow);
+    ground *= mix(uAaaEnabled > 0.5 ? 0.86 : 0.94, 1.0, baseShadow);
   } else if (uVoxelTerrain > 0.5) {
     ground *= topContactAO;
+  }
+
+  // Natural Coastal Bank + Wet Shoreline Darkening near Water Level (AAA Land-Water Intersection)
+  float wetSpecular = 0.0;
+  if (uAaaEnabled > 0.5 && uAaaShoreFoam > 0.01 && water < 0.45) {
+    vec2 bankVoxPos = (floor(hitPos / VOX_W) + 0.5) * VOX_W;
+    float bankH = uVoxelTerrain > 0.5 ? quantizeTerrainHeight(bankVoxPos, VOX_H) : hitZ;
+    float heightAboveWater = mix(hitZ, bankH, 0.72) - uWaterLevel;
+    float shoreProx = 1.0 - smoothstep(0.02, 0.22, giData.a);
+    float bankTide = 0.82 + 0.18 * noise(voxPos * 0.42);
+    // Gentle sandy/earthy coastal transition (skip steep rocky cliff slopes)
+    if (hitFace == 0 && slopeRock < 0.6) {
+      float aaaSandBand = (1.0 - smoothstep(-0.2, 1.4, heightAboveWater)) * shoreProx * bankTide * (1.0 - slopeRock);
+      vec3 shoreSand = mix(colSoilDry, colRoad, 0.55) * 0.94 + (n4 - 0.5) * 0.06;
+      ground = mix(ground, shoreSand, clamp(aaaSandBand * 0.72, 0.0, 0.78));
+    }
+    // Wet darkening right along waterline & submerged shallow shelf
+    float wetBand = (1.0 - smoothstep(-0.35, 0.95, heightAboveWater)) * shoreProx;
+    float tidalNoise = 0.76 + 0.24 * noise(voxPos * 0.48);
+    float wetFactor = clamp(wetBand * tidalNoise * clamp(uAaaShoreFoam, 0.0, 1.25), 0.0, 1.0);
+    vec3 wetTint = mix(ground * vec3(0.56, 0.60, 0.66), colSoilRich * 0.54, 0.22);
+    ground = mix(ground, wetTint, wetFactor * 0.82);
+    wetSpecular = wetFactor * 0.22;
   }
 
   // Water spline: natural river banks outside, crisp stone-lined moat embankment near fortresses
@@ -678,9 +923,13 @@ void main() {
     float depthMix = smoothstep(0.04, 0.94, wDepth);
     vec3 waterCol = mix(shallowWater, deepWater, max(depthMix, smoothstep(0.24, 0.92, water) * 0.35));
     waterCol *= mix(1.0, 0.70, depthMix);
+    if (uAaaEnabled > 0.5 && uAaaCaustics > 0.01) {
+      float caus = causticPattern(voxPos * 0.38, uTime) * (1.0 - depthMix * 0.55);
+      waterCol += vec3(0.18, 0.30, 0.34) * caus * uAaaCaustics * 0.55;
+    }
     // Subtle bright edge highlight / foam along shallow river bank (fades smoothly around moat)
     float edgeFoam = smoothstep(0.12, 0.30, water) * (1.0 - smoothstep(0.34, 0.56, water)) * smoothstep(0.42, 0.72, rFine1) * (1.0 - moatZone);
-    waterCol += vec3(0.18, 0.24, 0.26) * edgeFoam;
+    waterCol += vec3(0.20, 0.27, 0.30) * edgeFoam * mix(0.60, 1.10, uAaaShoreFoam * uAaaEnabled);
     waterCol += vec3(0.09, 0.14, 0.17) * ripple * mix(1.0, 0.35, moatZone) + vec3(0.16, 0.21, 0.24) * glint;
 
     // Shallow crossing ford: wet road gravel/stone mixed smoothly with translucent turquoise water & fine ripples
@@ -722,50 +971,62 @@ void main() {
     return;
   }
 
-  // Shader rumput: garis-garis vertikal pendek (bilah rumput) di area hijau.
-  // Layar isometrik: garis vertikal = kolom layar tetap (x - y konstan).
-  // Tiap bilah gelap di pangkal (bawah layar), terang di ujung (atas).
-  // Angin: ujung bilah condong kiri/kanan mengikuti gelombang (pakai uTime).
-  if (uGrassShader > 0.5) {
+  // Stepped Voxel Pixel-Art Grass Blades (AAA)
+  if (uGrassShader > 0.5 && hitFace == 0 && uZoom >= 0.45 && slopeRock < 0.55) {
     float grassAmt = clamp(
-      grassBlend * (1.0 - roadMaskAmt) * (1.0 - smoothstep(0.02, 0.25, water)) *
+      grassBlend * (1.0 - slopeRock * 1.5) * (1.0 - roadMaskAmt) * (1.0 - smoothstep(0.02, 0.25, water)) *
       (1.0 - smoothstep(0.12, 0.45, trench)) * (1.0 - smoothstep(0.10, 0.50, fordMask)) *
       (1.0 - (insideFortress ? 0.85 : 0.0)),
       0.0, 1.0);
-    if (grassAmt > 0.01) {
+    if (grassAmt > 0.02) {
+      float PIX = clamp(0.95 / max(uZoom, 0.45), 0.40, 0.72);
       float gu = (hitPos.x - hitPos.y) * 1.12;
       float gv = (hitPos.x + hitPos.y) * 0.56 - hitZ * 1.25;
-      float lineMask = 0.0;
-      float tone = 0.5;
+      float qU = floor(gu / PIX);
+      float qV = floor(gv / PIX);
+      float stepTime = floor(uTime * 4.5) / 4.5;
+      float bladeMask = 0.0;
+      float bladeTone = -1.0;
       for (int layer = 0; layer < 2; layer++) {
         float fl = float(layer);
-        float cw = layer == 0 ? 2.3 : 3.6;
-        float cell = floor(gu / cw);
-        float jitter = hash(vec2(cell, 11.3 + fl * 7.1));
-        float cx = (cell + 0.25 + 0.5 * jitter) * cw;
-        float halfW = 0.15 + 0.11 * hash(vec2(cell, 4.7 + fl * 3.3)); // lebar bilah = 1/2 lebar awal
-        float dashH = (layer == 0 ? 4.6 : 6.4) + (layer == 0 ? 3.4 : 4.4) * hash(vec2(cell, 23.9 + fl * 5.1));
-        float phase = hash(vec2(cell, 31.7 + fl * 9.3));
-        float q = fract(gv / dashH + phase);
-        float root = 0.42;
-        if (q > root) {
-          // t: 0 = pangkal bilah (bawah layar, gelap), 1 = ujung (atas, terang)
-          float t = 1.0 - (q - root) / (1.0 - root);
-          // Angin: gelombang pelan + embusan cepat; ujung bilah paling banyak bergoyang.
-          float wind = sin(uTime * 1.9 + cell * 0.42 + phase * 6.2832 + gv * 0.04) * 0.7
-                     + sin(uTime * 3.6 + cell * 1.27 + phase * 3.1) * 0.3;
-          float sway = wind * (1.0 + 1.4 * hash(vec2(cell, 3.7 + fl * 2.9))) * t * t;
-          float dl = abs(gu - (cx + sway));
-          float ln = 1.0 - smoothstep(halfW * 0.55, halfW, dl);
-          if (ln > 0.001) {
-            lineMask = max(lineMask, ln * (0.55 + 0.45 * t));
-            tone = max(tone, t);
+        float colStride = layer == 0 ? 3.0 : 4.0;
+        float rowStride = layer == 0 ? 7.0 : 8.0;
+        float uShift = qU + (layer == 1 ? 1.0 : 0.0);
+        float vShift = qV + (layer == 1 ? 3.0 : 0.0);
+        float tuftX = floor(uShift / colStride);
+        float tuftY = floor(vShift / rowStride);
+        vec2 tuftId = vec2(tuftX + fl * 41.0, tuftY + fl * 67.0);
+        float spawnRoll = hash(tuftId + vec2(1.7, 9.2));
+        float minRoll = layer == 0 ? 0.22 : 0.26;
+        if (spawnRoll > minRoll) {
+          float localX = uShift - tuftX * colStride;
+          float localY = vShift - tuftY * rowStride;
+          float baseCol = colStride > 3.5
+            ? (1.0 + floor(hash(tuftId + vec2(4.1, 2.3)) * 2.0))
+            : 1.0;
+          float bladeH = 3.0 + floor(hash(tuftId + vec2(8.3, 5.7)) * 2.0);
+          float rowSpan = max(0.0, rowStride - bladeH);
+          float baseRow = (rowStride - 1.0) - floor(hash(tuftId + vec2(3.1, 7.4)) * (rowSpan + 0.99));
+          float dyUp = baseRow - localY;
+          if (dyUp >= 0.0 && dyUp < bladeH) {
+            float phase = hash(tuftId + vec2(13.9, 7.7)) * 6.2832;
+            float windRaw = sin(stepTime * 2.6 + tuftX * 0.55 + tuftY * 0.35 + phase);
+            float swayPix = clamp(floor(windRaw * 1.45 + 0.5), -1.0, 1.0) * step(2.0, dyUp);
+            if (abs(localX - (baseCol + swayPix)) < 0.1) {
+              float tone = dyUp < 0.5
+                ? 0.0
+                : mix(0.38, 1.0, (dyUp - 1.0) / max(1.0, bladeH - 2.0));
+              bladeMask = 1.0;
+              bladeTone = max(bladeTone, tone);
+            }
           }
         }
       }
-      if (lineMask > 0.001) {
-        vec3 bladeCol = mix(ground * 0.40, ground * 1.32 + vec3(0.06, 0.09, 0.02), tone);
-        ground = mix(ground, bladeCol, clamp(lineMask * grassAmt * 0.95, 0.0, 0.95));
+      if (bladeMask > 0.5) {
+        vec3 bladeCol = bladeTone < 0.15
+          ? ground * 0.66
+          : mix(ground * 1.16 + vec3(0.02, 0.05, 0.01), ground * 1.38 + vec3(0.06, 0.10, 0.02), clamp((bladeTone - 0.35) / 0.65, 0.0, 1.0));
+        ground = mix(ground, bladeCol, clamp(grassAmt * 0.90, 0.0, 0.92));
       }
     }
   }
@@ -775,18 +1036,49 @@ void main() {
     ground *= (1.0 - uRainFactor * 0.14);
   }
 
-  // 2.5D Directional sun/moon lighting — SAME path for both modes (Fake Voxel
-  // only changes geometry, so lighting/texture stay identical). In smooth mode
-  // the raymarch misses and hitNormal falls back to the interpolated vNormal.
-  vec3 surfNormal;
+  // 2.5D Directional Lighting + Precomputed AAA Global Illumination & Cast Shadows
   float zoomAA = smoothstep(0.35, 0.85, uZoom);
   float edgeSlopeAA = 1.0 - smoothstep(0.35, 1.15, fwidth(hitZ) / max(0.01, VOX_H));
   vec3 softVoxelN = normalize(mix(normalize(vNormal), hitNormal, zoomAA * mix(0.42, 1.0, edgeSlopeAA)));
-  surfNormal = mix(softVoxelN, vec3(0.0, 0.0, 1.0), smoothstep(0.22, 0.45, water));
-  float rawDot = dot(surfNormal, normalize(uSunDir));
-  // Subtle wrap diffuse on voxel terrace faces so shadow-facing risers stay warm and readable instead of black stripes
+  vec3 surfNormal = mix(softVoxelN, vec3(0.0, 0.0, 1.0), smoothstep(0.22, 0.45, water));
+  vec3 sunN = normalize(uSunDir);
+  float rawDot = dot(surfNormal, sunN);
   float diff = clamp((rawDot + 0.28) / 1.28, 0.0, 1.0);
-  vec3 lit = ground * (uAmbientColor + uSunColor * diff * 0.82);
+  if (uVoxelTerrain > 0.5 && hitFace > 0) diff = max(diff, 0.36);
+
+  // Sprite Shadow Light Buffer (trees, scatter rocks)
+  vec3 shadowLight = texture(uShadowLightTex, gl_FragCoord.xy / max(vec2(1.0), uFragViewport)).rgb;
+
+  vec3 lit;
+  if (uAaaEnabled > 0.5) {
+    // Baked cliff cast shadow, cavity AO & hemisphere sky exposure
+    float castShadow = mix(1.0, giData.r, clamp(uAaaCliffShadow, 0.0, 1.4));
+    float cavityAo = mix(1.0, giData.g, clamp(uAaaCreviceAo, 0.0, 1.4));
+    float skyVis = giData.b;
+
+    // Hemisphere ambient: warm golden ground fill + cool zenith sky
+    vec3 skyFill = uAmbientColor * mix(vec3(0.76, 0.86, 1.08), vec3(0.95, 0.96, 1.02), skyVis);
+    // Bounced GI from sunlit horizontal ground onto vertical cliff faces and shadow areas
+    float bounceMask = (hitFace > 0 ? 0.55 : 0.22) + (1.0 - diff * castShadow) * 0.35;
+    vec3 warmBounce = vec3(0.46, 0.34, 0.20) * uSunColor * bounceMask * uAaaGiBounce * (0.45 + 0.55 * skyVis);
+
+    // Subtle crisp sun rim on voxel cliff ledges
+    float treeSunPass = smoothstep(0.45, 0.95, (shadowLight.r + shadowLight.g + shadowLight.b) / 3.0);
+    vec3 rimGlow = vec3(1.0, 0.92, 0.72) * uSunColor * topEdgeRim * min(castShadow, treeSunPass) * 0.24;
+
+    // Combine tree shadow and terrain AO/cliff shadow with min() so shadowed slopes never double-darken
+    vec3 unoccludedLit = ground * (skyFill + warmBounce + uSunColor * diff * 0.84);
+    vec3 terrainAoLit = ground * ((skyFill + warmBounce) * cavityAo + uSunColor * diff * castShadow * 0.84);
+    vec3 treeShadedLit = unoccludedLit * shadowLight;
+
+    // Wet shoreline specular glint
+    vec3 halfVec = normalize(sunN + vec3(-0.35, -0.35, 0.86));
+    float spec = pow(max(0.0, dot(surfNormal, halfVec)), 24.0) * wetSpecular * min(castShadow, treeSunPass);
+
+    lit = min(terrainAoLit, treeShadedLit) + rimGlow + vec3(0.95, 0.98, 1.0) * spec;
+  } else {
+    lit = ground * (uAmbientColor + uSunColor * diff * 0.82) * shadowLight;
+  }
 
   // Warm flickering torch point lights at Dusk/Night (tight, grounded radius + clamped sum so terrain never glows)
   if (uNightFactor > 0.05) {
@@ -809,10 +1101,6 @@ void main() {
     vec3 fogColor = mix(vec3(0.76, 0.79, 0.77), vec3(0.16, 0.20, 0.28), uNightFactor);
     lit = mix(lit, fogColor, fogAmt);
   }
-
-  // Multiply terrain lighting by the pre-rendered gl.MIN Light Buffer (prevents double-darkening overlapping shadows)
-  vec3 shadowLight = texture(uShadowLightTex, gl_FragCoord.xy / max(vec2(1.0), uFragViewport)).rgb;
-  lit *= shadowLight;
 
   // Scouting Fog of War: unscouted (0.0) is dark, previously scouted (0.55) is softly dimmed, active vision (1.0) is bright
   float explore = texture(uFogExploreTex, sampleUv).r;
@@ -839,7 +1127,8 @@ void main() {
   // diffuse + shadow buffer + fog-of-war), tanpa albedo warna terrain/air —
   // untuk memeriksa perubahan lighting mendadak di perbatasan flat/naik.
   if (uLightDebug > 0.5) {
-    vec3 lightOnly = (uAmbientColor + uSunColor * diff * 0.82) * shadowLight * visBright;
+    float shD = uAaaEnabled > 0.5 ? min(mix(1.0, giData.r, clamp(uAaaCliffShadow, 0.0, 1.4)), mix(1.0, giData.g, clamp(uAaaCreviceAo, 0.0, 1.4))) : 1.0;
+    vec3 lightOnly = min(vec3(uAmbientColor + uSunColor * diff * 0.82) * shD, (uAmbientColor + uSunColor * diff * 0.82) * shadowLight) * visBright;
     float l = clamp((lightOnly.r + lightOnly.g + lightOnly.b) / 3.0 * 0.6, 0.0, 1.0);
     outColor = vec4(vec3(l), 1.0);
     return;
@@ -886,23 +1175,40 @@ const WATER_FILL_FS = `#version 300 es
 precision highp float;
 in vec2 vWorldPos;
 uniform vec4 uColor;
-uniform vec3 uLightTint; // lighting tema (ambient + sun*diff)
+uniform vec3 uLightTint;
+uniform vec3 uSunColor;
+uniform vec3 uAmbientColor;
 uniform float uTime;
 uniform vec3 uColShallow;
 uniform vec3 uColDeep;
 uniform sampler2D uFieldTex;
 uniform sampler2D uMaskTex;
+uniform sampler2D uHeightTex;
 uniform sampler2D uShadowLightTex;
 uniform sampler2D uFogExploreTex;
+uniform sampler2D uGiTex;
 uniform vec2 uFragViewport;
 uniform float uWorldSize;
+uniform float uHeightSize;
+uniform float uVoxelTerrain;
+uniform float uSurfaceZ;
+uniform float uWaterDepthMax;
+
+// AAA Water Uniforms (Depth-graded blue water + transparent shoreline foam blending cleanly into terrain)
+uniform float uAaaEnabled;
+uniform float uAaaCliffShadow;
+uniform float uAaaShoreFoam;
+uniform float uAaaCaustics;
+uniform float uAaaAces;
+
 out vec4 outColor;
 
 float hash(vec2 p) {
   vec3 p3 = fract(vec3(p.xyx) * 0.1031);
   p3 += dot(p3, p3.yzx + 33.33);
-  return fract((p3.x + p3.y + p3.z) * p3.z);
+  return fract((p3.x + p3.y) * p3.z);
 }
+
 float noise(vec2 p) {
   vec2 i = floor(p);
   vec2 f = fract(p);
@@ -910,48 +1216,220 @@ float noise(vec2 p) {
   return mix(
     mix(hash(i + vec2(0.0, 0.0)), hash(i + vec2(1.0, 0.0)), u.x),
     mix(hash(i + vec2(0.0, 1.0)), hash(i + vec2(1.0, 1.0)), u.x),
-    u.y);
+    u.y
+  );
+}
+
+float smoothBedAt(vec2 wp) {
+  vec2 uv = clamp(wp / max(1.0, uWorldSize), 0.0, 1.0);
+  vec2 p = uv * max(1.0, uHeightSize - 1.0);
+  ivec2 maxI = ivec2(max(0, int(uHeightSize) - 2));
+  ivec2 i0 = clamp(ivec2(floor(p)), ivec2(0), maxI);
+  vec2 f = fract(p);
+  float h00 = texelFetch(uHeightTex, i0, 0).r;
+  float h10 = texelFetch(uHeightTex, i0 + ivec2(1, 0), 0).r;
+  float h01 = texelFetch(uHeightTex, i0 + ivec2(0, 1), 0).r;
+  float h11 = texelFetch(uHeightTex, i0 + ivec2(1, 1), 0).r;
+  return mix(mix(h00, h10, f.x), mix(h01, h11, f.x), f.y);
+}
+
+float quantizeHeightAt(vec2 wp, float voxH) {
+  vec2 uv = clamp(wp / max(1.0, uWorldSize), 0.0, 1.0) * max(1.0, uHeightSize - 1.0);
+  int maxIdx = max(0, int(uHeightSize) - 1);
+  ivec2 p = clamp(ivec2(floor(uv + 0.5)), ivec2(0), ivec2(maxIdx));
+  float h = texelFetch(uHeightTex, p, 0).r;
+  return floor(h / voxH + 0.5) * voxH;
+}
+
+float causticNet(vec2 p, float t) {
+  vec2 uv1 = p * 0.34 + vec2(t * 0.38, -t * 0.29);
+  vec2 uv2 = p * 0.41 - vec2(t * 0.31, t * 0.44);
+  float w1 = sin(uv1.x * 2.2 + cos(uv1.y * 2.1 + t * 0.95));
+  float w2 = cos(uv2.y * 2.3 + sin(uv2.x * 2.0 - t * 0.85));
+  float crest = 1.0 - abs(w1 + w2) * 0.5;
+  return pow(clamp(crest, 0.0, 1.0), 3.0);
+}
+
+vec3 acesFilmic(vec3 x) {
+  float a = 2.51;
+  float b = 0.03;
+  float c = 2.43;
+  float d = 0.59;
+  float e = 0.14;
+  return clamp((x * (a * x + b)) / (x * (c * x + d) + e), 0.0, 1.0);
 }
 
 void main() {
-  // Field air (blur sub): 0.5 = garis pantai, 1 = dalam basin.
   vec2 uv = clamp(vWorldPos / max(1.0, uWorldSize), 0.0, 1.0);
   float v = texture(uFieldTex, uv).r;
+  if (v < 0.02) discard;
 
-  // Gradasi kedalaman nyata: tepi shallow -> tengah deep.
-  // Rentang campuran deep dibatasi 0.35..0.45 (sungai di tengah = 0.35)
-  // supaya danau hanya sedikit lebih gelap dari sungai, tidak kontras.
-  float depthT = smoothstep(0.5, 1.0, v);
-  vec3 col = mix(uColShallow, uColDeep, mix(0.35, 0.45, depthT));
+  vec4 giData = texture(uGiTex, uv);
+  float cliffCastShadow = mix(1.0, giData.r, clamp(uAaaCliffShadow, 0.0, 1.4));
+  float shoreCrevice = giData.g;
+  float shoreDist = giData.a * 12.0;
 
-  // Riak berjalan + kilau — formula sama dengan shader sungai (animasi seragam).
-  float r1 = noise(vWorldPos * 0.85 + vec2(uTime * 0.55, -uTime * 0.38));
-  float r2 = noise(vWorldPos * 1.45 - vec2(uTime * 0.45, uTime * 0.62));
+  // Clip water accurately behind any raised voxel column along the camera view ray (only needed near shore)
+  const float VOX_W = 1.8;
+  const float VOX_H = 1.5;
+  const float RAY_XY_PER_Z = 1.25 / 1.12;
+  if (uVoxelTerrain > 0.5 && shoreDist < 2.2) {
+    for (int k = 0; k < 10; k++) {
+      float dz = float(k) * 0.65;
+      vec2 sp = vWorldPos + vec2(RAY_XY_PER_Z * dz);
+      vec2 colCenter = (floor(sp / VOX_W) + 0.5) * VOX_W;
+      float colH = quantizeHeightAt(colCenter, VOX_H);
+      if (colH > uSurfaceZ + dz + 0.03) discard;
+    }
+  }
+
+  // Smooth shoreline when Fake Voxel is OFF; voxel-stepped shoreline when Fake Voxel is ON
+  vec2 voxPos = (floor(vWorldPos / VOX_W) + 0.5) * VOX_W;
+  vec2 subVoxPos = (floor(vWorldPos / (VOX_W * 0.5)) + 0.5) * (VOX_W * 0.5);
+
+  float bedH = smoothBedAt(vWorldPos);
+  float terrainZ = bedH;
+  if (uVoxelTerrain > 0.5 && shoreDist < 2.4) {
+    float voxSmoothH = smoothBedAt(voxPos);
+    float voxBedH = quantizeHeightAt(voxPos, VOX_H);
+    terrainZ = mix(voxSmoothH, voxBedH, 0.78);
+  }
+  float waterDepth = uSurfaceZ - terrainZ;
+  float rawDepth = max(0.0, uSurfaceZ - bedH);
+  if (waterDepth < -0.35) discard;
+
+  // Quantized world sample for retro crisp pixel ripples & foam
+  vec2 qPos = floor(vWorldPos / 0.9 + 0.5) * 0.9;
+
+  // True Terrain-Depth Blue Gradient: shallow turquoise shelf -> cerulean -> deep dark navy-blue
+  float depthNorm = clamp(rawDepth / max(3.0, uWaterDepthMax), 0.0, 1.0);
+  float shallowToMid = smoothstep(0.02, 0.42, depthNorm);
+  float midToAbyss = smoothstep(0.32, 0.94, depthNorm);
+  vec3 cShallow = mix(uColShallow * 1.15, vec3(0.36, 0.84, 0.88), 0.28);
+  vec3 cMid = mix(uColShallow * 0.70, uColDeep, 0.65);
+  vec3 cDeep = uColDeep * vec3(0.36, 0.48, 0.75);
+  vec3 col = uAaaEnabled > 0.5
+    ? mix(mix(cShallow, cMid, shallowToMid), cDeep, midToAbyss)
+    : mix(uColShallow, uColDeep, clamp(0.18 + depthNorm * 0.82, 0.0, 1.0));
+
+  // Calm water ripples & gentle glints across basin
+  float r1 = noise(qPos * 0.82 + vec2(uTime * 0.48, -uTime * 0.34));
+  float r2 = noise(qPos * 1.42 - vec2(uTime * 0.38, uTime * 0.52));
   float ripple = (r1 * 0.6 + r2 * 0.4) - 0.5;
-  float glint = smoothstep(0.22, 0.34, ripple);
-  col += vec3(0.09, 0.14, 0.17) * ripple + vec3(0.16, 0.21, 0.24) * glint;
+  float glint = smoothstep(0.24, 0.35, ripple) * (uAaaEnabled > 0.5 ? cliffCastShadow : 1.0);
 
-  // Foam tepi: band tipis mengikuti kontur (dekat v=0.5) + gelombang berjalan.
-  // Bila ada mask air (R = sungai/parit), foam dimatikan supaya menyatu dengan sungai.
+  // Subtle Procedural Caustics shimmer strongest on shallow shelves, calm in deep navy ocean
+  if (uAaaEnabled > 0.5 && uAaaCaustics > 0.01) {
+    float cAmt = causticNet(qPos, uTime);
+    float shallowBias = mix(0.85, 0.14, smoothstep(0.05, 0.72, depthNorm));
+    float causMask = cAmt * shallowBias * cliffCastShadow * uAaaCaustics;
+    col += vec3(0.18, 0.30, 0.35) * causMask * 0.42;
+  }
+
+  col += vec3(0.06, 0.11, 0.14) * ripple + vec3(0.18, 0.23, 0.26) * glint;
+
   float riverMask = texture(uMaskTex, uv).r;
   float foamGate = 1.0 - smoothstep(0.05, 0.25, riverMask);
-  float shoreBand = smoothstep(0.5, 0.60, v) * (1.0 - smoothstep(0.62, 0.80, v));
-  float shoreWave = sin(vWorldPos.x * 0.14 + vWorldPos.y * 0.11 - uTime * 3.4) * 0.5 + 0.5;
-  float foam = shoreBand * (0.4 + 0.6 * shoreWave) * foamGate;
-  col += vec3(0.30, 0.42, 0.46) * foam;
 
-  col *= uLightTint;
-  // Bayangan pohon/bangunan dari Light Buffer (koordinat FBO yang sama dengan terrain).
+  // Smooth organic edge when Fake Voxel is OFF, voxel-aligned edge when Fake Voxel is ON
+  float voxEdgeNoise = (uVoxelTerrain > 0.5 && shoreDist < 2.2) ? (hash(floor(subVoxPos / 0.9)) - 0.5) * 0.14 : 0.0;
+  float waterBodyAlpha = uVoxelTerrain > 0.5
+    ? smoothstep(-0.02, 0.72, waterDepth + voxEdgeNoise)
+    : smoothstep(-0.08, 0.72, waterDepth);
+
+  vec3 waterLayerCol = col * uLightTint;
+  float foamAlpha = 0.0;
+  vec3 foamLayerCol = vec3(0.84, 0.90, 0.95) * (uAmbientColor + uSunColor * 0.56);
+
+  if (uAaaEnabled > 0.5 && uAaaShoreFoam > 0.01 && shoreDist < 2.8) {
+    float stepWaveT = floor(uTime * 5.0) / 5.0;
+    float waterPresent = smoothstep(0.06, 0.35, waterBodyAlpha);
+
+    if (uVoxelTerrain > 0.5) {
+      // Fake Voxel ON: crisp square-aligned translucent foam rolling INWARD from water to 1-3 voxel shoreline
+      float hN1 = quantizeHeightAt(voxPos + vec2(0.0, VOX_W), VOX_H);
+      float hS1 = quantizeHeightAt(voxPos - vec2(0.0, VOX_W), VOX_H);
+      float hE1 = quantizeHeightAt(voxPos + vec2(VOX_W, 0.0), VOX_H);
+      float hW1 = quantizeHeightAt(voxPos - vec2(VOX_W, 0.0), VOX_H);
+      float hNE1 = quantizeHeightAt(voxPos + vec2(VOX_W, VOX_W), VOX_H);
+      float hNW1 = quantizeHeightAt(voxPos + vec2(-VOX_W, VOX_W), VOX_H);
+      float hSE1 = quantizeHeightAt(voxPos + vec2(VOX_W, -VOX_W), VOX_H);
+      float hSW1 = quantizeHeightAt(voxPos + vec2(-VOX_W, -VOX_W), VOX_H);
+      float maxRing1 = max(max(max(hN1, hS1), max(hE1, hW1)), max(max(hNE1, hNW1), max(hSE1, hSW1)));
+
+      float hN2 = quantizeHeightAt(voxPos + vec2(0.0, VOX_W * 2.0), VOX_H);
+      float hS2 = quantizeHeightAt(voxPos - vec2(0.0, VOX_W * 2.0), VOX_H);
+      float hE2 = quantizeHeightAt(voxPos + vec2(VOX_W * 2.0, 0.0), VOX_H);
+      float hW2 = quantizeHeightAt(voxPos - vec2(VOX_W * 2.0, 0.0), VOX_H);
+      float maxRing2 = max(max(hN2, hS2), max(hE2, hW2));
+
+      float hN3 = quantizeHeightAt(voxPos + vec2(0.0, VOX_W * 3.0), VOX_H);
+      float hS3 = quantizeHeightAt(voxPos - vec2(0.0, VOX_W * 3.0), VOX_H);
+      float hE3 = quantizeHeightAt(voxPos + vec2(VOX_W * 3.0, 0.0), VOX_H);
+      float hW3 = quantizeHeightAt(voxPos - vec2(VOX_W * 3.0, 0.0), VOX_H);
+      float maxRing3 = max(max(hN3, hS3), max(hE3, hW3));
+
+      float onShore1 = step(uSurfaceZ - 0.25, maxRing1);
+      float onShore2 = step(uSurfaceZ - 0.25, maxRing2) * (1.0 - onShore1);
+      float onShore3 = step(uSurfaceZ - 0.25, maxRing3) * (1.0 - max(onShore1, onShore2));
+      float shallowEdge = step(waterDepth, 0.85) * smoothstep(0.0, 0.15, waterDepth);
+      float ring1Mask = max(onShore1, shallowEdge);
+
+      float contactShade = mix(0.86, 1.0, (1.0 - onShore1 * 0.55) * mix(0.80, 1.0, shoreCrevice));
+      waterLayerCol *= contactShade;
+
+      float blockCell = hash(floor(subVoxPos / 0.9));
+      float swayNoise = noise(subVoxPos * 0.65 + vec2(stepWaveT * 0.35, -stepWaveT * 0.25));
+      // Positive +stepWaveT moves wave crests INWARD from sea/lake toward shore (shoreDist -> 0)
+      float ringWave = sin(shoreDist * 2.5 + stepWaveT * 2.6 + (swayNoise - 0.5) * 1.4) * 0.5 + 0.5;
+
+      float foamR1 = ring1Mask * step(0.42, swayNoise * 0.58 + blockCell * 0.34 + ringWave * 0.22);
+      float foamR2 = onShore2 * smoothstep(0.42, 0.88, ringWave) * step(0.56, swayNoise * 0.6 + blockCell * 0.4);
+      float foamR3 = onShore3 * smoothstep(0.50, 0.92, ringWave) * step(0.70, blockCell * 0.55 + swayNoise * 0.45);
+
+      foamAlpha = clamp((foamR1 * 0.34 + foamR2 * 0.22 + foamR3 * 0.14) * waterPresent * foamGate * uAaaShoreFoam, 0.0, 0.38);
+    } else {
+      // Smooth terrain mode: waves roll INWARD from lake/sea toward shore (+stepWaveT)
+      float shoreBand = (1.0 - smoothstep(0.55, 2.35, shoreDist)) * waterPresent;
+      float contactShade = mix(0.88, 1.0, smoothstep(0.0, 1.0, waterDepth) * mix(0.82, 1.0, shoreCrevice));
+      waterLayerCol *= contactShade;
+
+      float surfWave = sin(shoreDist * 2.6 + stepWaveT * 2.6 + (r1 - 0.5) * 2.0) * 0.5 + 0.5;
+      float foamCrest = pow(surfWave, 2.2) * smoothstep(0.32, 0.74, r1);
+      float rimEdge = (1.0 - smoothstep(0.04, 0.72, waterDepth)) * smoothstep(0.28, 0.74, r2);
+      foamAlpha = clamp((foamCrest * 0.28 + rimEdge * 0.20) * shoreBand * foamGate * uAaaShoreFoam, 0.0, 0.36);
+    }
+  } else if (!(uAaaEnabled > 0.5 && uAaaShoreFoam > 0.01) && shoreDist < 2.6) {
+    float shoreBand = smoothstep(0.0, 0.35, waterDepth) * (1.0 - smoothstep(0.55, 1.85, waterDepth));
+    float shoreWave = sin(shoreDist * 2.4 + uTime * 2.6) * 0.5 + 0.5;
+    foamAlpha = clamp(shoreBand * (0.20 + 0.26 * shoreWave) * foamGate, 0.0, 0.36);
+  }
+
+  // Porter-Duff Over: Transparent White Foam OVER Depth-Faded Shoreline Water
+  float wA = clamp(waterBodyAlpha, 0.0, 1.0);
+  float fShadowFade = uAaaEnabled > 0.5 ? mix(0.65, 1.0, min(cliffCastShadow, shoreCrevice)) : 1.0;
+  float fA = clamp(foamAlpha * fShadowFade, 0.0, 1.0);
+  float outA = fA + wA * (1.0 - fA);
+  if (outA < 0.01) discard;
+  vec3 outRgb = (foamLayerCol * fA + waterLayerCol * wA * (1.0 - fA)) / max(outA, 1e-4);
+
+  // Combine Cliff Cast Shadow, Crevice AO & Tree/Sprite Shadow with min() so water & foam inside AO/cliff shade match terrain without double-darkening
+  vec3 cliffShadowTint = uAaaEnabled > 0.5
+    ? mix(vec3(0.34, 0.44, 0.60), vec3(1.0), cliffCastShadow)
+    : vec3(1.0);
+  vec3 aoTint = uAaaEnabled > 0.5
+    ? mix(vec3(0.42, 0.48, 0.56), vec3(1.0), shoreCrevice)
+    : vec3(1.0);
   vec3 shadowLight = texture(uShadowLightTex, gl_FragCoord.xy / max(vec2(1.0), uFragViewport)).rgb;
-  col *= shadowLight;
-  // Fog of War: area belum di-scout gelap, sudah di-scout redup, visi aktif terang.
+  outRgb *= min(min(cliffShadowTint, aoTint), shadowLight);
+
+  // Fog of War visibility
   float explore = texture(uFogExploreTex, uv).r;
   float visBright = mix(0.22, 0.72, smoothstep(0.05, 0.50, explore));
   visBright = mix(visBright, 1.0, smoothstep(0.60, 0.95, explore));
-  col *= visBright;
-  // Alpha memudar tipis di tepi luar poligon (area ekspansi, v < 0.5).
-  float alpha = uColor.a * smoothstep(0.46, 0.54, v);
-  outColor = vec4(col, alpha);
+  outRgb *= visBright;
+
+  outColor = vec4(outRgb, uColor.a * outA);
 }
 `;
 
@@ -1005,6 +1483,8 @@ uniform vec3 uColGrass2;
 uniform vec3 uColCliff;
 uniform vec3 uTintX;
 uniform vec3 uTintY;
+uniform float uAaaEnabled;
+uniform float uAaaAces;
 out vec4 outColor;
 
 float hash(vec2 p) {
@@ -1019,7 +1499,11 @@ float noise(vec2 p) {
   return mix(
     mix(hash(i + vec2(0.0, 0.0)), hash(i + vec2(1.0, 0.0)), u.x),
     mix(hash(i + vec2(0.0, 1.0)), hash(i + vec2(1.0, 1.0)), u.x),
-    u.y);
+    u.y
+  );
+}
+vec3 acesFilmic(vec3 x) {
+  return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), 0.0, 1.0);
 }
 
 void main() {
@@ -1029,21 +1513,17 @@ void main() {
   vec3 tint = vEdge < 0.5 ? uTintX : uTintY;
   vec3 col;
   if (bed < uWaterLevel - 0.02) {
-    // Tepi peta di area air: warna sama dengan polygon air, tapi sisi baloknya lebih gelap.
-    float depthT = smoothstep(0.5, 1.0, 1.0);
-    col = mix(uColWaterShallow, uColWaterDeep, mix(0.35, 0.45, depthT));
+    col = mix(uColWaterShallow, uColWaterDeep, 0.42);
     float r1 = noise(vec2(along * 0.85 + uTime * 0.55, z * 0.85 - uTime * 0.38));
     float r2 = noise(vec2(along * 1.45 - uTime * 0.45, z * 1.45 + uTime * 0.62));
     float ripple = (r1 * 0.6 + r2 * 0.4) - 0.5;
     float glint = smoothstep(0.22, 0.34, ripple);
-    col += vec3(0.09, 0.14, 0.17) * ripple + vec3(0.16, 0.21, 0.24) * glint;
+    col += vec3(0.08, 0.13, 0.16) * ripple + vec3(0.14, 0.19, 0.22) * glint;
     col *= uWaterTint;
-    col *= mix(vec3(1.0), tint / max(uWaterTint, vec3(0.001)), 0.85);
-    // Shading dinding: lebih gelap dari permukaan air dan makin gelap ke bawah.
+    col *= mix(vec3(1.0), tint / max(uWaterTint, vec3(0.001)), 0.82);
     float dep = clamp((uWaterLevel - z) / max(1.0, uWaterLevel - uBaseZ), 0.0, 1.0);
-    col *= mix(0.82, 0.46, smoothstep(0.0, 1.0, dep));
+    col *= mix(0.84, 0.44, smoothstep(0.0, 1.0, dep));
   } else {
-    // Tepi daratan: lempeng tanah lalu batu dari permukaan terrain turun ke alas.
     float top = bed;
     float t = clamp((top - z) / max(1.0, top - uBaseZ), 0.0, 1.0);
     float rowH = 5.0;
@@ -1058,7 +1538,6 @@ void main() {
     col = mix(soil, rock, rockT);
     col *= mix(1.0, 0.52, t);
     col *= 1.0 - seam * 0.16;
-    // bibir rumput di sisi daratan
     float lip = 1.0 - smoothstep(0.0, 1.6, max(0.0, bed - z));
     col = mix(col, mix(uColGrass1, uColGrass2, bvar) * 0.84, lip * 0.9);
     col *= tint;
@@ -1157,8 +1636,14 @@ uniform sampler2D uAtlasTex;
 uniform vec3 uSpriteLight;
 uniform highp int uPassMode;
 uniform float uHasSepShadows;
+uniform float uAaaEnabled;
+uniform float uAaaAces;
 
 out vec4 outColor;
+
+vec3 acesFilmic(vec3 x) {
+  return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), 0.0, 1.0);
+}
 
 void main() {
   vec4 tex = texture(uAtlasTex, vUv);
@@ -1178,14 +1663,13 @@ void main() {
   } else if (uPassMode == 4) {
     if (vTint.a >= 0.98) discard;
   } else if (uPassMode == 6) {
-    // Early-Z friendly AA silhouette edges
     float minA = uHasSepShadows > 0.5 ? 0.02 : 0.50;
     if (vXray < -0.5 || vTint.a < 0.98 || tex.a < minA || tex.a >= 0.90) discard;
   }
 
   vec3 texRgb = clamp(tex.rgb / max(tex.a, 0.004), 0.0, 1.0);
-  vec3 lit = mix(texRgb * uSpriteLight * vFootShadowLight, texRgb * 1.25, vEmissive);
-  outColor = vec4(lit * vTint.rgb, uPassMode == 1 ? 0.94 : tex.a * vTint.a);
+  vec3 lit = mix(texRgb * uSpriteLight * vFootShadowLight, texRgb * 1.25, vEmissive) * vTint.rgb;
+  outColor = vec4(lit, uPassMode == 1 ? 0.94 : tex.a * vTint.a);
 }
 `;
 
@@ -1328,6 +1812,25 @@ void main() {
 }
 `;
 
+// Final global post pass: brightness + optional ACES on the whole frame.
+const TONEMAP_FS = `#version 300 es
+precision highp float;
+in vec2 vUv;
+uniform sampler2D uTex;
+uniform float uBrightness;
+uniform float uAcesToneMap;
+out vec4 outColor;
+vec3 acesFilmic(vec3 x) {
+  return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), 0.0, 1.0);
+}
+void main() {
+  vec4 base = texture(uTex, vUv);
+  vec3 col = base.rgb * uBrightness;
+  if (uAcesToneMap > 0.5) col = acesFilmic(col * 0.82);
+  outColor = vec4(col, 1.0);
+}
+`;
+
 const POST_FS = `#version 300 es
 precision highp float;
 
@@ -1348,8 +1851,14 @@ uniform vec3 uColHazeDay;
 uniform vec3 uGlowPos[12]; // uv.x, uv.y, radiusUv
 uniform vec3 uGlowCol[12];
 uniform int uGlowCount;
+uniform float uBrightness;
+uniform float uAcesToneMap;
 
 out vec4 outColor;
+
+vec3 acesFilmic(vec3 x) {
+  return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), 0.0, 1.0);
+}
 
 void main() {
   vec4 base = texture(uSceneTex, vUv);
@@ -1455,6 +1964,8 @@ void main() {
     col = mix(col, hazeCol, hazeAmt);
   }
 
+  col *= uBrightness;
+  if (uAcesToneMap > 0.5) col = acesFilmic(col * 0.82);
   outColor = vec4(col, 1.0);
 }
 `;
@@ -1518,6 +2029,7 @@ export class WebGL25DRenderer {
   private aaLineData = new Float32Array(MAX_LINES * 9);
   private postProg: WebGLProgram;
   private blitProg: WebGLProgram;
+  private tonemapProg: WebGLProgram;
   private uniformCache = new Map<WebGLProgram, Map<string, WebGLUniformLocation | null>>();
   private torchArr = new Float32Array(32);
   private glowPos = new Float32Array(36);
@@ -1553,6 +2065,11 @@ export class WebGL25DRenderer {
   private fogTexSize = 128;
   private canopyTex: WebGLTexture;
   private canopyBytes = new Uint8Array(128 * 128);
+  private giTex: WebGLTexture;
+  private giBytes: Uint8Array | null = null;
+  private lastBakedAz = -999;
+  private lastBakedEl = -999;
+  private currentLandscape: ContinuousLandscape | null = null;
 
   private atlasTex: WebGLTexture;
   private hasHeightEncodedShadows = false;
@@ -1686,6 +2203,7 @@ export class WebGL25DRenderer {
     `.trim());
     this.postProg = compileProgram(gl, POST_VS, POST_FS);
     this.blitProg = compileProgram(gl, POST_VS, BLIT_FS);
+    this.tonemapProg = compileProgram(gl, POST_VS, TONEMAP_FS);
 
     this.terrainFbo = gl.createFramebuffer()!;
     this.terrainColorTex = gl.createTexture()!;
@@ -1721,6 +2239,7 @@ export class WebGL25DRenderer {
 
     this.fogTex = gl.createTexture()!;
     this.canopyTex = gl.createTexture()!;
+    this.giTex = gl.createTexture()!;
     gl.bindTexture(gl.TEXTURE_2D, this.canopyTex);
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.R8, 128, 128, 0, gl.RED, gl.UNSIGNED_BYTE, this.canopyBytes);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
@@ -2055,8 +2574,25 @@ export class WebGL25DRenderer {
     gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, size, size, gl.RED, gl.UNSIGNED_BYTE, out);
   }
 
+  private rebakeGi(landscape: ContinuousLandscape, light: { sunAzimuth: number; sunElevation: number }) {
+    const gl = this.gl;
+    const hs = landscape.heightSize;
+    this.giBytes = computeTerrainGiMap(landscape, light);
+    this.lastBakedAz = light.sunAzimuth;
+    this.lastBakedEl = light.sunElevation;
+    gl.bindTexture(gl.TEXTURE_2D, this.giTex);
+    gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, hs, hs, 0, gl.RGBA, gl.UNSIGNED_BYTE, this.giBytes);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+  }
+
   public uploadLandscape(landscape: ContinuousLandscape) {
+    this.currentLandscape = landscape;
     this.updateCanopyAO(landscape);
+    this.rebakeGi(landscape, { sunAzimuth: 307, sunElevation: 24 });
     const gl = this.gl;
     this.worldSize = landscape.worldSize;
     this.townCount = Math.min(4, landscape.townBounds.length);
@@ -2539,6 +3075,11 @@ export class WebGL25DRenderer {
     /** Warm gray-brown studio floor (Balance Lab) — whiteStudio must also be on. */
     studioBrownGray?: boolean;
     bakeSettings?: Partial<VoxelBakeSettings>;
+    /** AAA terrain GI/ACES upgrades (default ON, matches terrainv3 defaults). */
+    aaaEnabled?: boolean;
+    aaaSettings?: Partial<TerrainAaaSettings>;
+    /** Global brightness 0..100 (default 50 = neutral exposure 1.0). */
+    brightness?: number;
     projectileBlend?: ProjectileBlendMode;
     zEffects?: ZBufferEffects;
     torchesWorld: { x: number; y: number }[];
@@ -2569,6 +3110,9 @@ export class WebGL25DRenderer {
       whiteStudio = false,
       studioBrownGray = false,
       bakeSettings,
+      aaaEnabled = true,
+      aaaSettings,
+      brightness = 50,
       projectileBlend = 'additive',
       zEffects = DEFAULT_ZBUFFER_EFFECTS,
       torchesWorld,
@@ -2704,28 +3248,26 @@ export class WebGL25DRenderer {
       gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
     }
 
-    if (useZBuf) {
-      this.ensureSceneFbo(viewportW, viewportH);
-      gl.bindFramebuffer(gl.FRAMEBUFFER, this.sceneFbo);
-      gl.depthMask(true);
-      gl.clearDepth(1.0);
-    } else {
-      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-      gl.disable(gl.DEPTH_TEST);
-    }
-
+    // Selalu render seluruh scene ke FBO agar brightness + ACES bisa diterapkan global di pass akhir.
+    this.ensureSceneFbo(viewportW, viewportH);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, this.sceneFbo);
     gl.viewport(0, 0, viewportW, viewportH);
+    gl.disable(gl.DEPTH_TEST);
+    gl.depthMask(true);
+    gl.clearDepth(1.0);
     gl.clearColor(0.11, 0.09, 0.07, 1.0);
-    gl.clear(useZBuf ? gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT : gl.COLOR_BUFFER_BIT);
-
-    if (useZBuf) {
-      // Ground is drawn first with depth test & depth write OFF so ground ALWAYS loses to buildings
-      gl.disable(gl.DEPTH_TEST);
-      gl.depthMask(false);
-    }
+    gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+    gl.depthMask(false);
 
     // Day/Night & Weather lighting constants (synced to theme Global Lighting sun direction & intensities)
     const bs = normalizeVoxelBakeSettings(bakeSettings);
+    const aaa: TerrainAaaSettings = { ...DEFAULT_TERRAIN_AAA, ...aaaSettings };
+    // 50% = neutral (exposure 1.0); 0% = 0.5x, 100% = 1.5x.
+    const brightnessExposure = 0.5 + Math.max(0, Math.min(100, brightness)) / 100;
+    const finalAcesOn = aaaEnabled && aaa.acesToneMap && !whiteStudio;
+    if (this.currentLandscape && (Math.abs(bs.sunAzimuth - this.lastBakedAz) > 0.5 || Math.abs(bs.sunElevation - this.lastBakedEl) > 0.5)) {
+      this.rebakeGi(this.currentLandscape, { sunAzimuth: bs.sunAzimuth, sunElevation: bs.sunElevation });
+    }
     const [svx, svy, svz] = getSunVectorFromBake(bs);
     let sunDir: [number, number, number] = [svx, svz, svy];
     let sunColor = [0.78 * bs.sunIntensity, 0.74 * bs.sunIntensity, 0.66 * bs.sunIntensity];
@@ -2823,6 +3365,16 @@ export class WebGL25DRenderer {
     gl.uniform1f(this.uLoc(this.terrainProg, 'uWaterDepthMax'), this.waterDepthMax);
     gl.uniform1f(this.uLoc(this.terrainProg, 'uMinTerrainZ'), this.minTerrainZ);
     gl.uniform1f(this.uLoc(this.terrainProg, 'uHideDeepBed'), this.waterPolygonVisible && !this.wireframe ? 1.0 : 0.0);
+    gl.activeTexture(gl.TEXTURE7);
+    gl.bindTexture(gl.TEXTURE_2D, this.giTex);
+    gl.uniform1i(this.uLoc(this.terrainProg, 'uGiTex'), 7);
+    gl.uniform1f(this.uLoc(this.terrainProg, 'uAaaEnabled'), aaaEnabled ? 1.0 : 0.0);
+    gl.uniform1f(this.uLoc(this.terrainProg, 'uAaaGiBounce'), aaa.giBounce);
+    gl.uniform1f(this.uLoc(this.terrainProg, 'uAaaCreviceAo'), aaa.creviceAo);
+    gl.uniform1f(this.uLoc(this.terrainProg, 'uAaaCliffShadow'), aaa.cliffShadow);
+    gl.uniform1f(this.uLoc(this.terrainProg, 'uAaaShoreFoam'), aaa.shoreFoam);
+    gl.uniform1f(this.uLoc(this.terrainProg, 'uAaaCaustics'), aaa.waterCaustics);
+    gl.uniform1f(this.uLoc(this.terrainProg, 'uAaaGrassOverhang'), aaa.grassOverhang);
 
     const defSoilDry: [number, number, number] = marsTheme ? [0.56, 0.39, 0.29] : [0.61, 0.50, 0.34];
     const defSoilRich: [number, number, number] = marsTheme ? [0.46, 0.31, 0.23] : [0.49, 0.39, 0.25];
@@ -2906,6 +3458,21 @@ export class WebGL25DRenderer {
       gl.uniform4f(this.uLoc(this.waterFillProg, 'uColor'), 0.10, 0.42, 0.78, 1.0); // solid, sama seperti air sungai di tengah
       gl.uniform1f(this.uLoc(this.waterFillProg, 'uTime'), timeSec);
       gl.uniform1f(this.uLoc(this.waterFillProg, 'uWorldSize'), this.worldSize);
+      gl.uniform1f(this.uLoc(this.waterFillProg, 'uHeightSize'), this.heightSize);
+      gl.uniform1f(this.uLoc(this.waterFillProg, 'uVoxelTerrain'), voxelTerrain ? 1.0 : 0.0);
+      gl.uniform1f(this.uLoc(this.waterFillProg, 'uWaterDepthMax'), Math.max(3.5, this.waterLevel - this.minTerrainZ));
+      gl.uniform3fv(this.uLoc(this.waterFillProg, 'uSunColor'), sunColor);
+      gl.uniform3fv(this.uLoc(this.waterFillProg, 'uAmbientColor'), ambientColor);
+      gl.uniform1f(this.uLoc(this.waterFillProg, 'uAaaEnabled'), aaaEnabled ? 1.0 : 0.0);
+      gl.uniform1f(this.uLoc(this.waterFillProg, 'uAaaCliffShadow'), aaa.cliffShadow);
+      gl.uniform1f(this.uLoc(this.waterFillProg, 'uAaaShoreFoam'), aaa.shoreFoam);
+      gl.uniform1f(this.uLoc(this.waterFillProg, 'uAaaCaustics'), aaa.waterCaustics);
+      gl.activeTexture(gl.TEXTURE3);
+      gl.bindTexture(gl.TEXTURE_2D, this.heightTex);
+      gl.uniform1i(this.uLoc(this.waterFillProg, 'uHeightTex'), 3);
+      gl.activeTexture(gl.TEXTURE7);
+      gl.bindTexture(gl.TEXTURE_2D, this.giTex);
+      gl.uniform1i(this.uLoc(this.waterFillProg, 'uGiTex'), 7);
       gl.activeTexture(gl.TEXTURE1);
       gl.bindTexture(gl.TEXTURE_2D, this.waterFieldTex);
       gl.uniform1i(this.uLoc(this.waterFillProg, 'uFieldTex'), 1);
@@ -2946,6 +3513,7 @@ export class WebGL25DRenderer {
       gl.uniform1f(this.uLoc(this.skirtProg, 'uWaterLevel'), this.waterLevel);
       gl.uniform1f(this.uLoc(this.skirtProg, 'uBaseZ'), this.skirtBaseZ);
       gl.uniform1f(this.uLoc(this.skirtProg, 'uTime'), timeSec);
+      gl.uniform1f(this.uLoc(this.skirtProg, 'uAaaEnabled'), aaaEnabled ? 1.0 : 0.0);
       const sunLenW = Math.hypot(sunDir[0], sunDir[1], sunDir[2]) || 1;
       const wDiff = Math.max(0, Math.min(1, (sunDir[2] / sunLenW + 0.28) / 1.28));
       gl.uniform3fv(this.uLoc(this.skirtProg, 'uWaterTint'), [
@@ -2976,7 +3544,7 @@ export class WebGL25DRenderer {
     }
     if (terrainLowRes) {
       // Blit terrain setengah resolusi ke target utama; sprite tetap dirender resolusi penuh.
-      gl.bindFramebuffer(gl.FRAMEBUFFER, useZBuf ? this.sceneFbo : null);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, this.sceneFbo);
       gl.viewport(0, 0, viewportW, viewportH);
       gl.disable(gl.DEPTH_TEST);
       gl.depthMask(false);
@@ -3006,6 +3574,7 @@ export class WebGL25DRenderer {
         gl.uniform3fv(this.uLoc(this.spriteFlatProg, 'uSpriteLight'), spriteLight);
         gl.uniform1i(this.uLoc(this.spriteFlatProg, 'uPassMode'), mode);
         gl.uniform1f(this.uLoc(this.spriteFlatProg, 'uHasSepShadows'), hasSepShadows ? 1.0 : 0.0);
+        gl.uniform1f(this.uLoc(this.spriteFlatProg, 'uAaaEnabled'), aaaEnabled ? 1.0 : 0.0);
       };
 
       const atlasGroups: Array<{ slotIdx: number; list: SpriteDrawItem[]; upload: ReturnType<typeof uploadSpriteList> }> = [];
@@ -3217,13 +3786,49 @@ export class WebGL25DRenderer {
       if (this.projRectsBuf.length > 0) drawRectsPass(this.projRectsBuf, false);
     }
 
-    // 2a. Composite offscreen scene + Z-buffer post-processing (SSAO, Dynamic Glow, Depth Haze, DoF)
-    if (useZBuf) {
-      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-      gl.disable(gl.DEPTH_TEST);
-      gl.depthMask(false);
-      gl.viewport(0, 0, viewportW, viewportH);
+    // 2b. Draw Clean Thin Anti-Aliased Tactical / Debug Lines (instanced SDF quads)
+    const lineCount = Math.min(MAX_LINES, lines.length);
+    if (lineCount > 0) {
+      gl.blendEquation(gl.FUNC_ADD);
+      gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+      for (let i = 0; i < lineCount; i++) {
+        const ln = lines[i];
+        const base = i * 9;
+        this.aaLineData[base + 0] = ln.x0;
+        this.aaLineData[base + 1] = ln.y0;
+        this.aaLineData[base + 2] = ln.x1;
+        this.aaLineData[base + 3] = ln.y1;
+        this.aaLineData[base + 4] = ln.r;
+        this.aaLineData[base + 5] = ln.g;
+        this.aaLineData[base + 6] = ln.b;
+        this.aaLineData[base + 7] = ln.a;
+        this.aaLineData[base + 8] = 0.35; // ultra-thin crisp AA line
+      }
+      gl.useProgram(this.aaLineProg);
+      gl.bindVertexArray(this.aaLineVao);
+      gl.uniform2f(this.uLoc(this.aaLineProg, 'uViewport'), viewportW, viewportH);
+      gl.bindBuffer(gl.ARRAY_BUFFER, this.aaLineBuf);
+      gl.bufferSubData(gl.ARRAY_BUFFER, 0, this.aaLineData.subarray(0, lineCount * 9));
+      gl.drawArraysInstanced(gl.TRIANGLES, 0, 6, lineCount);
+      gl.bindVertexArray(null);
+    }
 
+    // 2c. Draw Projectile Laser Beams (if not already drawn into sceneFbo for DoF)
+    if (!projInScene) {
+      drawProjLinesPass();
+    }
+
+    // 3. Draw Remaining Particles, Selection Brackets & Weather Streaks (ke sceneFbo)
+    const postRects = projInScene ? this.postRectsBuf : rects;
+    drawRectsPass(postRects, false);
+
+    // 4. Final global composite: Z effects (opsional) + brightness + ACES untuk seluruh frame.
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    gl.disable(gl.DEPTH_TEST);
+    gl.depthMask(false);
+    gl.viewport(0, 0, viewportW, viewportH);
+    gl.disable(gl.BLEND);
+    if (useZBuf) {
       const glowPos = this.glowPos;
       const glowCol = this.glowCol;
       glowPos.fill(0);
@@ -3284,45 +3889,19 @@ export class WebGL25DRenderer {
       gl.uniform3fv(this.uLoc(this.postProg, 'uGlowPos[0]'), glowPos);
       gl.uniform3fv(this.uLoc(this.postProg, 'uGlowCol[0]'), glowCol);
       gl.uniform1i(this.uLoc(this.postProg, 'uGlowCount'), glowCount);
+      gl.uniform1f(this.uLoc(this.postProg, 'uBrightness'), brightnessExposure);
+      gl.uniform1f(this.uLoc(this.postProg, 'uAcesToneMap'), finalAcesOn ? 1.0 : 0.0);
+      gl.drawArrays(gl.TRIANGLES, 0, 6);
+    } else {
+      gl.useProgram(this.tonemapProg);
+      gl.bindVertexArray(this.postVao);
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D, this.sceneColorTex);
+      gl.uniform1i(this.uLoc(this.tonemapProg, 'uTex'), 0);
+      gl.uniform1f(this.uLoc(this.tonemapProg, 'uBrightness'), brightnessExposure);
+      gl.uniform1f(this.uLoc(this.tonemapProg, 'uAcesToneMap'), finalAcesOn ? 1.0 : 0.0);
       gl.drawArrays(gl.TRIANGLES, 0, 6);
     }
-
-    // 2b. Draw Clean Thin Anti-Aliased Tactical / Debug Lines (instanced SDF quads)
-    const lineCount = Math.min(MAX_LINES, lines.length);
-    if (lineCount > 0) {
-      gl.blendEquation(gl.FUNC_ADD);
-      gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
-      for (let i = 0; i < lineCount; i++) {
-        const ln = lines[i];
-        const base = i * 9;
-        this.aaLineData[base + 0] = ln.x0;
-        this.aaLineData[base + 1] = ln.y0;
-        this.aaLineData[base + 2] = ln.x1;
-        this.aaLineData[base + 3] = ln.y1;
-        this.aaLineData[base + 4] = ln.r;
-        this.aaLineData[base + 5] = ln.g;
-        this.aaLineData[base + 6] = ln.b;
-        this.aaLineData[base + 7] = ln.a;
-        this.aaLineData[base + 8] = 0.35; // ultra-thin crisp AA line
-      }
-      gl.useProgram(this.aaLineProg);
-      gl.bindVertexArray(this.aaLineVao);
-      gl.uniform2f(this.uLoc(this.aaLineProg, 'uViewport'), viewportW, viewportH);
-      gl.bindBuffer(gl.ARRAY_BUFFER, this.aaLineBuf);
-      gl.bufferSubData(gl.ARRAY_BUFFER, 0, this.aaLineData.subarray(0, lineCount * 9));
-      gl.drawArraysInstanced(gl.TRIANGLES, 0, 6, lineCount);
-      gl.bindVertexArray(null);
-    }
-
-    // 2c. Draw Projectile Laser Beams (if not already drawn into sceneFbo for DoF)
-    if (!projInScene) {
-      drawProjLinesPass();
-    }
-
-    // 3. Draw Remaining Particles, Selection Brackets & Weather Streaks
-    const postRects = projInScene ? this.postRectsBuf : rects;
-    drawRectsPass(postRects, useZBuf && zEffects.softParticles);
-
     gl.bindVertexArray(null);
   }
 
@@ -3347,6 +3926,7 @@ export class WebGL25DRenderer {
     gl.deleteTexture(this.terrainColorTex);
     gl.deleteTexture(this.lightTex);
     gl.deleteTexture(this.unitShadowTex);
+    gl.deleteTexture(this.giTex);
     gl.deleteFramebuffer(this.sceneFbo);
     gl.deleteFramebuffer(this.lightFbo);
     gl.deleteFramebuffer(this.terrainFbo);
@@ -3358,5 +3938,6 @@ export class WebGL25DRenderer {
     gl.deleteProgram(this.lineProg);
     gl.deleteProgram(this.postProg);
     gl.deleteProgram(this.blitProg);
+    gl.deleteProgram(this.tonemapProg);
   }
 }

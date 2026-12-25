@@ -268,6 +268,8 @@ export const SandboxView: React.FC<{ onBack?: () => void }> = ({ onBack }) => {
         voxelTerrain: boolean;
         terrainDetail: boolean;
         grassShader: boolean;
+        brightness: number;
+        acesToneMap: boolean;
         showUnitArrows: boolean;
         showSquadLabels: boolean;
         gfxEffects: { softParticles: boolean; dynamicGlow: boolean; depthOfField: boolean; ssr: boolean };
@@ -284,6 +286,8 @@ export const SandboxView: React.FC<{ onBack?: () => void }> = ({ onBack }) => {
   const [voxelTerrain, setVoxelTerrain] = useState<boolean>(() => savedGfxRef.current.voxelTerrain ?? false);
   const [terrainDetail, setTerrainDetail] = useState<boolean>(() => savedGfxRef.current.terrainDetail ?? false);
   const [grassShader, setGrassShader] = useState<boolean>(() => savedGfxRef.current.grassShader ?? true);
+  const [brightness, setBrightness] = useState<number>(() => savedGfxRef.current.brightness ?? 50);
+  const [acesToneMap, setAcesToneMap] = useState<boolean>(() => savedGfxRef.current.acesToneMap ?? true);
   const [showUnitArrows, setShowUnitArrows] = useState<boolean>(() => savedGfxRef.current.showUnitArrows ?? false);
   const [showSquadLabels, setShowSquadLabels] = useState<boolean>(() => savedGfxRef.current.showSquadLabels ?? true);
   const showSquadLabelsRef = useRef(showSquadLabels);
@@ -301,12 +305,12 @@ export const SandboxView: React.FC<{ onBack?: () => void }> = ({ onBack }) => {
     try {
       localStorage.setItem(
         GFX_STORAGE_KEY,
-        JSON.stringify({ cinematicGfx, resScale, bilinearFilter, voxelTerrain, terrainDetail, grassShader, showUnitArrows, showSquadLabels, gfxEffects }),
+        JSON.stringify({ cinematicGfx, resScale, bilinearFilter, voxelTerrain, terrainDetail, grassShader, brightness, acesToneMap, showUnitArrows, showSquadLabels, gfxEffects }),
       );
     } catch {
       // ignore storage quota errors
     }
-  }, [cinematicGfx, resScale, bilinearFilter, voxelTerrain, terrainDetail, grassShader, showUnitArrows, showSquadLabels, gfxEffects]);
+  }, [cinematicGfx, resScale, bilinearFilter, voxelTerrain, terrainDetail, grassShader, brightness, acesToneMap, showUnitArrows, showSquadLabels, gfxEffects]);
   const [muted, setMuted] = useState(soundFX.muted);
   const [aspectPreset, setAspectPreset] = useState<SandboxAspectPreset>('full');
   const aspectPresetRef = useRef<SandboxAspectPreset>(aspectPreset);
@@ -1207,6 +1211,8 @@ export const SandboxView: React.FC<{ onBack?: () => void }> = ({ onBack }) => {
           voxelTerrain,
           terrainDetail,
           grassShader,
+          brightness,
+          aaaSettings: { acesToneMap },
           bakeSettings,
           zEffects: {
             ...DEFAULT_ZBUFFER_EFFECTS,
@@ -1467,7 +1473,7 @@ export const SandboxView: React.FC<{ onBack?: () => void }> = ({ onBack }) => {
     };
     raf = requestAnimationFrame(loop);
     return () => cancelAnimationFrame(raf);
-  }, [mainThemeId, spawnThemeId, terrainBlendRadius, bakeSettings, cinematicGfx, resScale, bilinearFilter, voxelTerrain, terrainDetail, grassShader, gfxEffects, tool, selectedStructure, selectedTemplateId, rotation, placeBreached, templates, selectedUnit, selectedSide, unitCount, floraCount, floraRadius, sculptRadius]);
+  }, [mainThemeId, spawnThemeId, terrainBlendRadius, bakeSettings, cinematicGfx, resScale, bilinearFilter, voxelTerrain, terrainDetail, grassShader, brightness, acesToneMap, gfxEffects, tool, selectedStructure, selectedTemplateId, rotation, placeBreached, templates, selectedUnit, selectedSide, unitCount, floraCount, floraRadius, sculptRadius]);
 
   const placeAtWorld = useCallback((wx: number, wy: number) => {
     const sim = simRef.current;
@@ -3037,6 +3043,24 @@ export const SandboxView: React.FC<{ onBack?: () => void }> = ({ onBack }) => {
                 </button>
               ))}
             </div>
+          </div>
+          <div className="space-y-1">
+            <div className="flex items-center gap-2">
+              <span className="text-[#B6A489] w-16 shrink-0">Brightness</span>
+              <input
+                type="range"
+                min={0}
+                max={100}
+                step={1}
+                value={brightness}
+                onChange={(e) => setBrightness(Number(e.target.value))}
+                className="flex-1 accent-[#D4A13E]"
+              />
+              <span className="font-mono text-[10px] w-8 text-right shrink-0">{brightness}%</span>
+            </div>
+            <button onClick={() => setAcesToneMap((v) => !v)} className="w-full flex justify-between px-2 py-1 rounded-sm bg-[#241B12] border border-[#4B3923]">
+              <span>ACES Tone Map</span><span className={acesToneMap ? 'text-emerald-400 font-bold' : 'text-[#8C7B65]'}>{acesToneMap ? 'ON' : 'OFF'}</span>
+            </button>
           </div>
           <div className="grid grid-cols-2 gap-1">
             <button onClick={() => setBilinearFilter(false)} className={`py-1 rounded-sm ${!bilinearFilter ? 'imperial-btn-primary font-bold' : 'imperial-btn'}`}>Pixel</button>

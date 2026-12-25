@@ -25,6 +25,10 @@ interface GraphicsSettingsPanelProps {
   onTerrainDetail: (v: boolean) => void;
   grassShader: boolean;
   onGrassShader: (v: boolean) => void;
+  brightness: number;
+  onBrightness: (v: number) => void;
+  acesToneMap: boolean;
+  onAcesToneMap: (v: boolean) => void;
   zEffects: ZBufferEffects;
   onZEffects: (updater: (prev: ZBufferEffects) => ZBufferEffects) => void;
   perfStats?: GraphicsPerfStats;
@@ -45,6 +49,10 @@ export const GraphicsSettingsPanel: React.FC<GraphicsSettingsPanelProps> = ({
   onTerrainDetail,
   grassShader,
   onGrassShader,
+  brightness,
+  onBrightness,
+  acesToneMap,
+  onAcesToneMap,
   zEffects,
   onZEffects,
   perfStats,
@@ -166,6 +174,42 @@ export const GraphicsSettingsPanel: React.FC<GraphicsSettingsPanelProps> = ({
         >
           {terrainDetail ? 'ON' : 'OFF'}
         </button>
+      </div>
+
+      <div className="space-y-1">
+        <div className="flex items-center justify-between">
+          <span className="text-[11px] font-bold text-[#D6C5AA]">
+            {isId ? 'Kecerahan Global' : 'Global Brightness'}
+          </span>
+          <span className="text-[10px] font-mono-num text-[#B6A489]">{Math.round(brightness)}%</span>
+        </div>
+        <input
+          type="range"
+          min={0}
+          max={100}
+          step={1}
+          value={brightness}
+          onChange={(e) => onBrightness(Number(e.target.value))}
+          className="w-full accent-[#D4A13E] cursor-pointer"
+          aria-label={isId ? 'Kecerahan Global' : 'Global Brightness'}
+        />
+        <div className="flex items-center justify-between">
+          <span className="text-[11px] font-bold text-[#D6C5AA]">
+            {isId ? 'Tone Mapping ACES' : 'ACES Tone Mapping'}
+          </span>
+          <button
+            type="button"
+            onClick={() => {
+              onAcesToneMap(!acesToneMap);
+              soundFX.playClick();
+            }}
+            className={`px-2 py-0.5 text-[10px] rounded-sm ${
+              acesToneMap ? 'imperial-btn-primary' : 'imperial-btn'
+            }`}
+          >
+            {acesToneMap ? 'ON' : 'OFF'}
+          </button>
+        </div>
       </div>
 
       <div className="flex items-center justify-between">

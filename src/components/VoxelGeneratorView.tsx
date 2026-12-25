@@ -403,6 +403,8 @@ export function VoxelGeneratorView({ lang, onBack, initialThemeId, initialTab, o
       bilinearFilter: cur.bilinearFilter ?? true,
       terrainDetail: patch.terrainDetail ?? cur.terrainDetail ?? true,
       grassShader: patch.grassShader ?? cur.grassShader ?? true,
+      brightness: cur.brightness ?? 50,
+      acesToneMap: cur.acesToneMap ?? true,
       voxelTerrain: patch.voxelTerrain ?? cur.voxelTerrain ?? true,
       zEffects: { ...DEFAULT_ZBUFFER_EFFECTS, ...(cur.zEffects ?? {}) },
     });

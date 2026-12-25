@@ -225,6 +225,8 @@ export const BalanceLabView: React.FC<BalanceLabViewProps> = ({
   const [bilinearFilter, setBilinearFilter] = useState<boolean>(savedRenderSettings.bilinearFilter ?? true);
   const [terrainDetail, setTerrainDetail] = useState<boolean>(savedRenderSettings.terrainDetail ?? false);
   const [grassShader, setGrassShader] = useState<boolean>(savedRenderSettings.grassShader ?? true);
+  const [brightness, setBrightness] = useState<number>(savedRenderSettings.brightness ?? 50);
+  const [acesToneMap, setAcesToneMap] = useState<boolean>(savedRenderSettings.acesToneMap ?? true);
   const [voxelTerrain, setVoxelTerrain] = useState<boolean>(savedRenderSettings.voxelTerrain ?? true);
   const [zEffects, setZEffects] = useState<ZBufferEffects>(() => ({
     ...DEFAULT_ZBUFFER_EFFECTS,
@@ -265,6 +267,10 @@ export const BalanceLabView: React.FC<BalanceLabViewProps> = ({
   terrainDetailRef.current = terrainDetail;
   const grassShaderRef = useRef<boolean>(grassShader);
   grassShaderRef.current = grassShader;
+  const brightnessRef = useRef<number>(brightness);
+  brightnessRef.current = brightness;
+  const acesToneMapRef = useRef<boolean>(acesToneMap);
+  acesToneMapRef.current = acesToneMap;
   const voxelTerrainRef = useRef<boolean>(voxelTerrain);
   voxelTerrainRef.current = voxelTerrain;
   const zEffectsRef = useRef<ZBufferEffects>(zEffects);
@@ -291,8 +297,8 @@ export const BalanceLabView: React.FC<BalanceLabViewProps> = ({
   } | null>(null);
 
   useEffect(() => {
-    saveRenderSettings({ resScale, bilinearFilter, terrainDetail, grassShader, voxelTerrain, zEffects });
-  }, [resScale, bilinearFilter, terrainDetail, grassShader, voxelTerrain, zEffects]);
+    saveRenderSettings({ resScale, bilinearFilter, terrainDetail, grassShader, brightness, acesToneMap, voxelTerrain, zEffects });
+  }, [resScale, bilinearFilter, terrainDetail, grassShader, brightness, acesToneMap, voxelTerrain, zEffects]);
 
   useEffect(() => {
     rendererRef.current?.setBilinearFiltering(bilinearFilter);
@@ -738,6 +744,8 @@ export const BalanceLabView: React.FC<BalanceLabViewProps> = ({
             terrainPalette: themeTerrainPaletteRef.current,
             terrainDetail: terrainDetailRef.current,
             grassShader: grassShaderRef.current,
+            brightness: brightnessRef.current,
+            aaaSettings: { acesToneMap: acesToneMapRef.current },
             voxelTerrain: voxelTerrainRef.current,
             whiteStudio: true,
             studioBrownGray: true,
@@ -1814,6 +1822,10 @@ export const BalanceLabView: React.FC<BalanceLabViewProps> = ({
               onTerrainDetail={setTerrainDetail}
               grassShader={grassShader}
               onGrassShader={setGrassShader}
+              brightness={brightness}
+              onBrightness={setBrightness}
+              acesToneMap={acesToneMap}
+              onAcesToneMap={setAcesToneMap}
               zEffects={zEffects}
               onZEffects={(updater) => setZEffects((prev) => updater(prev))}
               perfStats={perfStats}
