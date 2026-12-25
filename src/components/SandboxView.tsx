@@ -263,7 +263,7 @@ export const SandboxView: React.FC<{ onBack?: () => void }> = ({ onBack }) => {
       const raw = localStorage.getItem(GFX_STORAGE_KEY);
       return raw ? (JSON.parse(raw) as Partial<{
         cinematicGfx: boolean;
-        resScale: 0.5 | 0.75 | 1;
+        resScale: 0.35 | 0.4 | 0.5 | 0.75 | 1;
         bilinearFilter: boolean;
         voxelTerrain: boolean;
         terrainDetail: boolean;
@@ -281,7 +281,7 @@ export const SandboxView: React.FC<{ onBack?: () => void }> = ({ onBack }) => {
   const savedGfxRef = useRef(loadSavedGfx());
   const [cinematicGfx, setCinematicGfx] = useState<boolean>(() => savedGfxRef.current.cinematicGfx ?? true);
   const [showGfxModal, setShowGfxModal] = useState(false);
-  const [resScale, setResScale] = useState<0.5 | 0.75 | 1>(() => savedGfxRef.current.resScale ?? 0.5);
+  const [resScale, setResScale] = useState<0.35 | 0.4 | 0.5 | 0.75 | 1>(() => savedGfxRef.current.resScale ?? 0.5);
   const [bilinearFilter, setBilinearFilter] = useState<boolean>(() => savedGfxRef.current.bilinearFilter ?? false);
   const [voxelTerrain, setVoxelTerrain] = useState<boolean>(() => savedGfxRef.current.voxelTerrain ?? false);
   const [terrainDetail, setTerrainDetail] = useState<boolean>(() => savedGfxRef.current.terrainDetail ?? false);
@@ -1214,6 +1214,7 @@ export const SandboxView: React.FC<{ onBack?: () => void }> = ({ onBack }) => {
           brightness,
           aaaSettings: { acesToneMap },
           bakeSettings,
+          terrainLowRes: true,
           zEffects: {
             ...DEFAULT_ZBUFFER_EFFECTS,
             softParticles: gfxEffects.softParticles,
@@ -1320,8 +1321,7 @@ export const SandboxView: React.FC<{ onBack?: () => void }> = ({ onBack }) => {
               el.style.display = 'none';
             } else {
               el.style.display = '';
-              el.style.left = `${sxPos}px`;
-              el.style.top = `${syPos}px`;
+              el.style.transform = `translate3d(${sxPos}px, ${syPos}px, 0) translate(-50%, -100%)`;
             }
           }
         }
@@ -1354,8 +1354,7 @@ export const SandboxView: React.FC<{ onBack?: () => void }> = ({ onBack }) => {
               el.style.display = 'none';
             } else {
               el.style.display = '';
-              el.style.left = `${sxPos}px`;
-              el.style.top = `${syPos}px`;
+              el.style.transform = `translate3d(${sxPos}px, ${syPos}px, 0) translate(-50%, -100%)`;
             }
           }
         }
@@ -1376,8 +1375,7 @@ export const SandboxView: React.FC<{ onBack?: () => void }> = ({ onBack }) => {
                 el.style.display = 'none';
               } else {
                 el.style.display = '';
-                el.style.left = `${sxPos}px`;
-                el.style.top = `${syPos}px`;
+                el.style.transform = `translate3d(${sxPos}px, ${syPos}px, 0) translate(-50%, -100%)`;
               }
             }
           }
@@ -2149,8 +2147,8 @@ export const SandboxView: React.FC<{ onBack?: () => void }> = ({ onBack }) => {
               if (el) markerElsRef.current.set(m.key, el);
               else markerElsRef.current.delete(m.key);
             }}
-            className="absolute -translate-x-1/2 -translate-y-full flex flex-col items-center will-change-[left,top]"
-            style={{ left: m.x, top: m.y, opacity: m.active ? 1 : 0.6 }}
+            className="absolute top-0 left-0 flex flex-col items-center will-change-transform"
+            style={{ transform: `translate3d(${m.x}px, ${m.y}px, 0) translate(-50%, -100%)`, opacity: m.active ? 1 : 0.6 }}
           >
             <div
               className="px-1.5 py-0.5 rounded-sm bg-[#140F0A]/92 border text-[9px] font-bold leading-none whitespace-nowrap shadow-lg"
@@ -2169,8 +2167,8 @@ export const SandboxView: React.FC<{ onBack?: () => void }> = ({ onBack }) => {
               if (el) teamLabelElsRef.current.set(t.side, el);
               else teamLabelElsRef.current.delete(t.side);
             }}
-            className="absolute -translate-x-1/2 -translate-y-full px-2.5 py-0.5 rounded-sm bg-[#140F0A]/90 border-2 text-center shadow-xl whitespace-nowrap will-change-[left,top]"
-            style={{ left: t.x, top: t.y, borderColor: t.color }}
+            className="absolute top-0 left-0 px-2.5 py-0.5 rounded-sm bg-[#140F0A]/90 border-2 text-center shadow-xl whitespace-nowrap will-change-transform"
+            style={{ transform: `translate3d(${t.x}px, ${t.y}px, 0) translate(-50%, -100%)`, borderColor: t.color }}
           >
             <div className="text-[11px] font-bold leading-tight tracking-wide" style={{ color: t.color }}>
               {t.label} <span className="font-mono text-[#F5DFAD]">({t.alive})</span>
@@ -2184,8 +2182,8 @@ export const SandboxView: React.FC<{ onBack?: () => void }> = ({ onBack }) => {
               if (el) balloonElsRef.current.set(b.id, el);
               else balloonElsRef.current.delete(b.id);
             }}
-            className="absolute -translate-x-1/2 -translate-y-full px-2 py-0.5 rounded-sm bg-[#1A120C]/90 border text-center shadow-lg whitespace-nowrap will-change-[left,top]"
-            style={{ left: b.x, top: b.y, borderColor: b.color }}
+            className="absolute top-0 left-0 px-2 py-0.5 rounded-sm bg-[#1A120C]/90 border text-center shadow-lg whitespace-nowrap will-change-transform"
+            style={{ transform: `translate3d(${b.x}px, ${b.y}px, 0) translate(-50%, -100%)`, borderColor: b.color }}
           >
             <div className="text-[10px] font-bold leading-tight text-[#F5DFAD]">
               {b.label} <span className="font-mono text-[#9BE6B5]">({b.alive})</span>
@@ -3036,8 +3034,8 @@ export const SandboxView: React.FC<{ onBack?: () => void }> = ({ onBack }) => {
           </div>
           <div className="space-y-1">
             <div className="text-[#B6A489]">Resolusi Internal</div>
-            <div className="grid grid-cols-3 gap-1">
-              {([0.5, 0.75, 1] as const).map((val) => (
+            <div className="grid grid-cols-5 gap-1">
+              {([0.35, 0.4, 0.5, 0.75, 1] as const).map((val) => (
                 <button key={val} onClick={() => setResScale(val)} className={`py-1 rounded-sm font-mono ${resScale === val ? 'imperial-btn-primary font-bold' : 'imperial-btn'}`}>
                   {val}×
                 </button>

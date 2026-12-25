@@ -27,7 +27,9 @@ export function loadSavedRenderSettings(): SavedRenderSettings {
     if (!raw) return {};
     const parsed = JSON.parse(raw) as SavedRenderSettings;
     const out: SavedRenderSettings = {};
-    if (parsed.resScale === 1 || parsed.resScale === 0.75 || parsed.resScale === 0.5) out.resScale = parsed.resScale;
+    if (parsed.resScale === 1 || parsed.resScale === 0.75 || parsed.resScale === 0.5 || parsed.resScale === 0.4 || parsed.resScale === 0.35) {
+      out.resScale = parsed.resScale;
+    }
     if (typeof parsed.bilinearFilter === 'boolean') out.bilinearFilter = parsed.bilinearFilter;
     if (typeof parsed.terrainDetail === 'boolean') out.terrainDetail = parsed.terrainDetail;
     if (typeof parsed.grassShader === 'boolean') out.grassShader = parsed.grassShader;

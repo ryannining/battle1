@@ -2232,6 +2232,8 @@ function findNavPath(
   return smoothed.length > 0 ? smoothed : [{ x: goalX, y: goalY }];
 }
 
+const _colliderSeenScratch = new Set<StructureCollider>();
+
 export function resolveObstacleCollision(
   grid: ObstacleGrid,
   wx: number,
@@ -2263,7 +2265,8 @@ export function resolveObstacleCollision(
       let bestT = 1.01;
       let hitCol: StructureCollider | null = null;
       let hitAxis: 'x' | 'y' = 'x';
-      const seen = new Set<StructureCollider>();
+      const seen = _colliderSeenScratch;
+      seen.clear();
 
       for (let gy = gy0; gy <= gy1; gy++) {
         for (let gx = gx0; gx <= gx1; gx++) {
@@ -4397,6 +4400,8 @@ export function sampleFogAt(sim: SiegeSimulation, wx: number, wy: number): numbe
   return sim.fogBytes[gy * fs + gx];
 }
 
+const _fogRevealedScratch = new Set<number>();
+
 function updateFogOfWar(sim: SiegeSimulation): void {
   const fs = sim.fogSize;
   const fog = sim.fogBytes;
@@ -4414,48 +4419,61 @@ function updateFogOfWar(sim: SiegeSimulation): void {
   }
 
   const reveal = (wx: number, wy: number, radius: number) => {
-    const rCells = Math.ceil(radius / cellW);
     const cx = Math.floor((wx / ws) * fs);
     const cy = Math.floor((wy / ws) * fs);
+    const rCells = Math.ceil(radius / cellW);
     const r2 = radius * radius;
     const x0 = Math.max(0, cx - rCells);
     const x1 = Math.min(fs - 1, cx + rCells);
     const y0 = Math.max(0, cy - rCells);
     const y1 = Math.min(fs - 1, cy + rCells);
+    // Only iterate the cells inside the circle (row span via sqrt), not its bounding square.
     for (let gy = y0; gy <= y1; gy++) {
       const py = (gy + 0.5) * cellW - wy;
-      const py2 = py * py;
+      const rem = r2 - py * py;
+      if (rem < 0) continue;
+      const half = Math.sqrt(rem);
+      const gxMin = Math.max(x0, Math.ceil((wx - half) / cellW - 0.5));
+      const gxMax = Math.min(x1, Math.floor((wx + half) / cellW - 0.5));
       const row = gy * fs;
-      for (let gx = x0; gx <= x1; gx++) {
-        const px = (gx + 0.5) * cellW - wx;
-        if (px * px + py2 <= r2) {
-          fog[row + gx] = 255;
-        }
+      for (let gx = gxMin; gx <= gxMax; gx++) {
+        fog[row + gx] = 255;
       }
     }
   };
 
+  // Dense formations put many soldiers in the same fog cell; reveal each center+radius once.
+  const revealed = _fogRevealedScratch;
+  revealed.clear();
+  const revealOnce = (wx: number, wy: number, radius: number) => {
+    const cellKey = Math.floor(wx / cellW) + Math.floor(wy / cellW) * fs;
+    const key = cellKey * 256 + radius;
+    if (revealed.has(key)) return;
+    revealed.add(key);
+    reveal(wx, wy, radius);
+  };
+
   for (const f of sim.factions) {
     if (f.teamId === sim.playerTeamId) {
-      reveal(f.town.centerX, f.town.centerY, 185);
+      revealOnce(f.town.centerX, f.town.centerY, 185);
     }
   }
   for (let i = 0; i < sim.structures.length; i++) {
     const st = sim.structures[i];
     if (!st.ownerSide || !isPlayerTeam(sim, st.ownerSide) || st.breached || st.hp <= 0) continue;
     const rad = st.type === 'palace' ? 190 : st.type === 'watchtower' ? 175 : 135;
-    reveal(st.x, st.y, rad);
+    revealOnce(st.x, st.y, rad);
   }
   for (let i = 0; i < sim.soldiers.length; i++) {
     const s = sim.soldiers[i];
     if (!s.alive || !isPlayerTeam(sim, s.side)) continue;
     // Once fighting (attack), vision temporarily expands to illuminate the battleground
     const rad = s.isScout ? 145 : s.animState === 'attack' ? 155 : 105;
-    reveal(s.wx, s.wy, rad);
+    revealOnce(s.wx, s.wy, rad);
   }
   for (let i = 0; i < sim.tempVisionZones.length; i++) {
     const z = sim.tempVisionZones[i];
-    reveal(z.wx, z.wy, z.radius);
+    revealOnce(z.wx, z.wy, z.radius);
   }
   sim.fogDirty = true;
 }
@@ -7557,6 +7575,10 @@ function moveCitizenStep(
   c.isMoving = true;
 }
 
+const _soldierBucketsScratch = new Map<number, Soldier[]>();
+const _soldierBucketPool: Soldier[][] = [];
+const _squadMapScratch = new Map<string, Squad>();
+
 export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
   if (sim.paused || sim.winner || (sim.sandboxMode && sim.sandboxStopped === true)) return;
   const dt = Math.min(0.05, dtRaw) * sim.speedMultiplier;
@@ -7647,9 +7669,14 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
   const playerMoraleMods = getMoraleCombatMods(sim.playerMorale);
   const enemyMoraleMods = getMoraleCombatMods(sim.enemyMorale);
 
-  // Spatial bucket hash (cell = 28 world units)
+  // Spatial bucket hash (cell = 28 world units) — reuse scratch Map + arrays to avoid per-tick GC.
   const CELL = 28;
-  const buckets = new Map<number, Soldier[]>();
+  const buckets = _soldierBucketsScratch;
+  for (const arr of buckets.values()) {
+    arr.length = 0;
+    if (_soldierBucketPool.length < 1024) _soldierBucketPool.push(arr);
+  }
+  buckets.clear();
   const keyOf = (x: number, y: number) =>
     ((Math.floor(x / CELL) + 512) << 12) | (Math.floor(y / CELL) + 512);
 
@@ -7659,7 +7686,7 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
     const k = keyOf(s.wx, s.wy);
     let arr = buckets.get(k);
     if (!arr) {
-      arr = [];
+      arr = _soldierBucketPool.pop() ?? [];
       buckets.set(k, arr);
     }
     arr.push(s);
@@ -9111,8 +9138,11 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
     }
   }
 
-  const squadMap = new Map(sim.squads.map((s) => [s.id, s]));
-  let soldierAstarBudget = 24;
+  const squadMap = _squadMapScratch;
+  squadMap.clear();
+  for (let i = 0; i < sim.squads.length; i++) squadMap.set(sim.squads[i].id, sim.squads[i]);
+  // Lower per-tick A* budget: worst-case pathfinding spikes drop, queued soldiers get path next tick.
+  let soldierAstarBudget = 10;
 
   // Local ally avoidance ("nyalip/nyisip"): if a friendly unit sits directly
   // in front on our path and is moving slower along that heading, bias the

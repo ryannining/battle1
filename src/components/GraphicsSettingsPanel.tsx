@@ -90,6 +90,8 @@ export const GraphicsSettingsPanel: React.FC<GraphicsSettingsPanelProps> = ({
             [1, '1× (Native)'],
             [0.75, '0.75×'],
             [0.5, '0.5× (Bilinear)'],
+            [0.4, '0.4×'],
+            [0.35, '0.35×'],
           ] as const).map(([val, label]) => (
             <button
               key={val}

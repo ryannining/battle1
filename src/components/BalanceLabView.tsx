@@ -747,6 +747,7 @@ export const BalanceLabView: React.FC<BalanceLabViewProps> = ({
             brightness: brightnessRef.current,
             aaaSettings: { acesToneMap: acesToneMapRef.current },
             voxelTerrain: voxelTerrainRef.current,
+            terrainLowRes: true,
             whiteStudio: true,
             studioBrownGray: true,
             bakeSettings: themeBakeSettingsRef.current,

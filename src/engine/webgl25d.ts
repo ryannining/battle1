@@ -988,6 +988,8 @@ void main() {
       float bladeMask = 0.0;
       float bladeTone = -1.0;
       for (int layer = 0; layer < 2; layer++) {
+        // LOD: layer kedua hanya saat zoom cukup tinggi (hemat ~50% kerja rumput di zoom rendah).
+        if (layer == 1 && uZoom < 0.75) continue;
         float fl = float(layer);
         float colStride = layer == 0 ? 3.0 : 4.0;
         float rowStride = layer == 0 ? 7.0 : 8.0;
@@ -1363,15 +1365,10 @@ void main() {
       float hW2 = quantizeHeightAt(voxPos - vec2(VOX_W * 2.0, 0.0), VOX_H);
       float maxRing2 = max(max(hN2, hS2), max(hE2, hW2));
 
-      float hN3 = quantizeHeightAt(voxPos + vec2(0.0, VOX_W * 3.0), VOX_H);
-      float hS3 = quantizeHeightAt(voxPos - vec2(0.0, VOX_W * 3.0), VOX_H);
-      float hE3 = quantizeHeightAt(voxPos + vec2(VOX_W * 3.0, 0.0), VOX_H);
-      float hW3 = quantizeHeightAt(voxPos - vec2(VOX_W * 3.0, 0.0), VOX_H);
-      float maxRing3 = max(max(hN3, hS3), max(hE3, hW3));
+
 
       float onShore1 = step(uSurfaceZ - 0.25, maxRing1);
       float onShore2 = step(uSurfaceZ - 0.25, maxRing2) * (1.0 - onShore1);
-      float onShore3 = step(uSurfaceZ - 0.25, maxRing3) * (1.0 - max(onShore1, onShore2));
       float shallowEdge = step(waterDepth, 0.85) * smoothstep(0.0, 0.15, waterDepth);
       float ring1Mask = max(onShore1, shallowEdge);
 
@@ -1385,9 +1382,8 @@ void main() {
 
       float foamR1 = ring1Mask * step(0.42, swayNoise * 0.58 + blockCell * 0.34 + ringWave * 0.22);
       float foamR2 = onShore2 * smoothstep(0.42, 0.88, ringWave) * step(0.56, swayNoise * 0.6 + blockCell * 0.4);
-      float foamR3 = onShore3 * smoothstep(0.50, 0.92, ringWave) * step(0.70, blockCell * 0.55 + swayNoise * 0.45);
 
-      foamAlpha = clamp((foamR1 * 0.34 + foamR2 * 0.22 + foamR3 * 0.14) * waterPresent * foamGate * uAaaShoreFoam, 0.0, 0.38);
+      foamAlpha = clamp((foamR1 * 0.34 + foamR2 * 0.22) * waterPresent * foamGate * uAaaShoreFoam, 0.0, 0.38);
     } else {
       // Smooth terrain mode: waves roll INWARD from lake/sea toward shore (+stepWaveT)
       float shoreBand = (1.0 - smoothstep(0.55, 2.35, shoreDist)) * waterPresent;
@@ -2121,6 +2117,8 @@ export class WebGL25DRenderer {
   private fboH = 0;
   private lightW = 0;
   private lightH = 0;
+  private lightCacheHash = 0;
+  private atlasBuckets: SpriteDrawItem[][] = [];
 
   private worldSize = 1000;
   private townBounds = new Float32Array(16);
@@ -2492,6 +2490,7 @@ export class WebGL25DRenderer {
     const gl = this.gl;
     this.lightW = w;
     this.lightH = h;
+    this.lightCacheHash = 0;
     for (const tex of [this.lightTex, this.unitShadowTex]) {
       gl.bindTexture(gl.TEXTURE_2D, tex);
       gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
@@ -3125,7 +3124,18 @@ export class WebGL25DRenderer {
 
     if (viewportW <= 0 || viewportH <= 0) return;
 
-    const useZBuf = zEffects.enabled;
+    // Depth sprite pass hanya perlu jika ada efek yang benar-benar membaca depth.
+    // SSR / dynamic glow cukup jalur post tanpa pass depth tambahan.
+    const zNeedsDepth = Boolean(
+      zEffects.xraySilhouette ||
+      zEffects.softParticles ||
+      zEffects.ssao ||
+      zEffects.depthHaze ||
+      zEffects.depthOfField ||
+      zEffects.debugZBuffer,
+    );
+    const useZBuf = zEffects.enabled && zNeedsDepth;
+    const usePost = zEffects.enabled && (zNeedsDepth || zEffects.ssr || zEffects.dynamicGlow);
     const depthMax = this.worldSize * 1.15 + 160.0;
 
     // Day/Night & Weather lighting constants (computed before Light Buffer pass)
@@ -3147,22 +3157,30 @@ export class WebGL25DRenderer {
 
     const uploadSpriteList = (list: SpriteDrawItem[]): { count: number; hasFloor: boolean; hasFading: boolean; hasXray: boolean } => {
       const n = Math.min(MAX_INSTANCES, list.length);
+      let out = 0;
       let hasFloor = false;
       let hasFading = false;
       let hasXray = false;
+      const cullPad = 8;
       for (let i = 0; i < n; i++) {
         const s = list[i];
-        if (s.floor) hasFloor = true;
-        if (s.tintA < 0.98) hasFading = true;
-        if (s.xray) hasXray = true;
-        const base = i * 18;
         // Keep sub-pixel floating-point coordinates so adjacent tiles/walls
         // share exact edges without wobbling or opening 1px gaps during
         // zoom/pan motion (terrain shader also uses unrounded uCam/uZoom).
-        this.spriteData[base + 0] = (s.x - camX) * zoom;
-        this.spriteData[base + 1] = (s.y - camY) * zoom;
-        this.spriteData[base + 2] = Math.max(0.5, s.w * zoom);
-        this.spriteData[base + 3] = Math.max(0.5, s.h * zoom);
+        const sx = (s.x - camX) * zoom;
+        const sy = (s.y - camY) * zoom;
+        const sw = Math.max(0.5, s.w * zoom);
+        const sh = Math.max(0.5, s.h * zoom);
+        // Cull sprites fully outside the viewport before touching the GPU buffer.
+        if (sx > viewportW + cullPad || sy > viewportH + cullPad || sx + sw < -cullPad || sy + sh < -cullPad) continue;
+        if (s.floor) hasFloor = true;
+        if (s.tintA < 0.98) hasFading = true;
+        if (s.xray) hasXray = true;
+        const base = out * 18;
+        this.spriteData[base + 0] = sx;
+        this.spriteData[base + 1] = sy;
+        this.spriteData[base + 2] = sw;
+        this.spriteData[base + 3] = sh;
         this.spriteData[base + 4] = s.u0;
         this.spriteData[base + 5] = s.v0;
         this.spriteData[base + 6] = s.u1;
@@ -3179,12 +3197,13 @@ export class WebGL25DRenderer {
         this.spriteData[base + 16] = recv ? ((s.footY ?? (s.y + s.h * 0.85)) - camY) * zoom : 0;
         // 2.0 = penanda "quad gshadow caster bergerak": SHADOW_FS memaksa oUnitShadow = 1.
         this.spriteData[base + 17] = s.unitCasterShadow ? 2.0 : recv ? s.shadowMinCasterH! : -1.0;
+        out++;
       }
-      if (n > 0) {
+      if (out > 0) {
         gl.bindBuffer(gl.ARRAY_BUFFER, this.spriteInstanceBuf);
-        gl.bufferSubData(gl.ARRAY_BUFFER, 0, this.spriteData.subarray(0, n * 18));
+        gl.bufferSubData(gl.ARRAY_BUFFER, 0, this.spriteData.subarray(0, out * 18));
       }
-      return { count: n, hasFloor, hasFading, hasXray };
+      return { count: out, hasFloor, hasFading, hasXray };
     };
 
     // Sort main sprites once up front (shared order for legacy shadow pass & main sprite pass)
@@ -3194,19 +3213,73 @@ export class WebGL25DRenderer {
     // Cleared to 1.0 (255) so overlapping shadows keep the darkest value without double-darkening.
     const lightW = Math.max(1, viewportW >> 1);
     const lightH = Math.max(1, viewportH >> 1);
-    this.ensureLightFbo(lightW, lightH);
-    gl.activeTexture(gl.TEXTURE2);
-    gl.bindTexture(gl.TEXTURE_2D, null);
-    gl.bindFramebuffer(gl.FRAMEBUFFER, this.lightFbo);
-    gl.viewport(0, 0, lightW, lightH);
-    gl.disable(gl.DEPTH_TEST);
-    gl.depthMask(false);
-    gl.clearColor(1.0, 1.0, 1.0, 1.0);
-    gl.clear(gl.COLOR_BUFFER_BIT);
-
     const hasSepShadows = shadows.length > 0;
     const shadowSrcList = hasSepShadows ? shadows : sprites;
     const maxAtlasSlot = this.extraAtlases.length;
+
+    // Reusable per-atlas buckets: avoids per-frame filter() allocations.
+    const collectAtlasGroups = (list: SpriteDrawItem[], maxSlot: number): Array<{ slotIdx: number; list: SpriteDrawItem[] }> => {
+      if (maxSlot === 0) return [{ slotIdx: 0, list }];
+      for (let slotIdx = 0; slotIdx <= maxSlot; slotIdx++) {
+        let bucket = this.atlasBuckets[slotIdx];
+        if (!bucket) {
+          bucket = [];
+          this.atlasBuckets[slotIdx] = bucket;
+        }
+        bucket.length = 0;
+      }
+      for (let i = 0; i < list.length; i++) {
+        const s = list[i];
+        const bucket = this.atlasBuckets[s.atlasIndex ?? 0];
+        if (bucket) bucket.push(s);
+      }
+      const groups: Array<{ slotIdx: number; list: SpriteDrawItem[] }> = [];
+      for (let slotIdx = 0; slotIdx <= maxSlot; slotIdx++) {
+        const bucket = this.atlasBuckets[slotIdx];
+        if (bucket.length > 0) groups.push({ slotIdx, list: bucket });
+      }
+      return groups;
+    };
+
+    // Skip light-buffer clear + shadow draw when shadow casters and lighting did not change
+    // (e.g. paused editor / static camera). Hash covers every field the shadow shader reads.
+    let lightHash = (2166136261 ^ lightW ^ (lightH << 16) ^ (hasSepShadows ? 0x9e3779b9 : 0)) >>> 0;
+    const mixLight = (v: number) => {
+      lightHash = Math.imul(lightHash ^ ((Math.round(v * 4096) | 0) >>> 0), 16777619) >>> 0;
+    };
+    // Light buffer is screen-space, so camera/zoom changes must invalidate the cache too.
+    mixLight(camX);
+    mixLight(camY);
+    mixLight(zoom);
+    mixLight(viewportW);
+    mixLight(viewportH);
+    mixLight(shadowStrength);
+    mixLight(shadowColor[0]);
+    mixLight(shadowColor[1]);
+    mixLight(shadowColor[2]);
+    const shadowListLimit = Math.min(shadowSrcList.length, MAX_INSTANCES);
+    mixLight(shadowListLimit);
+    for (let i = 0; i < shadowListLimit; i++) {
+      const s = shadowSrcList[i];
+      mixLight(s.x);
+      mixLight(s.y);
+      mixLight(s.w);
+      mixLight(s.h);
+      mixLight(s.u0);
+      mixLight(s.v0);
+      mixLight(s.u1);
+      mixLight(s.v1);
+      mixLight(s.tintA);
+      mixLight(s.atlasIndex ?? 0);
+      mixLight(s.unitCasterShadow ? 1 : 0);
+    }
+    if (this.lightW !== lightW || this.lightH !== lightH) {
+      this.ensureLightFbo(lightW, lightH);
+      this.lightCacheHash = 0;
+    }
+    const lightDirty = lightHash !== this.lightCacheHash;
+    this.lightCacheHash = lightHash;
+
     const getAtlasTextures = (slotIdx: number) => {
       if (slotIdx > 0 && slotIdx <= this.extraAtlases.length) {
         const extra = this.extraAtlases[slotIdx - 1];
@@ -3224,28 +3297,33 @@ export class WebGL25DRenderer {
       gl.drawArraysInstanced(gl.TRIANGLES, 0, 6, up.count);
     };
 
-    if (shadowSrcList.length > 0) {
-      gl.enable(gl.BLEND);
-      gl.blendEquation(gl.MIN);
-      gl.blendFunc(gl.ONE, gl.ONE);
-      gl.bindVertexArray(this.spriteVao);
-      gl.useProgram(this.shadowProg);
-      gl.uniform1i(this.uLoc(this.shadowProg, 'uAtlasTex'), 0);
-      gl.uniform2f(this.uLoc(this.shadowProg, 'uViewport'), viewportW, viewportH);
-      gl.uniform1f(this.uLoc(this.shadowProg, 'uDepthMax'), depthMax);
-      gl.uniform1i(this.uLoc(this.shadowProg, 'uPassMode'), hasSepShadows ? 0 : 2);
-      gl.uniform1f(this.uLoc(this.shadowProg, 'uShadowStrength'), shadowStrength);
-      gl.uniform3fv(this.uLoc(this.shadowProg, 'uShadowColor'), shadowColor);
-      if (maxAtlasSlot === 0) {
-        drawShadowBatch(shadowSrcList, 0);
-      } else {
-        for (let slotIdx = 0; slotIdx <= maxAtlasSlot; slotIdx++) {
-          const group = shadowSrcList.filter((s) => (s.atlasIndex ?? 0) === slotIdx);
-          if (group.length > 0) drawShadowBatch(group, slotIdx);
-        }
+    if (lightDirty) {
+      gl.activeTexture(gl.TEXTURE2);
+      gl.bindTexture(gl.TEXTURE_2D, null);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, this.lightFbo);
+      gl.viewport(0, 0, lightW, lightH);
+      gl.disable(gl.DEPTH_TEST);
+      gl.depthMask(false);
+      gl.clearColor(1.0, 1.0, 1.0, 1.0);
+      gl.clear(gl.COLOR_BUFFER_BIT);
+
+      if (shadowSrcList.length > 0) {
+        gl.enable(gl.BLEND);
+        gl.blendEquation(gl.MIN);
+        gl.blendFunc(gl.ONE, gl.ONE);
+        gl.bindVertexArray(this.spriteVao);
+        gl.useProgram(this.shadowProg);
+        gl.uniform1i(this.uLoc(this.shadowProg, 'uAtlasTex'), 0);
+        gl.uniform2f(this.uLoc(this.shadowProg, 'uViewport'), viewportW, viewportH);
+        gl.uniform1f(this.uLoc(this.shadowProg, 'uDepthMax'), depthMax);
+        gl.uniform1i(this.uLoc(this.shadowProg, 'uPassMode'), hasSepShadows ? 0 : 2);
+        gl.uniform1f(this.uLoc(this.shadowProg, 'uShadowStrength'), shadowStrength);
+        gl.uniform3fv(this.uLoc(this.shadowProg, 'uShadowColor'), shadowColor);
+        const shadowGroups = collectAtlasGroups(shadowSrcList, maxAtlasSlot);
+        for (const g of shadowGroups) drawShadowBatch(g.list, g.slotIdx);
+        gl.blendEquation(gl.FUNC_ADD);
+        gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
       }
-      gl.blendEquation(gl.FUNC_ADD);
-      gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
     }
 
     // Selalu render seluruh scene ke FBO agar brightness + ACES bisa diterapkan global di pass akhir.
@@ -3577,17 +3655,8 @@ export class WebGL25DRenderer {
         gl.uniform1f(this.uLoc(this.spriteFlatProg, 'uAaaEnabled'), aaaEnabled ? 1.0 : 0.0);
       };
 
-      const atlasGroups: Array<{ slotIdx: number; list: SpriteDrawItem[]; upload: ReturnType<typeof uploadSpriteList> }> = [];
-      if (maxAtlasSlot === 0) {
-        atlasGroups.push({ slotIdx: 0, list: sprites, upload: { count: sprites.length, hasFloor: false, hasFading: false, hasXray: false } });
-      } else {
-        for (let slotIdx = 0; slotIdx <= maxAtlasSlot; slotIdx++) {
-          const group = sprites.filter((s) => (s.atlasIndex ?? 0) === slotIdx);
-          if (group.length > 0) {
-            atlasGroups.push({ slotIdx, list: group, upload: { count: group.length, hasFloor: false, hasFading: false, hasXray: false } });
-          }
-        }
-      }
+      const atlasGroups: Array<{ slotIdx: number; list: SpriteDrawItem[] }> =
+        maxAtlasSlot === 0 ? [{ slotIdx: 0, list: sprites }] : collectAtlasGroups(sprites, maxAtlasSlot);
 
       // Painter-order color pass (identical with or without the z-buffer; no depth atlas).
       gl.enable(gl.BLEND);
@@ -3828,7 +3897,7 @@ export class WebGL25DRenderer {
     gl.depthMask(false);
     gl.viewport(0, 0, viewportW, viewportH);
     gl.disable(gl.BLEND);
-    if (useZBuf) {
+    if (usePost) {
       const glowPos = this.glowPos;
       const glowCol = this.glowCol;
       glowPos.fill(0);

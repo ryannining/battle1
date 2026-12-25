@@ -69,7 +69,7 @@ export type StructureType =
 
 export type BattleThemeId = 'three_kingdoms' | 'wars_on_mars' | 'grand_kingdom';
 export type ProjectileBlendMode = 'additive' | 'normal' | 'subtract';
-export type RenderResolutionScale = 1 | 0.75 | 0.5;
+export type RenderResolutionScale = 1 | 0.75 | 0.5 | 0.4 | 0.35;
 
 export type UnitTypeId =
   | 'spearman'
