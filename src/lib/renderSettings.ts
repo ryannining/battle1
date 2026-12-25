@@ -2,16 +2,18 @@ import { DEFAULT_ZBUFFER_EFFECTS, type ZBufferEffects } from '../engine/webgl25d
 import type { RenderResolutionScale } from '../types/game';
 
 // Render settings are versioned: v1 profiles used the old defaults (all effects
-// on, 1x, nearest). Bumping the key resets everyone to the new launch defaults
-// (fake voxel + diorama + SSR only, 0.5x bilinear); users can still change them
-// afterwards and the new choices are saved under v2.
-export const RENDER_SETTINGS_STORAGE_KEY = 'tk_render_settings_v2';
+// on, 1x, nearest); v2 used 0.5x bilinear + z-buffer on. Bumping the key resets
+// everyone to the v3 defaults (0.5x pixelated, z-buffer off, paths off); users
+// can still change them afterwards and the new choices are saved under v3.
+export const RENDER_SETTINGS_STORAGE_KEY = 'tk_render_settings_v3';
 
 export interface SavedRenderSettings {
   resScale?: RenderResolutionScale;
   bilinearFilter?: boolean;
   terrainDetail?: boolean;
+  grassShader?: boolean;
   voxelTerrain?: boolean;
+  showTrajectories?: boolean;
   zEffects?: Partial<ZBufferEffects>;
 }
 
@@ -21,10 +23,12 @@ export function loadSavedRenderSettings(): SavedRenderSettings {
     if (!raw) return {};
     const parsed = JSON.parse(raw) as SavedRenderSettings;
     const out: SavedRenderSettings = {};
-    if (parsed.resScale === 1 || parsed.resScale === 0.5) out.resScale = parsed.resScale;
+    if (parsed.resScale === 1 || parsed.resScale === 0.75 || parsed.resScale === 0.5) out.resScale = parsed.resScale;
     if (typeof parsed.bilinearFilter === 'boolean') out.bilinearFilter = parsed.bilinearFilter;
     if (typeof parsed.terrainDetail === 'boolean') out.terrainDetail = parsed.terrainDetail;
+    if (typeof parsed.grassShader === 'boolean') out.grassShader = parsed.grassShader;
     if (typeof parsed.voxelTerrain === 'boolean') out.voxelTerrain = parsed.voxelTerrain;
+    if (typeof parsed.showTrajectories === 'boolean') out.showTrajectories = parsed.showTrajectories;
     if (parsed.zEffects && typeof parsed.zEffects === 'object') {
       out.zEffects = {
         enabled: typeof parsed.zEffects.enabled === 'boolean' ? parsed.zEffects.enabled : DEFAULT_ZBUFFER_EFFECTS.enabled,
@@ -48,6 +52,7 @@ export function saveRenderSettings(settings: {
   resScale: RenderResolutionScale;
   bilinearFilter: boolean;
   terrainDetail: boolean;
+  grassShader?: boolean;
   voxelTerrain: boolean;
   zEffects: ZBufferEffects;
 }): void {

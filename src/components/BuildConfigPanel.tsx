@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
-import { AlertTriangle, CheckCircle2, Download, Layers, Loader2, Music, Package } from 'lucide-react';
+import { AlertTriangle, CheckCircle2, Download, Loader2, Music, Package } from 'lucide-react';
 import type { VoxelThemeSummary } from '../lib/voxelThemes';
 import type { LanguageMode } from '../types/game';
 
@@ -9,14 +9,12 @@ interface BuildConfigState {
   themes: string[];
   activeThemeId: string;
   includeMusic: boolean;
-  includeDepth: boolean;
 }
 
 const DEFAULT_CONFIG: BuildConfigState = {
   themes: [],
   activeThemeId: '',
   includeMusic: true,
-  includeDepth: true,
 };
 
 function loadConfig(): BuildConfigState {
@@ -28,7 +26,6 @@ function loadConfig(): BuildConfigState {
       themes: Array.isArray(p.themes) ? p.themes.filter((x): x is string => typeof x === 'string') : [],
       activeThemeId: typeof p.activeThemeId === 'string' ? p.activeThemeId : '',
       includeMusic: p.includeMusic !== false,
-      includeDepth: p.includeDepth !== false,
     };
   } catch {
     return DEFAULT_CONFIG;
@@ -43,7 +40,6 @@ interface BuildJob {
   themes: string[];
   activeThemeId: string;
   includeMusic: boolean;
-  includeDepth: boolean;
   log: string[];
   error?: string;
   zipSize?: number;
@@ -167,7 +163,6 @@ export function BuildConfigPanel({ lang, themes, themesReady, activeThemeId }: B
           themes: selectedThemes,
           activeThemeId: config.activeThemeId,
           includeMusic: config.includeMusic,
-          includeDepth: config.includeDepth,
         }),
       });
       const payload = (await res.json().catch(() => ({}))) as { job?: BuildJob; error?: string };
@@ -238,7 +233,6 @@ export function BuildConfigPanel({ lang, themes, themesReady, activeThemeId }: B
             const info = buildable
               ? [
                   `${t.entryCount} ${T('aset', 'assets')}`,
-                  t.hasDepthAtlas ? 'depth atlas ✓' : T('tanpa depth atlas', 'no depth atlas'),
                   (t.musicSlots?.length ?? 0) > 0
                     ? `musik ${t.musicSlots!.length}/4`
                     : T('tanpa musik', 'no music'),
@@ -309,17 +303,6 @@ export function BuildConfigPanel({ lang, themes, themesReady, activeThemeId }: B
           />
           <Music className="w-3 h-3 text-[#D4A13E]" />
           <span>{T('Musik tema (OGG)', 'Theme music (OGG)')}</span>
-        </label>
-        <label className="flex items-center gap-1.5 cursor-pointer">
-          <input
-            type="checkbox"
-            checked={config.includeDepth}
-            disabled={running}
-            onChange={(e) => setConfig((prev) => ({ ...prev, includeDepth: e.target.checked }))}
-            className="accent-[#E6BA64]"
-          />
-          <Layers className="w-3 h-3 text-[#D4A13E]" />
-          <span>{T('Atlas depth WebP', 'Depth atlas WebP')}</span>
         </label>
       </div>
 

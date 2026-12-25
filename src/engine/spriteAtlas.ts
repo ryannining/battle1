@@ -46,6 +46,7 @@ import {
 import {
   hydrateV4ThemeData,
   readLocalThemeBakeSettings,
+  themeDataFromAtlasManifest,
   readLocalThemePTSettings,
   readLocalThemeTerrainPalette,
   staticThemeUrl,
@@ -98,7 +99,6 @@ export interface AtlasSpriteRect {
 
 export interface PixelSpriteAtlas {
   canvas: HTMLCanvasElement;
-  depthCanvas: HTMLCanvasElement;
   width: number;
   height: number;
   version: number;
@@ -173,12 +173,6 @@ export function buildPixelSpriteAtlas(): PixelSpriteAtlas {
   const ctx = canvas.getContext('2d')!;
   ctx.imageSmoothingEnabled = true;
   ctx.imageSmoothingQuality = 'high';
-
-  const depthCanvas = document.createElement('canvas');
-  depthCanvas.width = width;
-  depthCanvas.height = height;
-  const depthCtx = depthCanvas.getContext('2d')!;
-  depthCtx.imageSmoothingEnabled = false;
 
   const rects = new Map<string, AtlasSpriteRect>();
   const rectPpvs = new Map<string, number>();
@@ -416,7 +410,6 @@ export function buildPixelSpriteAtlas(): PixelSpriteAtlas {
 
   const atlasObj: PixelSpriteAtlas = {
     canvas,
-    depthCanvas,
     width,
     height,
     version: 1,
@@ -610,7 +603,6 @@ export function buildPixelSpriteAtlas(): PixelSpriteAtlas {
         expectedAssetsUpdatedAt?: number,
         expectedEntriesHash?: string,
         expectedBakeSettings?: VoxelBakeSettings,
-        depthUrl?: string,
       ): Promise<{ ok: boolean; reason?: string; staleReason?: string }> => {
         try {
           const res = await fetch(manUrl, { cache: 'no-store' });
@@ -623,7 +615,6 @@ export function buildPixelSpriteAtlas(): PixelSpriteAtlas {
             themeUpdatedAt?: number;
             assetsUpdatedAt?: number;
             entriesHash?: string;
-            depthThemeUpdatedAt?: number;
             bakeSettings?: Partial<VoxelBakeSettings>;
             rects?: Record<string, { x: number; y: number; w: number; h: number; anchorX: number; anchorY: number; ppv?: number }>;
           };
@@ -674,19 +665,6 @@ export function buildPixelSpriteAtlas(): PixelSpriteAtlas {
           const img = await loadAtlasImage(pngUrl);
           ctx.imageSmoothingEnabled = false;
           ctx.drawImage(img, 0, 0);
-          // Optional per-pixel depth atlas: restores true occlusion inside tall
-          // sprites (walls/gatehouse) instead of the flat-depth fallback.
-          // The marker must match this manifest's themeUpdatedAt, otherwise a
-          // depth file baked from an older atlas layout would misalign.
-          if (depthUrl && man.depthThemeUpdatedAt === man.themeUpdatedAt && (man.themeUpdatedAt ?? 0) > 0) {
-            try {
-              const dImg = await loadAtlasImage(depthUrl);
-              depthCtx.imageSmoothingEnabled = false;
-              depthCtx.drawImage(dImg, 0, 0);
-            } catch {
-              // Depth stays blank; sprites fall back to flat depth.
-            }
-          }
           let maxBottom = 0;
           for (const [key, r] of Object.entries(man.rects)) {
             maxBottom = Math.max(maxBottom, r.y + r.h);
@@ -720,10 +698,7 @@ export function buildPixelSpriteAtlas(): PixelSpriteAtlas {
         entry: VoxelLibraryEntry,
         source: CanvasImageSource,
         extraFrames?: MappedGameFrame[],
-        depthSource?: CanvasImageSource,
         // Texel atlas per voxel untuk entry ini = slider ppv kategorinya.
-        // Depth ikut skala yang sama karena
-        // digambar dengan dw/dh yang sama di bawah — jangan pisahkan.
         atlasPpv: number = VOXEL_ATLAS_PPV,
       ): void => {
         // New rects may add/extend `_f` frame families — drop probe caches.
@@ -752,7 +727,6 @@ export function buildPixelSpriteAtlas(): PixelSpriteAtlas {
             ax: number;
             ay: number;
             src?: CanvasImageSource;
-            depthSrc?: CanvasImageSource;
             destKeys: string[];
           }
         >();
@@ -784,7 +758,6 @@ export function buildPixelSpriteAtlas(): PixelSpriteAtlas {
               ax,
               ay: cropFrame.anchorY,
               src: m.src,
-              depthSrc: (m as MappedGameFrame & { depthSrc?: CanvasImageSource }).depthSrc,
               destKeys: [],
             };
             uniqueVariants.set(variantKey, uv);
@@ -795,7 +768,6 @@ export function buildPixelSpriteAtlas(): PixelSpriteAtlas {
         const sorted = Array.from(uniqueVariants.values()).sort((a, b) => (b.dh - a.dh) || (b.dw - a.dw));
         ctx.imageSmoothingEnabled = true;
         ctx.imageSmoothingQuality = 'high';
-        depthCtx.imageSmoothingEnabled = false;
         for (const item of sorted) {
           const slot = allocRect(item.dw, item.dh);
           if (!slot) {
@@ -803,25 +775,14 @@ export function buildPixelSpriteAtlas(): PixelSpriteAtlas {
             continue;
           }
           const img = item.src ?? source;
-          const dImg = item.depthSrc ?? (item.src ? undefined : depthSource);
           if (item.flipX) {
             ctx.save();
             ctx.translate(slot.x + item.dw, slot.y);
             ctx.scale(-1, 1);
             ctx.drawImage(img, item.frame.x, item.frame.y, item.frame.w, item.frame.h, 0, 0, item.dw, item.dh);
             ctx.restore();
-            if (dImg) {
-              depthCtx.save();
-              depthCtx.translate(slot.x + item.dw, slot.y);
-              depthCtx.scale(-1, 1);
-              depthCtx.drawImage(dImg, item.frame.x, item.frame.y, item.frame.w, item.frame.h, 0, 0, item.dw, item.dh);
-              depthCtx.restore();
-            }
           } else {
             ctx.drawImage(img, item.frame.x, item.frame.y, item.frame.w, item.frame.h, slot.x, slot.y, item.dw, item.dh);
-            if (dImg) {
-              depthCtx.drawImage(dImg, item.frame.x, item.frame.y, item.frame.w, item.frame.h, slot.x, slot.y, item.dw, item.dh);
-            }
           }
           for (const dk of item.destKeys) {
             registerRect(
@@ -993,11 +954,18 @@ export function buildPixelSpriteAtlas(): PixelSpriteAtlas {
               throw new Error(`HTTP ${res.status}`);
             }
           } catch {
-            // Static offline hosting fallback: bundled theme file next to index.html.
+            // Static offline hosting fallback: bundled theme file next to index.html,
+            // or baked atlas JSON only (launch build has no master theme JSON).
             try {
               const res = await fetch(staticThemeUrl(`${activeThemeId}.json`), { cache: 'no-store' });
               if (res.ok) {
                 applyThemePayload(hydrateV4ThemeData((await res.json()) as VoxelThemeData) as unknown as ThemePayload);
+              } else {
+                const atlasRes = await fetch(staticThemeUrl(`${activeThemeId}.atlas.json`), { cache: 'no-store' });
+                if (atlasRes.ok) {
+                  const man = (await atlasRes.json()) as Parameters<typeof themeDataFromAtlasManifest>[1];
+                  applyThemePayload(themeDataFromAtlasManifest(activeThemeId, man) as unknown as ThemePayload);
+                }
               }
             } catch {
               // No static theme either: continue with builtin bake.
@@ -1111,8 +1079,7 @@ export function buildPixelSpriteAtlas(): PixelSpriteAtlas {
                     : m.destKey.replace(/_(idle|walk|attack)_\d+$/, '_breached'),
                 frame: { ...m.frame, key: uniqueKey },
                 src: baked!.canvas,
-                depthSrc: baked!.depthCanvas,
-              } as MappedGameFrame & { depthSrc?: CanvasImageSource };
+              } as MappedGameFrame;
             });
             // Ryan 23 Des: slot pohon varian 4..5 dilewati mapFramesToGameKeys
             // (grid 0..15 khusus varian 0..3) — buat manual 1 rect statis
@@ -1127,8 +1094,7 @@ export function buildPixelSpriteAtlas(): PixelSpriteAtlas {
                 flipX: false,
                 scale: 0.85,
                 src: baked.canvas,
-                depthSrc: baked.depthCanvas,
-              } as MappedGameFrame & { depthSrc?: CanvasImageSource });
+              } as MappedGameFrame);
             }
             return { frames, canvas: baked.canvas, manifest: baked.manifest };
           };
@@ -1237,7 +1203,6 @@ export function buildPixelSpriteAtlas(): PixelSpriteAtlas {
                     },
                     rubbleCanvas,
                     frames,
-                    undefined,
                     breachTargetPpv,
                   );
                 }
@@ -1262,11 +1227,10 @@ export function buildPixelSpriteAtlas(): PixelSpriteAtlas {
           if (!isMarsBattle || (activeThemeId !== 'default' && activeThemeId !== 'gurun')) {
             const serverPrebaked = await applyPrebakedAtlas(
               `/api/voxel-themes/${encodeURIComponent(activeThemeId)}/atlas.json`,
-              `/api/voxel-themes/${encodeURIComponent(activeThemeId)}/atlas.png`,
+              `/api/voxel-themes/${encodeURIComponent(activeThemeId)}/atlas.webp`,
               themeAssetsUpdatedAt,
               themeEntriesHash,
               themeBakeSettings,
-              `/api/voxel-themes/${encodeURIComponent(activeThemeId)}/atlas.depth.png`,
             );
             if (serverPrebaked.ok) {
               loadInfo = {
@@ -1292,7 +1256,6 @@ export function buildPixelSpriteAtlas(): PixelSpriteAtlas {
               undefined,
               undefined,
               undefined,
-              staticThemeUrl(`${activeThemeId}.atlas.depth.webp`),
             );
             if (staticPrebaked.ok) {
               loadInfo = {
@@ -1474,7 +1437,7 @@ export function buildPixelSpriteAtlas(): PixelSpriteAtlas {
                     }
                   }
                 }
-                applyVoxelEntry({ ...entryResolved, manifest: baked.manifest }, baked.canvas, extra, baked.depthCanvas, targetPpv);
+                applyVoxelEntry({ ...entryResolved, manifest: baked.manifest }, baked.canvas, extra, targetPpv);
 
                 // Bake separated compact ground shadow sheet (1 idle frame per angle, lower ppv, no depth)
                 // Use WebGL2 Path Tracer when enabled for soft penumbra & ambient occlusion shadows!

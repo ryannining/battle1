@@ -460,12 +460,44 @@ export interface TerrainGenOptions {
   islandMode?: boolean;
   /** Lebar sabuk laut tepi peta (unit). Default 120. */
   islandWidth?: number;
+  /** Mode kepulauan: beberapa pulau dipisah laut (diabaikan bila islandMode aktif). */
+  archipelago?: boolean;
+  /** Jumlah pulau mode kepulauan (1..8). Default 4. */
+  islandCount?: number;
+  /** Ukuran pulau (60..300). Default 300. */
+  islandSize?: number;
+  /** Tinggi tebing pulau di atas muka air (2..20). Default 7. */
+  cliffHeight?: number;
   /** Skala tinggi bukit (amplitudo noise). Default 1 (0 = datar, 2 = pegunungan). */
   hillHeight?: number;
   /** Jumlah sungai prosedural (0..2). Default 0 (sungai dari spline gambar user). */
   riverCount?: number;
   /** Lebar sungai prosedural (unit). Default 18. */
   riverWidth?: number;
+}
+
+export interface MapTreeSpec {
+  x: number;
+  y: number;
+  variant: number;
+  flip: boolean;
+  sizeTier: 0 | 1;
+  tint: number;
+}
+
+export interface MapScatterSpec {
+  x: number;
+  y: number;
+  kind: 'grass_tuft' | 'grass_tall' | 'rock_small' | 'rock_cluster' | 'rock_boulder';
+  tint: number;
+}
+
+export interface MapFaunaSpec {
+  species: string;
+  x: number;
+  y: number;
+  speed?: number;
+  spread?: number;
 }
 
 export const DEFAULT_TERRAIN_GEN: Required<TerrainGenOptions> = {
@@ -476,6 +508,10 @@ export const DEFAULT_TERRAIN_GEN: Required<TerrainGenOptions> = {
   lakeDepth: 12,
   islandMode: false,
   islandWidth: 120,
+  archipelago: false,
+  islandCount: 4,
+  islandSize: 300,
+  cliffHeight: 7,
   hillHeight: 1,
   riverCount: 0,
   riverWidth: 18,
@@ -503,6 +539,13 @@ export interface FortressMapData {
   treeDensity?: number;
   /** Opsi generator terrain (danau/laut/air dalam). Tanpa ini = terrain lama. */
   terrainGen?: TerrainGenOptions;
+  /** Peta impor (pulau JSON): flora & scatter memakai posisi tersimpan, bukan acak. */
+  placedTrees?: MapTreeSpec[];
+  placedScatters?: MapScatterSpec[];
+  /** Peta impor (pulau JSON): posisi fauna awal. */
+  placedFauna?: MapFaunaSpec[];
+  /** Nama pulau impor (kosong = peta prosedural). */
+  islandName?: string;
   attackerSpawn: { x: number; y: number };
   defenderSpawn: { x: number; y: number };
   isPublic?: boolean;

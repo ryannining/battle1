@@ -1,6 +1,8 @@
-import type { UnitImpactFxSpec, UnitProjectileSpec } from '../types/game';
+import type { BattleThemeId, UnitImpactFxSpec, UnitProjectileSpec } from '../types/game';
 import type { VoxelBakeSettings, VoxelCharacter, VoxelLibraryEntry, VoxelPTBakeSettings } from '../types/voxel';
 import type { ThemeMusicPack, ThemeSfxPack } from './audio';
+import { buildV4BoundsProxy } from '../standalone/voxelSources';
+import { expandDustforgeToForgeV4, isDustforgeAsset } from '../standalone/svgCadExpand';
 
 export interface ThemeFactionActor {
   id: string;
@@ -29,6 +31,8 @@ export interface VoxelThemeTextConfig {
   grainLabel?: string;
   moneyLabel?: string;
   goodsLabel?: string;
+  /** Exchange rate for Trade button: how many Goods equal 1 Gold (default 2 = 2 Goods -> 1 Gold). */
+  goodsPerGoldRate?: number;
   buffs?: Partial<Record<'fire' | 'speed' | 'defense', { name?: string; effect?: string }>>;
   units?: Partial<Record<string, { label?: string; shortLabel?: string; role?: string; count?: number; popCost?: number; goldCost?: number; grainCost?: number }>>;
   structures?: Partial<Record<string, string>>;
@@ -38,6 +42,8 @@ export interface VoxelThemeTextConfig {
   formationDensity?: number;
   /** Autonomous retreat likelihood % (0 = almost never, 100 = breaks easily). Default 20 = extreme morale only. */
   retreatChancePct?: number;
+  /** Multiplier HP bangunan/tembok (1 = default 950/1500/2400; 4.2 ≈ tembok 3990 = 20× serangan trebuchet). */
+  structureHpMult?: number;
   /** Optional fallback mirror when running against older server before restart. */
   bakeSettings?: VoxelBakeSettings;
   ptBakeSettings?: VoxelPTBakeSettings;
@@ -52,6 +58,8 @@ export interface VoxelThemeSummary {
   hasBakedAtlas?: boolean;
   atlasUpToDate?: boolean;
   atlasStatusReason?: 'missing' | 'outdated_schema' | 'theme_modified' | 'bake_settings_changed' | 'incomplete';
+  /** Slot musik .wav yang tersedia (menu/battle/victory/defeat). */
+  musicSlots?: string[];
 }
 
 /** Tebakan tema voxel dari battleTheme — dipakai battlevid untuk replay LAMA
@@ -184,6 +192,11 @@ export interface ThemeUiTheme {
 export interface ThemeUnitStatsEntry {
   hp?: number; attack?: number; defense?: number; speed?: number; range?: number;
   siegeDamage?: number; soldiersPerSquad?: number; ammo?: number; turnRadius?: number; footprint?: number;
+  attackRate?: number;
+  /** Sebaran tembak dalam world unit (0 = presisi penuh). Default heuristik: AoE ≥10u → 20, laser → 6, lainnya 16. */
+  scatter?: number;
+  /** Kemungkinan mundur/ngeper 0..100 untuk unit ini (default: textConfig.retreatChancePct global = 20). */
+  retreatChancePct?: number;
 }
 export type ThemeUnitStats = Partial<Record<string, ThemeUnitStatsEntry>>;
 
@@ -575,6 +588,8 @@ export interface VoxelThemeData {
   assetsUpdatedAt?: number;
   entriesHash?: string;
   entries: VoxelLibraryEntry[];
+  /** Baked unit footprints (voxel units) from atlas.json measurements. */
+  unitFootprints?: Record<string, number>;
   textConfig?: VoxelThemeTextConfig;
   projectiles?: Partial<Record<string, Partial<UnitProjectileSpec>>>;
   bakeSettings?: VoxelBakeSettings;
@@ -792,6 +807,78 @@ async function fetchStaticThemeJson<T>(file: string): Promise<T> {
   return (await res.json()) as T;
 }
 
+interface AtlasRuntimeManifestLike {
+  themeUpdatedAt?: number;
+  assetsUpdatedAt?: number;
+  entriesHash?: string;
+  bakeSettings?: VoxelBakeSettings;
+  ptBakeSettings?: VoxelPTBakeSettings;
+  measurements?: { unitFootprints?: Record<string, number> };
+  runtime?: {
+    name?: string;
+    updatedAt?: number;
+    assetsUpdatedAt?: number;
+    entriesHash?: string;
+    textConfig?: VoxelThemeTextConfig;
+    projectiles?: VoxelThemeData['projectiles'];
+    impactFx?: VoxelThemeData['impactFx'];
+    bakeSettings?: VoxelBakeSettings;
+    ptBakeSettings?: VoxelPTBakeSettings;
+    music?: ThemeMusicPack;
+    sfx?: ThemeSfxPack;
+    factions?: ThemeFactionActor[];
+    terrainPalette?: ThemeTerrainPalette;
+    uiTheme?: ThemeUiTheme;
+    unitStats?: ThemeUnitStats;
+    entries?: Array<Partial<VoxelLibraryEntry>>;
+  };
+}
+
+/** Rebuild VoxelThemeData from baked atlas JSON (no master theme JSON needed). */
+export function themeDataFromAtlasManifest(
+  id: string,
+  man: AtlasRuntimeManifestLike,
+): VoxelThemeData {
+  const rt = man.runtime ?? {};
+  const entries: VoxelLibraryEntry[] = Array.isArray(rt.entries)
+    ? rt.entries.map((e, idx) => ({
+        id: e.id ?? `${id}_${e.registryId ?? idx}`,
+        name: e.name ?? String(e.registryId ?? e.id ?? `entry_${idx}`),
+        at: e.at ?? 0,
+        ...(e.character ? { character: e.character } : {}),
+        ...(e.assetKind ? { assetKind: e.assetKind } : {}),
+        ...(e.themeId ? { themeId: e.themeId } : {}),
+        ...(e.registryId ? { registryId: e.registryId } : {}),
+        ...(e.gameSlot ? { gameSlot: e.gameSlot } : {}),
+      } as VoxelLibraryEntry))
+    : [];
+  return hydrateV4ThemeData({
+    id,
+    name: rt.name ?? id,
+    updatedAt: man.themeUpdatedAt ?? rt.updatedAt ?? 0,
+    ...(man.assetsUpdatedAt ?? rt.assetsUpdatedAt ? { assetsUpdatedAt: man.assetsUpdatedAt ?? rt.assetsUpdatedAt } : {}),
+    ...(man.entriesHash ?? rt.entriesHash ? { entriesHash: man.entriesHash ?? rt.entriesHash } : {}),
+    entries,
+    ...(man.measurements?.unitFootprints ? { unitFootprints: man.measurements.unitFootprints } : {}),
+    ...(rt.textConfig ? { textConfig: rt.textConfig } : {}),
+    ...(rt.projectiles ? { projectiles: rt.projectiles } : {}),
+    ...(rt.impactFx ? { impactFx: rt.impactFx } : {}),
+    ...(man.bakeSettings ?? rt.bakeSettings ? { bakeSettings: man.bakeSettings ?? rt.bakeSettings } : {}),
+    ...(man.ptBakeSettings ?? rt.ptBakeSettings ? { ptBakeSettings: man.ptBakeSettings ?? rt.ptBakeSettings } : {}),
+    ...(rt.music ? { music: rt.music } : {}),
+    ...(rt.sfx ? { sfx: rt.sfx } : {}),
+    ...(rt.factions ? { factions: rt.factions } : {}),
+    ...(rt.terrainPalette ? { terrainPalette: rt.terrainPalette } : {}),
+    ...(rt.uiTheme ? { uiTheme: rt.uiTheme } : {}),
+    ...(rt.unitStats ? { unitStats: rt.unitStats } : {}),
+  });
+}
+
+async function fetchStaticThemeDataFromAtlas(id: string): Promise<VoxelThemeData> {
+  const man = await fetchStaticThemeJson<AtlasRuntimeManifestLike>(`${encodeURIComponent(id)}.atlas.json`);
+  return themeDataFromAtlasManifest(id, man);
+}
+
 /** Bundled-theme manifest shipped with the static launch build. */
 async function fetchStaticThemeList(): Promise<VoxelThemeListResponse> {
   return fetchStaticThemeJson<VoxelThemeListResponse>('index.json');
@@ -804,6 +891,17 @@ export function slugifyThemeId(name: string): string {
     .replace(/[^a-z0-9_-]+/g, '-')
     .replace(/^-+|-+$/g, '')
     .slice(0, 48);
+}
+
+/**
+ * Map a voxel theme id to the engine battle theme it plays as. Moon CyberWar
+ * is the Mars ruleset (MARS_RECRUIT_CATALOG + Mars music); every other theme
+ * plays the classic Three Kingdoms ruleset. Single place for this mapping —
+ * used by the theme picker (App) and by per-side recruit resolution, so a
+ * guest side always plays its own ruleset instead of the main theme's.
+ */
+export function battleThemeIdForVoxelTheme(voxelThemeId?: string | null): BattleThemeId {
+  return voxelThemeId === 'moon_cyberwar' ? 'wars_on_mars' : 'three_kingdoms';
 }
 
 export async function listServerVoxelThemes(): Promise<VoxelThemeListResponse> {
@@ -821,17 +919,89 @@ export async function listServerVoxelThemes(): Promise<VoxelThemeListResponse> {
   }
 }
 
+/**
+ * Hydrates dual-format V4 / Dustforge SVG-CAD theme entries (`entry.v4` or
+ * top-level `assetsV4[]` matched by `assetId`/`registryId`) into runtime
+ * `VoxelCharacter` objects so existing Tema & Benteng previews and the
+ * 4096x4096 Path-Traced Atlas Baker work seamlessly while keeping the theme
+ * JSON tiny (~280 KB instead of ~18 MB).
+ */
+export function hydrateV4ThemeData(data: VoxelThemeData): VoxelThemeData {
+  const raw = data as VoxelThemeData & {
+    assetsV4?: Array<Record<string, unknown>>;
+    entries?: Array<VoxelLibraryEntry & { v4?: Record<string, unknown>; assetId?: string }>;
+  };
+  const entries = raw.entries as Array<VoxelLibraryEntry & { v4?: Record<string, unknown>; assetId?: string }> | undefined;
+  if (!Array.isArray(entries) || entries.length === 0) return data;
+
+  const assetsV4 = Array.isArray(raw.assetsV4) ? raw.assetsV4 : [];
+  const hasV4 =
+    assetsV4.length > 0 ||
+    entries.some((e) => !e.character && Boolean(e.v4 || e.assetId));
+  if (!hasV4) return data;
+
+  const byId = new Map<string, Record<string, unknown>>();
+  const byReg = new Map<string, Record<string, unknown>>();
+  for (const a of assetsV4) {
+    if (typeof a.id === 'string') byId.set(a.id, a);
+    if (typeof a.registryId === 'string') byReg.set(a.registryId, a);
+  }
+
+  const hydrated: VoxelLibraryEntry[] = [];
+  for (const entry of entries) {
+    if (entry.character) {
+      hydrated.push(entry);
+      continue;
+    }
+    const rawV4 =
+      entry.v4 ??
+      (entry.assetId ? byId.get(entry.assetId) : undefined) ??
+      (entry.registryId ? byReg.get(entry.registryId) : undefined);
+    if (!rawV4) {
+      hydrated.push(entry);
+      continue;
+    }
+    try {
+      const src = isDustforgeAsset(rawV4) ? expandDustforgeToForgeV4(rawV4) : rawV4;
+      const asset = buildV4BoundsProxy(src, { voxelCm: 10 });
+      const regId = entry.registryId || String(src.registryId || '');
+      const isChar = regId.startsWith('char.') || regId.startsWith('support.') || src.category === 'character';
+      hydrated.push({
+        ...entry,
+        id: entry.id || `${data.id}_${regId.replace(/\./g, '_')}`,
+        name: entry.name || String(src.name || src.id || regId),
+        at: entry.at || data.updatedAt || Date.now(),
+        themeId: entry.themeId || data.id,
+        registryId: regId || undefined,
+        assetKind: entry.assetKind || (isChar ? 'character' : 'prop'),
+        character: asset as unknown as VoxelCharacter,
+      });
+    } catch (err) {
+      console.warn('[voxelThemes] Gagal konversi aset V4:', entry.registryId || entry.assetId, err);
+    }
+  }
+  return { ...data, entries: hydrated };
+}
+
 export async function fetchActiveServerVoxelTheme(): Promise<{ activeThemeId: string; theme: VoxelThemeData }> {
   try {
     const res = await fetch('/api/voxel-themes/active');
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    return (await res.json()) as { activeThemeId: string; theme: VoxelThemeData };
+    const payload = (await res.json()) as { activeThemeId: string; theme: VoxelThemeData };
+    return { activeThemeId: payload.activeThemeId, theme: hydrateV4ThemeData(payload.theme) };
   } catch (err) {
     // Static launch build: manifest tells us the bundled active theme.
     try {
       const list = await fetchStaticThemeList();
-      const theme = await fetchStaticThemeJson<VoxelThemeData>(`${list.activeThemeId}.json`);
-      return { activeThemeId: list.activeThemeId, theme };
+      const id = list.activeThemeId;
+      try {
+        const theme = await fetchStaticThemeJson<VoxelThemeData>(`${id}.json`);
+        return { activeThemeId: id, theme: hydrateV4ThemeData(theme) };
+      } catch {
+        // Launch build ships only baked atlas JSON (no master theme JSON).
+        const theme = await fetchStaticThemeDataFromAtlas(id);
+        return { activeThemeId: id, theme };
+      }
     } catch {
       throw err;
     }
@@ -842,19 +1012,42 @@ export async function fetchServerVoxelTheme(id: string): Promise<VoxelThemeData>
   try {
     const res = await fetch(`/api/voxel-themes/${encodeURIComponent(id)}`);
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    return (await res.json()) as VoxelThemeData;
+    return hydrateV4ThemeData((await res.json()) as VoxelThemeData);
   } catch (err) {
-    // Static launch build: fall back to the bundled theme file.
+    // Static launch build: fall back to the bundled theme file, or baked atlas JSON.
     try {
-      return await fetchStaticThemeJson<VoxelThemeData>(`${encodeURIComponent(id)}.json`);
+      return hydrateV4ThemeData(await fetchStaticThemeJson<VoxelThemeData>(`${encodeURIComponent(id)}.json`));
     } catch {
-      throw err;
+      try {
+        return await fetchStaticThemeDataFromAtlas(id);
+      } catch {
+        throw err;
+      }
     }
   }
 }
 
 const isJsonResponse = (res: Response): boolean =>
   (res.headers.get('content-type') ?? '').toLowerCase().includes('application/json');
+
+const themeCacheInvalidators = new Set<(id: string, opts?: { atlas?: boolean }) => void>();
+
+export function onThemeCacheInvalidate(fn: (id: string, opts?: { atlas?: boolean }) => void): () => void {
+  themeCacheInvalidators.add(fn);
+  return () => {
+    themeCacheInvalidators.delete(fn);
+  };
+}
+
+function notifyThemeCacheInvalidate(id: string, opts?: { atlas?: boolean }): void {
+  for (const fn of themeCacheInvalidators) {
+    try {
+      fn(id, opts);
+    } catch {
+      // ignore listener errors
+    }
+  }
+}
 
 export async function saveServerVoxelTheme(
   id: string,
@@ -869,6 +1062,7 @@ export async function saveServerVoxelTheme(
     const err = await res.json().catch(() => ({ error: `HTTP ${res.status}` }));
     throw new Error(String((err as { error?: unknown }).error ?? `HTTP ${res.status}`));
   }
+  notifyThemeCacheInvalidate(id, { atlas: true });
   return (await res.json()) as { ok: boolean; id: string; name: string; updatedAt: number; entryCount: number };
 }
 
@@ -919,6 +1113,7 @@ export async function saveServerVoxelThemeBalance(
     const err = await res.json().catch(() => ({ error: `HTTP ${res.status}` }));
     throw new Error(String((err as { error?: unknown }).error ?? `HTTP ${res.status}`));
   }
+  notifyThemeCacheInvalidate(id, { atlas: false });
   return (await res.json()) as { ok: boolean; id: string; updatedAt: number };
 }
 
@@ -959,6 +1154,7 @@ export async function saveServerVoxelThemeTextConfig(
     const err = await res.json().catch(() => ({ error: `HTTP ${res.status}` }));
     throw new Error(String((err as { error?: unknown }).error ?? `HTTP ${res.status}`));
   }
+  notifyThemeCacheInvalidate(id, { atlas: false });
   return (await res.json()) as { ok: boolean; id: string; updatedAt: number; textConfig: VoxelThemeTextConfig };
 }
 
@@ -1033,6 +1229,7 @@ export async function saveServerVoxelThemeBakeSettings(
     const err = await res.json().catch(() => ({ error: `HTTP ${res.status}` }));
     throw new Error(String((err as { error?: unknown }).error ?? `HTTP ${res.status}`));
   }
+  notifyThemeCacheInvalidate(id, { atlas: false });
   return (await res.json()) as { ok: boolean; id: string; name?: string; updatedAt: number; bakeSettings: VoxelBakeSettings; ptBakeSettings?: VoxelPTBakeSettings; uiTheme?: ThemeUiTheme; terrainPalette?: ThemeTerrainPalette };
 }
 
@@ -1066,12 +1263,13 @@ export async function saveServerVoxelThemeUiTheme(
     const err = await res.json().catch(() => ({ error: `HTTP ${res.status}` }));
     throw new Error(String((err as { error?: unknown }).error ?? `HTTP ${res.status}`));
   }
+  notifyThemeCacheInvalidate(id, { atlas: false });
   return (await res.json().catch(() => ({ ok: true, id, uiTheme }))) as { ok: boolean; id: string; uiTheme: ThemeUiTheme };
 }
 
 export async function saveServerVoxelThemeAtlas(
   id: string,
-  payload: { manifest: unknown; pngDataUrl: string; depthDataUrl?: string; activate?: boolean },
+  payload: { manifest: unknown; webpDataUrl: string; activate?: boolean },
 ): Promise<{ ok: boolean; id: string; bytes: number }> {
   const res = await fetch(`/api/voxel-themes/${encodeURIComponent(id)}/atlas`, {
     method: 'PUT',
@@ -1082,6 +1280,7 @@ export async function saveServerVoxelThemeAtlas(
     const err = await res.json().catch(() => ({ error: `HTTP ${res.status}` }));
     throw new Error(String((err as { error?: unknown }).error ?? `HTTP ${res.status}`));
   }
+  notifyThemeCacheInvalidate(id, { atlas: true });
   return (await res.json()) as { ok: boolean; id: string; bytes: number };
 }
 
@@ -1103,4 +1302,5 @@ export async function deleteServerVoxelTheme(id: string): Promise<void> {
     const err = await res.json().catch(() => ({ error: `HTTP ${res.status}` }));
     throw new Error(String((err as { error?: unknown }).error ?? `HTTP ${res.status}`));
   }
+  notifyThemeCacheInvalidate(id, { atlas: true });
 }

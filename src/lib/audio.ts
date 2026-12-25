@@ -323,14 +323,15 @@ class SoundEngine {
       return;
     }
 
-    // Cari audio hasil baking (server .wav; static launch .ogg lalu fallback .wav).
+    // Cari audio hasil baking (server .ogg; static launch .ogg lalu fallback .wav lama).
     const seq = ++this.wavPlaySeq;
     this.stopWavMusic();
     if (typeof fetch === 'undefined') return;
     const staticBase = `./voxel-themes/${encodeURIComponent(this.themeAudioTag)}.music.${slot}`;
     const urls = [
-      `/api/voxel-themes/${encodeURIComponent(this.themeAudioTag)}/music/${slot}.wav`,
+      `/api/voxel-themes/${encodeURIComponent(this.themeAudioTag)}/music/${slot}.ogg`,
       `${staticBase}.ogg`,
+      `/api/voxel-themes/${encodeURIComponent(this.themeAudioTag)}/music/${slot}.wav`,
       `${staticBase}.wav`,
     ];
     const fetchFirstAudio = async (): Promise<Response | null> => {
@@ -404,7 +405,8 @@ class SoundEngine {
 
   /**
    * Renders all 4 theme music slots offline to 16-bit PCM stereo WAV and uploads
-   * them to `data/voxel-themes/<themeId>.music.<slot>.wav` via server.ts.
+   * them; server directly encodes each track to
+   * `data/voxel-themes/<themeId>.music.<slot>.ogg` via ffmpeg.
    */
   public async bakeThemeMusicToServer(
     themeId: string,
@@ -424,15 +426,16 @@ class SoundEngine {
       onProgress?.(slot, i + 1, slots.length);
       const song = this.themeMusic[slot] ?? getBuiltinSong(fallbackTracks[slot]);
       const { dataUrl, bytes } = await SnesMidiEngine.renderSongToWavDataUrl(song, 32000);
-      const res = await fetch(`/api/voxel-themes/${encodeURIComponent(themeId)}/music/${slot}.wav`, {
+      const res = await fetch(`/api/voxel-themes/${encodeURIComponent(themeId)}/music/${slot}.ogg`, {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ wavDataUrl: dataUrl }),
       });
-      if (!res.ok) throw new Error(`Gagal simpan ${slot}.wav (HTTP ${res.status})`);
+      if (!res.ok) throw new Error(`Gagal simpan ${slot}.ogg (HTTP ${res.status})`);
+      const savedInfo = (await res.json().catch(() => null)) as { bytes?: number } | null;
       this.wavBufferCache.delete(`${themeId}:${slot}`);
-      saved.push(`${slot}.wav`);
-      totalBytes += bytes;
+      saved.push(`${slot}.ogg`);
+      totalBytes += typeof savedInfo?.bytes === 'number' && savedInfo.bytes > 0 ? savedInfo.bytes : bytes;
     }
     return { saved, totalBytes };
   }

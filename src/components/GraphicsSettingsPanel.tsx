@@ -23,6 +23,8 @@ interface GraphicsSettingsPanelProps {
   onVoxelTerrain: (v: boolean) => void;
   terrainDetail: boolean;
   onTerrainDetail: (v: boolean) => void;
+  grassShader: boolean;
+  onGrassShader: (v: boolean) => void;
   zEffects: ZBufferEffects;
   onZEffects: (updater: (prev: ZBufferEffects) => ZBufferEffects) => void;
   perfStats?: GraphicsPerfStats;
@@ -41,6 +43,8 @@ export const GraphicsSettingsPanel: React.FC<GraphicsSettingsPanelProps> = ({
   onVoxelTerrain,
   terrainDetail,
   onTerrainDetail,
+  grassShader,
+  onGrassShader,
   zEffects,
   onZEffects,
   perfStats,
@@ -73,9 +77,10 @@ export const GraphicsSettingsPanel: React.FC<GraphicsSettingsPanelProps> = ({
         <div className="text-[11px] font-bold text-[#D6C5AA]">
           {isId ? 'Resolusi Internal' : 'Internal Resolution'}
         </div>
-        <div className="grid grid-cols-2 gap-1.5">
+        <div className="grid grid-cols-3 gap-1.5">
           {([
             [1, '1× (Native)'],
+            [0.75, '0.75×'],
             [0.5, '0.5× (Bilinear)'],
           ] as const).map(([val, label]) => (
             <button
@@ -163,6 +168,24 @@ export const GraphicsSettingsPanel: React.FC<GraphicsSettingsPanelProps> = ({
         </button>
       </div>
 
+      <div className="flex items-center justify-between">
+        <span className="text-[11px] font-bold text-[#D6C5AA]">
+          {isId ? 'Shader Rumput' : 'Grass Shader'}
+        </span>
+        <button
+          type="button"
+          onClick={() => {
+            onGrassShader(!grassShader);
+            soundFX.playClick();
+          }}
+          className={`px-2 py-0.5 text-[10px] rounded-sm ${
+            grassShader ? 'imperial-btn-primary' : 'imperial-btn'
+          }`}
+        >
+          {grassShader ? 'ON' : 'OFF'}
+        </button>
+      </div>
+
       <div className="space-y-1.5 border-t border-[#4B3923] pt-2">
         <div className="flex items-center justify-between">
           <span className="text-[11px] font-bold text-[#D6C5AA]">
@@ -184,14 +207,10 @@ export const GraphicsSettingsPanel: React.FC<GraphicsSettingsPanelProps> = ({
         <div className={`space-y-1 ${zEffects.enabled ? '' : 'opacity-45 pointer-events-none'}`}>
           {(
             [
-              ['xraySilhouette', isId ? '1. Siluet X-Ray Pasukan' : '1. Unit X-Ray Silhouette'],
-              ['softParticles', isId ? '2. Soft Particles (Asap/Api)' : '2. Soft Particles'],
-              ['dynamicGlow', isId ? '3. Glow Dinamis (Laser/Api)' : '3. Dynamic Impact Glow'],
-              ['ssao', isId ? '4. SSAO (Bayangan Kontak)' : '4. Screen-Space AO'],
-              ['depthHaze', isId ? '5. Kabut Kedalaman (Haze)' : '5. Atmospheric Depth Haze'],
-              ['depthOfField', isId ? '6. Depth of Field (Diorama)' : '6. Tilt-Shift DoF'],
-              ['ssr', isId ? '7. Refleksi Air Sungai (SSR)' : '7. Water Reflections (SSR)'],
-              ['debugZBuffer', isId ? 'Debug: Lihat Z-Buffer' : 'Debug: View Z-Buffer'],
+              ['softParticles', isId ? 'Soft Particles (Asap/Api)' : 'Soft Particles'],
+              ['dynamicGlow', isId ? 'Glow Dinamis (Laser/Api)' : 'Dynamic Impact Glow'],
+              ['depthOfField', isId ? 'Depth of Field (Diorama)' : 'Tilt-Shift DoF'],
+              ['ssr', isId ? 'Refleksi Air Sungai (SSR)' : 'Water Reflections (SSR)'],
             ] as const
           ).map(([key, label]) => (
             <button

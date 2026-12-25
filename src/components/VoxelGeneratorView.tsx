@@ -5,6 +5,8 @@ import {
   Box,
   Castle,
   Check,
+  ChevronDown,
+  ChevronUp,
   ClipboardPaste,
   Copy,
   Download,
@@ -18,6 +20,8 @@ import {
   Mountain,
   Music,
   Palette,
+  PanelLeftClose,
+  PanelLeftOpen,
   Pause,
   Play,
   RefreshCw,
@@ -53,11 +57,14 @@ import {
   collapseVoxelCharacter,
   fetchLlmModels,
   getCollapseKindForRegistryId,
+  getOrVoxelizeV4,
   getSharedPTRenderer,
   inferKind,
+  mergeSingleAssetAtlas,
   repairCharacter,
   validateCharacter,
 } from '../engine/voxel';
+import type { ThemeAtlasManifest } from '../engine/voxel';
 import type {
   VoxelBakeSettings,
   VoxelCharacter,
@@ -66,8 +73,10 @@ import type {
   LlmSettings,
 } from '../types/voxel';
 import { applyImageWeaponGrip, reconstruct2x4ImageToVoxelCharacter, type WeaponGripMode } from '../lib/imageToVoxel';
+import { buildV4BoundsProxy, v4AssetScale } from '../standalone/voxelSources';
+import { extractV4SourceFromPaste } from '../lib/v4Paste';
 import type { FortressMapData, LanguageMode } from '../types/game';
-import { DEFAULT_VOXEL_BAKE_SETTINGS, DEFAULT_VOXEL_PT_BAKE_SETTINGS, VOXEL_8_ANGLES, estimateAtlasAreaPct, normalizeVoxelBakeSettings, normalizeVoxelPTBakeSettings } from '../types/voxel';
+import { DEFAULT_VOXEL_BAKE_SETTINGS, DEFAULT_VOXEL_PT_BAKE_SETTINGS, VOXEL_8_ANGLES, defaultClipFrameFor, estimateAtlasAreaPct, normalizeVoxelBakeSettings, normalizeVoxelPTBakeSettings, resolveClipFrameCount } from '../types/voxel';
 import { VOXEL_ASSET_REGISTRY, VOXEL_REGISTRY_BY_ID, resolveRegistryId } from '../data/voxelAssetRegistry';
 import {
   soundFX,
@@ -109,6 +118,7 @@ import {
   type VoxelThemeSummary,
   type VoxelThemeTextConfig,
 } from '../lib/voxelThemes';
+import { pruneBakeSheets } from '../lib/bakeSheetCache';
 
 const SETTINGS_KEY = 'tk_voxel_llm_v1';
 const LEGACY_LIBRARY_KEY = 'tk_voxel_library_v1';
@@ -276,6 +286,33 @@ function download(href: string, name: string) {
 }
 const uid = () => `${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
 
+/** Decode a server atlas PNG blob into a SIZE×SIZE canvas (exact pixels, no smoothing). */
+const loadAtlasCanvasFromBlob = (blob: Blob, size: number) =>
+  new Promise<HTMLCanvasElement>((resolve, reject) => {
+    const url = URL.createObjectURL(blob);
+    const img = new Image();
+    img.onload = () => {
+      const c = document.createElement('canvas');
+      c.width = size;
+      c.height = size;
+      const ctx = c.getContext('2d');
+      if (!ctx) {
+        URL.revokeObjectURL(url);
+        reject(new Error('canvas 2d tidak tersedia'));
+        return;
+      }
+      ctx.imageSmoothingEnabled = false;
+      ctx.drawImage(img, 0, 0, size, size);
+      URL.revokeObjectURL(url);
+      resolve(c);
+    };
+    img.onerror = () => {
+      URL.revokeObjectURL(url);
+      reject(new Error('gagal memuat gambar atlas'));
+    };
+    img.src = url;
+  });
+
 interface Props {
   lang: LanguageMode;
   onBack: () => void;
@@ -292,6 +329,31 @@ export function VoxelGeneratorView({ lang, onBack, initialThemeId, initialTab, o
   useEffect(() => {
     if (initialTab) setStudioTab(initialTab);
   }, [initialTab]);
+
+  // Panel chat kiri: bisa disembunyikan & di-resize (disimpan di localStorage).
+  const [chatHidden, setChatHidden] = useState<boolean>(() => {
+    try { return localStorage.getItem('tk_studio_chat_hidden') === '1'; } catch { return false; }
+  });
+  const [chatWidth, setChatWidth] = useState<number>(() => {
+    try {
+      const v = Number(localStorage.getItem('tk_studio_chat_w'));
+      return Number.isFinite(v) && v >= 220 ? Math.min(760, v) : 360;
+    } catch { return 360; }
+  });
+  const [settingsCollapsed, setSettingsCollapsed] = useState<boolean>(() => {
+    try { return localStorage.getItem('tk_studio_settings_collapsed') === '1'; } catch { return false; }
+  });
+  const studioGridRef = useRef<HTMLDivElement | null>(null);
+  const chatResizingRef = useRef(false);
+  useEffect(() => {
+    try { localStorage.setItem('tk_studio_chat_hidden', chatHidden ? '1' : '0'); } catch {}
+  }, [chatHidden]);
+  useEffect(() => {
+    try { localStorage.setItem('tk_studio_chat_w', String(Math.round(chatWidth))); } catch {}
+  }, [chatWidth]);
+  useEffect(() => {
+    try { localStorage.setItem('tk_studio_settings_collapsed', settingsCollapsed ? '1' : '0'); } catch {}
+  }, [settingsCollapsed]);
 
   const [settings, setSettings] = useState<LlmSettings>(loadSettings);
   const [showSettings, setShowSettings] = useState(false);
@@ -323,6 +385,7 @@ export function VoxelGeneratorView({ lang, onBack, initialThemeId, initialTab, o
    * halus (OFF). Disimpan ke key setting render yang sama dipakai game.
    */
   const [fakeVoxel, setFakeVoxel] = useState<boolean>(() => loadSavedRenderSettings().voxelTerrain ?? true);
+  const [ptBvhPopupOpen, setPtBvhPopupOpen] = useState<boolean>(false);
   /**
    * Ryan 20 Des: checkbox "Detail Noise Tanah" setting render (terrainDetail) —
    * sama dengan toggle di panel grafik game (label identik). Saat OFF, shader
@@ -330,13 +393,16 @@ export function VoxelGeneratorView({ lang, onBack, initialThemeId, initialTab, o
    * Tekstur Detail" tidak berefek; saat ON slider mengatur kontras noise.
    */
   const [detailNoise, setDetailNoise] = useState<boolean>(() => loadSavedRenderSettings().terrainDetail ?? true);
+  /** Shader rumput: garis-garis bilah rumput berdiri di area hijau (bawah gelap, atas terang). */
+  const [grassShader, setGrassShader] = useState<boolean>(() => loadSavedRenderSettings().grassShader ?? true);
   /** Simpan satu flag render ke key setting yang dipakai game (tk_render_settings_v2). */
-  const persistRenderSetting = (patch: { voxelTerrain?: boolean; terrainDetail?: boolean }) => {
+  const persistRenderSetting = (patch: { voxelTerrain?: boolean; terrainDetail?: boolean; grassShader?: boolean }) => {
     const cur = loadSavedRenderSettings();
     saveRenderSettings({
       resScale: cur.resScale ?? 0.5,
       bilinearFilter: cur.bilinearFilter ?? true,
       terrainDetail: patch.terrainDetail ?? cur.terrainDetail ?? true,
+      grassShader: patch.grassShader ?? cur.grassShader ?? true,
       voxelTerrain: patch.voxelTerrain ?? cur.voxelTerrain ?? true,
       zEffects: { ...DEFAULT_ZBUFFER_EFFECTS, ...(cur.zEffects ?? {}) },
     });
@@ -350,6 +416,11 @@ export function VoxelGeneratorView({ lang, onBack, initialThemeId, initialTab, o
     const next = !detailNoise;
     setDetailNoise(next);
     persistRenderSetting({ terrainDetail: next });
+  };
+  const toggleGrassShader = () => {
+    const next = !grassShader;
+    setGrassShader(next);
+    persistRenderSetting({ grassShader: next });
   };
   /** Ryan 19 Des: ukuran kotak preview untuk latar "Terrain" (resize-aware). */
   const [previewBoxSize, setPreviewBoxSize] = useState<{ w: number; h: number }>({ w: 440, h: 300 });
@@ -504,18 +575,81 @@ export function VoxelGeneratorView({ lang, onBack, initialThemeId, initialTab, o
   const supportsBreachedPreview = Boolean(
     selectedSlotDef &&
       (selectedSlotDef.gameSlot.kind === 'structure' ||
+        // Ryan 23 Des: pohon/flora punya collapse kind 'tree' (tunggul + batang
+        // tumbang + serasah) — ikut bisa di-preview Versi Hancur di generator.
+        selectedSlotDef.gameSlot.kind === 'tree' ||
         selectedSlotDef.id === 'siege.heavy_artillery' ||
         selectedSlotDef.id === 'siege.direct_artillery'),
   );
   const showBreachedPreview = supportsBreachedPreview && previewDamageState === 'breached';
   const collapseKind = getCollapseKindForRegistryId(canonicalSelectedSlot);
-  const previewCharacter = useMemo(
-    () =>
-      showBreachedPreview
-        ? collapseVoxelCharacter(current, { kind: collapseKind, bakeSettings })
-        : current,
-    [showBreachedPreview, current, collapseKind, bakeSettings],
+  // Frame budget Preview Bake per klip: override tema (`bakeSettings.clipFrames`)
+  // > `clip.frames` aset > default unit/artileri > default kategori — sama
+  // persis dengan bake atlas.
+  const previewClipFrames = useCallback(
+    (
+      source: VoxelCharacter,
+      anim: string,
+      isFauna: boolean,
+      unitSlot: boolean,
+      kind?: string,
+    ): number => {
+      const categoryFrames = isFauna
+        ? 2
+        : unitSlot
+          ? bakeSettings.framesUnit
+          : kind === 'tree'
+            ? bakeSettings.framesFlora
+            : bakeSettings.framesStructure;
+      const defaultFrames = isFauna
+        ? undefined
+        : defaultClipFrameFor(kind, selectedSlotDef?.id, anim);
+      return resolveClipFrameCount(
+        source.animations?.[anim],
+        categoryFrames,
+        selectedSlotDef ? bakeSettings.clipFrames?.[`${selectedSlotDef.id}:${anim}`] : undefined,
+        defaultFrames,
+      );
+    },
+    [bakeSettings.framesUnit, bakeSettings.framesFlora, bakeSettings.framesStructure, bakeSettings.clipFrames, selectedSlotDef],
   );
+  const assetClipFrames = (anim: string): number => {
+    const isFauna = !!selectedSlotDef?.id.startsWith('fauna.');
+    const unitSlot = !selectedSlotDef || selectedSlotDef.kind === 'character' || selectedSlotDef.kind === 'siege';
+    return previewClipFrames(current, anim, isFauna, unitSlot, selectedSlotDef?.kind);
+  };
+  const previewCharacter = useMemo(() => {
+    const v4Src = (current as VoxelCharacter & { __v4?: Record<string, unknown> }).__v4;
+    if (v4Src) {
+      const v4Mode = ptSettings.v4RenderMode ?? (ptSettings.v4UsePT ? 'v4_pt' : 'v4_fast');
+      if (showBreachedPreview) {
+        // Ryan 23 Des (paritas preview ⇄ game): voxelize pada skala YANG SAMA
+        // dengan jalur rubble bake (10 cm, tanpa override voxelCm kasar) —
+        // dulu 33 cm membuat bentuk runtuh preview BERBEDA dari di game.
+        // Kehalusan diturunkan lewat grid compute maxGrid di dalam collapse.
+        const vox = getOrVoxelizeV4(v4Src, {
+          floraCropVox: bakeSettings.floraCropVox,
+        });
+        if (vox) {
+          return collapseVoxelCharacter(vox, { kind: collapseKind, bakeSettings });
+        }
+      } else if (v4Mode === 'v4_voxel') {
+        // Greedy Meshing (port voxelgenerator3 meshFromVoxel): render lewat mesh
+        // quad gabungan — kirim char ASAL (bawa __v4) agar bakeSpritesheetNativePT
+        // memakai jalur greedy mesh, bukan voxel per-voxel.
+        if (ptSettings.v4GreedyMesh !== false) return current;
+        const vox = getOrVoxelizeV4(v4Src, {
+          floraCropVox: bakeSettings.floraCropVox,
+          voxelCm: 10,
+        });
+        if (vox) return vox;
+      }
+      return current;
+    }
+    return showBreachedPreview
+      ? collapseVoxelCharacter(current, { kind: collapseKind, bakeSettings })
+      : current;
+  }, [showBreachedPreview, current, collapseKind, bakeSettings, ptSettings.v4RenderMode, ptSettings.v4UsePT, ptSettings.v4GreedyMesh]);
   const previewVoxelCount = useMemo(() => {
     let n = 0;
     for (const p of Object.values(previewCharacter.parts ?? {})) for (const layer of p.layers ?? []) for (const ch of layer) if (ch !== '0') n++;
@@ -530,6 +664,8 @@ export function VoxelGeneratorView({ lang, onBack, initialThemeId, initialTab, o
     }
     return Number.isFinite(minY) && Number.isFinite(maxY) ? Math.max(0, maxY - minY) : validation.height;
   }, [previewCharacter, validation.height]);
+  /** Asset-level V4 physical scale (`voxelScale` in the V4 JSON, default 1). */
+  const currentV4Scale = (current as VoxelCharacter & { __v4?: { voxelScale?: number } }).__v4?.voxelScale ?? 1;
 
   // Cached per base VoxelCharacter reference so toggling Utuh <-> Versi Hancur or directions is instant.
   const previewBakeCacheRef = useRef(
@@ -550,7 +686,7 @@ export function VoxelGeneratorView({ lang, onBack, initialThemeId, initialTab, o
   );
 
   const ptPreviewCacheRef = useRef(
-    new Map<string, { canvas: HTMLCanvasElement; frames: ReturnType<typeof bakeSpritesheetNative>['manifest']['frames']; cw: number; ch: number; dur: number; cols: number }>(),
+    new WeakMap<VoxelCharacter, Map<string, { canvas: HTMLCanvasElement; frames: ReturnType<typeof bakeSpritesheetNative>['manifest']['frames']; cw: number; ch: number; dur: number; cols: number }>>(),
   );
   const [ptPreview, setPtPreview] = useState<{
     key: string;
@@ -572,23 +708,30 @@ export function VoxelGeneratorView({ lang, onBack, initialThemeId, initialTab, o
     const targetAnim = showBreachedPreview ? 'idle' : activeAnim;
     const previewSource = previewCharacter; // pending image result only enters preview on Use This
     const clip = previewSource.animations?.[targetAnim];
-    const dur = showBreachedPreview ? 0 : (clip?.duration ?? 0);
-    const hasBlink = Boolean(
-      previewSource.lights && Object.values(previewSource.lights).some((l) => Boolean(l?.blink)),
-    );
+    const clipDur = showBreachedPreview ? 0 : (clip?.duration ?? 0);
+    // Fauna: selalu 2 frame (pose langkah kiri/kanan dari siklus 4 fase) —
+    // durasi preview dibagi 2 supaya ayunan langkahnya tidak terlihat pelan.
+    const isFauna = !!selectedSlotDef?.id.startsWith('fauna.');
+    const dur = isFauna && clipDur > 0.01 ? clipDur / 2 : clipDur;
+    // Preview frame budget follows per-clip setting (override tema >
+    // clip.frames aset > default kategori) — sama dengan bake atlas.
+    const unitSlot =
+      !selectedSlotDef ||
+      selectedSlotDef.kind === 'character' ||
+      selectedSlotDef.kind === 'siege';
     const cols = showBreachedPreview
       ? 1
-      : dur > 0.01
-        ? selectedSlotDef?.kind === 'tree' || hasBlink
-          ? 4
-          : 2
+      : clipDur > 0.01
+        ? previewClipFrames(previewSource, targetAnim, isFauna, unitSlot, selectedSlotDef?.kind)
         : 1;
     const useShadow = showBreachedPreview ? true : shadow;
 
     const modeTag = showBreachedPreview
-      ? `b:${collapseKind}:${bakeSettings.ruinHeightRatio},${bakeSettings.wallRuinHeightRatio},${bakeSettings.ruinSpread},${bakeSettings.ruinScorch}`
+      ? `b:${collapseKind}:${bakeSettings.ruinHeightRatio},${bakeSettings.wallRuinHeightRatio},${bakeSettings.ruinSpread},${bakeSettings.ruinScorch},${bakeSettings.ruinVoxelPpv}`
       : 'i';
-    const cacheKey = `${modeTag}|${targetAnim}|${dir8}|${useShadow ? 1 : 0}|${cols}|${bakeSettings.sunIntensity},${bakeSettings.ambientIntensity},${bakeSettings.aoRays},${bakeSettings.shareSkyVis ? 1 : 0},${bakeSettings.maxSupersample},${bakeSettings.sharpen ? 1 : 0},${bakeSettings.gamma},${bakeSettings.sunAzimuth},${bakeSettings.sunElevation}`;
+    // ptMeshQuality (Compile Mesh Asli/Ringan/Lowest) masuk cache key supaya
+    // ganti kualitas compile benar-benar me-rebake preview CPU.
+    const cacheKey = `${modeTag}|${targetAnim}|${dir8}|${useShadow ? 1 : 0}|${cols}|${ptSettings.ptMeshQuality}|${bakeSettings.sunIntensity},${bakeSettings.ambientIntensity},${bakeSettings.aoRays},${bakeSettings.shareSkyVis ? 1 : 0},${bakeSettings.maxSupersample},${bakeSettings.sharpen ? 1 : 0},${bakeSettings.gamma},${bakeSettings.sunAzimuth},${bakeSettings.sunElevation}`;
     let charMap = previewBakeCacheRef.current.get(previewSource);
     const hit = charMap?.get(cacheKey);
     if (hit) return hit;
@@ -597,9 +740,12 @@ export function VoxelGeneratorView({ lang, onBack, initialThemeId, initialTab, o
       angles: [dir8],
       anims: [targetAnim],
       framesPerClip: cols,
+      // Explicit override: clip.frames aset tidak boleh mengalahkan angka kolom preview.
+      clipFrames: { [targetAnim]: cols },
       pxPerVoxel: 1.0,
       groundShadow: useShadow,
       bakeSettings,
+      ptSettings,
     });
     const cw = Math.max(1, bakedNative.manifest.cellWidth ?? bakedNative.manifest.spriteSize);
     const ch = Math.max(1, bakedNative.manifest.cellHeight ?? bakedNative.manifest.spriteSize);
@@ -621,33 +767,41 @@ export function VoxelGeneratorView({ lang, onBack, initialThemeId, initialTab, o
     }
     charMap.set(cacheKey, res);
     return res;
-  }, [current, previewCharacter, showBreachedPreview, collapseKind, activeAnim, dir8, shadow, bakeSettings, selectedSlotDef, ptSettings.renderer, ptPreview]);
+    // ptSettings (bukan hanya .renderer): ganti Compile Mesh (ptMeshQuality) harus
+    // me-rebake preview CPU juga — dulu hanya renderer yang memicu recompute.
+  }, [current, previewCharacter, showBreachedPreview, collapseKind, activeAnim, dir8, shadow, bakeSettings, ptSettings, ptPreview, selectedSlotDef, previewClipFrames]);
 
   const ptPreviewMeta = useMemo(() => {
     const targetAnim = showBreachedPreview ? 'idle' : activeAnim;
     const clip = previewCharacter.animations?.[targetAnim];
-    const dur = showBreachedPreview ? 0 : (clip?.duration ?? 0);
-    const hasBlink = Boolean(
-      previewCharacter.lights && Object.values(previewCharacter.lights).some((l) => Boolean(l?.blink)),
-    );
+    const clipDur = showBreachedPreview ? 0 : (clip?.duration ?? 0);
+    const isFauna = !!selectedSlotDef?.id.startsWith('fauna.');
+    const dur = isFauna && clipDur > 0.01 ? clipDur / 2 : clipDur;
+    // Same per-clip budget as bakedPreview above.
+    const unitSlot =
+      !selectedSlotDef ||
+      selectedSlotDef.kind === 'character' ||
+      selectedSlotDef.kind === 'siege';
     const cols = showBreachedPreview
       ? 1
-      : dur > 0.01
-        ? selectedSlotDef?.kind === 'tree' || hasBlink
-          ? 4
-          : 2
+      : clipDur > 0.01
+        ? previewClipFrames(previewCharacter, targetAnim, isFauna, unitSlot, selectedSlotDef?.kind)
         : 1;
     const useShadow = showBreachedPreview ? true : shadow;
-    const key = `${previewCharacter.name}|${showBreachedPreview ? 1 : 0}|${collapseKind}|${targetAnim}|${dir8}|${useShadow ? 1 : 0}|${cols}|${JSON.stringify(bakeSettings)}|${JSON.stringify(ptSettings)}|${JSON.stringify(themeTerrainPalette)}`;
+    const v4Scale = (previewCharacter as { __v4?: { voxelScale?: number } }).__v4?.voxelScale ?? 1;
+    const key = `${previewCharacter.name}|${v4Scale}|${showBreachedPreview ? 1 : 0}|${collapseKind}|${targetAnim}|${dir8}|${useShadow ? 1 : 0}|${cols}|${JSON.stringify(bakeSettings)}|${JSON.stringify(ptSettings)}|${JSON.stringify(themeTerrainPalette)}`;
     return { targetAnim, dur, cols, useShadow, key };
-  }, [previewCharacter, showBreachedPreview, collapseKind, activeAnim, dir8, shadow, bakeSettings, ptSettings, themeTerrainPalette, selectedSlotDef]);
+  }, [previewCharacter, showBreachedPreview, collapseKind, activeAnim, dir8, shadow, bakeSettings, ptSettings, themeTerrainPalette, selectedSlotDef, previewClipFrames]);
 
   useEffect(() => {
     if (ptSettings.renderer !== 'webgl2') return;
     const ptRenderer = getSharedPTRenderer();
     if (!ptRenderer) return;
     const { targetAnim, dur, cols, useShadow, key } = ptPreviewMeta;
-    const cached = ptPreviewCacheRef.current.get(key);
+    // Cache per character OBJECT (not name) so re-pasting the same asset with a
+    // different voxelScale can never reuse the previous frame.
+    let charMap = ptPreviewCacheRef.current.get(previewCharacter);
+    const cached = charMap?.get(key);
     if (cached) {
       setPtPreview({ key, src: previewCharacter, data: cached });
       return;
@@ -662,6 +816,7 @@ export function VoxelGeneratorView({ lang, onBack, initialThemeId, initialTab, o
               angles: [dir8],
               anims: [targetAnim],
               framesPerClip: cols,
+              clipFrames: { [targetAnim]: cols },
               pxPerVoxel: 1.0,
               groundShadow: useShadow,
               bakeSettings,
@@ -681,11 +836,15 @@ export function VoxelGeneratorView({ lang, onBack, initialThemeId, initialTab, o
             dur,
             cols: Math.max(1, bakedPT.manifest.frames.length),
           };
-          if (ptPreviewCacheRef.current.size >= 16) {
-            const oldest = ptPreviewCacheRef.current.keys().next().value;
-            if (oldest !== undefined) ptPreviewCacheRef.current.delete(oldest);
+          if (!charMap) {
+            charMap = new Map();
+            ptPreviewCacheRef.current.set(previewCharacter, charMap);
           }
-          ptPreviewCacheRef.current.set(key, data);
+          if (charMap.size >= 16) {
+            const oldest = charMap.keys().next().value;
+            if (oldest !== undefined) charMap.delete(oldest);
+          }
+          charMap.set(key, data);
           setPtPreview({ key, src: previewCharacter, data });
         } catch {
           // WebGL2 PT failed — drop the stale frame so the CPU fallback takes
@@ -804,7 +963,8 @@ export function VoxelGeneratorView({ lang, onBack, initialThemeId, initialTab, o
     timeRef.current = 0;
   }, [pushSystem]);
 
-  // Paste a voxel asset JSON (or a theme file with `entries[].character`) straight into the preview.
+  // Paste a voxel asset JSON, a V4 mesh JSON (forge-mesh-v4 / Mars V4 / dustforge)
+  // or a theme file (`entries[].character` / `assetsV4[]` / `entries[].v4`) straight into the preview.
   const pasteJsonFromClipboard = useCallback(async () => {
     let text = '';
     try {
@@ -821,20 +981,81 @@ export function VoxelGeneratorView({ lang, onBack, initialThemeId, initialTab, o
     try {
       let parsed: unknown = JSON.parse(text);
       if (typeof parsed === 'string') parsed = JSON.parse(parsed);
+      const preferredSlot = slotChoice !== 'none' ? (resolveRegistryId(slotChoice) ?? slotChoice) : undefined;
+
+      // --- V4 mesh path: forge-mesh-v4, Mars V4 primitives, dustforge, assetsV4[],
+      // entries[].v4 or a studio theme that embeds the mesh in `character.__v4`.
+      const v4 = extractV4SourceFromPaste(parsed, preferredSlot);
+      if (v4) {
+        const assetLabel = String(v4.src.name ?? v4.src.id ?? 'aset');
+        const scaleText = window.prompt(
+          L(
+            `Skala V4 untuk "${assetLabel}" (1 = ukuran asli, 2 = 2× lebih besar):`,
+            `V4 scale for "${assetLabel}" (1 = original size, 2 = 2× larger):`,
+          ),
+          String(v4AssetScale(v4.src)),
+        );
+        if (scaleText === null) {
+          flashPasteNotice(L('Paste V4 dibatalkan', 'V4 paste cancelled'));
+          return;
+        }
+        const trimmedScale = scaleText.replace(',', '.').trim();
+        const parsedScale = trimmedScale === '' ? 1 : Number(trimmedScale);
+        if (!Number.isFinite(parsedScale) || parsedScale <= 0) {
+          flashPasteNotice(`${L('Skala V4 tidak valid', 'Invalid V4 scale')}: ${scaleText}`, true);
+          return;
+        }
+        const voxelScale = Math.round(Math.max(0.1, Math.min(8, parsedScale)) * 1000) / 1000;
+        // Store the requested scale in the V4 JSON; the voxelizer, AABB proxy framing
+        // and direct V4 renderer all read `voxelScale` (2 = asset twice as large).
+        v4.src.voxelScale = voxelScale;
+        const proxy = buildV4BoundsProxy(v4.src, { voxelCm: 10 }) as unknown as VoxelCharacter;
+        const regId = resolveRegistryId(String(v4.src.registryId ?? '')) ?? String(v4.src.registryId ?? '');
+        const def = regId ? VOXEL_REGISTRY_BY_ID[regId] : undefined;
+        setPasteHistory((prev) => {
+          if (prev[0]?.character === current) return prev;
+          return [
+            { id: uid(), at: Date.now(), label: current.name ?? L('Voxel', 'Voxel'), character: current },
+            ...prev,
+          ].slice(0, 25);
+        });
+        if (def) setSlotChoice(def.id);
+        applyCharacter(proxy);
+        soundFX.playClick();
+        const mode = ptSettings.v4RenderMode ?? (ptSettings.v4UsePT ? 'v4_pt' : 'v4_fast');
+        const rendererNote = ptSettings.renderer === 'canvas2d'
+          ? ` · ⚠ ${L('mesh V4 butuh Renderer WebGL2', 'V4 mesh needs the WebGL2 renderer')}`
+          : '';
+        const slotNote = def
+          ? ''
+          : ` · ⚠ ${L('pilih slot aset dulu (mis. prop.flora.tall) agar Apply ke Tema + Bake memakai aset ini', 'pick an asset slot first (e.g. prop.flora.tall) so Apply to Theme + Bake use this asset')}`;
+        flashPasteNotice(
+          `✓ ${L('JSON V4 ditempel', 'V4 JSON pasted')} (${v4.origin}): ${proxy.name ?? 'V4'} · ${L('skala', 'scale')} ×${voxelScale} · ${L('render', 'render')} ${mode}${rendererNote}${slotNote}`,
+          ptSettings.renderer === 'canvas2d' || !def,
+        );
+        return;
+      }
+
+      // --- Voxel path ---
       const container = parsed as {
         character?: unknown;
-        entries?: Array<{ character?: unknown }>;
+        entries?: Array<{ character?: unknown; registryId?: string }>;
       } | null;
+      const entries = Array.isArray(container?.entries) ? container.entries : [];
+      const preferredEntry = preferredSlot
+        ? entries.find((e) => (resolveRegistryId(String(e?.registryId ?? '')) ?? String(e?.registryId ?? '')) === preferredSlot)
+        : undefined;
       const candidate =
         (Array.isArray(parsed) ? (parsed[0] as { character?: unknown } | undefined)?.character : undefined) ??
         container?.character ??
-        (Array.isArray(container?.entries) ? container.entries[0]?.character : undefined) ??
+        preferredEntry?.character ??
+        entries[0]?.character ??
         parsed;
       const kind = inferKind(candidate as VoxelCharacter);
       const { character, fixes } = repairCharacter(candidate, kind);
       if (!character) {
         flashPasteNotice(
-          `${L('JSON bukan aset voxel valid', 'JSON is not a valid voxel asset')}: ${fixes.join(', ') || '—'}`,
+          `${L('JSON bukan aset voxel/V4 valid', 'JSON is not a valid voxel/V4 asset')}: ${fixes.join(', ') || '—'}`,
           true,
         );
         return;
@@ -865,7 +1086,7 @@ export function VoxelGeneratorView({ lang, onBack, initialThemeId, initialTab, o
       const msg = err instanceof Error ? err.message : String(err);
       flashPasteNotice(`${L('Paste JSON gagal', 'Paste JSON failed')}: ${msg}`, true);
     }
-  }, [applyCharacter, current, flashPasteNotice, lang]);
+  }, [applyCharacter, current, flashPasteNotice, lang, ptSettings, slotChoice]);
 
   // Restore a previous preview version; the current one goes back into the history (undo-able).
   const restorePasteVersion = useCallback((entryId: string) => {
@@ -1155,27 +1376,20 @@ export function VoxelGeneratorView({ lang, onBack, initialThemeId, initialTab, o
 
   const scheduleBakeAutoSave = useCallback(
     (
-      themeId: string,
-      nextBake: VoxelBakeSettings,
-      nextPt: VoxelPTBakeSettings,
-      nextUi?: ThemeUiTheme,
-      nextTextConfig?: VoxelThemeTextConfig,
+      _themeId: string,
+      _nextBake: VoxelBakeSettings,
+      _nextPt: VoxelPTBakeSettings,
+      _nextUi?: ThemeUiTheme,
+      _nextTextConfig?: VoxelThemeTextConfig,
     ) => {
-      pendingBakePayloadRef.current = {
-        themeId,
-        bakeSettings: nextBake,
-        ptSettings: nextPt,
-        uiTheme: nextUi,
-        textConfig: nextTextConfig,
-      };
+      // Disabled intentionally: server theme JSON is only updated via manual Save / Bake actions.
+      pendingBakePayloadRef.current = null;
       if (bakeAutoSaveTimerRef.current !== null) {
         window.clearTimeout(bakeAutoSaveTimerRef.current);
+        bakeAutoSaveTimerRef.current = null;
       }
-      bakeAutoSaveTimerRef.current = window.setTimeout(() => {
-        void flushPendingBakeSave();
-      }, 450);
     },
-    [flushPendingBakeSave],
+    [],
   );
 
   useEffect(() => {
@@ -1403,6 +1617,15 @@ export function VoxelGeneratorView({ lang, onBack, initialThemeId, initialTab, o
     markAutoSavedSettings(next, ptSettings, themeUiTheme);
   };
 
+  const setClipFrameOverride = (anim: string, value: number | null) => {
+    if (!selectedSlotDef) return;
+    const key = `${selectedSlotDef.id}:${anim}`;
+    const next = { ...(bakeSettings.clipFrames ?? {}) };
+    if (value === null) delete next[key];
+    else next[key] = Math.max(1, Math.min(8, Math.round(value)));
+    updateBakeSetting('clipFrames', Object.keys(next).length ? next : undefined);
+  };
+
   const updatePTSetting = <K extends keyof VoxelPTBakeSettings>(key: K, value: VoxelPTBakeSettings[K]) => {
     const next = normalizeVoxelPTBakeSettings({ ...ptSettings, [key]: value });
     setPTSettings(next);
@@ -1554,8 +1777,68 @@ export function VoxelGeneratorView({ lang, onBack, initialThemeId, initialTab, o
     }
   };
 
+  /** Apply current Lighting & Bake settings (bakeSettings + ptBakeSettings) to ALL server themes. */
+  const saveLightingBakeToAllThemes = async () => {
+    const targets = themes.map((t) => t.id).filter(Boolean);
+    if (targets.length === 0) return;
+    setBakeSaveBusy(true);
+    setServerError('');
+    if (bakeAutoSaveTimerRef.current !== null) {
+      window.clearTimeout(bakeAutoSaveTimerRef.current);
+      bakeAutoSaveTimerRef.current = null;
+    }
+    pendingBakePayloadRef.current = null;
+    try {
+      const normalized = normalizeVoxelBakeSettings(bakeSettings);
+      const normalizedPt = normalizeVoxelPTBakeSettings(ptSettings);
+      // Override frame per klip (`clipFrames`) milik tema lain dipertahankan —
+      // hanya tema terpilih yang membawa override-nya sendiri.
+      const baseBake: VoxelBakeSettings = { ...normalized };
+      delete baseBake.clipFrames;
+      let okCount = 0;
+      for (const tid of targets) {
+        let targetBake: VoxelBakeSettings = tid === selectedThemeId ? normalized : baseBake;
+        if (tid !== selectedThemeId) {
+          let existingClip: VoxelBakeSettings['clipFrames'];
+          try {
+            const data = await fetchServerVoxelTheme(tid);
+            existingClip = normalizeVoxelBakeSettings(data.bakeSettings ?? data.textConfig?.bakeSettings).clipFrames;
+          } catch {
+            // Gagal baca tema: lewati supaya override frame tema itu tidak terhapus.
+            continue;
+          }
+          if (existingClip) targetBake = { ...baseBake, clipFrames: existingClip };
+        }
+        await saveServerVoxelThemeBakeSettings(tid, targetBake, {
+          ptBakeSettings: normalizedPt,
+        });
+        writeLocalThemeBakeSettings(tid, targetBake);
+        writeLocalThemePTSettings(tid, normalizedPt);
+        okCount += 1;
+      }
+      setBakeSettings(normalized);
+      setPTSettings(normalizedPt);
+      setThemeSaveSnapshot({
+        bakeSettings: normalized,
+        ptSettings: normalizedPt,
+        uiTheme: themeUiTheme,
+        terrainPalette: normalizeThemeTerrainPalette(themeTerrainPalette),
+      });
+      pushSystem(
+        `${L('Setting Lighting & Bake berhasil diterapkan ke', 'Lighting & Bake settings applied to')} ${okCount} ${L('tema (palet tanah, warna UI & override frame tiap tema tetap terjaga).', 'themes (each theme keeps its own terrain palette, UI colors & frame overrides).')}`,
+      );
+      soundFX.playHorn();
+    } catch (err) {
+      setServerError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBakeSaveBusy(false);
+    }
+  };
+
   /** Bake ALL 36 game assets (selected theme overrides + defaults) into ONE 4096x4096 1:1 voxel atlas & publish to server! */
   const [exportingAtlas, setExportingAtlas] = useState(false);
+  /** Registry id yang sedang di-single-bake (tombol ⟳ per baris aset). */
+  const [singleBakeId, setSingleBakeId] = useState<string | null>(null);
   const bakeAbortRef = useRef<AbortController | null>(null);
 
   useEffect(() => {
@@ -1571,7 +1854,7 @@ export function VoxelGeneratorView({ lang, onBack, initialThemeId, initialTab, o
   };
 
   const bakeAndPublishServerAtlas = async (alsoDownloadLocal: boolean, fullBake = false) => {
-    if (exportingAtlas) return;
+    if (exportingAtlas || singleBakeId) return;
     if (bakeAutoSaveTimerRef.current !== null) {
       window.clearTimeout(bakeAutoSaveTimerRef.current);
       bakeAutoSaveTimerRef.current = null;
@@ -1611,7 +1894,7 @@ export function VoxelGeneratorView({ lang, onBack, initialThemeId, initialTab, o
       if (ctrl.signal.aborted) {
         throw new DOMException('Atlas bake dibatalkan.', 'AbortError');
       }
-      const { canvas, depthCanvas, manifest, stats } = await bakeDefaultThemeAtlas(
+      const { canvas, manifest, stats, sheetKeys } = await bakeDefaultThemeAtlas(
         1.0,
         library,
         (done, total, id) => {
@@ -1619,7 +1902,34 @@ export function VoxelGeneratorView({ lang, onBack, initialThemeId, initialTab, o
         },
         normalizedBake,
         syncUpdatedAt,
-        { fullBake, cacheScope: selectedThemeId, ptSettings, terrainPalette: normalizedPalette, signal: ctrl.signal },
+        {
+          fullBake,
+          cacheScope: selectedThemeId,
+          ptSettings,
+          terrainPalette: normalizedPalette,
+          signal: ctrl.signal,
+          // Incremental bake: tanya dulu — hanya aset cache-miss yang dibake.
+          confirmIncremental: ({ toBake, cachedCount, total }) => {
+            const list = toBake.length
+              ? toBake.slice(0, 10).join(', ') + (toBake.length > 10 ? `, … +${toBake.length - 10} lagi` : '')
+              : L('(semua aset masih valid di cache)', '(every asset is still cache-valid)');
+            // Cache sheet itu per-browser (IndexedDB), tidak ikut ke server —
+            // bake di PC lain tidak mengisi cache PC ini.
+            const emptyNote =
+              cachedCount === 0 && total > 0
+                ? `\n\n${L(
+                    'Catatan: cache bake di PC/browser ini kosong atau beda kunci (cache bake tidak ikut ke server). Bake ini = full bake di mesin ini, sekali saja — setelah ini inkremental jalan normal.',
+                    'Note: this PC/browser has an empty (or stale-keyed) bake cache — the sheet cache is local, not synced via the server. This run = a one-time full bake on this machine; incremental works normally afterwards.',
+                  )}`
+                : '';
+            return window.confirm(
+              L(
+                `Bake inkremental: ${toBake.length} dari ${total} aset akan dibake, ${cachedCount} dilewati (cache).\n\nAset yang dibake:\n${list}${emptyNote}\n\nLanjutkan bake?`,
+                `Incremental bake: ${toBake.length} of ${total} assets will be baked, ${cachedCount} skipped (cached).\n\nAssets to bake:\n${list}${emptyNote}\n\nContinue baking?`,
+              ),
+            );
+          },
+        },
       );
       if (ctrl.signal.aborted) {
         throw new DOMException('Atlas bake dibatalkan.', 'AbortError');
@@ -1628,27 +1938,27 @@ export function VoxelGeneratorView({ lang, onBack, initialThemeId, initialTab, o
         ? writeLightingBaseline(selectedThemeId, normalizedBake)
         : lightingBaseline;
       setLightingBaseline(nextBaseline);
-      const pngDataUrl = canvas.toDataURL('image/png');
-      const depthDataUrl = depthCanvas ? depthCanvas.toDataURL('image/png') : undefined;
+      const webpDataUrl = canvas.toDataURL('image/webp', 0.9);
       if (alsoDownloadLocal) {
-        download(pngDataUrl, `${selectedThemeId}-atlas.png`);
-        if (depthDataUrl) download(depthDataUrl, `${selectedThemeId}-atlas.depth.png`);
+        download(webpDataUrl, `${selectedThemeId}-atlas.webp`);
         downloadText(JSON.stringify(manifest, null, 2), `${selectedThemeId}-atlas.json`);
       } else {
         await saveServerVoxelThemeAtlas(selectedThemeId, {
           manifest,
-          pngDataUrl,
-          depthDataUrl,
+          webpDataUrl,
           activate: true,
         });
         await refreshServerThemes(selectedThemeId);
       }
+      // Prune sheet cache yatim: kunci lama dari frame count / ppv / lighting
+      // beda tidak dipakai lagi — IndexedDB tetap pas dengan bake terakhir.
+      void pruneBakeSheets(selectedThemeId, sheetKeys).catch(() => {});
       const totalBreached = VOXEL_ASSET_REGISTRY.filter(
         (d) => d.gameSlot.kind === 'structure' || d.id === 'siege.heavy_artillery' || d.id === 'siege.direct_artillery',
       ).length;
       pushSystem(
         alsoDownloadLocal
-          ? L(`Atlas 4096×4096 (ppv=${manifest.ppv}, semua aset & versi hancur) diunduh (PNG+JSON). ${stats.baked} dibake, ${stats.cached} dari cache.`, `4096×4096 atlas (ppv=${manifest.ppv}, all assets + breached ruins) downloaded (PNG+JSON). ${stats.baked} baked, ${stats.cached} from cache.`)
+          ? L(`Atlas 4096×4096 (ppv=${manifest.ppv}, semua aset & versi hancur) diunduh (WebP+JSON). ${stats.baked} dibake, ${stats.cached} dari cache.`, `4096×4096 atlas (ppv=${manifest.ppv}, all assets + breached ruins) downloaded (WebP+JSON). ${stats.baked} baked, ${stats.cached} from cache.`)
           : `${L('Atlas 4096×4096 dibake ke server & diaktifkan untuk tema', '4096×4096 atlas baked to server & activated for theme')} "${selectedThemeName}" (${selectedThemeId}, ppv=${manifest.ppv}, ${manifest.registryIds.length}/${VOXEL_ASSET_REGISTRY.length} ${L('aset', 'assets')} + ${totalBreached} ${L('reruntuhan', 'breached ruins')}, ${stats.baked} ${L('dibake', 'baked')} / ${stats.cached} ${L('cache', 'cached')}).`,
       );
       soundFX.playHorn();
@@ -1674,22 +1984,140 @@ export function VoxelGeneratorView({ lang, onBack, initialThemeId, initialTab, o
     }
   };
 
+  /**
+   * Single-asset bake: bake ulang HANYA satu aset lalu sisipkan hasilnya ke
+   * atlas server yang sudah ada (aset lain disalin apa adanya dari atlas lama,
+   * tidak di-bake ulang). Wajib sudah ada atlas (Full Bake sekali dulu).
+   */
+  const bakeSingleAssetToServer = async (registryId: string) => {
+    if (exportingAtlas || singleBakeId) return;
+    if (bakeAutoSaveTimerRef.current !== null) {
+      window.clearTimeout(bakeAutoSaveTimerRef.current);
+      bakeAutoSaveTimerRef.current = null;
+    }
+    pendingBakePayloadRef.current = null;
+    const ctrl = new AbortController();
+    bakeAbortRef.current = ctrl;
+    setSingleBakeId(registryId);
+    setServerError('');
+    setAtlasBakeStatus(`0/1 · ${registryId}`);
+    try {
+      const normalizedBake = normalizeVoxelBakeSettings(bakeSettings);
+      const normalizedPt = normalizeVoxelPTBakeSettings(ptSettings);
+      const normalizedPalette = normalizeThemeTerrainPalette(themeTerrainPalette);
+      let syncUpdatedAt: number | undefined;
+      try {
+        const savedMeta = await saveServerVoxelThemeBakeSettings(selectedThemeId, normalizedBake, {
+          ptBakeSettings: normalizedPt,
+          ...(themeUiTheme ? { uiTheme: themeUiTheme } : {}),
+          terrainPalette: normalizedPalette,
+          fallbackTextConfig: themeTextConfig,
+        });
+        syncUpdatedAt = savedMeta.updatedAt;
+        if (savedMeta.usedTextFallback) {
+          setThemeTextConfig((prev) => ({ ...prev, bakeSettings: normalizedBake, ptBakeSettings: normalizedPt }));
+        }
+        writeLocalThemeTerrainPalette(selectedThemeId, normalizedPalette);
+        setThemeSaveSnapshot({
+          bakeSettings: normalizedBake,
+          ptSettings: normalizedPt,
+          uiTheme: themeUiTheme,
+          terrainPalette: normalizedPalette,
+        });
+      } catch (err) {
+        console.warn('[bake] gagal menyimpan bakeSettings sebelum single bake:', err);
+      }
+      if (ctrl.signal.aborted) throw new DOMException('Bake aset dibatalkan.', 'AbortError');
+      const enc = encodeURIComponent(selectedThemeId);
+      const [webpRes, jsonRes] = await Promise.all([
+        fetch(`/api/voxel-themes/${enc}/atlas.webp`),
+        fetch(`/api/voxel-themes/${enc}/atlas.json`),
+      ]);
+      const imageRes = webpRes.ok ? webpRes : await fetch(`/api/voxel-themes/${enc}/atlas.png`);
+      if (!imageRes.ok || !jsonRes.ok) {
+        throw new Error(
+          L(
+            'Atlas server belum ada untuk tema ini — jalankan Full Bake dulu sekali, lalu single bake bisa dipakai.',
+            'No server atlas for this theme yet — run Full Bake once first; single bake works after that.',
+          ),
+        );
+      }
+      const baseManifest = (await jsonRes.json()) as ThemeAtlasManifest;
+      const atlasSize = typeof baseManifest.size === 'number' && baseManifest.size >= 512 ? baseManifest.size : 4096;
+      const baseCanvas = await loadAtlasCanvasFromBlob(await imageRes.blob(), atlasSize);
+      if (ctrl.signal.aborted) throw new DOMException('Bake aset dibatalkan.', 'AbortError');
+      setAtlasBakeStatus(`bake · ${registryId}`);
+      const single = await bakeDefaultThemeAtlas(
+        1.0,
+        library,
+        (done, total, id) => {
+          setAtlasBakeStatus(`${done}/${total} · ${id}`);
+        },
+        normalizedBake,
+        syncUpdatedAt,
+        {
+          fullBake: true,
+          cacheScope: selectedThemeId,
+          ptSettings,
+          terrainPalette: normalizedPalette,
+          signal: ctrl.signal,
+          onlyRegistryIds: [registryId],
+        },
+      );
+      if (ctrl.signal.aborted) throw new DOMException('Bake aset dibatalkan.', 'AbortError');
+      const merged = mergeSingleAssetAtlas({
+        baseManifest,
+        baseCanvas,
+        single: { canvas: single.canvas, manifest: single.manifest },
+        registryId,
+      });
+      const webpDataUrl = merged.canvas.toDataURL('image/webp', 0.9);
+      await saveServerVoxelThemeAtlas(selectedThemeId, {
+        manifest: merged.manifest,
+        webpDataUrl,
+        activate: activeThemeId === selectedThemeId,
+      });
+      await refreshServerThemes(selectedThemeId);
+      pushSystem(
+        `${L('Bake 1 aset selesai', 'Single-asset bake done')}: ${registryId} → ${L('atlas tema', 'theme atlas')} "${selectedThemeName}" (${merged.added} ${L('rect baru', 'new rects')}, ${merged.replaced} ${L('rect lama diganti', 'old rects replaced')}, ${L('total', 'total')} ${Object.keys(merged.manifest.rects).length} rect, ${single.stats.baked} ${L('sheet dibake', 'sheets baked')}).`,
+      );
+      soundFX.playHorn();
+    } catch (err) {
+      if (ctrl.signal.aborted || (err instanceof DOMException && err.name === 'AbortError')) {
+        pushSystem(L('Single bake aset dihentikan.', 'Single-asset bake stopped.'));
+      } else {
+        const msg = err instanceof Error ? err.message : String(err);
+        setServerError(`${L('Bake 1 aset gagal', 'Single-asset bake failed')}: ${msg}`);
+        pushSystem(`${L('Bake 1 aset gagal', 'Single-asset bake failed')}: ${msg}`, true);
+      }
+    } finally {
+      if (bakeAbortRef.current === ctrl) {
+        bakeAbortRef.current = null;
+      }
+      setSingleBakeId(null);
+      setAtlasBakeStatus('');
+    }
+  };
+
   const downloadBakedOrBakeAtlas = async () => {
     if (exportingAtlas) return;
     if (isServerAtlasReady) {
       try {
-        const [pngRes, jsonRes] = await Promise.all([
-          fetch(`/api/voxel-themes/${encodeURIComponent(selectedThemeId)}/atlas.png`),
-          fetch(`/api/voxel-themes/${encodeURIComponent(selectedThemeId)}/atlas.json`),
+        const enc = encodeURIComponent(selectedThemeId);
+        const [webpRes, jsonRes] = await Promise.all([
+          fetch(`/api/voxel-themes/${enc}/atlas.webp`),
+          fetch(`/api/voxel-themes/${enc}/atlas.json`),
         ]);
-        if (pngRes.ok && jsonRes.ok) {
-          const [pngBlob, jsonText] = await Promise.all([pngRes.blob(), jsonRes.text()]);
-          const pngUrl = URL.createObjectURL(pngBlob);
-          download(pngUrl, `${selectedThemeId}-atlas.png`);
-          setTimeout(() => URL.revokeObjectURL(pngUrl), 4000);
+        const imageRes = webpRes.ok ? webpRes : await fetch(`/api/voxel-themes/${enc}/atlas.png`);
+        const imageExt = webpRes.ok ? 'webp' : 'png';
+        if (imageRes.ok && jsonRes.ok) {
+          const [imgBlob, jsonText] = await Promise.all([imageRes.blob(), jsonRes.text()]);
+          const imgUrl = URL.createObjectURL(imgBlob);
+          download(imgUrl, `${selectedThemeId}-atlas.${imageExt}`);
+          setTimeout(() => URL.revokeObjectURL(imgUrl), 4000);
           downloadText(jsonText, `${selectedThemeId}-atlas.json`);
           pushSystem(
-            `${L('Atlas server sudah tersedia — langsung diunduh', 'Server atlas is already baked — downloaded directly')} (${selectedThemeId}-atlas.png/.json).`,
+            `${L('Atlas server sudah tersedia — langsung diunduh', 'Server atlas is already baked — downloaded directly')} (${selectedThemeId}-atlas.${imageExt}/.json).`,
           );
           soundFX.playClick();
           return;
@@ -1819,6 +2247,17 @@ export function VoxelGeneratorView({ lang, onBack, initialThemeId, initialTab, o
               <span>{L('LLM API', 'LLM API')}</span>
             </button>
           )}
+          {studioTab === 'assets' && (
+            <button
+              type="button"
+              onClick={() => { soundFX.playClick(); setChatHidden((v) => !v); }}
+              className={`px-2.5 py-1.5 text-xs rounded-sm flex items-center gap-1.5 ${chatHidden ? 'imperial-btn' : 'imperial-btn-primary'}`}
+              title={chatHidden ? L('Tampilkan panel chat', 'Show chat panel') : L('Sembunyikan panel chat', 'Hide chat panel')}
+            >
+              {chatHidden ? <PanelLeftOpen className="w-3.5 h-3.5" /> : <PanelLeftClose className="w-3.5 h-3.5" />}
+              <span>{chatHidden ? L('Tampilkan Chat', 'Show Chat') : L('Sembunyikan Chat', 'Hide Chat')}</span>
+            </button>
+          )}
         </div>
       </header>
 
@@ -1891,12 +2330,17 @@ export function VoxelGeneratorView({ lang, onBack, initialThemeId, initialTab, o
         </div>
       ) : (
       /* Body: 3-column layout (Left: Chat Agent | Center: Preview + Bake | Right: Theme & Asset List) */
-      <div className="flex-1 min-h-0 grid lg:grid-cols-12">
-        {/* Center (order-2 on desktop): compact settings above + preview without scrolling */}
-        <div className="lg:col-span-5 lg:order-2 overflow-y-auto p-2 space-y-1.5 min-h-0">
+      <div
+        ref={studioGridRef}
+        className="flex-1 min-h-0 grid studio-grid"
+        data-chat={chatHidden ? 'hidden' : 'shown'}
+        style={{ '--studio-chat-w': `${chatWidth}px` } as React.CSSProperties}
+      >
+        {/* Center (order-2 on desktop): preview first, then collapsible settings */}
+        <div className="lg:order-2 min-w-0 overflow-y-auto p-2 flex flex-col gap-1.5 min-h-0">
           {/* Compact Global Lighting & Ruin Tuning */}
-          <section className="imperial-panel p-2 rounded-sm space-y-1 text-[10px]">
-            <div className="flex items-center justify-between gap-1.5 flex-wrap">
+          <section className="order-2 imperial-panel p-2 rounded-sm space-y-1.5 text-[10px]">
+            <div className="flex items-center justify-between gap-1.5 flex-wrap pb-1.5 border-b border-[var(--ui-border)]/50">
               <div className="flex items-center gap-1.5 flex-wrap">
                 <span className="font-display text-[11px] font-bold text-[#F5DFAD] flex items-center gap-1">
                   <Settings2 className="w-3.5 h-3.5 text-[#D4A13E]" />
@@ -1905,7 +2349,7 @@ export function VoxelGeneratorView({ lang, onBack, initialThemeId, initialTab, o
                 <div className="flex items-center gap-0.5 rounded-sm bg-[var(--ui-inset)] p-0.5 border border-[var(--ui-border)]">
                   <button
                     type="button"
-                    onClick={() => setSettingTab('lighting')}
+                    onClick={() => { setSettingTab('lighting'); setSettingsCollapsed(false); }}
                     className={`px-2 py-0.5 text-[10px] rounded-sm ${settingTab === 'lighting' ? 'imperial-btn-primary font-bold' : 'text-[#B6A489] hover:text-[#F5DFAD]'}`}
                   >
                     {L('Lighting & Bake', 'Lighting & Bake')}
@@ -1914,6 +2358,7 @@ export function VoxelGeneratorView({ lang, onBack, initialThemeId, initialTab, o
                     type="button"
                     onClick={() => {
                       setSettingTab('ruin');
+                      setSettingsCollapsed(false);
                       if (!supportsBreachedPreview) {
                         loadRegistryPreset('structure.command_hq');
                       }
@@ -1927,6 +2372,7 @@ export function VoxelGeneratorView({ lang, onBack, initialThemeId, initialTab, o
                     type="button"
                   onClick={() => {
                     setSettingTab('palette');
+                    setSettingsCollapsed(false);
                     // Ryan 19 Des: tab Palet Tanah otomatis pakai latar Terrain (zoom 200%)
                     setPreviewBg('terrain');
                     setPreviewZoomPct(200);
@@ -1940,6 +2386,15 @@ export function VoxelGeneratorView({ lang, onBack, initialThemeId, initialTab, o
                     )}
                   </button>
                 </div>
+                <button
+                  type="button"
+                  onClick={() => { soundFX.playClick(); setSettingsCollapsed((v) => !v); }}
+                  className="imperial-btn px-1.5 py-0.5 text-[10px] rounded-sm flex items-center gap-1"
+                  title={settingsCollapsed ? L('Tampilkan pengaturan', 'Show settings') : L('Sembunyikan pengaturan', 'Hide settings')}
+                >
+                  {settingsCollapsed ? <ChevronDown className="w-3 h-3" /> : <ChevronUp className="w-3 h-3" />}
+                  <span>{settingsCollapsed ? L('Buka', 'Open') : L('Tutup', 'Close')}</span>
+                </button>
               </div>
               <div className="flex items-center gap-1">
                 <button
@@ -1969,9 +2424,25 @@ export function VoxelGeneratorView({ lang, onBack, initialThemeId, initialTab, o
                   <Save className={`w-3 h-3 ${themeSaveDirty ? 'animate-pulse' : ''}`} />
                   <span>{bakeSaveBusy ? L('Simpan…', 'Saving…') : L(`Simpan (${selectedThemeName})`, `Save (${selectedThemeName})`)}</span>
                 </button>
+                {settingTab === 'lighting' && themes.length > 1 && (
+                  <button
+                    type="button"
+                    onClick={() => void saveLightingBakeToAllThemes()}
+                    disabled={bakeSaveBusy || themeBusy}
+                    className="imperial-btn px-2 py-0.5 text-[10px] rounded-sm flex items-center gap-1 disabled:opacity-50 font-semibold border-[#59C48A]/70 text-[#9BE6B5] hover:bg-[#1B3324]"
+                    title={L(
+                      `Terapkan setting Lighting & Bake saat ini ke semua ${themes.length} tema (palet tanah & UI tiap tema tidak diubah)`,
+                      `Apply current Lighting & Bake settings to all ${themes.length} themes (terrain palettes & UI colors are preserved)`,
+                    )}
+                  >
+                    <Save className="w-3 h-3" />
+                    <span>{L('Simpan ke semua tema', 'Save to all themes')}</span>
+                  </button>
+                )}
               </div>
             </div>
 
+            {!settingsCollapsed && (<>
             {settingTab === 'palette' ? (
               <div className="border border-[var(--ui-border)] bg-[var(--ui-inset)] rounded-sm p-1.5 space-y-1.5">
                 <TerrainPaletteEditor
@@ -2188,6 +2659,126 @@ export function VoxelGeneratorView({ lang, onBack, initialThemeId, initialTab, o
                     />
                   </label>
 
+                  <label className="block pt-1" title={L('Pilih jalur render & bake untuk tema V4: Normal (ShadowMap cepat), PT (Path Tracing poligon), atau Voxelized PT (lewat jalur voxel teruji dengan Z-buffer & reruntuhan lengkap).', 'Choose render/bake mode for V4 themes: Normal (fast ShadowMap), PT (polygon Path Tracing), or Voxelized PT (proven voxel pipeline with full Z-buffer & ruins).')}>
+                    <div className="flex justify-between text-[#D6C5AA] leading-tight mb-0.5">
+                      <span>{L('Mode Render V4', 'V4 Render Mode')}</span>
+                    </div>
+                    <div className="relative flex items-center gap-1.5">
+                      <select
+                        value={ptSettings.v4RenderMode ?? (ptSettings.v4UsePT ? 'v4_pt' : 'v4_fast')}
+                        onChange={(e) => {
+                          const mode = e.target.value as 'v4_fast' | 'v4_pt' | 'v4_voxel';
+                          const next = normalizeVoxelPTBakeSettings({
+                            ...ptSettings,
+                            v4RenderMode: mode,
+                            v4UsePT: mode === 'v4_pt',
+                          });
+                          setPTSettings(next);
+                          writeLocalThemePTSettings(selectedThemeId, next);
+                          writePTBakeSettings(next);
+                          scheduleBakeAutoSave(selectedThemeId, bakeSettings, next, themeUiTheme, themeTextConfig);
+                          markAutoSavedSettings(bakeSettings, next, themeUiTheme);
+                        }}
+                        className="flex-1 bg-[#1C1610] text-[#F5DFAD] border border-[#D4A13E]/40 rounded-sm px-2 py-1 text-[11px]"
+                      >
+                        <option value="v4_fast">{L('V4 Normal (ShadowMap)', 'V4 Normal (ShadowMap)')}</option>
+                        <option value="v4_pt">{L('V4 PT (Path Tracing)', 'V4 PT (Path Tracing)')}</option>
+                        <option value="v4_voxel">{L('V4 → Voxelized (PT Voxel)', 'V4 → Voxelized (Voxel PT)')}</option>
+                      </select>
+                      <button
+                        onClick={() => setPtBvhPopupOpen(!ptBvhPopupOpen)}
+                        title={L('Setting BVH & optimasi V4 PT (port voxelgenerator-v4-bvh)', 'BVH & V4 PT optimization settings (voxelgenerator-v4-bvh port)')}
+                        className={`px-1.5 py-1 rounded-sm text-[10px] font-bold border ${ptBvhPopupOpen ? 'bg-[#D4A13E] text-[#1C1610] border-[#D4A13E]' : 'bg-[#1C1610] text-[#E6BA64] border-[#D4A13E]/40'}`}
+                      >⚙ BVH</button>
+                      {ptBvhPopupOpen && (
+                        <div className="absolute left-0 top-full mt-1 z-50 w-56 p-2 bg-[#201810] border border-[#D4A13E]/50 rounded-sm shadow-lg shadow-black/60 text-[10px] max-h-80 overflow-y-auto">
+                          <div className="text-[#E6BA64] font-bold pb-0.5">{L('Compile Mesh', 'Compile Mesh')}</div>
+                          <div className="text-[9px] text-[#8F7C62] pb-1.5 leading-snug">{L('Hanya untuk penampil mesh native V4 (pratinjau mesh di generator V4). Bake battle merender hasil voxelize — kualitas ini tidak memengaruhinya.', 'Native V4 mesh viewer only (mesh preview in the V4 generator). Battle bakes render the voxelized result — unaffected by this.')}</div>
+                          <div className="flex gap-1 pb-1.5">
+                            {(['full', 'balanced', 'lowest'] as const).map((q, qi) => (
+                              <button key={q} onClick={() => updatePTSetting('ptMeshQuality', q)}
+                                title={L('Kualitas tessellation mesh V4 di penampil mesh native (jumlah segmen lengkung): Asli 100%, Ringan 72%, Lowest 45%. Catatan: preview/bake battle merender hasil voxelize sehingga tidak terpengaruh.', 'V4 mesh tessellation quality in the native mesh viewer (curve segment count): Asli 100%, Ringan 72%, Lowest 45%. Note: battle preview/bake renders the voxelized result and is unaffected.')}
+                                className={`flex-1 px-1 py-0.5 rounded-sm border ${ptSettings.ptMeshQuality === q ? 'bg-[#D4A13E] text-[#1C1610] border-[#D4A13E] font-bold' : 'bg-[#1C1610] text-[#D6C5AA] border-[#D4A13E]/30'}`}>
+                                {[L('Asli', 'Asli'), L('Ringan', 'Light'), L('Lowest', 'Lowest')][qi]}
+                              </button>
+                            ))}
+                          </div>
+                          <div className="text-[#E6BA64] font-bold pb-1">{L('BVH & Optimasi V4 PT', 'BVH & V4 PT Optimization')}</div>
+                          <div className="text-[9px] text-[#8F7C62] pb-1.5">{L('Global Skip BVH — geometry bake ter-posed world-space (rope stackless traversal).', 'Global Skip BVH — bake geometry is world-posed (rope stackless traversal).')}</div>
+                          <label className="block pb-1">
+                            <div className="flex justify-between text-[#D6C5AA]"><span>{L('Metode Split', 'Split Method')}</span></div>
+                            <div className="flex gap-1 pt-0.5">
+                              {(['sah', 'mid'] as const).map((m) => (
+                                <button key={m} onClick={() => updatePTSetting('ptBvhSplit', m)}
+                                  className={`flex-1 px-1 py-0.5 rounded-sm border ${ptSettings.ptBvhSplit === m ? 'bg-[#D4A13E] text-[#1C1610] border-[#D4A13E] font-bold' : 'bg-[#1C1610] text-[#D6C5AA] border-[#D4A13E]/30'}`}>
+                                  {m.toUpperCase()}
+                                </button>
+                              ))}
+                            </div>
+                          </label>
+                          <label className="block pb-1">
+                            <div className="flex justify-between text-[#D6C5AA]"><span>{L('Leaf Size (Tri)', 'Leaf Size (Tri)')}</span><span className="font-mono-num text-[#E6BA64]">{ptSettings.ptBvhLeafSize}</span></div>
+                            <input type="range" min={1} max={8} step={1} value={ptSettings.ptBvhLeafSize}
+                              onChange={(e) => updatePTSetting('ptBvhLeafSize', Number(e.target.value))}
+                              className="w-full h-2 accent-[#D4A13E]" />
+                          </label>
+                          <label className="flex items-center gap-1.5 pb-1 text-[#D6C5AA]" title={L('3 texel/tri (48B, albedo di-pack 1 float) = hemat 25% bandwidth', '3 texels/tri (48B, albedo packed into 1 float) = 25% less bandwidth')}>
+                            <input type="checkbox" checked={ptSettings.ptPack3Texels} onChange={(e) => updatePTSetting('ptPack3Texels', e.target.checked)} className="accent-[#D4A13E]" />
+                            {L('3-Texel Bit-Pack (48B/tri)', '3-Texel Bit-Pack (48B/tri)')}
+                          </label>
+                          <label className="flex items-center gap-1.5 pb-1 text-[#D6C5AA]" title={L('Akumulasi SPP dalam beberapa pass ping-pong', 'Accumulate SPP across ping-pong passes')}>
+                            <input type="checkbox" checked={ptSettings.ptProgressive} onChange={(e) => updatePTSetting('ptProgressive', e.target.checked)} className="accent-[#D4A13E]" />
+                            {L('Progressive Ping-Pong', 'Progressive Ping-Pong')}
+                          </label>
+                          <label className="block pb-1">
+                            <div className="flex justify-between text-[#D6C5AA]"><span>{L('SPP per Pass', 'SPP per Pass')}</span><span className="font-mono-num text-[#E6BA64]">{ptSettings.ptSppPerPass}</span></div>
+                            <input type="range" min={1} max={16} step={1} value={ptSettings.ptSppPerPass}
+                              onChange={(e) => updatePTSetting('ptSppPerPass', Number(e.target.value))}
+                              className="w-full h-2 accent-[#D4A13E]" />
+                          </label>
+                          <label className="flex items-center gap-1.5 pb-1 text-[#D6C5AA]">
+                            <input type="checkbox" checked={ptSettings.ptQmcR2} onChange={(e) => updatePTSetting('ptQmcR2', e.target.checked)} className="accent-[#D4A13E]" />
+                            {L('QMC R2 Low-Discrepancy', 'QMC R2 Low-Discrepancy')}
+                          </label>
+                          <label className="flex items-center gap-1.5 pb-1 text-[#D6C5AA]">
+                            <input type="checkbox" checked={ptSettings.ptRussianRoulette} onChange={(e) => updatePTSetting('ptRussianRoulette', e.target.checked)} className="accent-[#D4A13E]" />
+                            {L('Russian Roulette Bounce', 'Russian Roulette Bounce')}
+                          </label>
+                          <label className="flex items-center gap-1.5 pb-1 text-[#D6C5AA]">
+                            <input type="checkbox" checked={ptSettings.ptAtrous} onChange={(e) => updatePTSetting('ptAtrous', e.target.checked)} className="accent-[#D4A13E]" />
+                            {L('A-Trous Wavelet 4-Pass', 'A-Trous Wavelet 4-Pass')}
+                          </label>
+                          <label className="flex items-center gap-1.5 text-[#D6C5AA]">
+                            <input type="checkbox" checked={ptSettings.ptShadowAnyHit} onChange={(e) => updatePTSetting('ptShadowAnyHit', e.target.checked)} className="accent-[#D4A13E]" />
+                            {L('Shadow anyHit Early-Out', 'Shadow anyHit Early-Out')}
+                          </label>
+                          <div className="pt-1.5 border-t border-[#D4A13E]/20 mt-1.5">
+                            <label className="flex items-center gap-1.5 text-[#D6C5AA] font-bold">
+                              <input type="checkbox" checked={ptSettings.ptBvhEnabled} onChange={(e) => updatePTSetting('ptBvhEnabled', e.target.checked)} className="accent-[#D4A13E]" />
+                              {L('BVH Aktif (OFF = brute-force lama)', 'BVH On (OFF = legacy brute-force)')}
+                            </label>
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  </label>
+
+                  <label
+                    className="flex items-center gap-1.5 pb-0.5 text-[#D6C5AA]"
+                    title={L(
+                      'Greedy Meshing (port voxelgenerator3): pada mode "V4 → Voxelized", face voxel se-warna se-plan digabung jadi quad besar lalu di-render/bake lewat Triangle PT V4 — primitif jauh lebih sedikit. OFF = jalur voxel per-voxel yang lama.',
+                      'Greedy Meshing (voxelgenerator3 port): in "V4 → Voxelized" mode, same-color coplanar voxel faces merge into large quads and render/bake through the V4 Triangle PT — far fewer primitives. OFF = legacy per-voxel path.',
+                    )}
+                  >
+                    <input
+                      type="checkbox"
+                      checked={ptSettings.v4GreedyMesh !== false}
+                      onChange={(e) => updatePTSetting('v4GreedyMesh', e.target.checked)}
+                      className="accent-[#D4A13E]"
+                    />
+                    {L('Greedy Meshing (V4 Voxel)', 'Greedy Meshing (V4 Voxel)')}
+                  </label>
+
                   <div className="flex items-end pb-0.5 text-[9px] text-[#8F7C62] font-mono-num">
                     WebGL2 PT · Lanczos · AO Cache
                   </div>
@@ -2327,12 +2918,115 @@ export function VoxelGeneratorView({ lang, onBack, initialThemeId, initialTab, o
                         className="w-full h-2.5 accent-[#D4A13E]" />
                     </label>
                   </div>
+                  {/* Frame animasi bake per klip (Ryan 22 Des 2026): Unit 4,
+                      Bangunan 2 (kedip lampu), Flora 4 (sway pohon, di-resample
+                      ke 8 key playback). Maks 8. Disimpan di bakeSettings.frames*.
+                      Mengubahnya otomatis invalidate cache sheet per aset. */}
+                  <div className="pt-1.5 border-t border-[var(--ui-border)]/50">
+                    <div className="text-[#E6BA64] text-[11px] font-semibold pb-1">
+                      {L('Frame Animasi per Klip (maks 8)', 'Animation Frames per Clip (max 8)')}
+                    </div>
+                    <div className="grid grid-cols-3 gap-x-3 gap-y-2">
+                      <label className="block">
+                        <div className="flex justify-between text-[#D6C5AA] leading-tight">
+                          <span title={L('Tentara & siege (fauna selalu 2 frame: pose langkah kiri/kanan)', 'Soldiers & siege (fauna always 2 frames: left/right stride poses)')}>{L('Unit', 'Units')}</span>
+                          <span className="font-mono-num text-[#E6BA64]">{bakeSettings.framesUnit}f</span>
+                        </div>
+                        <input type="range" min={1} max={8} step={1} value={bakeSettings.framesUnit}
+                          onChange={(e) => updateBakeSetting('framesUnit', Number(e.target.value))}
+                          className="w-full h-2.5 accent-[#D4A13E]" />
+                      </label>
+                      <label className="block">
+                        <div className="flex justify-between text-[#D6C5AA] leading-tight">
+                          <span title={L('Struktur dengan klip beranimasi (lampu kedip)', 'Structures with an animated clip (blinking lights)')}>{L('Bangunan', 'Buildings')}</span>
+                          <span className="font-mono-num text-[#E6BA64]">{bakeSettings.framesStructure}f</span>
+                        </div>
+                        <input type="range" min={1} max={8} step={1} value={bakeSettings.framesStructure}
+                          onChange={(e) => updateBakeSetting('framesStructure', Number(e.target.value))}
+                          className="w-full h-2.5 accent-[#D4A13E]" />
+                      </label>
+                      <label className="block">
+                        <div className="flex justify-between text-[#D6C5AA] leading-tight">
+                          <span title={L('Pohon (sway angin, di-resample ke 8 fase)', 'Trees (wind sway, resampled to 8 phases)')}>{L('Flora', 'Flora')}</span>
+                          <span className="font-mono-num text-[#E6BA64]">{bakeSettings.framesFlora}f</span>
+                        </div>
+                        <input type="range" min={1} max={8} step={1} value={bakeSettings.framesFlora}
+                          onChange={(e) => updateBakeSetting('framesFlora', Number(e.target.value))}
+                          className="w-full h-2.5 accent-[#D4A13E]" />
+                      </label>
+                    </div>
+                    {selectedSlotDef && animNames.length > 0 && (
+                      <div className="pt-2 mt-2 border-t border-[var(--ui-border)]/40">
+                        <div className="text-[10px] text-[#D6C5AA] pb-1">
+                          {L('Override frame per klip', 'Per-clip frame override')} ·{' '}
+                          <span className="font-mono-num text-[#E6BA64]">{selectedSlotDef.id}</span>
+                        </div>
+                        <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+                          {animNames.map((a) => {
+                            const key = `${selectedSlotDef.id}:${a}`;
+                            const ov = bakeSettings.clipFrames?.[key];
+                            return (
+                              <label key={a} className="flex items-center gap-1 text-[10px] text-[#D6C5AA]">
+                                <span className="font-mono-num">{a}</span>
+                                <select
+                                  value={ov ?? ''}
+                                  onChange={(e) => setClipFrameOverride(a, e.target.value === '' ? null : Number(e.target.value))}
+                                  title={L('Auto = ikut clip.frames aset atau slider kategori', 'Auto = use asset clip.frames or category slider')}
+                                  className="imperial-inset px-1 py-0.5 text-[10px] rounded-sm text-[#F5DFAD]"
+                                >
+                                  <option value="">auto ({assetClipFrames(a)}f)</option>
+                                  {[1, 2, 3, 4, 5, 6, 7, 8].map((n) => (
+                                    <option key={n} value={n}>{n}f</option>
+                                  ))}
+                                </select>
+                              </label>
+                            );
+                          })}
+                        </div>
+                        <div className="text-[10px] pt-1 text-[#8F7C62]">
+                          {L('Override ini menang atas clip.frames aset & slider kategori; Preview Bake langsung memakainya. Klik Simpan/Bake untuk menyimpannya ke tema.', 'This override wins over asset clip.frames & category sliders; Preview Bake uses it immediately. Click Save/Bake to persist it to the theme.')}
+                        </div>
+                      </div>
+                    )}
+                    <div className="text-[10px] pt-1 text-[#8F7C62]">
+                      {L('Playback otomatis menyesuaikan: aset N-frame diputar penuh, cache bake lama per aset otomatis invalid.', 'Playback adapts automatically: N-frame assets play in full; stale per-asset bake caches invalidate themselves.')}
+                    </div>
+                  </div>
                   <div className={`text-[10px] pt-1 ${atlasAreaPct !== null && atlasAreaPct > 100 ? 'text-red-400 font-semibold' : atlasAreaPct !== null && atlasAreaPct > 90 ? 'text-yellow-300' : 'text-[#8F7C62]'}`}>
                     {atlasAreaPct !== null
                       ? atlasAreaPct > 100
                         ? L(`Perkiraan luas atlas: ${atlasAreaPct.toFixed(1)}% — TIDAK MUAT di 4096×4096! Turunkan salah satu slider lalu Full Bake ulang.`, `Estimated atlas area: ${atlasAreaPct.toFixed(1)}% — DOES NOT FIT 4096×4096! Lower a slider, then Full Bake again.`)
                         : L(`Perkiraan luas atlas: ${atlasAreaPct.toFixed(1)}% dari 4096×4096 (dari manifest atlas tema ini).`, `Estimated atlas area: ${atlasAreaPct.toFixed(1)}% of 4096×4096 (from this theme's atlas manifest).`)
                       : L('Perkiraan luas atlas: belum ada atlas tema ini — bake sekali dulu. Default 1/1/2/0.5 terukur 82–93% di tema lain.', 'Estimated atlas area: no atlas for this theme yet — bake once first. Default 1/1/2/0.5 measured 82–93% on other themes.')}
+                  </div>
+                  {/* Voxelisasi flora: berapa lapisan voxel terbawah dibuang (akar
+                      mengambang). Disimpan di bakeSettings.floraCropVox (default 2). */}
+                  <div className="pt-1.5 border-t border-[var(--ui-border)]/50">
+                    <div className="flex justify-between text-[#D6C5AA] leading-tight">
+                      <span
+                        title={L(
+                          'Jumlah lapisan voxel terbawah yang dibuang pada flora besar (pohon/rumpun) saat voxelisasi V4. 0 = jangan crop, supaya rumput kecil & akar tidak hilang.',
+                          'Bottom voxel layers removed from large flora (trees/shrubs) during V4 voxelization. 0 = no crop, so small grass & roots stay intact.',
+                        )}
+                      >
+                        {L('Flora crop', 'Flora crop')}
+                      </span>
+                      <span className="font-mono-num text-[#E6BA64]">{bakeSettings.floraCropVox} vox</span>
+                    </div>
+                    <input
+                      type="range"
+                      min={0}
+                      max={8}
+                      step={1}
+                      value={bakeSettings.floraCropVox}
+                      onChange={(e) => updateBakeSetting('floraCropVox', Number(e.target.value))}
+                      className="w-full h-2.5 accent-[#D4A13E]"
+                    />
+                    <div className="text-[10px] text-[#8F7C62]">
+                      {bakeSettings.floraCropVox === 0
+                        ? L('Tidak crop flora besar — akar & rumput kecil tetap utuh.', 'No large-flora crop — roots & small grass stay intact.')
+                        : L('Default 2. 0 = jangan crop flora besar (rumput kecil selalu aman).', 'Default 2. 0 = no large-flora crop (small grass is always safe).')}
+                    </div>
                   </div>
                 </div>
               </div>
@@ -2427,13 +3121,30 @@ export function VoxelGeneratorView({ lang, onBack, initialThemeId, initialTab, o
                       className="w-full h-2.5 accent-[#D4A13E]"
                     />
                   </label>
+
+                  <label className="block" title={L('Resolusi voxelisasi versi HANCUR (multiplier ppv). 0.3 = grid ~33cm — bangunan berat tetap ringan saat collapse. 1 = resolusi penuh (berat!). Dipakai preview & baking.', 'Ruined-version voxelization resolution (ppv multiplier). 0.3 = ~33cm grid — heavy buildings stay light on collapse. 1 = full resolution (heavy!). Used in preview & baking.')}>
+                    <div className="flex justify-between text-[#D6C5AA] leading-tight">
+                      <span>{L('Resolusi Voxel Hancur', 'Ruined Voxel Resolution')}</span>
+                      <span className="font-mono-num text-[#E6BA64]">{bakeSettings.ruinVoxelPpv.toFixed(2)}×</span>
+                    </div>
+                    <input
+                      type="range"
+                      min={0.1}
+                      max={1}
+                      step={0.05}
+                      value={bakeSettings.ruinVoxelPpv}
+                      onChange={(e) => updateBakeSetting('ruinVoxelPpv', Number(e.target.value))}
+                      className="w-full h-2.5 accent-[#D4A13E]"
+                    />
+                  </label>
                 </div>
               </div>
             )}
+            </>)}
           </section>
 
           {/* Preview */}
-          <section className="imperial-panel p-2.5 rounded-sm space-y-1.5">
+          <section className="order-1 imperial-panel p-2.5 rounded-sm space-y-1.5">
             <div className="flex items-center justify-between gap-2 flex-wrap">
               <h2 className="font-display text-xs font-bold text-[#F5DFAD] flex items-center gap-1.5">
                 <Box className="w-3.5 h-3.5 text-[#D4A13E]" />
@@ -2441,7 +3152,7 @@ export function VoxelGeneratorView({ lang, onBack, initialThemeId, initialTab, o
                 <span className="text-[10px] font-mono-num px-1.5 py-0.5 rounded-sm bg-[var(--ui-inset)] border border-[var(--ui-border)] text-[#E6BA64]">
                   {previewBg === 'terrain'
                     ? `${L('Terrain Dummy · tanpa flora/fauna', 'Dummy Terrain · no flora/fauna')} · ${previewZoomPct}%`
-                    : `${slotChoice !== 'none' ? slotChoice : (current.name ?? 'Voxel')} · ${bakedPreview.cw}×${bakedPreview.ch}px (${bakedPreview.cols}f · ${previewZoomPct}%)`}
+                    : `${slotChoice !== 'none' ? slotChoice : (current.name ?? 'Voxel')} · ${bakedPreview.cw}×${bakedPreview.ch}px (${bakedPreview.cols}f · ${previewZoomPct}%)${currentV4Scale !== 1 ? ` · V4 ×${currentV4Scale}` : ''}`}
                 </span>
               </h2>
               <div className="flex items-center gap-1.5 flex-1 min-w-[160px] max-w-[260px]">
@@ -2480,7 +3191,7 @@ export function VoxelGeneratorView({ lang, onBack, initialThemeId, initialTab, o
                   </div>
                 )}
                 {!showBreachedPreview && animNames.map((a) => (
-                  <button key={a} onClick={() => { setPreviewAnim(a); timeRef.current = 0; }} className={`px-1.5 py-0.5 text-[10px] rounded-sm ${a === activeAnim ? 'imperial-btn-primary' : 'imperial-btn'}`}>{a}</button>
+                  <button key={a} onClick={() => { setPreviewAnim(a); timeRef.current = 0; }} className={`px-1.5 py-0.5 text-[10px] rounded-sm ${a === activeAnim ? 'imperial-btn-primary' : 'imperial-btn'}`} title={L('Jumlah frame bake klip ini', 'Baked frame count for this clip')}>{a} <span className="opacity-70 font-mono-num">{assetClipFrames(a)}f</span></button>
                 ))}
               </div>
             </div>
@@ -2512,6 +3223,7 @@ export function VoxelGeneratorView({ lang, onBack, initialThemeId, initialTab, o
                     zoomPct={previewZoomPct}
                     fakeVoxel={fakeVoxel}
                     terrainDetail={detailNoise}
+                    grassShader={grassShader}
                     fillWidth={previewBoxSize.w}
                     fillHeight={previewBoxSize.h}
                   />
@@ -2617,6 +3329,14 @@ export function VoxelGeneratorView({ lang, onBack, initialThemeId, initialTab, o
               >
                 {L('Detail Noise', 'Detail Noise')} {detailNoise ? 'ON' : 'OFF'}
               </button>
+              <button
+                type="button"
+                onClick={toggleGrassShader}
+                className={`px-1.5 py-0.5 rounded-sm ${grassShader ? 'imperial-btn-primary' : 'imperial-btn'}`}
+                title={L('Shader rumput: garis bilah rumput berdiri di area hijau, bawah gelap dan atas terang (setting render game)', 'Grass shader: standing grass blade lines in green areas, darker at the bottom and lighter at the top (game render setting)')}
+              >
+                {L('Rumput', 'Grass')} {grassShader ? 'ON' : 'OFF'}
+              </button>
               <label className="flex items-center gap-1 ml-1 text-[#D6C5AA]"><input type="checkbox" checked={shadow} onChange={(e) => setShadow(e.target.checked)} className="accent-[#D4A13E]" /> Shadow</label>
             </div>
 
@@ -2646,7 +3366,7 @@ export function VoxelGeneratorView({ lang, onBack, initialThemeId, initialTab, o
                   type="button"
                   onClick={() => void pasteJsonFromClipboard()}
                   className="imperial-btn px-2 py-1 text-[10px] rounded-sm flex items-center gap-1"
-                  title={L('Tempel JSON aset voxel dari clipboard ke preview', 'Paste voxel asset JSON from clipboard into the preview')}
+                  title={L('Tempel JSON aset voxel atau V4 (forge-mesh-v4 / Mars V4 / dustforge / assetsV4[]) dari clipboard ke preview', 'Paste voxel or V4 asset JSON (forge-mesh-v4 / Mars V4 / dustforge / assetsV4[]) from clipboard into the preview')}
                 >
                   <ClipboardPaste className="w-3 h-3" /> Paste json
                 </button>
@@ -2709,7 +3429,7 @@ export function VoxelGeneratorView({ lang, onBack, initialThemeId, initialTab, o
         </div>
 
         {/* Right (order-3 on desktop): Server Voxel Themes & Always-Visible Asset List */}
-        <div className="lg:col-span-3 lg:order-3 overflow-y-auto p-3 space-y-3 min-h-0 border-t lg:border-t-0 lg:border-l border-[var(--ui-border)] bg-[var(--ui-panel-deep)]">
+        <div className="lg:order-3 min-w-0 overflow-y-auto p-3 space-y-3 min-h-0 border-t lg:border-t-0 lg:border-l border-[var(--ui-border)] bg-[var(--ui-panel-deep)]">
           <section className="imperial-panel p-3 rounded-sm space-y-2.5">
             <div className="flex items-center justify-between gap-2 flex-wrap">
               <h3 className="font-display text-xs font-bold text-[#F5DFAD] flex items-center gap-1.5">
@@ -2989,6 +3709,36 @@ export function VoxelGeneratorView({ lang, onBack, initialThemeId, initialTab, o
                 })}
               </div>
 
+              <div className="flex items-center gap-1.5 pt-1">
+                <button
+                  type="button"
+                  onClick={async (ev) => {
+                    const btn = ev.currentTarget;
+                    const origText = btn.textContent || 'Bake Musik (.ogg)';
+                    btn.disabled = true;
+                    try {
+                      soundFX.setThemeAudio(themeMusic ?? null, themeSfx ?? null, selectedThemeId);
+                      const res = await soundFX.bakeThemeMusicToServer(selectedThemeId, (slot, idx, total) => {
+                        btn.textContent = `Baking ${slot} (${idx}/${total})…`;
+                      });
+                      const mb = (res.totalBytes / (1024 * 1024)).toFixed(1);
+                      btn.textContent = `✓ ${res.saved.length} OGG (${mb} MB)`;
+                      pushSystem(`${L('Musik tema berhasil dibake ke server OGG', 'Theme music baked to server OGG')}: ${res.saved.join(', ')} (${mb} MB).`);
+                      setTimeout(() => { btn.textContent = origText; }, 3000);
+                    } catch (err) {
+                      btn.textContent = origText;
+                      pushSystem(`${L('Bake musik OGG gagal', 'OGG music bake failed')}: ${err instanceof Error ? err.message : String(err)}`);
+                    } finally {
+                      btn.disabled = false;
+                    }
+                  }}
+                  className="imperial-btn px-2 py-1 rounded-sm text-[10px] font-bold text-[#F5DFAD] disabled:opacity-50"
+                  title={L('Render offline 4 lagu tema lalu encode langsung ke .ogg di server (CPU 0.1%, tanpa stutter saat perang)', 'Offline-render all 4 theme music tracks and encode them directly to server .ogg files (0.1% CPU, zero stutter in battle)')}
+                >
+                  Bake Musik (.ogg)
+                </button>
+              </div>
+
               <div className="flex flex-wrap gap-1 pt-1 border-t border-[#2E2012]">
                 <span className="text-[#8F7C62] flex items-center gap-1 mr-0.5">
                   <Volume2 className="w-3 h-3" /> SFX:
@@ -3036,8 +3786,17 @@ export function VoxelGeneratorView({ lang, onBack, initialThemeId, initialTab, o
             </div>
 
             <p className="text-[10px] text-[#8F7C62]">
-              {L('Mode review tema (read-only): klik aset di bawah untuk inspeksi preview. Pembuatan/revisi aset dilakukan agen eksternal via VOXEL_ASSET_CONTRACT.md.', 'Read-only theme review: click any asset below to inspect its baked preview. Asset authoring/edits are done by an external agent via VOXEL_ASSET_CONTRACT.md.')}
+              {L('Mode review tema (read-only): klik aset di bawah untuk inspeksi preview. Pembuatan/revisi aset dilakukan agen eksternal via VOXEL_ASSET_CONTRACT.md. Ikon ⟳ di tiap baris = bake ulang aset itu SAJA ke atlas server (aset lain tidak disentuh).', 'Read-only theme review: click any asset below to inspect its baked preview. Asset authoring/edits are done by an external agent via VOXEL_ASSET_CONTRACT.md. The ⟳ icon on each row = rebake ONLY that asset into the server atlas (other assets untouched).')}
             </p>
+
+            {singleBakeId && (
+              <p className="text-[10px] text-[#E6BA64]">
+                {L('Single bake', 'Single bake')}: {singleBakeId}{atlasBakeStatus ? ` · ${atlasBakeStatus}` : ''}
+                <button type="button" onClick={stopAtlasBake} className="ml-2 underline hover:text-[#FFE484]">
+                  {L('Stop', 'Stop')}
+                </button>
+              </p>
+            )}
 
             <input
               value={assetSearchQuery}
@@ -3059,43 +3818,67 @@ export function VoxelGeneratorView({ lang, onBack, initialThemeId, initialTab, o
                 const entry = libraryByRegistryId.get(d.id);
                 const isActiveSlot = slotChoice === d.id;
                 const displayTitle = entry?.name ?? (lang === 'en' ? d.label.en : d.label.id);
-                const partCount = entry ? Object.keys(entry.character.parts ?? {}).length : undefined;
+                const partCount = entry?.character ? Object.keys(entry.character.parts ?? {}).length : undefined;
+                const isBakingThis = singleBakeId === d.id;
+                const canSingleBake = !!selectedThemeSummary?.hasBakedAtlas;
                 return (
-                  <button
+                  <div
                     key={d.id}
-                    type="button"
-                    onClick={() => loadRegistryPreset(d.id)}
-                    className={`w-full flex items-center gap-2 imperial-inset px-2.5 py-2 rounded-sm text-[11px] text-left transition-colors ${
+                    className={`flex items-stretch imperial-inset rounded-sm transition-colors ${
                       isActiveSlot
                         ? 'border-[#FFE484] bg-[#362714]'
                         : 'hover:border-[#D4A13E]/60'
                     }`}
                   >
-                    <div className="flex-1 min-w-0">
-                      <div className="font-bold text-[#F5DFAD] truncate">{displayTitle}</div>
-                      <div className="text-[#8F7C62] text-[10px] truncate">
-                        {partCount != null ? `${partCount} parts · ` : ''}{d.id}
-                      </div>
-                    </div>
-                    <span
-                      className={`text-[9px] px-1.5 py-0.5 rounded-sm shrink-0 ${
-                        entry
-                          ? 'bg-[#2D4B26] text-[#9EE896]'
-                          : 'bg-[#261B12] text-[#8F7C62]'
-                      }`}
+                    <button
+                      type="button"
+                      onClick={() => loadRegistryPreset(d.id)}
+                      className="flex-1 min-w-0 flex items-center gap-2 px-2.5 py-2 text-[11px] text-left"
                     >
-                      {entry ? '✓' : 'Default'}
-                    </span>
-                  </button>
+                      <div className="flex-1 min-w-0">
+                        <div className="font-bold text-[#F5DFAD] truncate">{displayTitle}</div>
+                        <div className="text-[#8F7C62] text-[10px] truncate">
+                          {partCount != null ? `${partCount} parts · ` : ''}{d.id}
+                        </div>
+                      </div>
+                      <span
+                        className={`text-[9px] px-1.5 py-0.5 rounded-sm shrink-0 ${
+                          entry
+                            ? 'bg-[#2D4B26] text-[#9EE896]'
+                            : 'bg-[#261B12] text-[#8F7C62]'
+                        }`}
+                      >
+                        {entry ? '✓' : 'Default'}
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        soundFX.playClick();
+                        void bakeSingleAssetToServer(d.id);
+                      }}
+                      disabled={exportingAtlas || !!singleBakeId || !canSingleBake}
+                      title={
+                        canSingleBake
+                          ? L('Bake ulang HANYA aset ini ke atlas server (aset lain tidak disentuh)', 'Rebake ONLY this asset into the server atlas (other assets untouched)')
+                          : L('Belum ada atlas server — jalankan Full Bake dulu sekali', 'No server atlas yet — run Full Bake once first')
+                      }
+                      className="w-7 shrink-0 flex items-center justify-center border-l border-[var(--ui-border)]/50 text-[#E6BA64] hover:bg-[#3A2714] disabled:opacity-35 disabled:cursor-not-allowed"
+                    >
+                      <RefreshCw className={`w-3 h-3 ${isBakingThis ? 'animate-spin' : ''}`} />
+                    </button>
+                  </div>
                 );
               })}
             </div>
           </section>
         </div>
 
-        {/* Left (order-1 on desktop): multi-tab Chat / Image-to-Voxel */}
+        {/* Left (order-1 on desktop): multi-tab Chat / Image-to-Voxel — bisa disembunyikan & di-resize */}
+        {!chatHidden && (
         <div
-          className="lg:col-span-4 lg:order-1 flex flex-col min-h-[420px] lg:min-h-0 border-t lg:border-t-0 lg:border-r border-[#594126] bg-[#171008]"
+          className="relative lg:order-1 min-w-0 flex flex-col min-h-[420px] lg:min-h-0 border-t lg:border-t-0 lg:border-r border-[#594126] bg-[#171008]"
           onDragEnter={(e) => {
             if (leftTab !== 'image') return;
             e.preventDefault(); e.stopPropagation();
@@ -3347,7 +4130,34 @@ export function VoxelGeneratorView({ lang, onBack, initialThemeId, initialTab, o
             </div>
           </div>
           </>)}
+          <div
+            role="separator"
+            aria-orientation="vertical"
+            aria-label={L('Ubah lebar panel chat', 'Resize chat panel')}
+            title={L('Tarik untuk mengubah lebar panel chat', 'Drag to resize chat panel')}
+            onPointerDown={(e) => {
+              e.preventDefault();
+              chatResizingRef.current = true;
+              try { (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId); } catch {}
+            }}
+            onPointerMove={(e) => {
+              if (!chatResizingRef.current) return;
+              const rect = studioGridRef.current?.getBoundingClientRect();
+              if (!rect) return;
+              const maxW = Math.max(260, Math.min(760, rect.width - 560));
+              const next = Math.max(220, Math.min(maxW, e.clientX - rect.left));
+              setChatWidth(next);
+            }}
+            onPointerUp={(e) => {
+              chatResizingRef.current = false;
+              try { (e.currentTarget as HTMLElement).releasePointerCapture(e.pointerId); } catch {}
+            }}
+            onPointerCancel={() => { chatResizingRef.current = false; }}
+            className="hidden lg:block absolute top-0 -right-[3px] bottom-0 w-1.5 cursor-col-resize z-20 rounded-full hover:bg-[#D4A13E]/50 active:bg-[#D4A13E] transition-colors"
+            style={{ touchAction: 'none' }}
+          />
         </div>
+        )}
       </div>
       )}
       {showTextEditor && (

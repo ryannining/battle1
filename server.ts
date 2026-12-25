@@ -85,14 +85,20 @@ function resolveThemePath(id: string): string | null {
   return resolved;
 }
 
-function resolveThemeAtlasPaths(id: string): { jsonPath: string; pngPath: string; depthPath: string } | null {
+function resolveThemeAtlasPaths(id: string): { jsonPath: string; webpPath: string; pngPath: string } | null {
   const safeId = sanitizeThemeId(id);
   if (!safeId) return null;
   const jsonPath = path.resolve(THEMES_DIR, `${safeId}.atlas.json`);
+  const webpPath = path.resolve(THEMES_DIR, `${safeId}.atlas.webp`);
   const pngPath = path.resolve(THEMES_DIR, `${safeId}.atlas.png`);
-  const depthPath = path.resolve(THEMES_DIR, `${safeId}.atlas.depth.png`);
-  if (!jsonPath.startsWith(THEMES_DIR + path.sep) || !pngPath.startsWith(THEMES_DIR + path.sep) || !depthPath.startsWith(THEMES_DIR + path.sep)) return null;
-  return { jsonPath, pngPath, depthPath };
+  if (
+    !jsonPath.startsWith(THEMES_DIR + path.sep) ||
+    !webpPath.startsWith(THEMES_DIR + path.sep) ||
+    !pngPath.startsWith(THEMES_DIR + path.sep)
+  ) {
+    return null;
+  }
+  return { jsonPath, webpPath, pngPath };
 }
 
 interface StoredThemeMeta {
@@ -295,6 +301,42 @@ async function readThemeFile(id: string): Promise<StoredThemePayload | null> {
   }
 }
 
+interface BakedAtlasManifestLike {
+  measurements?: { unitFootprints?: Record<string, number> };
+  runtime?: Record<string, unknown>;
+}
+
+async function readAtlasManifest(id: string): Promise<BakedAtlasManifestLike | null> {
+  const atlasPaths = resolveThemeAtlasPaths(id);
+  if (!atlasPaths) return null;
+  try {
+    const raw = await fs.readFile(atlasPaths.jsonPath, 'utf8');
+    return JSON.parse(raw) as BakedAtlasManifestLike;
+  } catch {
+    return null;
+  }
+}
+
+/** Attach baked measurements/runtime data from atlas JSON to a theme API response. */
+async function withBakedThemeData(
+  id: string,
+  theme: Record<string, unknown>,
+): Promise<Record<string, unknown>> {
+  const man = await readAtlasManifest(id);
+  if (!man) return theme;
+  const out: Record<string, unknown> = { ...theme };
+  const fp = man.measurements?.unitFootprints;
+  if (fp && Object.keys(fp).length > 0) out.unitFootprints = fp;
+  const rt = man.runtime;
+  if (rt && typeof rt === 'object') {
+    if (!Array.isArray(out.entries) || out.entries.length === 0) {
+      const runtimeEntries = (rt as { entries?: unknown }).entries;
+      if (Array.isArray(runtimeEntries) && runtimeEntries.length > 0) out.entries = runtimeEntries;
+    }
+  }
+  return out;
+}
+
 const _themeWriteQueues = new Map<string, Promise<void>>();
 let _tmpSeq = 0;
 
@@ -315,12 +357,56 @@ function writeJsonAtomic(filePath: string, data: unknown): Promise<void> {
 
 const VALID_MUSIC_SLOTS = new Set(['menu', 'battle', 'victory', 'defeat']);
 
-function resolveThemeMusicWavPath(id: string, slot: string): string | null {
+function resolveThemeMusicPath(id: string, slot: string, ext: 'ogg' | 'wav' | 'mp3'): string | null {
   const safeId = sanitizeThemeId(id);
   if (!safeId || !VALID_MUSIC_SLOTS.has(slot)) return null;
-  const wavPath = path.resolve(THEMES_DIR, `${safeId}.music.${slot}.wav`);
-  if (!wavPath.startsWith(THEMES_DIR + path.sep)) return null;
-  return wavPath;
+  const filePath = path.resolve(THEMES_DIR, `${safeId}.music.${slot}.${ext}`);
+  if (!filePath.startsWith(THEMES_DIR + path.sep)) return null;
+  return filePath;
+}
+
+/** Convert baked WAV bytes to OGG Vorbis (ffmpeg) and atomically replace outOggPath. */
+async function saveOggFromWavBuffer(outOggPath: string, wavBuf: Buffer): Promise<void> {
+  const tmpWav = `${outOggPath}.${process.pid}.${++_tmpSeq}.tmp.wav`;
+  const tmpOgg = `${outOggPath}.${process.pid}.${++_tmpSeq}.tmp.ogg`;
+  await fs.writeFile(tmpWav, wavBuf);
+  try {
+    await new Promise<void>((resolve, reject) => {
+      const proc = spawn(
+        'ffmpeg',
+        ['-hide_banner', '-loglevel', 'error', '-y', '-i', tmpWav, '-c:a', 'libvorbis', '-q:a', '5', tmpOgg],
+        { stdio: ['ignore', 'ignore', 'pipe'] },
+      );
+      let errText = '';
+      proc.stderr?.on('data', (d: Buffer) => {
+        errText += d.toString();
+      });
+      proc.on('error', (err) => reject(new Error(`ffmpeg tidak tersedia: ${err.message}`)));
+      proc.on('close', (code) => {
+        if (code === 0) resolve();
+        else reject(new Error(errText.trim() || `ffmpeg exit ${code ?? '?'}`));
+      });
+    });
+    await fs.rename(tmpOgg, outOggPath);
+  } finally {
+    await fs.unlink(tmpWav).catch(() => {});
+    await fs.unlink(tmpOgg).catch(() => {});
+  }
+}
+
+async function readThemeAtlasImage(id: string): Promise<{ buf: Buffer; mime: string } | null> {
+  const atlasPaths = resolveThemeAtlasPaths(id);
+  if (!atlasPaths) return null;
+  try {
+    return { buf: await fs.readFile(atlasPaths.webpPath), mime: 'image/webp' };
+  } catch {
+    // Legacy PNG fallback (before atlas bake switched to WebP).
+    try {
+      return { buf: await fs.readFile(atlasPaths.pngPath), mime: 'image/png' };
+    } catch {
+      return null;
+    }
+  }
 }
 
 async function startServer() {
@@ -394,7 +480,10 @@ async function startServer() {
         atlasUpToDate: boolean;
         atlasStatusReason?: 'missing' | 'outdated_schema' | 'theme_modified' | 'bake_settings_changed' | 'incomplete';
       }> => {
-        if (!fileSet.has(`${id}.atlas.json`) || !fileSet.has(`${id}.atlas.png`)) {
+        if (
+          !fileSet.has(`${id}.atlas.json`) ||
+          (!fileSet.has(`${id}.atlas.webp`) && !fileSet.has(`${id}.atlas.png`))
+        ) {
           return { hasBakedAtlas: false, atlasUpToDate: false, atlasStatusReason: 'missing' };
         }
         try {
@@ -505,8 +594,9 @@ async function startServer() {
       const themes = Array.from(map.values())
         .map((t) => ({
           ...t,
-          hasDepthAtlas: fileSet.has(`${t.id}.atlas.depth.png`),
-          musicSlots: ['menu', 'battle', 'victory', 'defeat'].filter((slot) => fileSet.has(`${t.id}.music.${slot}.wav`)),
+          musicSlots: ['menu', 'battle', 'victory', 'defeat'].filter(
+            (slot) => fileSet.has(`${t.id}.music.${slot}.ogg`) || fileSet.has(`${t.id}.music.${slot}.wav`),
+          ),
         }))
         .sort((a, b) => (a.id === 'default' ? -1 : b.id === 'default' ? 1 : b.updatedAt - a.updatedAt));
       return res.json({ activeThemeId, themes });
@@ -529,7 +619,6 @@ async function startServer() {
     themes: string[];
     activeThemeId: string;
     includeMusic: boolean;
-    includeDepth: boolean;
     log: string[];
     error?: string;
     zipSize?: number;
@@ -551,7 +640,7 @@ async function startServer() {
           return;
         }
         if (themes.includes(id)) continue;
-        for (const f of [`${id}.json`, `${id}.atlas.json`, `${id}.atlas.png`]) {
+        for (const f of [`${id}.atlas.json`, `${id}.atlas.webp`]) {
           try {
             await fs.access(path.join(THEMES_DIR, f));
           } catch {
@@ -568,7 +657,6 @@ async function startServer() {
       let activeThemeId = sanitizeThemeId(req.body?.activeThemeId) ?? themes[0];
       if (!themes.includes(activeThemeId)) activeThemeId = themes[0];
       const includeMusic = req.body?.includeMusic !== false;
-      const includeDepth = req.body?.includeDepth !== false;
       const job: LaunchBuildJob = {
         id: `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`,
         status: 'running',
@@ -576,7 +664,6 @@ async function startServer() {
         themes,
         activeThemeId,
         includeMusic,
-        includeDepth,
         log: [],
       };
       launchBuildJob = job;
@@ -587,7 +674,6 @@ async function startServer() {
           LAUNCH_THEMES: themes.join(' '),
           LAUNCH_ACTIVE_THEME: activeThemeId,
           LAUNCH_INCLUDE_MUSIC: includeMusic ? '1' : '0',
-          LAUNCH_INCLUDE_DEPTH: includeDepth ? '1' : '0',
           LAUNCH_ZIP: '1',
         },
       });
@@ -644,38 +730,21 @@ async function startServer() {
     try {
       const meta = await readThemeMeta();
       const theme = await readThemeFile(meta.activeThemeId);
-      if (theme) return res.json({ activeThemeId: theme.id, theme });
-      if (meta.activeThemeId === 'default') {
+      if (theme) {
         return res.json({
-          activeThemeId: 'default',
-          theme: {
-            id: 'default',
-            name: 'Default',
-            updatedAt: meta.defaultUpdatedAt ?? 0,
-            // Stamp aset visual — dipakai validasi atlas prebaked (bukan updatedAt).
-            ...(typeof meta.defaultAssetsUpdatedAt === 'number'
-              ? { assetsUpdatedAt: meta.defaultAssetsUpdatedAt }
-              : {}),
-            entries: [],
-            ...(meta.defaultBakeSettings ? { bakeSettings: meta.defaultBakeSettings } : {}),
-            ...(meta.defaultPtBakeSettings ? { ptBakeSettings: meta.defaultPtBakeSettings } : {}),
-            ...(meta.defaultUiTheme ? { uiTheme: meta.defaultUiTheme } : {}),
-            ...(meta.defaultTerrainPalette ? { terrainPalette: meta.defaultTerrainPalette } : {}),
-            ...(meta.defaultUnitStats ? { unitStats: meta.defaultUnitStats } : {}),
-            ...(meta.defaultProjectiles ? { projectiles: meta.defaultProjectiles } : {}),
-            ...(meta.defaultImpactFx ? { impactFx: meta.defaultImpactFx } : {}),
-            ...(meta.defaultTextConfig ? { textConfig: meta.defaultTextConfig } : {}),
-            builtinOnly: true,
-          },
+          activeThemeId: theme.id,
+          theme: await withBakedThemeData(theme.id, theme as unknown as Record<string, unknown>),
         });
       }
-      await writeThemeMeta({ activeThemeId: 'default' });
-      return res.json({
-        activeThemeId: 'default',
-        theme: {
+      if (meta.activeThemeId === 'default') {
+        const defaultTheme = {
           id: 'default',
           name: 'Default',
           updatedAt: meta.defaultUpdatedAt ?? 0,
+          // Stamp aset visual — dipakai validasi atlas prebaked (bukan updatedAt).
+          ...(typeof meta.defaultAssetsUpdatedAt === 'number'
+            ? { assetsUpdatedAt: meta.defaultAssetsUpdatedAt }
+            : {}),
           entries: [],
           ...(meta.defaultBakeSettings ? { bakeSettings: meta.defaultBakeSettings } : {}),
           ...(meta.defaultPtBakeSettings ? { ptBakeSettings: meta.defaultPtBakeSettings } : {}),
@@ -686,7 +755,31 @@ async function startServer() {
           ...(meta.defaultImpactFx ? { impactFx: meta.defaultImpactFx } : {}),
           ...(meta.defaultTextConfig ? { textConfig: meta.defaultTextConfig } : {}),
           builtinOnly: true,
-        },
+        };
+        return res.json({
+          activeThemeId: 'default',
+          theme: await withBakedThemeData('default', defaultTheme as unknown as Record<string, unknown>),
+        });
+      }
+      await writeThemeMeta({ activeThemeId: 'default' });
+      const fallbackDefault = {
+        id: 'default',
+        name: 'Default',
+        updatedAt: meta.defaultUpdatedAt ?? 0,
+        entries: [],
+        ...(meta.defaultBakeSettings ? { bakeSettings: meta.defaultBakeSettings } : {}),
+        ...(meta.defaultPtBakeSettings ? { ptBakeSettings: meta.defaultPtBakeSettings } : {}),
+        ...(meta.defaultUiTheme ? { uiTheme: meta.defaultUiTheme } : {}),
+        ...(meta.defaultTerrainPalette ? { terrainPalette: meta.defaultTerrainPalette } : {}),
+        ...(meta.defaultUnitStats ? { unitStats: meta.defaultUnitStats } : {}),
+        ...(meta.defaultProjectiles ? { projectiles: meta.defaultProjectiles } : {}),
+        ...(meta.defaultImpactFx ? { impactFx: meta.defaultImpactFx } : {}),
+        ...(meta.defaultTextConfig ? { textConfig: meta.defaultTextConfig } : {}),
+        builtinOnly: true,
+      };
+      return res.json({
+        activeThemeId: 'default',
+        theme: await withBakedThemeData('default', fallbackDefault as unknown as Record<string, unknown>),
       });
     } catch (err) {
       return res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
@@ -697,10 +790,12 @@ async function startServer() {
     const id = sanitizeThemeId(req.params.id);
     if (!id) return res.status(400).json({ error: 'Invalid theme id' });
     const theme = await readThemeFile(id);
-    if (theme) return res.json(theme);
+    if (theme) {
+      return res.json(await withBakedThemeData(id, theme as unknown as Record<string, unknown>));
+    }
     if (id === 'default') {
       const meta = await readThemeMeta();
-      return res.json({
+      const defaultTheme = {
         id: 'default',
         name: 'Default',
         updatedAt: meta.defaultUpdatedAt ?? 0,
@@ -718,7 +813,8 @@ async function startServer() {
         ...(meta.defaultImpactFx ? { impactFx: meta.defaultImpactFx } : {}),
         ...(meta.defaultTextConfig ? { textConfig: meta.defaultTextConfig } : {}),
         builtinOnly: true,
-      });
+      };
+      return res.json(await withBakedThemeData(id, defaultTheme as unknown as Record<string, unknown>));
     }
     return res.status(404).json({ error: 'Theme not found' });
   });
@@ -1070,170 +1166,105 @@ async function startServer() {
     }
   });
 
-  app.get('/api/voxel-themes/:id/atlas.png', async (req, res) => {
-    const id = sanitizeThemeId(req.params.id);
-    const atlasPaths = id ? resolveThemeAtlasPaths(id) : null;
-    if (!id || !atlasPaths) return res.status(400).json({ error: 'Invalid theme id' });
-    try {
-      const buf = await fs.readFile(atlasPaths.pngPath);
-      res.set('Cache-Control', 'no-cache');
-      return res.type('image/png').send(buf);
-    } catch {
-      return res.status(404).json({ error: 'Baked atlas PNG not found' });
-    }
-  });
+  const sendThemeAtlasImage = async (id: string, res: express.Response) => {
+    const img = await readThemeAtlasImage(id);
+    if (!img) return res.status(404).json({ error: 'Baked atlas image not found' });
+    res.set('Cache-Control', 'no-cache');
+    return res.type(img.mime).send(img.buf);
+  };
 
-  app.get('/api/voxel-themes/:id/atlas.depth.png', async (req, res) => {
-    const id = sanitizeThemeId(req.params.id);
-    const atlasPaths = id ? resolveThemeAtlasPaths(id) : null;
-    if (!id || !atlasPaths) return res.status(400).json({ error: 'Invalid theme id' });
-    try {
-      const buf = await fs.readFile(atlasPaths.depthPath);
-      res.set('Cache-Control', 'no-cache');
-      return res.type('image/png').send(buf);
-    } catch {
-      return res.status(404).json({ error: 'Baked atlas depth PNG not found' });
-    }
-  });
-
-  app.get('/api/voxel-themes/:id/music/:slot.wav', async (req, res) => {
-    const wavPath = resolveThemeMusicWavPath(req.params.id, req.params.slot);
-    if (!wavPath) return res.status(400).json({ error: 'Invalid theme id or music slot' });
-    try {
-      const buf = await fs.readFile(wavPath);
-      return res.type('audio/wav').send(buf);
-    } catch {
-      return res.status(404).json({ error: 'Baked music WAV not found' });
-    }
-  });
-
-  app.put('/api/voxel-themes/:id/music/:slot.wav', async (req, res) => {
-    const wavPath = resolveThemeMusicWavPath(req.params.id, req.params.slot);
-    if (!wavPath) return res.status(400).json({ error: 'Invalid theme id or music slot' });
-    const body = (req.body ?? {}) as { wavDataUrl?: unknown };
-    const prefix = 'data:audio/wav;base64,';
-    if (typeof body.wavDataUrl !== 'string' || !body.wavDataUrl.startsWith(prefix)) {
-      return res.status(400).json({ error: 'wavDataUrl must be a base64 WAV data URL' });
-    }
-    const buf = Buffer.from(body.wavDataUrl.slice(prefix.length), 'base64');
-    if (buf.length === 0 || buf.length > 25 * 1024 * 1024) {
-      return res.status(400).json({ error: 'WAV size out of allowed bounds' });
-    }
-    try {
-      await ensureThemesDir();
-      const tmp = `${wavPath}.${process.pid}.${++_tmpSeq}.tmp`;
-      await fs.writeFile(tmp, buf);
-      await fs.rename(tmp, wavPath);
-      // Cache OGG launch dianggap basi setelah rebake musik.
-      const safeId = sanitizeThemeId(req.params.id);
-      if (safeId) {
-        await fs.unlink(path.resolve(THEMES_DIR, `${safeId}.music.${req.params.slot}.ogg`)).catch(() => {});
-      }
-      return res.json({ ok: true, bytes: buf.length });
-    } catch (err) {
-      return res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to save WAV' });
-    }
-  });
-
-  // Alias kompatibilitas Battle Sandbox: frontend lama meminta ekstensi
-  // .webp/.mp3, sedangkan data kanonik battle2 tetap PNG/WAV.
   app.get('/api/voxel-themes/:id/atlas.webp', async (req, res) => {
     const id = sanitizeThemeId(req.params.id);
-    const atlasPaths = id ? resolveThemeAtlasPaths(id) : null;
-    if (!id || !atlasPaths) return res.status(400).json({ error: 'Invalid theme id' });
-    try {
-      const buf = await fs.readFile(atlasPaths.pngPath);
-      res.set('Cache-Control', 'no-cache');
-      return res.type('image/png').send(buf);
-    } catch {
-      return res.status(404).json({ error: 'Baked atlas PNG not found' });
-    }
+    if (!id) return res.status(400).json({ error: 'Invalid theme id' });
+    return sendThemeAtlasImage(id, res);
   });
 
-  app.get('/api/voxel-themes/:id/atlas.depth.webp', async (req, res) => {
+  // Alias lama: sebagian frontend masih meminta .png; melayani atlas WebP yang sama.
+  app.get('/api/voxel-themes/:id/atlas.png', async (req, res) => {
     const id = sanitizeThemeId(req.params.id);
-    const atlasPaths = id ? resolveThemeAtlasPaths(id) : null;
-    if (!id || !atlasPaths) return res.status(400).json({ error: 'Invalid theme id' });
-    try {
-      const buf = await fs.readFile(atlasPaths.depthPath);
-      res.set('Cache-Control', 'no-cache');
-      return res.type('image/png').send(buf);
-    } catch {
-      return res.status(404).json({ error: 'Baked atlas depth PNG not found' });
-    }
+    if (!id) return res.status(400).json({ error: 'Invalid theme id' });
+    return sendThemeAtlasImage(id, res);
   });
 
-  app.get('/api/voxel-themes/:id/music/:slot.mp3', async (req, res) => {
-    const wavPath = resolveThemeMusicWavPath(req.params.id, req.params.slot);
-    if (!wavPath) return res.status(400).json({ error: 'Invalid theme id or music slot' });
+  const sendThemeMusic = async (id: string, slot: string, res: express.Response) => {
+    const oggPath = resolveThemeMusicPath(id, slot, 'ogg');
+    if (!oggPath) return res.status(400).json({ error: 'Invalid theme id or music slot' });
     try {
-      const buf = await fs.readFile(wavPath);
-      return res.type('audio/wav').send(buf);
+      return res.type('audio/ogg').send(await fs.readFile(oggPath));
     } catch {
-      return res.status(404).json({ error: 'Baked music WAV not found' });
-    }
-  });
-
-  app.put('/api/voxel-themes/:id/music/:slot.mp3', async (req, res) => {
-    const wavPath = resolveThemeMusicWavPath(req.params.id, req.params.slot);
-    if (!wavPath) return res.status(400).json({ error: 'Invalid theme id or music slot' });
-    const body = (req.body ?? {}) as { wavDataUrl?: unknown };
-    const prefix = 'data:audio/wav;base64,';
-    if (typeof body.wavDataUrl !== 'string' || !body.wavDataUrl.startsWith(prefix)) {
-      return res.status(400).json({ error: 'wavDataUrl must be a base64 WAV data URL' });
-    }
-    const buf = Buffer.from(body.wavDataUrl.slice(prefix.length), 'base64');
-    if (buf.length === 0 || buf.length > 25 * 1024 * 1024) {
-      return res.status(400).json({ error: 'WAV size out of allowed bounds' });
-    }
-    try {
-      await ensureThemesDir();
-      const tmp = `${wavPath}.${process.pid}.${++_tmpSeq}.tmp`;
-      await fs.writeFile(tmp, buf);
-      await fs.rename(tmp, wavPath);
-      // Cache OGG launch dianggap basi setelah rebake musik.
-      const safeId = sanitizeThemeId(req.params.id);
-      if (safeId) {
-        await fs.unlink(path.resolve(THEMES_DIR, `${safeId}.music.${req.params.slot}.ogg`)).catch(() => {});
+      // Legacy WAV fallback.
+      const wavPath = resolveThemeMusicPath(id, slot, 'wav');
+      if (wavPath) {
+        try {
+          return res.type('audio/wav').send(await fs.readFile(wavPath));
+        } catch {
+          /* missing */
+        }
       }
-      return res.json({ ok: true, bytes: buf.length });
-    } catch (err) {
-      return res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to save WAV' });
+      return res.status(404).json({ error: 'Baked music OGG not found' });
     }
-  });
+  };
+
+  app.get(
+    ['/api/voxel-themes/:id/music/:slot.ogg', '/api/voxel-themes/:id/music/:slot.wav', '/api/voxel-themes/:id/music/:slot.mp3'],
+    async (req, res) => {
+      const id = sanitizeThemeId(req.params.id);
+      if (!id) return res.status(400).json({ error: 'Invalid theme id' });
+      return sendThemeMusic(id, req.params.slot, res);
+    },
+  );
+
+  // Bake musik: client kirim WAV hasil render, server langsung encode ke OGG
+  // (ffmpeg libvorbis) — file kanonik hanya .ogg.
+  app.put(
+    ['/api/voxel-themes/:id/music/:slot.ogg', '/api/voxel-themes/:id/music/:slot.wav', '/api/voxel-themes/:id/music/:slot.mp3'],
+    async (req, res) => {
+      const id = sanitizeThemeId(req.params.id);
+      const slot = req.params.slot;
+      const oggPath = id ? resolveThemeMusicPath(id, slot, 'ogg') : null;
+      if (!id || !oggPath) return res.status(400).json({ error: 'Invalid theme id or music slot' });
+      const body = (req.body ?? {}) as { wavDataUrl?: unknown };
+      const prefix = 'data:audio/wav;base64,';
+      if (typeof body.wavDataUrl !== 'string' || !body.wavDataUrl.startsWith(prefix)) {
+        return res.status(400).json({ error: 'wavDataUrl must be a base64 WAV data URL' });
+      }
+      const buf = Buffer.from(body.wavDataUrl.slice(prefix.length), 'base64');
+      if (buf.length === 0 || buf.length > 25 * 1024 * 1024) {
+        return res.status(400).json({ error: 'WAV size out of allowed bounds' });
+      }
+      try {
+        await ensureThemesDir();
+        await saveOggFromWavBuffer(oggPath, buf);
+        // .ogg sekarang kanonik; hapus file legacy sewaktu rebake musik.
+        await fs.unlink(path.resolve(THEMES_DIR, `${id}.music.${slot}.wav`)).catch(() => {});
+        await fs.unlink(path.resolve(THEMES_DIR, `${id}.music.${slot}.mp3`)).catch(() => {});
+        const stat = await fs.stat(oggPath);
+        return res.json({ ok: true, bytes: stat.size, format: 'ogg' });
+      } catch (err) {
+        return res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to save OGG' });
+      }
+    },
+  );
 
   app.put('/api/voxel-themes/:id/atlas', async (req, res) => {
     const id = sanitizeThemeId(req.params.id);
     const atlasPaths = id ? resolveThemeAtlasPaths(id) : null;
     if (!id || !atlasPaths) return res.status(400).json({ error: 'Invalid theme id' });
-    const body = (req.body ?? {}) as { manifest?: unknown; pngDataUrl?: unknown; depthDataUrl?: unknown; activate?: unknown };
-    if (!body.manifest || typeof body.manifest !== 'object' || typeof body.pngDataUrl !== 'string') {
-      return res.status(400).json({ error: 'manifest and pngDataUrl required' });
+    const body = (req.body ?? {}) as { manifest?: unknown; webpDataUrl?: unknown; activate?: unknown };
+    if (!body.manifest || typeof body.manifest !== 'object' || typeof body.webpDataUrl !== 'string') {
+      return res.status(400).json({ error: 'manifest and webpDataUrl required' });
     }
     const m = body.manifest as Record<string, unknown>;
     if (!m.rects || typeof m.rects !== 'object' || typeof m.size !== 'number') {
       return res.status(400).json({ error: 'Invalid atlas manifest' });
     }
-    const prefix = 'data:image/png;base64,';
-    if (!body.pngDataUrl.startsWith(prefix)) {
-      return res.status(400).json({ error: 'pngDataUrl must be a base64 PNG data URL' });
+    const prefix = 'data:image/webp;base64,';
+    if (!body.webpDataUrl.startsWith(prefix)) {
+      return res.status(400).json({ error: 'webpDataUrl must be a base64 WebP data URL' });
     }
-    const pngBuf = Buffer.from(body.pngDataUrl.slice(prefix.length), 'base64');
-    if (pngBuf.length === 0 || pngBuf.length > 30 * 1024 * 1024) {
-      return res.status(400).json({ error: 'PNG atlas size out of allowed bounds' });
-    }
-    // Optional per-pixel depth atlas. A save without depth must drop any
-    // previously stored depth file + marker: a depth PNG baked from an older
-    // atlas layout would misalign against the new color atlas.
-    let depthBuf: Buffer | null = null;
-    if (body.depthDataUrl !== undefined) {
-      if (typeof body.depthDataUrl !== 'string' || !body.depthDataUrl.startsWith(prefix)) {
-        return res.status(400).json({ error: 'depthDataUrl must be a base64 PNG data URL' });
-      }
-      depthBuf = Buffer.from(body.depthDataUrl.slice(prefix.length), 'base64');
-      if (depthBuf.length === 0 || depthBuf.length > 30 * 1024 * 1024) {
-        return res.status(400).json({ error: 'Depth PNG atlas size out of allowed bounds' });
-      }
+    const webpBuf = Buffer.from(body.webpDataUrl.slice(prefix.length), 'base64');
+    if (webpBuf.length === 0 || webpBuf.length > 30 * 1024 * 1024) {
+      return res.status(400).json({ error: 'WebP atlas size out of allowed bounds' });
     }
     try {
       await ensureThemesDir();
@@ -1286,28 +1317,67 @@ async function startServer() {
           }
         }
       }
+      // Bake runtime theme data (metadata + filtered entries from client) into the
+      // atlas manifest so launch builds only need atlas.json, never master theme JSON.
+      const runtimeBase =
+        m.runtime && typeof m.runtime === 'object' && !Array.isArray(m.runtime)
+          ? { ...(m.runtime as Record<string, unknown>) }
+          : {};
+      const runtimeSource = await readThemeFile(id);
+      const runtimeMeta: Record<string, unknown> = { ...runtimeBase };
+      if (runtimeSource) {
+        runtimeMeta.name = runtimeSource.name;
+        runtimeMeta.updatedAt = runtimeSource.updatedAt;
+        if (runtimeSource.assetsUpdatedAt !== undefined) runtimeMeta.assetsUpdatedAt = runtimeSource.assetsUpdatedAt;
+        if (runtimeSource.entriesHash) runtimeMeta.entriesHash = runtimeSource.entriesHash;
+        for (const key of [
+          'textConfig',
+          'projectiles',
+          'impactFx',
+          'bakeSettings',
+          'ptBakeSettings',
+          'music',
+          'sfx',
+          'factions',
+          'terrainPalette',
+          'uiTheme',
+          'unitStats',
+        ] as const) {
+          if (runtimeSource[key] !== undefined) runtimeMeta[key] = runtimeSource[key];
+        }
+      } else if (id === 'default') {
+        const meta = await readThemeMeta();
+        runtimeMeta.name = 'Default';
+        runtimeMeta.updatedAt = meta.defaultUpdatedAt ?? stampedUpdatedAt;
+        if (meta.defaultAssetsUpdatedAt !== undefined) runtimeMeta.assetsUpdatedAt = meta.defaultAssetsUpdatedAt;
+        if (meta.defaultBakeSettings) runtimeMeta.bakeSettings = meta.defaultBakeSettings;
+        if (meta.defaultPtBakeSettings) runtimeMeta.ptBakeSettings = meta.defaultPtBakeSettings;
+        if (meta.defaultUiTheme) runtimeMeta.uiTheme = meta.defaultUiTheme;
+        if (meta.defaultTerrainPalette) runtimeMeta.terrainPalette = meta.defaultTerrainPalette;
+        if (meta.defaultUnitStats) runtimeMeta.unitStats = meta.defaultUnitStats;
+        if (meta.defaultProjectiles) runtimeMeta.projectiles = meta.defaultProjectiles;
+        if (meta.defaultImpactFx) runtimeMeta.impactFx = meta.defaultImpactFx;
+        if (meta.defaultTextConfig) runtimeMeta.textConfig = meta.defaultTextConfig;
+      }
+      if (stampedEntriesHash) runtimeMeta.entriesHash = stampedEntriesHash;
       const nextManifest: Record<string, unknown> = {
         ...m,
         themeUpdatedAt: stampedUpdatedAt,
         assetsUpdatedAt: stampedAssetsAt,
         ...(stampedEntriesHash ? { entriesHash: stampedEntriesHash } : {}),
+        ...(Object.keys(runtimeMeta).length > 0 ? { runtime: runtimeMeta } : {}),
       };
-      if (depthBuf) {
-        nextManifest.depthThemeUpdatedAt = stampedUpdatedAt;
-        await fs.writeFile(atlasPaths.depthPath, depthBuf);
-      } else {
-        delete nextManifest.depthThemeUpdatedAt;
-        await fs.unlink(atlasPaths.depthPath).catch(() => {});
-      }
-      await fs.writeFile(atlasPaths.pngPath, pngBuf);
+      delete nextManifest.depthThemeUpdatedAt;
+      await fs.writeFile(atlasPaths.webpPath, webpBuf);
       await fs.writeFile(atlasPaths.jsonPath, JSON.stringify(nextManifest), 'utf8');
-      // Cache WebP launch dianggap basi setelah rebake atlas.
-      await fs.unlink(path.resolve(THEMES_DIR, `${id}.atlas.webp`)).catch(() => {});
+      // WebP kanonik; hapus sisa atlas PNG lama supaya tidak dobel.
+      await fs.unlink(atlasPaths.pngPath).catch(() => {});
+      await fs.unlink(path.resolve(THEMES_DIR, `${id}.atlas.depth.png`)).catch(() => {});
       await fs.unlink(path.resolve(THEMES_DIR, `${id}.atlas.depth.webp`)).catch(() => {});
       if (body.activate === true) {
         await writeThemeMeta({ activeThemeId: id });
       }
-      return res.json({ ok: true, id, bytes: pngBuf.length, themeUpdatedAt: stampedUpdatedAt, assetsUpdatedAt: stampedAssetsAt });
+      return res.json({ ok: true, id, bytes: webpBuf.length, themeUpdatedAt: stampedUpdatedAt, assetsUpdatedAt: stampedAssetsAt });
     } catch (err) {
       return res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
     }
@@ -1326,13 +1396,15 @@ async function startServer() {
     const atlasPaths = resolveThemeAtlasPaths(id);
     if (atlasPaths) {
       await fs.unlink(atlasPaths.jsonPath).catch(() => {});
+      await fs.unlink(atlasPaths.webpPath).catch(() => {});
       await fs.unlink(atlasPaths.pngPath).catch(() => {});
-      await fs.unlink(atlasPaths.depthPath).catch(() => {});
     }
-    await fs.unlink(path.resolve(THEMES_DIR, `${id}.atlas.webp`)).catch(() => {});
+    await fs.unlink(path.resolve(THEMES_DIR, `${id}.atlas.depth.png`)).catch(() => {});
     await fs.unlink(path.resolve(THEMES_DIR, `${id}.atlas.depth.webp`)).catch(() => {});
     for (const slot of ['menu', 'battle', 'victory', 'defeat']) {
       await fs.unlink(path.resolve(THEMES_DIR, `${id}.music.${slot}.ogg`)).catch(() => {});
+      await fs.unlink(path.resolve(THEMES_DIR, `${id}.music.${slot}.wav`)).catch(() => {});
+      await fs.unlink(path.resolve(THEMES_DIR, `${id}.music.${slot}.mp3`)).catch(() => {});
     }
     const meta = await readThemeMeta();
     if (meta.activeThemeId === id) {
@@ -1681,6 +1753,59 @@ async function startServer() {
       res.json({ ok: true });
     } catch (err) {
       res.status(404).json({ ok: false, error: err instanceof Error ? err.message : 'File tidak ditemukan' });
+    }
+  });
+
+  // ---- Peta pulau (ekspor playground terrainv1.html) — disimpan di data/islands ----
+  const ISLANDS_DIR = path.resolve(__dirname, 'data', 'islands');
+  const safeIslandFile = (raw: unknown): string | null => {
+    const base = String(raw ?? '').trim().toLowerCase().replace(/\.json$/, '').replace(/[^a-z0-9_-]+/g, '-').replace(/^-+|-+$/g, '');
+    if (!base) return null;
+    return `${base}.json`;
+  };
+  app.get('/api/islands', async (_req, res) => {
+    try {
+      await fs.mkdir(ISLANDS_DIR, { recursive: true });
+      const entries = await fs.readdir(ISLANDS_DIR);
+      const files: Array<{ name: string; size: number; mtime: number }> = [];
+      for (const name of entries) {
+        const safe = safeIslandFile(name);
+        if (!safe || safe !== name) continue;
+        const st = await fs.stat(path.join(ISLANDS_DIR, safe));
+        if (!st.isFile()) continue;
+        files.push({ name: safe.replace(/\.json$/, ''), size: st.size, mtime: st.mtimeMs });
+      }
+      files.sort((a, b) => b.mtime - a.mtime);
+      res.json({ ok: true, files });
+    } catch (err) {
+      res.status(500).json({ ok: false, error: err instanceof Error ? err.message : 'Gagal membaca daftar pulau' });
+    }
+  });
+  app.get('/api/islands/:name', async (req, res) => {
+    try {
+      const safe = safeIslandFile(req.params.name);
+      if (!safe) return res.status(400).json({ ok: false, error: 'Nama pulau tidak valid' });
+      const raw = await fs.readFile(path.join(ISLANDS_DIR, safe), 'utf-8');
+      res.setHeader('Content-Type', 'application/json; charset=utf-8');
+      res.send(raw);
+    } catch (err) {
+      res.status(404).json({ ok: false, error: err instanceof Error ? err.message : 'Pulau tidak ditemukan' });
+    }
+  });
+  app.put('/api/islands/:name', async (req, res) => {
+    try {
+      const safe = safeIslandFile(req.params.name);
+      if (!safe) return res.status(400).json({ ok: false, error: 'Nama pulau tidak valid (pakai huruf/angka/-_)' });
+      const body = req.body;
+      if (!body || typeof body !== 'object' || !Array.isArray(body.heightmap)) {
+        return res.status(400).json({ ok: false, error: 'Isi peta pulau tidak valid' });
+      }
+      await fs.mkdir(ISLANDS_DIR, { recursive: true });
+      const text = JSON.stringify(body);
+      await fs.writeFile(path.join(ISLANDS_DIR, safe), text, 'utf-8');
+      res.json({ ok: true, name: safe.replace(/\.json$/, ''), size: Buffer.byteLength(text) });
+    } catch (err) {
+      res.status(500).json({ ok: false, error: err instanceof Error ? err.message : 'Gagal menyimpan pulau ke server' });
     }
   });
 

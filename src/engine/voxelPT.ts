@@ -4,12 +4,9 @@
 //
 // The code was de-minified, renamed for readability and typed. Renderer BEHAVIOUR is
 // preserved exactly: the GLSL shaders in ./voxelPTShaders.ts are byte-identical to the
-// demo (verified by sha256 against testrender_testrender.html). Two deliberate additions only:
-//   1. bake() accepts an optional frameOverride + timeSec override (the atlas path
-//      needs shared framing across jobs and the engine's own clip timing).
-//   2. bake() also returns a 1x depth canvas, read back from the G-buffer and encoded
-//      exactly like the CPU bake (enc = clamp(round(128 + z*(127/96)), 1, 255)), so the
-//      atlas keeps writing its depth PNG + depthThemeUpdatedAt marker.
+// demo (verified by sha256 against testrender_testrender.html). One deliberate addition:
+// bake() accepts an optional frameOverride + timeSec override (the atlas path needs
+// shared framing across jobs and the engine's own clip timing).
 // The demo's Canvas2D fallback (Ye) is NOT ported: the engine's own CPU rasterizer
 // (rasterizeVoxelBakeToCanvas) is the fallback instead.
 // NOTE: shareSkyVis (Cache AO) is a CPU-path-only setting — the PT renderer ignores it.
@@ -242,13 +239,6 @@ export interface PTBakeOutput {
   canvas1x: HTMLCanvasElement;
   /** Lazy SS canvas (post-processed, unpremultiplied). */
   getCanvasSS: () => HTMLCanvasElement;
-  /**
-   * 1x per-pixel depth canvas, CPU-compatible encoding:
-   * enc = clamp(round(128 + z * (127/96)), 1, 255), grayscale, A=255 on voxel
-   * pixels, (0,0,0,0) elsewhere (empty + ground). Same scratch-canvas caveat as
-   * canvas1x. Null only if the G-buffer readback failed.
-   */
-  depthCanvas: HTMLCanvasElement | null;
   w1x: number;
   h1x: number;
   wSS: number;
@@ -929,6 +919,14 @@ interface PTStaticVolume {
   staticVoxelPal: Uint8Array;
   staticBrickOcc: Uint8Array;
   staticLights: number[];
+  /** Light statis sudah di-pack Float32Array sekali — semua frame aset statis memakai ulang (zero-copy). */
+  staticLightPositions: Float32Array;
+  staticLightCount: number;
+  /** Scratch pose dinamis: dialokasikan SEKALI per aset, dipakai ulang tiap frame (zero-GC bake). */
+  dynVoxelPal?: Uint8Array;
+  dynBrickOcc?: Uint8Array;
+  dynLights?: number[];
+  dynLightPositions?: Float32Array;
 }
 
 const staticVolumeCache = new WeakMap<PreparedPTAsset, PTStaticVolume>();
@@ -991,6 +989,22 @@ export function buildPTVolume(
         );
       }
     }
+    // Pack light statis SEKALI di cache — semua frame memakai ulang array ini.
+    const lightCount = lights.length >>> 2;
+    const maxLights = 256;
+    const stride = lightCount > maxLights ? Math.ceil(lightCount / maxLights) : 1;
+    const take = Math.min(maxLights, Math.ceil(lightCount / stride));
+    const staticLightPositions = new Float32Array(maxLights * 4);
+    let writtenLi = 0;
+    for (let i = 0; i < lightCount && writtenLi < take; i += stride) {
+      const src = i * 4;
+      const dst = writtenLi * 4;
+      staticLightPositions[dst] = lights[src];
+      staticLightPositions[dst + 1] = lights[src + 1];
+      staticLightPositions[dst + 2] = lights[src + 2];
+      staticLightPositions[dst + 3] = lights[src + 3];
+      writtenLi++;
+    }
     cached = {
       bMinX,
       bMinY,
@@ -1010,6 +1024,8 @@ export function buildPTVolume(
       staticVoxelPal: voxelPal,
       staticBrickOcc: brickOcc,
       staticLights: lights,
+      staticLightPositions,
+      staticLightCount: writtenLi,
     };
     staticVolumeCache.set(prepared, cached);
   }
@@ -1017,28 +1033,72 @@ export function buildPTVolume(
   const worldBounds = prepared.hasDynamicParts
     ? computePTWorldBounds(posedZero)
     : cached;
-  const voxelPal = new Uint8Array(cached.staticVoxelPal);
-  const brickOcc = new Uint8Array(cached.staticBrickOcc);
-  const lights = [...cached.staticLights];
-  if (prepared.hasDynamicParts) {
-    for (const part of posedZero) {
-      if (!part.cp.isStatic) {
-        splatPTPartToVolume(
-          part,
-          prepared.palIsLight,
-          voxelPal,
-          brickOcc,
-          cached.bMinX,
-          cached.bMinY,
-          cached.bMinZ,
-          cached.gSx,
-          cached.gSy,
-          cached.gSz,
-          cached.bSx,
-          cached.bSy,
-          lights,
-        );
-      }
+
+  if (!prepared.hasDynamicParts) {
+    // Aset statis murni (pohon/bangunan/prop tanpa animasi): volume cache
+    // DIPAKAI LANGSUNG — zero-copy per frame (hemat memori & alokasi), dan
+    // versionKey konstan supaya uploadVolume melewati re-upload 3D texture
+    // di semua sudut/frame bake.
+    return {
+      preparedZero: posedZero,
+      volume: {
+        bMinX: cached.bMinX,
+        bMinY: cached.bMinY,
+        bMinZ: cached.bMinZ,
+        gSx: cached.gSx,
+        gSy: cached.gSy,
+        gSz: cached.gSz,
+        bSx: cached.bSx,
+        bSy: cached.bSy,
+        bSz: cached.bSz,
+        wMinX: worldBounds.wMinX,
+        wMaxX: worldBounds.wMaxX,
+        wMinY: worldBounds.wMinY,
+        wMaxY: worldBounds.wMaxY,
+        wMinZ: worldBounds.wMinZ,
+        wMaxZ: worldBounds.wMaxZ,
+        voxelPal: cached.staticVoxelPal,
+        brickOcc: cached.staticBrickOcc,
+        lightPositions: cached.staticLightPositions,
+        lightCount: cached.staticLightCount,
+        versionKey: 'static',
+      },
+    };
+  }
+
+  // Pose dinamis: salin volume statis ke scratch buffer per-aset (dialokasikan
+  // sekali, dipakai ulang setiap frame — tidak ada alokasi MB-an per pose).
+  if (!cached.dynVoxelPal) {
+    cached.dynVoxelPal = new Uint8Array(cached.staticVoxelPal.length);
+    cached.dynBrickOcc = new Uint8Array(cached.staticBrickOcc.length);
+    cached.dynLights = [];
+    cached.dynLightPositions = new Float32Array(256 * 4);
+  }
+  const voxelPal = cached.dynVoxelPal;
+  const brickOcc = cached.dynBrickOcc!;
+  voxelPal.set(cached.staticVoxelPal);
+  brickOcc.set(cached.staticBrickOcc);
+  const lights = cached.dynLights!;
+  lights.length = 0;
+  const staticLights = cached.staticLights;
+  for (let i = 0; i < staticLights.length; i++) lights.push(staticLights[i]);
+  for (const part of posedZero) {
+    if (!part.cp.isStatic) {
+      splatPTPartToVolume(
+        part,
+        prepared.palIsLight,
+        voxelPal,
+        brickOcc,
+        cached.bMinX,
+        cached.bMinY,
+        cached.bMinZ,
+        cached.gSx,
+        cached.gSy,
+        cached.gSz,
+        cached.bSx,
+        cached.bSy,
+        lights,
+      );
     }
   }
 
@@ -1046,7 +1106,7 @@ export function buildPTVolume(
   const maxLights = 256;
   const stride = lightCount > maxLights ? Math.ceil(lightCount / maxLights) : 1;
   const take = Math.min(maxLights, Math.ceil(lightCount / stride));
-  const lightPositions = new Float32Array(maxLights * 4);
+  const lightPositions = cached.dynLightPositions!;
   let written = 0;
   for (let i = 0; i < lightCount && written < take; i += stride) {
     const src = i * 4;
@@ -1245,7 +1305,7 @@ export function measurePTBakeBounds(
   settings: PTRenderSettings,
 ): PTFrameBounds {
   const prepared = preparePTAsset(char);
-  const posed = computePTPose(prepared, animName, timeSec, yawDeg);
+  const posed = computePTPose(prepared, animName, timeSec, char.flipFacing180 ? yawDeg + 180 : yawDeg);
   const sun = sunVectorFromAzEl(settings.sunAzimuth, settings.sunElevation);
   const softness = settings.softShadows ? settings.sunSoftness : 0;
   return computePTFrameBounds(
@@ -1353,14 +1413,6 @@ export function halfFloatToFloat32(src: Uint16Array): Float32Array {
   return out;
 }
 
-/**
- * CPU-compatible depth encode (same formula as rasterizeVoxelBakeToCanvas):
- * enc = clamp(round(128 + z * (127/96)), 1, 255). Pure — unit-testable in node.
- */
-export function encodePTDepthValue(z: number): number {
-  return clampNum(Math.round(128 + z * (127 / 96)), 1, 255);
-}
-
 // ---------------------------------------------------------------------------
 // VoxelPTRenderer (We / qe in the demo) — the WebGL2 path-tracing renderer
 // ---------------------------------------------------------------------------
@@ -1376,6 +1428,11 @@ export class VoxelPTRenderer {
   private uploadedAsset: PreparedPTAsset | null = null;
   private uploadedVolumeKey = '';
   private uploadedPaletteKey = '';
+
+  /** Scratch upload 8KB — dialokasikan sekali, dipakai ulang tiap bake (zero-GC). */
+  private lightTexScratch: Float32Array | null = null;
+  private partMatScratch: Float32Array | null = null;
+  private paletteScratch: Float32Array | null = null;
 
   private rtW = 0;
   private rtH = 0;
@@ -1417,7 +1474,6 @@ export class VoxelPTRenderer {
 
   private scratchCanvas1x: HTMLCanvasElement;
   private scratchCanvasSS: HTMLCanvasElement;
-  private scratchDepthCanvas: HTMLCanvasElement;
 
   constructor() {
     const canvas = document.createElement('canvas');
@@ -1462,7 +1518,6 @@ export class VoxelPTRenderer {
     this.fboOut1x = gl.createFramebuffer();
     this.scratchCanvas1x = document.createElement('canvas');
     this.scratchCanvasSS = document.createElement('canvas');
-    this.scratchDepthCanvas = document.createElement('canvas');
     canvas.addEventListener('webglcontextlost', (e) => {
       e.preventDefault();
       this.contextLost = true;
@@ -1549,7 +1604,7 @@ export class VoxelPTRenderer {
     const key = `${prepared.palCount}:${frame}`;
     if (this.uploadedPaletteKey === key && this.uploadedAsset === prepared) return;
     const gl = this.gl;
-    const tex = new Float32Array(256 * 2 * 4);
+    const tex = this.paletteScratch ?? (this.paletteScratch = new Float32Array(256 * 2 * 4));
     for (let s = 0; s < prepared.palCount && s < 256; s++) {
       let r = prepared.palR[s] / 255;
       let g = prepared.palG[s] / 255;
@@ -1607,36 +1662,44 @@ export class VoxelPTRenderer {
       gl.pixelStorei(gl.UNPACK_ALIGNMENT, 4);
       this.uploadedVolumeKey = volume.versionKey;
     }
-    const tex = new Float32Array(256 * 2 * 4);
-    for (let s = 0; s < volume.lightCount; s++) {
-      const src = s * 4;
-      const palIdx = Math.round(volume.lightPositions[src + 3]);
-      tex[src] = volume.lightPositions[src];
-      tex[src + 1] = volume.lightPositions[src + 1];
-      tex[src + 2] = volume.lightPositions[src + 2];
-      tex[src + 3] = 1;
-      const on = prepared.palBlinkOn[palIdx] || 1;
-      const off = prepared.palBlinkOff[palIdx] || 0;
-      const lit = off === 0 || frame % (on + off) < on;
-      const glow = lit ? prepared.palGlow[palIdx] || 1.5 : 0;
-      const dst = (256 + s) * 4;
-      tex[dst] = (prepared.palR[palIdx] / 255) * glow;
-      tex[dst + 1] = (prepared.palG[palIdx] / 255) * glow;
-      tex[dst + 2] = (prepared.palB[palIdx] / 255) * glow;
-      tex[dst + 3] = lit ? 1 : 0;
+    // Light tex: pakai ulang scratch 8KB (zero-GC); lewati upload bila aset
+    // tanpa lampu — shader guard uLightCount <= 0 jadi sampler tidak pernah fetch.
+    if (volume.lightCount > 0) {
+      const tex = this.lightTexScratch ?? (this.lightTexScratch = new Float32Array(256 * 2 * 4));
+      for (let s = 0; s < volume.lightCount; s++) {
+        const src = s * 4;
+        const palIdx = Math.round(volume.lightPositions[src + 3]);
+        tex[src] = volume.lightPositions[src];
+        tex[src + 1] = volume.lightPositions[src + 1];
+        tex[src + 2] = volume.lightPositions[src + 2];
+        tex[src + 3] = 1;
+        const on = prepared.palBlinkOn[palIdx] || 1;
+        const off = prepared.palBlinkOff[palIdx] || 0;
+        const lit = off === 0 || frame % (on + off) < on;
+        const glow = lit ? prepared.palGlow[palIdx] || 1.5 : 0;
+        const dst = (256 + s) * 4;
+        tex[dst] = (prepared.palR[palIdx] / 255) * glow;
+        tex[dst + 1] = (prepared.palG[palIdx] / 255) * glow;
+        tex[dst + 2] = (prepared.palB[palIdx] / 255) * glow;
+        tex[dst + 3] = lit ? 1 : 0;
+      }
+      gl.bindTexture(gl.TEXTURE_2D, this.texLight);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA32F, 256, 2, 0, gl.RGBA, gl.FLOAT, tex);
     }
-    gl.bindTexture(gl.TEXTURE_2D, this.texLight);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA32F, 256, 2, 0, gl.RGBA, gl.FLOAT, tex);
   }
 
   private uploadPartMatrices(posedZero: PTPosedPart[]): void {
     const gl = this.gl;
     const count = Math.max(1, posedZero.length);
-    const tex = new Float32Array(4 * count * 4);
+    // Scratch per-aset dipakai ulang; tumbuh bila aset berikutnya lebih besar.
+    if (!this.partMatScratch || this.partMatScratch.length < 4 * count * 4) {
+      this.partMatScratch = new Float32Array(4 * count * 4);
+    }
+    const tex = this.partMatScratch;
     for (let t = 0; t < posedZero.length; t++) {
       const { cp, M, T } = posedZero[t];
       const o = t * 16;
@@ -1785,92 +1848,6 @@ export class VoxelPTRenderer {
     gl.drawArrays(gl.TRIANGLES, 0, 3);
   }
 
-  /**
-   * Read the per-pixel depth out of the G-buffer and encode it exactly like
-   * the CPU bake. Must be called right after the G-buffer pass (while the
-   * G-buffer textures hold this bake's data).
-   *
-   * How it maps to the CPU encoding: the CPU writes, per voxel pixel,
-   * depth = dot(voxelCenter, VIEW) + nDot*0.5 — i.e. the depth of the FACE
-   * CENTER. The G-buffer's texNorm.a (vDepth) is dot(surfacePoint, VIEW),
-   * which AT the face center is the very same value (the face plane sits
-   * 0.5 along the normal from the voxel center). So zBuf = vDepth directly
-   * — the 0.5*nDot bias must NOT be added again. Within one face the PT
-   * depth varies smoothly (true surface depth) while the CPU holds it
-   * constant; the max over each ss x ss block picks the nearest surface,
-   * matching the z-buffer's "larger depth wins" rule. Expected difference
-   * vs the CPU depth: 0 on most pixels, occasionally +-1 enc level.
-   * Validity comes from texPos.a: 1.0 = voxel, 2.0 = ground, 0.0 = empty
-   * (ground and empty both encode as 0, like the CPU path).
-   * Returns null if the readback fails (caller must degrade gracefully).
-   */
-  private readPTDepth(
-    wSS: number,
-    hSS: number,
-    w1x: number,
-    h1x: number,
-    ss: number,
-  ): HTMLCanvasElement | null {
-    try {
-      const gl = this.gl;
-      const count = wSS * hSS * 4;
-      let posF: Float32Array;
-      gl.bindFramebuffer(gl.FRAMEBUFFER, this.fboGBuf);
-      if (this.hasFloat32RT) {
-        const buf = new Float32Array(count);
-        gl.readBuffer(gl.COLOR_ATTACHMENT0);
-        gl.readPixels(0, 0, wSS, hSS, gl.RGBA, gl.FLOAT, buf);
-        posF = buf;
-      } else {
-        const buf = new Uint16Array(count);
-        gl.readBuffer(gl.COLOR_ATTACHMENT0);
-        gl.readPixels(0, 0, wSS, hSS, gl.RGBA, gl.HALF_FLOAT, buf);
-        posF = halfFloatToFloat32(buf);
-      }
-      const normH = new Uint16Array(count);
-      gl.readBuffer(gl.COLOR_ATTACHMENT1);
-      gl.readPixels(0, 0, wSS, hSS, gl.RGBA, gl.HALF_FLOAT, normH);
-      const normF = halfFloatToFloat32(normH);
-      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-
-      const zMax = new Float32Array(w1x * h1x).fill(-Infinity);
-      for (let y = 0; y < hSS; y++) {
-        const srcRow = (hSS - 1 - y) * wSS; // readPixels is bottom-up; flip to top-down
-        const dstY = Math.floor(y / ss);
-        for (let x = 0; x < wSS; x++) {
-          const i = (srcRow + x) * 4;
-          const posA = posF[i + 3];
-          if (posA < 0.5 || posA > 1.5) continue; // empty (0.0) or ground (2.0)
-          const z = normF[i + 3]; // vDepth = dot(surfacePoint, VIEW)
-          const di = dstY * w1x + Math.floor(x / ss);
-          if (z > zMax[di]) zMax[di] = z;
-        }
-      }
-
-      const canvas = this.scratchDepthCanvas;
-      canvas.width = w1x;
-      canvas.height = h1x;
-      const ctx = canvas.getContext('2d');
-      if (!ctx) return null;
-      const img = ctx.createImageData(w1x, h1x);
-      const data = img.data;
-      for (let p = 0; p < w1x * h1x; p++) {
-        const z = zMax[p];
-        if (z === -Infinity) continue; // stays (0,0,0,0): empty or ground
-        const enc = encodePTDepthValue(z);
-        data[p * 4] = enc;
-        data[p * 4 + 1] = enc;
-        data[p * 4 + 2] = enc;
-        data[p * 4 + 3] = 255;
-      }
-      ctx.putImageData(img, 0, 0);
-      return canvas;
-    } catch (e) {
-      console.warn('PT depth readback failed:', e);
-      return null;
-    }
-  }
-
   async bake(
     char: VoxelCharacter,
     req: PTBakeRequest,
@@ -1899,10 +1876,11 @@ export class VoxelPTRenderer {
     if (req.frameOverride) {
       frame = req.frameOverride;
     } else {
+      const yawEff = char.flipFacing180 ? req.yawDeg + 180 : req.yawDeg;
       const posed =
-        req.yawDeg === 0
+        yawEff === 0
           ? preparedZero
-          : computePTPose(prepared, req.animName, timeSec, req.yawDeg);
+          : computePTPose(prepared, req.animName, timeSec, yawEff);
       const sunVec = sunVectorFromAzEl(settings.sunAzimuth, settings.sunElevation);
       const softness = settings.softShadows ? settings.sunSoftness : 0;
       const bounds = computePTFrameBounds(
@@ -1935,8 +1913,8 @@ export class VoxelPTRenderer {
     this.ensureRenderTargets(wSS, hSS, w1x, h1x);
 
     const gbufStart = performance.now();
-    const yawMat = eulerToMat3([0, req.yawDeg, 0]);
-    const invYawMat = eulerToMat3([0, -req.yawDeg, 0]);
+    const yawMat = eulerToMat3([0, char.flipFacing180 ? req.yawDeg + 180 : req.yawDeg, 0]);
+    const invYawMat = eulerToMat3([0, char.flipFacing180 ? -(req.yawDeg + 180) : -req.yawDeg, 0]);
     // uniformMatrix3fv takes column-major; transpose the row-major matrices.
     const yawMatCM = new Float32Array([
       yawMat[0], yawMat[3], yawMat[6],
@@ -1997,9 +1975,6 @@ export class VoxelPTRenderer {
     }
     gl.disable(gl.DEPTH_TEST);
     gl.finish();
-
-    // Depth comes from the G-buffer before the PT passes touch the textures.
-    const depthCanvas = groundMode === 'shadowOnly' ? null : this.readPTDepth(wSS, hSS, w1x, h1x, ss);
 
     const gbufferMs = performance.now() - gbufStart;
     const traceStart = performance.now();
@@ -2145,7 +2120,6 @@ export class VoxelPTRenderer {
     const output: PTBakeOutput = {
       canvas1x: this.scratchCanvas1x,
       getCanvasSS,
-      depthCanvas,
       w1x,
       h1x,
       wSS,

@@ -202,6 +202,7 @@ uniform float uFogFactor;
 uniform float uGaleFactor;
 uniform float uMarsTheme;
 uniform float uTerrainDetail;
+uniform float uGrassShader; // 1 = garis rumput berdiri di area hijau (bawah gelap, atas terang)
 uniform float uDetailContrast; // Ryan 19 Des: 0 = lembut/datar, 1 = standar, 2 = kasar (dari tema)
 uniform vec3 uColSoilDry;
 uniform vec3 uColSoilRich;
@@ -232,6 +233,8 @@ uniform float uWireframe; // debug: 1 = render garis triangle mesh terrain
 uniform float uLightDebug; // debug: 1 = render pencahayaan murni (grayscale, tanpa albedo)
 uniform float uHeightDebug; // debug: 1 = render ketinggian (biru rendah -> merah tinggi)
 uniform float uWaterPaint; // debug: 0 = matikan shader air di terrain (murni terrain)
+uniform float uMinTerrainZ; // tinggi terrain minimum (dasar laut terdalam)
+uniform float uHideDeepBed; // 1 = terrain di dasar terdalam (tertutup air) tidak dirender
 uniform sampler2D uWaterFieldTex; // field danau (0=land, 1=basin) — gate shader air sungai vs danau
 
 out vec4 outColor;
@@ -421,6 +424,9 @@ void main() {
   vec2 sampleUv = clamp(hitPos / max(1.0, uWorldSize), 0.0, 1.0);
   vec4 mask = texture(uMaskTex, sampleUv);
   float bedSmooth = flatWater ? smoothBedAt(flatWaterPos) : smoothBedAt(hitPos);
+  // Terrain yang tertutup penuh air di kedalaman minimum (dasar terdalam) tidak
+  // perlu dirender: polygon air opak sudah menutupinya. Hanya dilewati saat air tampil.
+  if (uHideDeepBed > 0.5 && flatWater && bedSmooth <= uMinTerrainZ + 0.05) discard;
   // Mask air (R) hanya untuk sungai/parit; danau TIDAK ditulis ke mask R.
   // Jadi air sungai boleh masuk sampai bawah tepi poligon danau — sambungan
   // sungai-danau tidak putus (poligon danau menimpa di atasnya).
@@ -716,6 +722,54 @@ void main() {
     return;
   }
 
+  // Shader rumput: garis-garis vertikal pendek (bilah rumput) di area hijau.
+  // Layar isometrik: garis vertikal = kolom layar tetap (x - y konstan).
+  // Tiap bilah gelap di pangkal (bawah layar), terang di ujung (atas).
+  // Angin: ujung bilah condong kiri/kanan mengikuti gelombang (pakai uTime).
+  if (uGrassShader > 0.5) {
+    float grassAmt = clamp(
+      grassBlend * (1.0 - roadMaskAmt) * (1.0 - smoothstep(0.02, 0.25, water)) *
+      (1.0 - smoothstep(0.12, 0.45, trench)) * (1.0 - smoothstep(0.10, 0.50, fordMask)) *
+      (1.0 - (insideFortress ? 0.85 : 0.0)),
+      0.0, 1.0);
+    if (grassAmt > 0.01) {
+      float gu = (hitPos.x - hitPos.y) * 1.12;
+      float gv = (hitPos.x + hitPos.y) * 0.56 - hitZ * 1.25;
+      float lineMask = 0.0;
+      float tone = 0.5;
+      for (int layer = 0; layer < 2; layer++) {
+        float fl = float(layer);
+        float cw = layer == 0 ? 2.3 : 3.6;
+        float cell = floor(gu / cw);
+        float jitter = hash(vec2(cell, 11.3 + fl * 7.1));
+        float cx = (cell + 0.25 + 0.5 * jitter) * cw;
+        float halfW = 0.15 + 0.11 * hash(vec2(cell, 4.7 + fl * 3.3)); // lebar bilah = 1/2 lebar awal
+        float dashH = (layer == 0 ? 4.6 : 6.4) + (layer == 0 ? 3.4 : 4.4) * hash(vec2(cell, 23.9 + fl * 5.1));
+        float phase = hash(vec2(cell, 31.7 + fl * 9.3));
+        float q = fract(gv / dashH + phase);
+        float root = 0.42;
+        if (q > root) {
+          // t: 0 = pangkal bilah (bawah layar, gelap), 1 = ujung (atas, terang)
+          float t = 1.0 - (q - root) / (1.0 - root);
+          // Angin: gelombang pelan + embusan cepat; ujung bilah paling banyak bergoyang.
+          float wind = sin(uTime * 1.9 + cell * 0.42 + phase * 6.2832 + gv * 0.04) * 0.7
+                     + sin(uTime * 3.6 + cell * 1.27 + phase * 3.1) * 0.3;
+          float sway = wind * (1.0 + 1.4 * hash(vec2(cell, 3.7 + fl * 2.9))) * t * t;
+          float dl = abs(gu - (cx + sway));
+          float ln = 1.0 - smoothstep(halfW * 0.55, halfW, dl);
+          if (ln > 0.001) {
+            lineMask = max(lineMask, ln * (0.55 + 0.45 * t));
+            tone = max(tone, t);
+          }
+        }
+      }
+      if (lineMask > 0.001) {
+        vec3 bladeCol = mix(ground * 0.40, ground * 1.32 + vec3(0.06, 0.09, 0.02), tone);
+        ground = mix(ground, bladeCol, clamp(lineMask * grassAmt * 0.95, 0.0, 0.95));
+      }
+    }
+  }
+
   // Wet rain darkening
   if (uRainFactor > 0.01) {
     ground *= (1.0 - uRainFactor * 0.14);
@@ -901,6 +955,118 @@ void main() {
 }
 `;
 
+// Dinding samping diorama peta (tepi +X dan +Y yang menghadap kamera): penutup laut
+// turun ke dasar + lempeng tanah/batu. Area air memakai warna air tapi lebih gelap
+// dan makin gelap ke bawah (balok dinding).
+const SKIRT_VS = `#version 300 es
+precision highp float;
+layout(location = 0) in vec2 aWorldPos;
+layout(location = 1) in float aZ;
+layout(location = 2) in float aBed;
+layout(location = 3) in float aEdge;
+uniform vec2 uCam;
+uniform vec2 uViewport;
+uniform float uZoom;
+uniform float uDepthMax;
+out vec2 vWorldPos;
+out float vZ;
+out float vBed;
+out float vEdge;
+void main() {
+  vWorldPos = aWorldPos;
+  vZ = aZ;
+  vBed = aBed;
+  vEdge = aEdge;
+  float isoX = ((aWorldPos.x - aWorldPos.y) * 1.12 - uCam.x) * uZoom;
+  float isoY = ((aWorldPos.x + aWorldPos.y) * 0.56 - aZ * 1.25 - uCam.y) * uZoom;
+  float depthWorld = (aWorldPos.x + aWorldPos.y) * 0.56 + aZ * 0.45 - 1.2;
+  float ndcX = (isoX / uViewport.x) * 2.0 - 1.0;
+  float ndcY = 1.0 - (isoY / uViewport.y) * 2.0;
+  float ndcZ = 1.0 - 2.0 * clamp(depthWorld / max(1.0, uDepthMax), 0.001, 0.999);
+  gl_Position = vec4(ndcX, ndcY, ndcZ, 1.0);
+}
+`;
+const SKIRT_FS = `#version 300 es
+precision highp float;
+in vec2 vWorldPos;
+in float vZ;
+in float vBed;
+in float vEdge;
+uniform float uWaterLevel;
+uniform float uBaseZ;
+uniform float uTime;
+uniform vec3 uWaterTint;
+uniform vec3 uColWaterShallow;
+uniform vec3 uColWaterDeep;
+uniform vec3 uColSoilDry;
+uniform vec3 uColSoilRich;
+uniform vec3 uColGrass1;
+uniform vec3 uColGrass2;
+uniform vec3 uColCliff;
+uniform vec3 uTintX;
+uniform vec3 uTintY;
+out vec4 outColor;
+
+float hash(vec2 p) {
+  vec3 p3 = fract(vec3(p.xyx) * 0.1031);
+  p3 += dot(p3, p3.yzx + 33.33);
+  return fract((p3.x + p3.y) * p3.z);
+}
+float noise(vec2 p) {
+  vec2 i = floor(p);
+  vec2 f = fract(p);
+  vec2 u = f * f * (3.0 - 2.0 * f);
+  return mix(
+    mix(hash(i + vec2(0.0, 0.0)), hash(i + vec2(1.0, 0.0)), u.x),
+    mix(hash(i + vec2(0.0, 1.0)), hash(i + vec2(1.0, 1.0)), u.x),
+    u.y);
+}
+
+void main() {
+  float z = vZ;
+  float bed = vBed;
+  float along = vEdge < 0.5 ? vWorldPos.y : vWorldPos.x;
+  vec3 tint = vEdge < 0.5 ? uTintX : uTintY;
+  vec3 col;
+  if (bed < uWaterLevel - 0.02) {
+    // Tepi peta di area air: warna sama dengan polygon air, tapi sisi baloknya lebih gelap.
+    float depthT = smoothstep(0.5, 1.0, 1.0);
+    col = mix(uColWaterShallow, uColWaterDeep, mix(0.35, 0.45, depthT));
+    float r1 = noise(vec2(along * 0.85 + uTime * 0.55, z * 0.85 - uTime * 0.38));
+    float r2 = noise(vec2(along * 1.45 - uTime * 0.45, z * 1.45 + uTime * 0.62));
+    float ripple = (r1 * 0.6 + r2 * 0.4) - 0.5;
+    float glint = smoothstep(0.22, 0.34, ripple);
+    col += vec3(0.09, 0.14, 0.17) * ripple + vec3(0.16, 0.21, 0.24) * glint;
+    col *= uWaterTint;
+    col *= mix(vec3(1.0), tint / max(uWaterTint, vec3(0.001)), 0.85);
+    // Shading dinding: lebih gelap dari permukaan air dan makin gelap ke bawah.
+    float dep = clamp((uWaterLevel - z) / max(1.0, uWaterLevel - uBaseZ), 0.0, 1.0);
+    col *= mix(0.82, 0.46, smoothstep(0.0, 1.0, dep));
+  } else {
+    // Tepi daratan: lempeng tanah lalu batu dari permukaan terrain turun ke alas.
+    float top = bed;
+    float t = clamp((top - z) / max(1.0, top - uBaseZ), 0.0, 1.0);
+    float rowH = 5.0;
+    vec2 bid = vec2(floor(along / 15.0), floor(z / rowH));
+    float bvar = hash(bid);
+    float seamZ = fract(z / rowH);
+    float seam = 1.0 - smoothstep(0.0, 0.10, min(seamZ, 1.0 - seamZ));
+    vec3 soil = mix(uColSoilRich, uColSoilDry, 0.30 + 0.35 * bvar);
+    vec3 rock = mix(uColCliff * 0.66, vec3(0.25, 0.28, 0.33), 0.62);
+    rock *= 0.85 + 0.30 * bvar;
+    float rockT = smoothstep(0.20, 0.36, t + (hash(vec2(floor(along / 22.0), 7.0)) - 0.5) * 0.12);
+    col = mix(soil, rock, rockT);
+    col *= mix(1.0, 0.52, t);
+    col *= 1.0 - seam * 0.16;
+    // bibir rumput di sisi daratan
+    float lip = 1.0 - smoothstep(0.0, 1.6, max(0.0, bed - z));
+    col = mix(col, mix(uColGrass1, uColGrass2, bvar) * 0.84, lip * 0.9);
+    col *= tint;
+  }
+  outColor = vec4(col, 1.0);
+}
+`;
+
 const SPRITE_VS = `#version 300 es
 precision highp float;
 
@@ -975,73 +1141,8 @@ void main() {
 }
 `;
 
-const SPRITE_FS = `#version 300 es
-precision highp float;
-
-in vec2 vUv;
-in vec4 vTint;
-in float vEmissive;
-in float vBaseDepth;
-in float vXray;
-in vec3 vFootShadowLight;
-
-uniform sampler2D uAtlasTex;
-uniform sampler2D uDepthAtlasTex;
-uniform vec3 uSpriteLight;
-uniform float uDepthMax;
-uniform highp int uPassMode; // 0 = legacy, 1 = opaque Z-write, 2 = ground shadow (no depth test), 3 = xray silhouette, 4 = fading/alpha sprite, 6 = AA edge blend
-uniform float uHasSepShadows;
-
-out vec4 outColor;
-
-void main() {
-  vec4 tex = texture(uAtlasTex, vUv);
-  if (tex.a < 0.01) discard;
-
-  if (uPassMode == 1) {
-    if (vXray < -0.5 || tex.a < 0.90 || vTint.a < 0.98) discard;
-  } else if (uPassMode == 2) {
-    if (vTint.a < 0.98 || (tex.a >= 0.90 && vXray >= -0.5)) discard;
-  } else if (uPassMode == 3) {
-    if (vXray < 0.5 || tex.a < 0.85 || vTint.a < 0.98) discard;
-  } else if (uPassMode == 4) {
-    if (vTint.a >= 0.98) discard;
-  } else if (uPassMode == 6) {
-    // Anti-aliased silhouette edges discarded by Pass 1 (0.02..0.90 for separated shadows, 0.50..0.90 for legacy to avoid double-drawing embedded shadows)
-    float minA = uHasSepShadows > 0.5 ? 0.02 : 0.50;
-    if (vXray < -0.5 || vTint.a < 0.98 || tex.a < minA || tex.a >= 0.90) discard;
-  }
-
-  float dTex = texture(uDepthAtlasTex, vUv).r;
-  if (dTex <= 0.002) {
-    // Bilinear/mipmapped color edges can hit an empty NEAREST depth texel; sample cardinal neighbors before falling back.
-    vec2 ts = 1.0 / vec2(textureSize(uDepthAtlasTex, 0));
-    dTex = max(
-      max(texture(uDepthAtlasTex, vUv + vec2(ts.x, 0.0)).r, texture(uDepthAtlasTex, vUv - vec2(ts.x, 0.0)).r),
-      max(texture(uDepthAtlasTex, vUv + vec2(0.0, ts.y)).r, texture(uDepthAtlasTex, vUv - vec2(0.0, ts.y)).r)
-    );
-  }
-  float localDepth = dTex > 0.002
-    ? ((dTex * 255.0 - 128.0) * (96.0 / 127.0)) * 0.1976
-    : -0.6;
-  float fragDepthWorld = vBaseDepth + localDepth;
-  gl_FragDepth = 1.0 - clamp(fragDepthWorld / max(1.0, uDepthMax), 0.001, 0.999);
-
-  if (uPassMode == 3) {
-    // Ryan 24 Des: siluet x-ray mengikuti alpha sprite → prajurit yang keluar
-    // gedung tampak siluet transparan yang menguat sampai penuh.
-    vec3 silCol = mix(vTint.rgb, vec3(0.95, 0.95, 1.0), 0.25);
-    outColor = vec4(silCol, 0.42 * vTint.a);
-    return;
-  }
-
-  vec3 texRgb = clamp(tex.rgb / max(tex.a, 0.004), 0.0, 1.0);
-  vec3 lit = mix(texRgb * uSpriteLight * vFootShadowLight, texRgb * 1.25, vEmissive);
-  outColor = vec4(lit * vTint.rgb, uPassMode == 1 ? 0.94 : tex.a * vTint.a);
-}
-`;
-
-// Early-Z friendly sprite shader (does NOT write gl_FragDepth) for Pass 0 (legacy), 2 (shadows/floor), 3 (X-ray), 4 (fading)
+// Painter-order sprite shader. Modes: 0 = legacy color, 1 = opaque depth/alpha tag pass,
+// 2 = ground shadow, 3 = xray silhouette, 4 = fading/alpha sprite, 5 = floor, 6 = AA edge.
 const SPRITE_FLAT_FS = `#version 300 es
 precision highp float;
 
@@ -1063,12 +1164,13 @@ void main() {
   vec4 tex = texture(uAtlasTex, vUv);
   if (tex.a < 0.01) discard;
 
-  if (uPassMode == 2) {
+  if (uPassMode == 1) {
+    if (vXray < -0.5 || tex.a < 0.90 || vTint.a < 0.98) discard;
+  } else if (uPassMode == 2) {
     if (vTint.a < 0.98 || (tex.a >= 0.90 && vXray >= -0.5)) discard;
   } else if (uPassMode == 5) {
     if (vTint.a < 0.98 || vXray >= -0.5) discard;
   } else if (uPassMode == 3) {
-    // Ryan 24 Des: sama seperti SPRITE_FS — siluet mengikuti alpha sprite.
     if (vXray < 0.5 || tex.a < 0.85 || vTint.a < 0.05) discard;
     vec3 silCol = mix(vTint.rgb, vec3(0.95, 0.95, 1.0), 0.25);
     outColor = vec4(silCol, 0.42 * vTint.a);
@@ -1076,7 +1178,7 @@ void main() {
   } else if (uPassMode == 4) {
     if (vTint.a >= 0.98) discard;
   } else if (uPassMode == 6) {
-    // Early-Z friendly AA silhouette edges (no gl_FragDepth write, no depth-atlas read)
+    // Early-Z friendly AA silhouette edges
     float minA = uHasSepShadows > 0.5 ? 0.02 : 0.50;
     if (vXray < -0.5 || vTint.a < 0.98 || tex.a < minA || tex.a >= 0.90) discard;
   }
@@ -1406,7 +1508,6 @@ export class WebGL25DRenderer {
   private gl: WebGL2RenderingContext;
   private terrainProg: WebGLProgram;
   private terrainDepthProg: WebGLProgram;
-  private spriteProg: WebGLProgram;
   private spriteFlatProg: WebGLProgram;
   private shadowProg: WebGLProgram;
   private particleProg: WebGLProgram;
@@ -1429,6 +1530,13 @@ export class WebGL25DRenderer {
   /** Debug wireframe triangle terrain (toggle via toggleWireframe / localStorage). */
   private wireframe = false;
   /** Poligon air (forge3D style): mesh fill hasil trace kontur di CPU. */
+  private skirtProg: WebGLProgram | null = null;
+  private skirtVao: WebGLVertexArrayObject | null = null;
+  private skirtVbo: WebGLBuffer | null = null;
+  private skirtVertexCount = 0;
+  private skirtBaseZ = -60;
+  private minTerrainZ = -12;
+
   private waterFillProg: WebGLProgram | null = null;
   private waterFillVao: WebGLVertexArrayObject | null = null;
   private waterFillVbo: WebGLBuffer | null = null;
@@ -1447,11 +1555,9 @@ export class WebGL25DRenderer {
   private canopyBytes = new Uint8Array(128 * 128);
 
   private atlasTex: WebGLTexture;
-  private depthAtlasTex: WebGLTexture;
   private hasHeightEncodedShadows = false;
   private extraAtlases: {
     atlasTex: WebGLTexture;
-    depthAtlasTex: WebGLTexture;
     hasHeightEncodedShadows: boolean;
     version: number;
     canvas: HTMLCanvasElement;
@@ -1517,12 +1623,12 @@ export class WebGL25DRenderer {
 
     this.terrainProg = compileProgram(gl, TERRAIN_VS, TERRAIN_FS);
     this.waterFillProg = compileProgram(gl, WATER_FILL_VS, WATER_FILL_FS);
+    this.skirtProg = compileProgram(gl, SKIRT_VS, SKIRT_FS);
     this.terrainDepthProg = compileProgram(
       gl,
       TERRAIN_VS,
       `#version 300 es\nprecision highp float;\nvoid main() {}`,
     );
-    this.spriteProg = compileProgram(gl, SPRITE_VS, SPRITE_FS);
     this.spriteFlatProg = compileProgram(gl, SPRITE_VS, SPRITE_FLAT_FS);
     this.shadowProg = compileProgram(gl, SPRITE_VS, SHADOW_FS);
     this.particleProg = compileProgram(gl, PARTICLE_VS, PARTICLE_FS);
@@ -1584,7 +1690,6 @@ export class WebGL25DRenderer {
     this.terrainFbo = gl.createFramebuffer()!;
     this.terrainColorTex = gl.createTexture()!;
     this.atlasTex = gl.createTexture()!;
-    this.depthAtlasTex = gl.createTexture()!;
     this.sceneFbo = gl.createFramebuffer()!;
     this.sceneColorTex = gl.createTexture()!;
     this.sceneDepthTex = gl.createTexture()!;
@@ -1781,13 +1886,6 @@ export class WebGL25DRenderer {
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-
-    gl.bindTexture(gl.TEXTURE_2D, this.depthAtlasTex);
-    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, atlas.depthCanvas);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
   }
 
   /** Upload/cache guest theme atlases (mapped to SpriteDrawItem.atlasIndex = 1, 2, 3...). */
@@ -1797,7 +1895,6 @@ export class WebGL25DRenderer {
     while (this.extraAtlases.length < atlases.length) {
       this.extraAtlases.push({
         atlasTex: gl.createTexture()!,
-        depthAtlasTex: gl.createTexture()!,
         hasHeightEncodedShadows: false,
         version: -1,
         canvas: atlases[this.extraAtlases.length].canvas,
@@ -1807,7 +1904,6 @@ export class WebGL25DRenderer {
     while (this.extraAtlases.length > atlases.length) {
       const removed = this.extraAtlases.pop()!;
       gl.deleteTexture(removed.atlasTex);
-      gl.deleteTexture(removed.depthAtlasTex);
     }
     for (let i = 0; i < atlases.length; i++) {
       const atlas = atlases[i];
@@ -1825,13 +1921,6 @@ export class WebGL25DRenderer {
       gl.generateMipmap(gl.TEXTURE_2D);
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-
-      gl.bindTexture(gl.TEXTURE_2D, slot.depthAtlasTex);
-      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, atlas.depthCanvas);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
     }
@@ -2111,19 +2200,25 @@ export class WebGL25DRenderer {
     }
     // 2) Marching squares dengan INTERPOLASI: titik kontur diletakkan di sepanjang
     //    edge cell di mana field melintasi 0.5 — hasil segmen diagonal mulus.
+    //    Grid di-padding 1 sel darat (nilai 0) di semua sisi supaya air yang
+    //    menyentuh tepi peta (mode pulau) tetap membentuk loop tertutup.
+    const pSize = hs + 2;
+    const pField = new Float32Array(pSize * pSize);
+    for (let y = 0; y < hs; y++) {
+      pField.set(field.subarray(y * hs, (y + 1) * hs), (y + 1) * pSize + 1);
+    }
     const pts = new Map<string, PP>();
-    const keyOf = (p: PP) => `${Math.round(p.x * 20) / 20},${Math.round(p.y * 20) / 20}`;
     const edgeKey = (kind: 'h' | 'v', x: number, y: number) => `${kind}${x}_${y}`;
     const edgePoint = (kind: 'h' | 'v', x: number, y: number): PP => {
       const k = edgeKey(kind, x, y);
       let p = pts.get(k);
       if (!p) {
-        const a = kind === 'h' ? field[y * hs + x] : field[y * hs + x];
-        const b = kind === 'h' ? field[y * hs + x + 1] : field[(y + 1) * hs + x];
+        const a = pField[y * pSize + x];
+        const b = kind === 'h' ? pField[y * pSize + x + 1] : pField[(y + 1) * pSize + x];
         const t = Math.max(0, Math.min(1, (0.5 - a) / (b - a || 1e-6)));
         p = kind === 'h'
-          ? { x: (x + t) * step, y: y * step }
-          : { x: x * step, y: (y + t) * step };
+          ? { x: (x - 1 + t) * step, y: (y - 1) * step }
+          : { x: (x - 1) * step, y: (y - 1 + t) * step };
         pts.set(k, p);
       }
       return p;
@@ -2133,12 +2228,12 @@ export class WebGL25DRenderer {
       if (ka === kb) return;
       segList.push({ a: ka, b: kb, used: false });
     };
-    for (let y = 0; y < hs - 1; y++) {
-      for (let x = 0; x < hs - 1; x++) {
-        const tl = field[y * hs + x];
-        const tr = field[y * hs + x + 1];
-        const bl = field[(y + 1) * hs + x];
-        const br = field[(y + 1) * hs + x + 1];
+    for (let y = 0; y < pSize - 1; y++) {
+      for (let x = 0; x < pSize - 1; x++) {
+        const tl = pField[y * pSize + x];
+        const tr = pField[y * pSize + x + 1];
+        const bl = pField[(y + 1) * pSize + x];
+        const br = pField[(y + 1) * pSize + x + 1];
         let code = 0;
         if (tl >= 0.5) code |= 1;
         if (tr >= 0.5) code |= 2;
@@ -2298,6 +2393,69 @@ export class WebGL25DRenderer {
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
     gl.bindTexture(gl.TEXTURE_2D, null);
     console.log(`[water-fill] selesai: segmen=${segList.length}, loops=${loops.length}, vertex=${fillTriTotal}, triangle=${fillTriTotal / 3}, waktu=${((typeof performance !== 'undefined' ? performance.now() : 0) - polyT0).toFixed(1)}ms`);
+
+    // ---- Dinding samping diorama (tepi +X dan +Y yang menghadap kamera) ----
+    // Menutup laut dari muka air turun ke dasar, lalu lempeng tanah/batu turun ke alas.
+    const wlSurface = this.waterLevel + 0.15;
+    let minBedH = Infinity;
+    for (let i = 0; i < hs * hs; i++) if (landscape.heightmap[i] < minBedH) minBedH = landscape.heightmap[i];
+    this.minTerrainZ = minBedH;
+    const slabThick = Math.max(28, Math.min(80, landscape.worldSize * 0.075));
+    const ws = landscape.worldSize;
+    const baseZ = Math.min(minBedH, this.waterLevel - 6) - slabThick;
+    this.skirtBaseZ = baseZ;
+    const skirtVerts: number[] = [];
+    const pushSkirtEdge = (edge: number) => {
+      const pts: { wx: number; wy: number; bed: number; topZ: number }[] = [];
+      for (let i = 0; i < hs; i++) {
+        let wx: number, wy: number, bed: number;
+        if (edge === 0) {
+          wx = ws;
+          wy = i * step;
+          bed = landscape.heightmap[i * hs + (hs - 1)];
+        } else {
+          wx = i * step;
+          wy = ws;
+          bed = landscape.heightmap[(hs - 1) * hs + i];
+        }
+        pts.push({ wx, wy, bed, topZ: Math.max(bed, wlSurface) });
+      }
+      const put = (p: { wx: number; wy: number; bed: number }, z: number) => {
+        skirtVerts.push(p.wx, p.wy, z, p.bed, edge);
+      };
+      for (let i = 0; i < hs - 1; i++) {
+        const a = pts[i],
+          b = pts[i + 1];
+        put(a, a.topZ);
+        put(b, b.topZ);
+        put(b, baseZ);
+        put(a, a.topZ);
+        put(b, baseZ);
+        put(a, baseZ);
+      }
+    };
+    pushSkirtEdge(0);
+    pushSkirtEdge(1);
+    if (!this.skirtVao) {
+      this.skirtVao = gl.createVertexArray()!;
+      this.skirtVbo = gl.createBuffer()!;
+      gl.bindVertexArray(this.skirtVao);
+      gl.bindBuffer(gl.ARRAY_BUFFER, this.skirtVbo);
+      const st = 5 * 4;
+      gl.enableVertexAttribArray(0);
+      gl.vertexAttribPointer(0, 2, gl.FLOAT, false, st, 0);
+      gl.enableVertexAttribArray(1);
+      gl.vertexAttribPointer(1, 1, gl.FLOAT, false, st, 8);
+      gl.enableVertexAttribArray(2);
+      gl.vertexAttribPointer(2, 1, gl.FLOAT, false, st, 12);
+      gl.enableVertexAttribArray(3);
+      gl.vertexAttribPointer(3, 1, gl.FLOAT, false, st, 16);
+    }
+    gl.bindBuffer(gl.ARRAY_BUFFER, this.skirtVbo);
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(skirtVerts), gl.DYNAMIC_DRAW);
+    this.skirtVertexCount = skirtVerts.length / 5;
+    gl.bindVertexArray(null);
+    gl.bindBuffer(gl.ARRAY_BUFFER, null);
   }
 
   /** Debug: nyalakan/matikan wireframe triangle terrain. Persist di localStorage. */
@@ -2372,6 +2530,8 @@ export class WebGL25DRenderer {
     /** Blend radius in world units outside each guest fortress wall (default 240). */
     terrainBlendRadius?: number;
     terrainDetail?: boolean;
+    /** Garis rumput berdiri di area hijau (bawah gelap, atas terang). Default ON. */
+    grassShader?: boolean;
     voxelTerrain?: boolean;
     /** Render terrain (shader paling berat) ke FBO setengah resolusi lalu di-upscale; sprite tetap tajam. */
     terrainLowRes?: boolean;
@@ -2403,6 +2563,7 @@ export class WebGL25DRenderer {
       townPalettes,
       terrainBlendRadius = 240,
       terrainDetail = true,
+      grassShader = true,
       voxelTerrain = true,
       terrainLowRes = false,
       whiteStudio = false,
@@ -2505,9 +2666,9 @@ export class WebGL25DRenderer {
     const getAtlasTextures = (slotIdx: number) => {
       if (slotIdx > 0 && slotIdx <= this.extraAtlases.length) {
         const extra = this.extraAtlases[slotIdx - 1];
-        return { atlasTex: extra.atlasTex, depthAtlasTex: extra.depthAtlasTex, shadowV2: extra.hasHeightEncodedShadows };
+        return { atlasTex: extra.atlasTex, shadowV2: extra.hasHeightEncodedShadows };
       }
-      return { atlasTex: this.atlasTex, depthAtlasTex: this.depthAtlasTex, shadowV2: this.hasHeightEncodedShadows };
+      return { atlasTex: this.atlasTex, shadowV2: this.hasHeightEncodedShadows };
     };
     const drawShadowBatch = (list: SpriteDrawItem[], slotIdx: number) => {
       const up = uploadSpriteList(list);
@@ -2652,6 +2813,7 @@ export class WebGL25DRenderer {
     gl.uniform1f(this.uLoc(this.terrainProg, 'uGaleFactor'), galeFactor);
     gl.uniform1f(this.uLoc(this.terrainProg, 'uMarsTheme'), marsTheme ? 1.0 : 0.0);
     gl.uniform1f(this.uLoc(this.terrainProg, 'uTerrainDetail'), terrainDetail ? 1.0 : 0.0);
+    gl.uniform1f(this.uLoc(this.terrainProg, 'uGrassShader'), grassShader ? 1.0 : 0.0);
     gl.uniform1f(this.uLoc(this.terrainProg, 'uVoxelTerrain'), voxelTerrain ? 1.0 : 0.0);
     gl.uniform1f(this.uLoc(this.terrainProg, 'uWaterLevel'), this.waterLevel);
     gl.uniform1f(this.uLoc(this.terrainProg, 'uWireframe'), this.wireframe ? 1.0 : 0.0);
@@ -2659,6 +2821,8 @@ export class WebGL25DRenderer {
     gl.uniform1f(this.uLoc(this.terrainProg, 'uHeightDebug'), this.heightDebug);
     gl.uniform1f(this.uLoc(this.terrainProg, 'uWaterPaint'), this.terrainWaterPaint ? 1.0 : 0.0);
     gl.uniform1f(this.uLoc(this.terrainProg, 'uWaterDepthMax'), this.waterDepthMax);
+    gl.uniform1f(this.uLoc(this.terrainProg, 'uMinTerrainZ'), this.minTerrainZ);
+    gl.uniform1f(this.uLoc(this.terrainProg, 'uHideDeepBed'), this.waterPolygonVisible && !this.wireframe ? 1.0 : 0.0);
 
     const defSoilDry: [number, number, number] = marsTheme ? [0.56, 0.39, 0.29] : [0.61, 0.50, 0.34];
     const defSoilRich: [number, number, number] = marsTheme ? [0.46, 0.31, 0.23] : [0.49, 0.39, 0.25];
@@ -2771,6 +2935,45 @@ export class WebGL25DRenderer {
       gl.drawArrays(gl.TRIANGLES, 0, this.waterFillVertexCount);
       gl.bindVertexArray(null);
     }
+    // Dinding samping diorama peta (warna air lebih gelap + lempeng tanah/batu).
+    if (this.skirtVertexCount > 0 && this.skirtProg && this.skirtVao && !this.wireframe) {
+      gl.disable(gl.BLEND);
+      gl.useProgram(this.skirtProg);
+      gl.uniform2f(this.uLoc(this.skirtProg, 'uCam'), camX, camY);
+      gl.uniform2f(this.uLoc(this.skirtProg, 'uViewport'), viewportW, viewportH);
+      gl.uniform1f(this.uLoc(this.skirtProg, 'uZoom'), zoom);
+      gl.uniform1f(this.uLoc(this.skirtProg, 'uDepthMax'), depthMax);
+      gl.uniform1f(this.uLoc(this.skirtProg, 'uWaterLevel'), this.waterLevel);
+      gl.uniform1f(this.uLoc(this.skirtProg, 'uBaseZ'), this.skirtBaseZ);
+      gl.uniform1f(this.uLoc(this.skirtProg, 'uTime'), timeSec);
+      const sunLenW = Math.hypot(sunDir[0], sunDir[1], sunDir[2]) || 1;
+      const wDiff = Math.max(0, Math.min(1, (sunDir[2] / sunLenW + 0.28) / 1.28));
+      gl.uniform3fv(this.uLoc(this.skirtProg, 'uWaterTint'), [
+        ambientColor[0] + sunColor[0] * wDiff * 0.82,
+        ambientColor[1] + sunColor[1] * wDiff * 0.82,
+        ambientColor[2] + sunColor[2] * wDiff * 0.82,
+      ]);
+      gl.uniform3fv(this.uLoc(this.skirtProg, 'uColWaterShallow'), hexToRgb01(terrainPalette?.waterShallow, defWaterS));
+      gl.uniform3fv(this.uLoc(this.skirtProg, 'uColWaterDeep'), hexToRgb01(terrainPalette?.waterDeep, defWaterD));
+      gl.uniform3fv(this.uLoc(this.skirtProg, 'uColSoilDry'), hexToRgb01(terrainPalette?.soilDry, defSoilDry));
+      gl.uniform3fv(this.uLoc(this.skirtProg, 'uColSoilRich'), hexToRgb01(terrainPalette?.soilRich, defSoilRich));
+      gl.uniform3fv(this.uLoc(this.skirtProg, 'uColGrass1'), hexToRgb01(terrainPalette?.grassPrimary, defGrass1));
+      gl.uniform3fv(this.uLoc(this.skirtProg, 'uColGrass2'), hexToRgb01(terrainPalette?.grassSecondary, defGrass2));
+      gl.uniform3fv(this.uLoc(this.skirtProg, 'uColCliff'), hexToRgb01(terrainPalette?.cliffStone, defCliff));
+      const sunLen2 = Math.hypot(sunDir[0], sunDir[1], sunDir[2]) || 1;
+      const sd = [sunDir[0] / sunLen2, sunDir[1] / sunLen2, sunDir[2] / sunLen2];
+      const edgeTint = (nx: number, ny: number) => {
+        // Dinding sisi bayangan tetap diberi cahaya minimum supaya tekstur lapisan terbaca.
+        const diff = Math.max(0.32, Math.min(1, (nx * sd[0] + ny * sd[1] + 0.28) / 1.28));
+        return [ambientColor[0] + sunColor[0] * diff * 0.82, ambientColor[1] + sunColor[1] * diff * 0.82, ambientColor[2] + sunColor[2] * diff * 0.82];
+      };
+      gl.uniform3fv(this.uLoc(this.skirtProg, 'uTintX'), edgeTint(1, 0));
+      gl.uniform3fv(this.uLoc(this.skirtProg, 'uTintY'), edgeTint(0, 1));
+      gl.bindVertexArray(this.skirtVao);
+      gl.drawArrays(gl.TRIANGLES, 0, this.skirtVertexCount);
+      gl.bindVertexArray(null);
+      gl.enable(gl.BLEND);
+    }
     if (terrainLowRes) {
       // Blit terrain setengah resolusi ke target utama; sprite tetap dirender resolusi penuh.
       gl.bindFramebuffer(gl.FRAMEBUFFER, useZBuf ? this.sceneFbo : null);
@@ -2799,6 +3002,7 @@ export class WebGL25DRenderer {
         gl.uniform1i(this.uLoc(this.spriteFlatProg, 'uAtlasTex'), 0);
         gl.uniform1i(this.uLoc(this.spriteFlatProg, 'uUnitShadowTex'), 2);
         gl.uniform2f(this.uLoc(this.spriteFlatProg, 'uViewport'), viewportW, viewportH);
+        gl.uniform1f(this.uLoc(this.spriteFlatProg, 'uDepthMax'), depthMax);
         gl.uniform3fv(this.uLoc(this.spriteFlatProg, 'uSpriteLight'), spriteLight);
         gl.uniform1i(this.uLoc(this.spriteFlatProg, 'uPassMode'), mode);
         gl.uniform1f(this.uLoc(this.spriteFlatProg, 'uHasSepShadows'), hasSepShadows ? 1.0 : 0.0);
@@ -2816,69 +3020,66 @@ export class WebGL25DRenderer {
         }
       }
 
+      // Painter-order color pass (identical with or without the z-buffer; no depth atlas).
+      gl.enable(gl.BLEND);
+      gl.blendEquation(gl.FUNC_ADD);
+      gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+      gl.disable(gl.DEPTH_TEST);
+      gl.depthMask(false);
+      const uploadedGroups: Array<{ g: (typeof atlasGroups)[number]; up: ReturnType<typeof uploadSpriteList>; tex: ReturnType<typeof getAtlasTextures> }> = [];
+      for (const g of atlasGroups) {
+        const up = uploadSpriteList(g.list);
+        if (up.count <= 0) continue;
+        const tex = getAtlasTextures(g.slotIdx);
+        gl.activeTexture(gl.TEXTURE0);
+        gl.bindTexture(gl.TEXTURE_2D, tex.atlasTex);
+        bindFlat(0);
+        gl.drawArraysInstanced(gl.TRIANGLES, 0, 6, up.count);
+        uploadedGroups.push({ g, up, tex });
+      }
+
       if (useZBuf) {
-        for (const g of atlasGroups) {
+        // Depth + SSR alpha tag for post-processing only, written in painter order
+        // so the last-drawn (frontmost) sprite wins without an atlas depth lookup.
+        gl.disable(gl.BLEND);
+        gl.colorMask(false, false, false, true);
+        gl.enable(gl.DEPTH_TEST);
+        gl.depthFunc(gl.ALWAYS);
+        gl.depthMask(true);
+        bindFlat(1);
+        for (const { g, tex } of uploadedGroups) {
           const up = uploadSpriteList(g.list);
           if (up.count <= 0) continue;
-          const tex = getAtlasTextures(g.slotIdx);
           gl.activeTexture(gl.TEXTURE0);
           gl.bindTexture(gl.TEXTURE_2D, tex.atlasTex);
-          gl.activeTexture(gl.TEXTURE1);
-          gl.bindTexture(gl.TEXTURE_2D, tex.depthAtlasTex);
-
-          // Pass 5 first (Early-Z / no depth write): skip completely if no floor sprites are visible
-          if (up.hasFloor) {
-            gl.disable(gl.DEPTH_TEST);
-            gl.depthMask(false);
-            bindFlat(5);
-            gl.drawArraysInstanced(gl.TRIANGLES, 0, 6, up.count);
-          }
-
-          // Pass 1: Opaque voxel pixels write real 3D Z-buffer & 0.94 alpha tag for SSR
-          gl.disable(gl.BLEND);
-          gl.enable(gl.DEPTH_TEST);
-          gl.depthFunc(gl.LESS);
-          gl.depthMask(true);
-          gl.useProgram(this.spriteProg);
-          gl.uniform1i(this.uLoc(this.spriteProg, 'uAtlasTex'), 0);
-          gl.uniform1i(this.uLoc(this.spriteProg, 'uDepthAtlasTex'), 1);
-          gl.uniform1i(this.uLoc(this.spriteProg, 'uUnitShadowTex'), 2);
-          gl.uniform2f(this.uLoc(this.spriteProg, 'uViewport'), viewportW, viewportH);
-          gl.uniform3fv(this.uLoc(this.spriteProg, 'uSpriteLight'), spriteLight);
-          gl.uniform1f(this.uLoc(this.spriteProg, 'uDepthMax'), depthMax);
-          gl.uniform1i(this.uLoc(this.spriteProg, 'uPassMode'), 1);
-          gl.uniform1f(this.uLoc(this.spriteProg, 'uHasSepShadows'), hasSepShadows ? 1.0 : 0.0);
           gl.drawArraysInstanced(gl.TRIANGLES, 0, 6, up.count);
+        }
+        gl.colorMask(true, true, true, true);
 
-          // Pass 6: Anti-aliased outer silhouette edge blend
+        // X-Ray Silhouette for units occluded behind walls/trees
+        if (zEffects.xraySilhouette) {
           gl.enable(gl.BLEND);
           gl.blendEquation(gl.FUNC_ADD);
-          gl.blendFuncSeparate(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA, gl.ZERO, gl.ONE);
-          gl.depthFunc(gl.LESS);
-          gl.depthMask(false);
-          bindFlat(6);
-          gl.drawArraysInstanced(gl.TRIANGLES, 0, 6, up.count);
           gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
-
-          // Pass 4 (Early-Z enabled): skip completely if no fading/alpha sprites exist
-          if (up.hasFading) {
-            bindFlat(4);
-            gl.drawArraysInstanced(gl.TRIANGLES, 0, 6, up.count);
-          }
-
-          // Pass 3 (Early-Z enabled): X-Ray Silhouette for units occluded behind walls/trees
-          if (zEffects.xraySilhouette && up.hasXray) {
-            gl.depthFunc(gl.GREATER);
-            bindFlat(3);
-            gl.drawArraysInstanced(gl.TRIANGLES, 0, 6, up.count);
-            gl.depthFunc(gl.LESS);
+          gl.depthFunc(gl.GREATER);
+          gl.depthMask(false);
+          bindFlat(3);
+          for (const { g, up, tex } of uploadedGroups) {
+            if (!up.hasXray) continue;
+            const upX = uploadSpriteList(g.list);
+            if (upX.count <= 0) continue;
+            gl.activeTexture(gl.TEXTURE0);
+            gl.bindTexture(gl.TEXTURE_2D, tex.atlasTex);
+            gl.drawArraysInstanced(gl.TRIANGLES, 0, 6, upX.count);
           }
         }
 
         // Fill terrain depth only when a post-effect reads the depth buffer
         if (zEffects.ssao || zEffects.depthHaze || zEffects.depthOfField || zEffects.softParticles || zEffects.debugZBuffer) {
-          gl.colorMask(false, false, false, false);
+          gl.enable(gl.DEPTH_TEST);
+          gl.depthFunc(gl.LESS);
           gl.depthMask(true);
+          gl.colorMask(false, false, false, false);
           gl.useProgram(this.terrainDepthProg);
           gl.bindVertexArray(this.terrainVao);
           gl.uniform2f(this.uLoc(this.terrainDepthProg, 'uCam'), camX, camY);
@@ -2889,17 +3090,14 @@ export class WebGL25DRenderer {
           gl.drawArrays(gl.TRIANGLES, 0, this.terrainVertexCount);
           gl.colorMask(true, true, true, true);
         }
-      } else {
-        for (const g of atlasGroups) {
-          const up = uploadSpriteList(g.list);
-          if (up.count <= 0) continue;
-          const tex = getAtlasTextures(g.slotIdx);
-          gl.activeTexture(gl.TEXTURE0);
-          gl.bindTexture(gl.TEXTURE_2D, tex.atlasTex);
-          bindFlat(0);
-          gl.drawArraysInstanced(gl.TRIANGLES, 0, 6, up.count);
-        }
       }
+
+      gl.enable(gl.BLEND);
+      gl.blendEquation(gl.FUNC_ADD);
+      gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+      gl.disable(gl.DEPTH_TEST);
+      gl.depthMask(false);
+      gl.colorMask(true, true, true, true);
     }
 
     const applyBlendMode = (mode: ProjectileBlendMode) => {
@@ -3144,7 +3342,6 @@ export class WebGL25DRenderer {
     gl.deleteTexture(this.trailTex);
     gl.deleteTexture(this.fogTex);
     gl.deleteTexture(this.atlasTex);
-    gl.deleteTexture(this.depthAtlasTex);
     gl.deleteTexture(this.sceneColorTex);
     gl.deleteTexture(this.sceneDepthTex);
     gl.deleteTexture(this.terrainColorTex);
@@ -3155,7 +3352,6 @@ export class WebGL25DRenderer {
     gl.deleteFramebuffer(this.terrainFbo);
     gl.deleteProgram(this.terrainProg);
     gl.deleteProgram(this.terrainDepthProg);
-    gl.deleteProgram(this.spriteProg);
     gl.deleteProgram(this.spriteFlatProg);
     gl.deleteProgram(this.shadowProg);
     gl.deleteProgram(this.particleProg);

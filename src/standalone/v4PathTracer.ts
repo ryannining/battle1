@@ -1,0 +1,1454 @@
+/**
+ * v4PathTracer.ts — Real GPU WebGL2 Triangle Path Tracer for V4 meshes (`forge-mesh-v4` / Mars V4).
+ *
+ * Dua jalur render:
+ *  1. LEGACY (default lama): Möller–Trumbore brute-force O(N) terhadap semua triangle
+ *     + bilateral denoise 5×5.
+ *  2. BVH (port dari public/voxelgenerator-v4-bvh.zip): Global Skip-Pointer BVH
+ *     (binned SAH / median split), 3-texel bit-pack triangle (48B/tri), progressive
+ *     ping-pong accumulation (SPP per pass), QMC R2 low-discrepancy sampling,
+ *     Russian Roulette bounce termination, dan à-trous wavelet denoise 4-pass.
+ *
+ * Ground plane y=0 tetap analytical fast-path, formula bayangan ground battle2
+ * dipertahankan byte-identik (RGB ground TIDAK di-gamma — di-skip di pass post).
+ */
+
+import { buildWorldBvhFromPosed, BVH_TEX_WIDTH, type V4BvhBuildFlags, type BuiltWorldBvh } from './v4BvhBuilder';
+
+export interface V4PTParams {
+  wSS: number;
+  hSS: number;
+  w1x: number;
+  h1x: number;
+  ss: number;
+  fitScale: number;
+  anchorX: number;
+  anchorY: number;
+  centerSS: [number, number];
+  scaleSS: number;
+  depthScale: number;
+  sunDir: [number, number, number];
+  sunIntensity: number;
+  ambientIntensity: number;
+  sunSoftness: number;
+  spp: number;
+  bounces: number;
+  giStrength: number;
+  denoise: boolean;
+  softShadows: boolean;
+  gamma?: number;
+  toneMap?: 'aces' | 'classic';
+  /** Skip drawing the y=0 ground shadow catcher (for separate main-sprite vs shadow sheets). */
+  noGroundShadow?: boolean;
+  /** Ryan 23 Des: ukuran sel bolong kanopi dalam METER (½ voxel/ppv → 0.05 @ voxel 10 cm). */
+  voxelCm?: number;
+  /** Optimasi BVH/PT (port voxelgenerator-v4-bvh). Tidak di-set = jalur legacy. */
+  bvhFlags?: V4BvhPTFlags;
+}
+
+/** Flag optimasi PT — dipetakan dari VoxelPTBakeSettings (panel popup V4 renderer). */
+export interface V4BvhPTFlags {
+  /** Aktifkan jalur BVH (false = brute-force legacy). */
+  bvhEnabled: boolean;
+  splitMethod: 'sah' | 'mid';
+  /** Triangle per leaf (1..16). */
+  leafSize: number;
+  /** 3 texel/tri (48B, albedo RGB di-pack 1 float). */
+  pack3Texels: boolean;
+  /** Progressive ping-pong: akumulasi SPP dalam beberapa pass. */
+  progressive: boolean;
+  /** SPP per pass saat progressive (1..16). */
+  samplesPerPass: number;
+  /** QMC R2 low-discrepancy sampling (vs hash RNG). */
+  qmcR2: boolean;
+  /** Russian Roulette termination pada bounce path. */
+  russianRoulette: boolean;
+  /** À-trous wavelet denoise 4-pass (vs bilateral 5×5). */
+  atrousDenoise: boolean;
+  /** Shadow ray early-out pada first hit (false = closest-hit penuh). */
+  shadowAnyHit: boolean;
+}
+
+export const DEFAULT_V4_BVH_FLAGS: V4BvhPTFlags = {
+  bvhEnabled: true,
+  splitMethod: 'sah',
+  leafSize: 2,
+  pack3Texels: true,
+  progressive: true,
+  samplesPerPass: 4,
+  qmcR2: true,
+  russianRoulette: true,
+  atrousDenoise: true,
+  shadowAnyHit: true,
+};
+
+// ---------------------------------------------------------------------------
+// CACHE BVH GEOMETRI (hemat memori & CPU — Ryan 23 Des)
+// ---------------------------------------------------------------------------
+// Saat bake atlas, aset statis (prop/pohon/bangunan/ruin tanpa animasi nyata)
+// melahirkan buffer posed yang IDENTIK untuk banyak frame/sudut. Tanpa cache,
+// BVH SAH dibangun ulang (O(n log n) + banyak alokasi) dan texture RGBA32F
+// di-re-upload setiap render — memicu tekanan memori & crash WebGL2.
+// Kunci cache = hash FNV-1a bit-mentah buffer posed (bukan identitas objek,
+// karena caller bisa memakai scratch buffer yang isinya berubah).
+const BVH_CACHE_MAX = 2;
+const BVH_CACHE_MAX_TRIS = 160000;
+interface BvhCacheEntry { key: string; bvh: BuiltWorldBvh; lastUse: number; }
+const bvhLRU: BvhCacheEntry[] = [];
+let bvhClock = 0;
+
+/** FNV-1a 32-bit atas bit mentah buffer posed (view Uint32Array — tanpa konversi). */
+function hashPosedBits(posed: Float32Array, vertCount: number): number {
+  let h = 0x811c9dc5 | 0;
+  const nFloats = Math.min(vertCount * 13, posed.length);
+  const words = new Uint32Array(posed.buffer, posed.byteOffset, (nFloats * 4) >> 2);
+  for (let i = 0; i < words.length; i++) {
+    h = (h ^ words[i]) | 0;
+    h = Math.imul(h, 0x01000193) | 0;
+  }
+  h = (h ^ vertCount) | 0;
+  return Math.imul(h, 0x01000193) | 0;
+}
+
+function bvhCacheGet(key: string): BuiltWorldBvh | null {
+  for (let i = 0; i < bvhLRU.length; i++) {
+    if (bvhLRU[i].key === key) {
+      const e = bvhLRU[i];
+      e.lastUse = ++bvhClock;
+      return e.bvh;
+    }
+  }
+  return null;
+}
+
+function bvhCachePut(key: string, bvh: BuiltWorldBvh): void {
+  bvhLRU.push({ key, bvh, lastUse: ++bvhClock });
+  while (bvhLRU.length > BVH_CACHE_MAX) {
+    let oldest = 0;
+    for (let i = 1; i < bvhLRU.length; i++) if (bvhLRU[i].lastUse < bvhLRU[oldest].lastUse) oldest = i;
+    bvhLRU.splice(oldest, 1);
+  }
+}
+
+const FULLSCREEN_VS = `#version 300 es
+precision highp float;
+out vec2 vUv;
+void main() {
+  vec2 p = vec2((gl_VertexID == 1) ? 3.0 : -1.0, (gl_VertexID == 2) ? 3.0 : -1.0);
+  vUv = p * 0.5 + 0.5;
+  gl_Position = vec4(p, 0.0, 1.0);
+}`;
+
+const GBUF_VS = `#version 300 es
+precision highp float;
+layout(location = 0) in vec3 aPos;
+layout(location = 1) in vec3 aNorm;
+layout(location = 2) in vec3 aCol;
+layout(location = 3) in vec4 aMat;
+
+uniform vec2 uViewport;
+uniform float uScale;
+uniform vec2 uCenter;
+uniform float uDepthScale;
+
+out vec3 vWorldPos;
+out vec3 vWorldNorm;
+out vec3 vCol;
+out vec4 vMat;
+
+void main() {
+  float px = aPos.x - aPos.z;
+  float py = (aPos.x + aPos.z) * 0.5 - aPos.y;
+  float sx = uCenter.x + px * uScale;
+  float sy = uCenter.y + py * uScale;
+  float depth = dot(aPos, vec3(0.6325, 0.4472, 0.6325));
+  vWorldPos = aPos;
+  vWorldNorm = aNorm;
+  vCol = aCol;
+  vMat = aMat;
+  gl_Position = vec4((sx / uViewport.x) * 2.0 - 1.0, 1.0 - (sy / uViewport.y) * 2.0, clamp(-depth * uDepthScale, -0.99, 0.99), 1.0);
+}`;
+
+const GBUF_FS = `#version 300 es
+precision highp float;
+in vec3 vWorldPos;
+in vec3 vWorldNorm;
+in vec3 vCol;
+in vec4 vMat;
+
+uniform float uVoxelCm;
+
+layout(location = 0) out vec4 oPos;
+layout(location = 1) out vec4 oNorm;
+layout(location = 2) out vec4 oAlb;
+
+// Ryan 23 Des: hash sel prosedural — noise kanopi seukuran voxel (ppv)
+float cellHash(vec3 c) {
+  vec3 p = fract(c * vec3(0.1031, 0.1030, 0.0973));
+  p += dot(p, p.yxz + 33.33);
+  return fract((p.x + p.y) * p.z);
+}
+
+void main() {
+  // mat.w: 0..1 = alpha noise kanopi (dither bolong OPAQUE, bukan transparansi);
+  // negatif = kaca (di PT dirender opaque seperti sebelumnya, tanpa dither).
+  float matW = vMat.w;
+  float alpha = abs(matW);
+  bool canopyNoise = matW > 0.0 && alpha < 0.995 && uVoxelCm > 0.001;
+  float cellRnd = cellHash(floor(vWorldPos / uVoxelCm));
+  // Sel yang hash-nya >= alpha jadi BOLONG asli (fragment dibuang → langit/GI tembus)
+  if (canopyNoise && cellRnd >= alpha) discard;
+  vec3 N = normalize(vWorldNorm);
+  vec3 V = normalize(vec3(0.6325, 0.4472, 0.6325));
+  if (dot(N, V) < 0.0) N = -N;
+  // Jitter warna per sel → bercak rumpun daun, ellipsoid tak lagi lolipop mulus
+  vec3 alb = vCol;
+  if (canopyNoise) alb *= 0.86 + 0.26 * fract(cellRnd * 7.31);
+  oPos = vec4(vWorldPos, 1.0);
+  oNorm = vec4(N, vMat.x); // w = emissive
+  oAlb = vec4(alb, vMat.y); // w = roughness
+}`;
+
+const GND_GBUF_VS = `#version 300 es
+precision highp float;
+uniform vec2 uViewport;
+uniform float uScale;
+uniform vec2 uCenter;
+uniform float uRadius;
+out vec3 vWorldPos;
+void main() {
+  vec2 c = vec2(gl_VertexID == 1 || gl_VertexID == 3 ? 1.0 : -1.0, gl_VertexID >= 2 ? 1.0 : -1.0);
+  vec3 wp = vec3(c.x * uRadius, 0.0, c.y * uRadius);
+  vWorldPos = wp;
+  float px = wp.x - wp.z;
+  float py = (wp.x + wp.z) * 0.5 - wp.y;
+  float sx = uCenter.x + px * uScale;
+  float sy = uCenter.y + py * uScale;
+  gl_Position = vec4((sx / uViewport.x) * 2.0 - 1.0, 1.0 - (sy / uViewport.y) * 2.0, 0.999, 1.0);
+}`;
+
+const GND_GBUF_FS = `#version 300 es
+precision highp float;
+in vec3 vWorldPos;
+layout(location = 0) out vec4 oPos;
+layout(location = 1) out vec4 oNorm;
+layout(location = 2) out vec4 oAlb;
+void main() {
+  oPos = vec4(vWorldPos, 2.0); // w=2.0 means ground shadow catcher
+  oNorm = vec4(0.0, 1.0, 0.0, 0.0);
+  oAlb = vec4(0.85, 0.82, 0.78, 1.0);
+}`;
+
+const PT_FS = `#version 300 es
+precision highp float;
+precision highp int;
+
+in vec2 vUv;
+uniform sampler2D uPosTex;
+uniform sampler2D uNormTex;
+uniform sampler2D uAlbTex;
+uniform sampler2D uTriTex;
+uniform int uTriCount;
+uniform int uTriTexW;
+uniform vec3 uSunDir;
+uniform float uSunIntensity;
+uniform float uAmbientIntensity;
+uniform float uSunSoft;
+uniform float uGiStrength;
+uniform int uSpp;
+uniform int uBounces;
+uniform float uGamma;
+uniform int uToneMap;
+uniform vec3 uBoundsMin;
+uniform vec3 uBoundsMax;
+/** Ryan 23 Des: ukuran sel noise kanopi (meter). */
+uniform float uVoxelCm;
+
+out vec4 oColor;
+
+uint hash3(uvec3 v) {
+  v = v * 1664525u + 1013904223u;
+  v.x += v.y * v.z; v.y += v.z * v.x; v.z += v.x * v.y;
+  v ^= v >> 16u;
+  v.x += v.y * v.z; v.y += v.z * v.x; v.z += v.x * v.y;
+  return v.x;
+}
+
+vec2 rand2(inout uint s) {
+  s = s * 747796405u + 2891336453u;
+  uint w1 = ((s >> ((s >> 28u) + 4u)) ^ s) * 277803737u;
+  w1 = (w1 >> 22u) ^ w1;
+  s = s * 747796405u + 2891336453u;
+  uint w2 = ((s >> ((s >> 28u) + 4u)) ^ s) * 277803737u;
+  w2 = (w2 >> 22u) ^ w2;
+  return vec2(float(w1) / 4294967296.0, float(w2) / 4294967296.0);
+}
+
+void buildBasis(vec3 n, out vec3 t, out vec3 b) {
+  vec3 up = abs(n.y) < 0.999 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0);
+  t = normalize(cross(up, n));
+  b = cross(n, t);
+}
+
+vec3 sampleCosineHemi(vec3 n, vec2 u) {
+  float r = sqrt(u.x);
+  float phi = 6.2831853 * u.y;
+  vec3 t, b;
+  buildBasis(n, t, b);
+  return normalize(t * (r * cos(phi)) + b * (r * sin(phi)) + n * sqrt(max(0.0, 1.0 - u.x)));
+}
+
+vec3 sampleCone(vec3 dir, float spread, vec2 u) {
+  if (spread <= 0.001) return dir;
+  float r = sqrt(u.x) * spread * 2.2;
+  float phi = 6.2831853 * u.y;
+  vec3 t, b;
+  buildBasis(dir, t, b);
+  return normalize(dir + t * (r * cos(phi)) + b * (r * sin(phi)));
+}
+
+bool hitAABB(vec3 ro, vec3 invD, vec3 bmin, vec3 bmax, float maxT) {
+  vec3 t0 = (bmin - ro) * invD;
+  vec3 t1 = (bmax - ro) * invD;
+  vec3 tmn = min(t0, t1);
+  vec3 tmx = max(t0, t1);
+  float near = max(max(tmn.x, tmn.y), tmn.z);
+  float far = min(min(tmx.x, tmx.y), tmx.z);
+  return far >= max(0.0, near) && near <= maxT;
+}
+
+vec4 fetchTri(int idx) {
+  int x = idx % uTriTexW;
+  int y = idx / uTriTexW;
+  return texelFetch(uTriTex, ivec2(x, y), 0);
+}
+
+// Ryan 23 Des: hash sel prosedural — noise kanopi seukuran voxel (ppv)
+float cellHash(vec3 c) {
+  vec3 p = fract(c * vec3(0.1031, 0.1030, 0.0973));
+  p += dot(p, p.yxz + 33.33);
+  return fract((p.x + p.y) * p.z);
+}
+
+bool traceScene(vec3 ro, vec3 rd, float maxT, bool anyHit, out float outT, out vec3 outN, out vec3 outCol, out float outEmissive) {
+  outT = maxT;
+  bool hit = false;
+  outN = vec3(0.0, 1.0, 0.0);
+  outCol = vec3(0.0);
+  outEmissive = 0.0;
+
+  // Ground plane y = 0
+  if (rd.y < -1e-4 && ro.y > 0.002) {
+    float tg = -ro.y / rd.y;
+    if (tg > 0.002 && tg < outT) {
+      outT = tg;
+      outN = vec3(0.0, 1.0, 0.0);
+      outCol = vec3(0.55, 0.50, 0.44);
+      outEmissive = 0.0;
+      hit = true;
+      if (anyHit) return true;
+    }
+  }
+
+  vec3 invD = 1.0 / (rd + sign(rd + 1e-9) * 1e-7);
+  if (!hitAABB(ro, invD, uBoundsMin, uBoundsMax, outT)) {
+    return hit;
+  }
+
+  for (int i = 0; i < uTriCount; i++) {
+    int base = i * 4;
+    vec4 t0 = fetchTri(base);
+    vec4 t1 = fetchTri(base + 1);
+    vec4 t2 = fetchTri(base + 2);
+    vec3 v0 = t0.xyz;
+    vec3 e1 = t1.xyz;
+    vec3 e2 = t2.xyz;
+
+    vec3 h = cross(rd, e2);
+    float a = dot(e1, h);
+    if (abs(a) < 1e-6) continue;
+    float f = 1.0 / a;
+    vec3 s = ro - v0;
+    float u = f * dot(s, h);
+    if (u < -0.001 || u > 1.001) continue;
+    vec3 q = cross(s, e1);
+    float v = f * dot(rd, q);
+    if (v < -0.001 || u + v > 1.001) continue;
+    float t = f * dot(e2, q);
+    if (t > 0.003 && t < outT) {
+      vec4 t3 = fetchTri(base + 3);
+      // Ryan 23 Des: tri kanopi (alpha 0..1 di texel3.w) → sel yang hash-nya >=
+      // alpha dianggap BOLONG: ray tembus (konsisten dengan dither G-buffer).
+      float triAlpha = t3.w;
+      if (triAlpha > 0.0 && triAlpha < 0.995 && uVoxelCm > 0.001) {
+        float cellRnd = cellHash(floor((ro + rd * t) / uVoxelCm));
+        if (cellRnd >= triAlpha) continue;
+      }
+      outT = t;
+      vec3 fn = normalize(cross(e1, e2));
+      if (dot(fn, rd) > 0.0) fn = -fn;
+      outN = fn;
+      outCol = t3.rgb;
+      outEmissive = t0.w;
+      hit = true;
+      if (anyHit) return true;
+    }
+  }
+  return hit;
+}
+
+vec3 skyColor(vec3 d) {
+  float h = clamp(d.y * 0.5 + 0.5, 0.0, 1.0);
+  vec3 horizon = vec3(0.78, 0.80, 0.84);
+  vec3 zenith = vec3(0.56, 0.72, 0.96);
+  vec3 ground = vec3(0.32, 0.28, 0.24);
+  vec3 c = d.y >= 0.0 ? mix(horizon, zenith, pow(d.y, 0.7)) : mix(horizon * 0.65, ground, clamp(-d.y * 2.0, 0.0, 1.0));
+  return c * uAmbientIntensity * (0.65 + 0.35 * h);
+}
+
+void main() {
+  vec4 pData = texture(uPosTex, vUv);
+  if (pData.w < 0.5) {
+    oColor = vec4(0.0);
+    return;
+  }
+  vec3 pos = pData.xyz;
+  bool isGround = pData.w > 1.5;
+  vec4 nData = texture(uNormTex, vUv);
+  vec3 N = normalize(nData.xyz);
+  float emissive = nData.w;
+  vec4 aData = texture(uAlbTex, vUv);
+  vec3 albedo = aData.rgb;
+
+  uint rng = hash3(uvec3(uint(gl_FragCoord.x), uint(gl_FragCoord.y), 1973u));
+  vec2 jit = rand2(rng);
+
+  float sunVis = 0.0;
+  vec3 giAccum = vec3(0.0);
+  vec3 openSkyAccum = vec3(0.0);
+  int spp = max(1, min(32, uSpp));
+  vec3 sunCol = vec3(1.0, 0.96, 0.88) * uSunIntensity;
+
+  for (int s = 0; s < 32; s++) {
+    if (s >= spp) break;
+    float fn = float(s + 1);
+    vec2 uSun = fract(vec2(0.754877666 * fn, 0.569840291 * fn) + jit);
+    vec3 sDir = sampleCone(normalize(uSunDir), uSunSoft, uSun);
+    float nds = max(0.0, dot(N, sDir));
+    if (nds > 0.0) {
+      float ht; vec3 hn, hc; float he;
+      if (!traceScene(pos + N * 0.008, sDir, 12.0, true, ht, hn, hc, he)) {
+        sunVis += 1.0;
+      }
+    }
+
+    if (isGround) {
+      vec2 uH = fract(vec2(0.754877666 * fn, 0.569840291 * fn) + jit + vec2(0.41, 0.67));
+      vec3 gDir = sampleCosineHemi(vec3(0.0, 1.0, 0.0), uH);
+      vec3 gOpenSky = skyColor(gDir);
+      openSkyAccum += gOpenSky;
+      float ht; vec3 hn, hc; float he;
+      if (!traceScene(pos + vec3(0.0, 0.008, 0.0), gDir, 6.0, false, ht, hn, hc, he)) {
+        giAccum += gOpenSky;
+      } else if (he > 0.05) {
+        giAccum += hc * (he * 0.45);
+      } else {
+        giAccum += hc * skyColor(hn) * (0.28 * uGiStrength);
+      }
+    } else {
+      vec3 throughput = vec3(1.0);
+      vec3 ro = pos + N * 0.008;
+      vec3 cn = N;
+      vec3 rad = vec3(0.0);
+      for (int b = 0; b < 3; b++) {
+        if (b >= uBounces) break;
+        vec2 uH = rand2(rng);
+        vec3 rd = sampleCosineHemi(cn, uH);
+        float ht; vec3 hn, hc; float he;
+        if (!traceScene(ro, rd, 6.0, false, ht, hn, hc, he)) {
+          rad += throughput * skyColor(rd);
+          break;
+        }
+        if (he > 0.05) {
+          rad += throughput * hc * (he * 1.4);
+          break;
+        }
+        throughput *= hc * max(0.3, uGiStrength);
+        // Next-event direct sun on bounce vertex
+        vec3 bp = ro + rd * ht;
+        float bnds = max(0.0, dot(hn, normalize(uSunDir)));
+        if (bnds > 0.0) {
+          float st; vec3 sn, sc; float se;
+          if (!traceScene(bp + hn * 0.008, normalize(uSunDir), 10.0, true, st, sn, sc, se)) {
+            rad += throughput * sunCol * bnds * 0.6;
+          }
+        }
+        ro = bp + hn * 0.008;
+        cn = hn;
+      }
+      giAccum += rad;
+    }
+  }
+
+  sunVis /= float(spp);
+  if (isGround) {
+    // Match voxel PT ground shadow formula (src/engine/webglPathTracer.ts)
+    float sunNdy = max(0.0, normalize(uSunDir).y);
+    vec3 openSky = openSkyAccum / float(spp);
+    vec3 skyContrib = giAccum / float(spp);
+    float litRefLum = max(0.05, dot(sunCol * sunNdy + openSky, vec3(0.299, 0.587, 0.114)));
+    vec3 totalGround = sunCol * (sunNdy * sunVis) + skyContrib;
+    float lum = dot(totalGround, vec3(0.299, 0.587, 0.114));
+    float alpha = clamp(1.0 - (lum / litRefLum), 0.0, 1.0);
+    if (alpha < 0.01) { oColor = vec4(0.0); return; }
+    vec3 baseShadow = vec3(0.075, 0.090, 0.130);
+    oColor = vec4(baseShadow, alpha);
+    return;
+  }
+
+  vec3 gi = giAccum / float(spp);
+  float ndl = max(0.0, dot(N, normalize(uSunDir)));
+  vec3 col = albedo * (gi * 0.88 + sunCol * ndl * sunVis * 0.92);
+  if (emissive > 0.05) {
+    col = max(col, albedo * (0.9 + emissive * 0.55));
+  }
+  if (uToneMap == 0) {
+    // ACES filmic tone map
+    col = (col * (2.51 * col + 0.03)) / (col * (2.43 * col + 0.59) + 0.14);
+  }
+  col = pow(clamp(col, 0.0, 1.0), vec3(1.0 / max(0.2, uGamma)));
+  oColor = vec4(col, 1.0);
+}`;
+
+// --- BVH path shaders (port dari voxelgenerator-v4-bvh.zip) ---
+
+const PT_BVH_FS = `#version 300 es
+precision highp float;
+precision highp int;
+
+in vec2 vUv;
+uniform highp sampler2D uPosTex;
+uniform highp sampler2D uNormTex;
+uniform highp sampler2D uAlbTex;
+uniform highp sampler2D uAccumTex;
+uniform highp sampler2D uTriTex;
+uniform highp sampler2D uBvhNodeTex;
+
+uniform int uTriCount;
+uniform int uPack3;
+uniform int uPassIndex;
+uniform int uSamplesPerPass;
+uniform int uPrevSamples;
+uniform int uBounces;
+uniform int uUseQmc;
+uniform int uUseRR;
+uniform int uUseAnyHit;
+
+uniform vec3 uSunDir;
+uniform float uSunIntensity;
+uniform float uAmbientIntensity;
+uniform float uSunSoft;
+uniform float uGiStrength;
+uniform vec3 uTriMin;
+uniform vec3 uTriMax;
+/** Ryan 23 Des: ukuran sel noise kanopi (meter). */
+uniform float uVoxelCm;
+
+out vec4 oColor;
+
+// Ryan 23 Des: hash sel prosedural — noise kanopi seukuran voxel (ppv)
+float cellHash(vec3 c) {
+  vec3 p = fract(c * vec3(0.1031, 0.1030, 0.0973));
+  p += dot(p, p.yxz + 33.33);
+  return fract((p.x + p.y) * p.z);
+}
+
+// Power-of-two texel fetch (1024 = 1 << 10): zero integer div/mod di hot loop!
+vec4 fetchTriTex(int idx) {
+  return texelFetch(uTriTex, ivec2(idx & 1023, idx >> 10), 0);
+}
+vec4 fetchBvhNode(int idx) {
+  return texelFetch(uBvhNodeTex, ivec2(idx & 1023, idx >> 10), 0);
+}
+
+vec3 unpackRgbFloat(float p) {
+  float r = floor(p * (1.0 / 65536.0));
+  float rem = p - r * 65536.0;
+  float g = floor(rem * (1.0 / 256.0));
+  float b = rem - g * 256.0;
+  return vec3(r, g, b) * (1.0 / 255.0);
+}
+
+uint hash3(uvec3 v) {
+  v = v * 1664525u + 1013904223u;
+  v.x += v.y * v.z; v.y += v.z * v.x; v.z += v.x * v.y;
+  v ^= v >> 16u;
+  v.x += v.y * v.z; v.y += v.z * v.x; v.z += v.x * v.y;
+  return v.x;
+}
+
+vec2 rand2(inout uint s) {
+  s = s * 747796405u + 2891336453u;
+  uint w1 = ((s >> ((s >> 28u) + 4u)) ^ s) * 277803737u;
+  w1 = (w1 >> 22u) ^ w1;
+  s = s * 747796405u + 2891336453u;
+  uint w2 = ((s >> ((s >> 28u) + 4u)) ^ s) * 277803737u;
+  w2 = (w2 >> 22u) ^ w2;
+  return vec2(float(w1) / 4294967296.0, float(w2) / 4294967296.0);
+}
+
+// QMC R2 low-discrepancy (additive recurrence bilangan plas-gandanya R2)
+vec2 qmcR2(int idx, vec2 jit) {
+  float fn = float(idx + 1);
+  return fract(vec2(0.7548776662466927 * fn, 0.5698402909980532 * fn) + jit);
+}
+
+void buildBasis(vec3 n, out vec3 t, out vec3 b) {
+  vec3 up = abs(n.y) < 0.999 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0);
+  t = normalize(cross(up, n));
+  b = cross(n, t);
+}
+
+vec3 sampleCosineHemi(vec3 n, vec2 u) {
+  float r = sqrt(u.x);
+  float phi = 6.28318530718 * u.y;
+  vec3 t, b;
+  buildBasis(n, t, b);
+  return normalize(t * (r * cos(phi)) + b * (r * sin(phi)) + n * sqrt(max(0.0, 1.0 - u.x)));
+}
+
+vec3 sampleCone(vec3 dir, float spread, vec2 u) {
+  if (spread <= 0.001) return dir;
+  float r = sqrt(u.x) * spread * 2.2;
+  float phi = 6.28318530718 * u.y;
+  vec3 t, b;
+  buildBasis(dir, t, b);
+  return normalize(dir + t * (r * cos(phi)) + b * (r * sin(phi)));
+}
+
+float slabDist(vec3 ro, vec3 invD, vec3 bmin, vec3 bmax, float maxT) {
+  vec3 t0 = (bmin - ro) * invD;
+  vec3 t1 = (bmax - ro) * invD;
+  vec3 tmn = min(t0, t1);
+  vec3 tmx = max(t0, t1);
+  float nearT = max(max(tmn.x, tmn.y), tmn.z);
+  float farT = min(min(tmx.x, tmx.y), tmx.z);
+  return (farT >= max(0.0, nearT) && nearT <= maxT) ? max(0.0, nearT) : 1e30;
+}
+
+vec3 safeInvDir(vec3 rd) {
+  return vec3(
+    1.0 / (abs(rd.x) > 1e-7 ? rd.x : (rd.x >= 0.0 ? 1e-7 : -1e-7)),
+    1.0 / (abs(rd.y) > 1e-7 ? rd.y : (rd.y >= 0.0 ? 1e-7 : -1e-7)),
+    1.0 / (abs(rd.z) > 1e-7 ? rd.z : (rd.z >= 0.0 ? 1e-7 : -1e-7))
+  );
+}
+
+bool intersectTri(int triIdx, vec3 ro, vec3 rd, float maxT, out float hitT, out vec3 rawN, out vec3 col, out float emissive) {
+  int base = (uPack3 == 1) ? (triIdx * 3) : (triIdx * 4);
+  vec4 t0 = fetchTriTex(base);
+  vec4 t1 = fetchTriTex(base + 1);
+  vec4 t2 = fetchTriTex(base + 2);
+  vec3 e1 = t1.xyz;
+  vec3 e2 = t2.xyz;
+
+  vec3 h = cross(rd, e2);
+  float a = dot(e1, h);
+  if (abs(a) < 1e-6) return false;
+  float f = 1.0 / a;
+  vec3 s = ro - t0.xyz;
+  float u = f * dot(s, h);
+  if (u < -0.0005 || u > 1.0005) return false;
+  vec3 q = cross(s, e1);
+  float v = f * dot(rd, q);
+  if (v < -0.0005 || u + v > 1.0005) return false;
+  float t = f * dot(e2, q);
+  if (t > 0.0025 && t < maxT) {
+    // Ryan 23 Des: alpha noise kanopi (pack3: texel2.w; pack4: texel3.w) —
+    // sel yang hash-nya >= alpha dianggap BOLONG, ray lanjut menembus.
+    float triAlpha = (uPack3 == 1) ? t2.w : fetchTriTex(base + 3).w;
+    if (triAlpha > 0.0 && triAlpha < 0.995 && uVoxelCm > 0.001) {
+      float cellRnd = cellHash(floor((ro + rd * t) / uVoxelCm));
+      if (cellRnd >= triAlpha) return false;
+    }
+    hitT = t;
+    rawN = cross(e1, e2);
+    emissive = t0.w;
+    col = (uPack3 == 1) ? unpackRgbFloat(t1.w) : fetchTriTex(base + 3).rgb;
+    return true;
+  }
+  return false;
+}
+
+// Global Skip-Pointer BVH traversal — tanpa GPU stack registers!
+bool traceGlobalSkipBvh(vec3 ro, vec3 rd, float maxT, bool anyHit, out float outT, out vec3 outN, out vec3 outCol, out float outEmissive) {
+  outT = maxT;
+  outN = vec3(0.0, 1.0, 0.0);
+  outCol = vec3(0.0);
+  outEmissive = 0.0;
+  bool hit = false;
+
+  if (rd.y < -1e-4 && ro.y > 0.002) {
+    float tg = -ro.y / rd.y;
+    if (tg > 0.002 && tg < outT) {
+      outT = tg;
+      outN = vec3(0.0, 1.0, 0.0);
+      outCol = vec3(0.55, 0.50, 0.44);
+      outEmissive = 0.0;
+      hit = true;
+      if (anyHit) return true;
+    }
+  }
+
+  vec3 invD = safeInvDir(rd);
+  // Fast-reject global bounds triangle
+  float dRoot = slabDist(ro, invD, uTriMin, uTriMax, outT);
+  if (dRoot > 1e29) return hit;
+
+  int idx = 0;
+  for (int iter = 0; iter < 2048; iter++) {
+    if (idx < 0) break;
+    vec4 n0 = fetchBvhNode(idx * 2);
+    vec4 n1 = fetchBvhNode(idx * 2 + 1);
+
+    float dBox = slabDist(ro, invD, n0.xyz, n1.xyz, outT);
+    bool isLeaf = n1.w > 0.5;
+
+    if (dBox < 1e29) {
+      if (isLeaf) {
+        int triStart = int(n0.w + 0.5);
+        int triCnt = int(n1.w + 0.5);
+        for (int i = 0; i < 16; i++) {
+          if (i >= triCnt) break;
+          float ht; vec3 rn, hc; float he;
+          if (intersectTri(triStart + i, ro, rd, outT, ht, rn, hc, he)) {
+            outT = ht;
+            vec3 wn = normalize(rn);
+            if (dot(wn, rd) > 0.0) wn = -wn;
+            outN = wn;
+            outCol = hc;
+            outEmissive = he;
+            hit = true;
+            if (anyHit) return true;
+          }
+        }
+        idx = idx + 1;
+        continue;
+      } else {
+        idx = idx + 1;
+        continue;
+      }
+    } else {
+      // Miss AABB! Lompat langsung melewati subtree via skip pointer
+      if (!isLeaf) {
+        idx = (n1.w > -0.5) ? -1 : int(-n1.w - 1.0 + 0.01);
+      } else {
+        idx = idx + 1;
+      }
+    }
+  }
+  return hit;
+}
+
+bool traceScene(vec3 ro, vec3 rd, float maxT, bool anyHit, out float outT, out vec3 outN, out vec3 outCol, out float outEmissive) {
+  return traceGlobalSkipBvh(ro, rd, maxT, anyHit, outT, outN, outCol, outEmissive);
+}
+
+vec3 skyColor(vec3 d) {
+  float h = clamp(d.y * 0.5 + 0.5, 0.0, 1.0);
+  vec3 horizon = vec3(0.78, 0.80, 0.84);
+  vec3 zenith = vec3(0.56, 0.72, 0.96);
+  vec3 ground = vec3(0.32, 0.28, 0.24);
+  vec3 c = d.y >= 0.0 ? mix(horizon, zenith, pow(d.y, 0.7)) : mix(horizon * 0.65, ground, clamp(-d.y * 2.0, 0.0, 1.0));
+  return c * uAmbientIntensity * (0.65 + 0.35 * h);
+}
+
+void main() {
+  ivec2 pix = ivec2(gl_FragCoord.xy);
+  vec4 pData = texelFetch(uPosTex, pix, 0);
+  if (pData.w < 0.5) {
+    oColor = vec4(0.0);
+    return;
+  }
+  vec4 nData = texelFetch(uNormTex, pix, 0);
+  vec4 aData = texelFetch(uAlbTex, pix, 0);
+  vec3 pos = pData.xyz;
+  bool isGround = pData.w > 1.5;
+  vec3 N = normalize(nData.xyz);
+  float emissive = nData.w;
+  vec3 albedo = aData.rgb;
+
+  uint rng = hash3(uvec3(uint(pix.x), uint(pix.y), uint(uPassIndex * 131 + 1973)));
+  vec2 jit = rand2(rng);
+  vec3 sunNorm = normalize(uSunDir);
+  vec3 sunCol = vec3(1.0, 0.96, 0.88) * uSunIntensity;
+
+  float sunVis = 0.0;
+  vec3 giAccum = vec3(0.0);
+  vec3 openSkyAccum = vec3(0.0);
+
+  int spp = max(1, min(32, uSamplesPerPass));
+  for (int s = 0; s < 32; s++) {
+    if (s >= spp) break;
+    int globalS = uPrevSamples + s;
+    vec2 uSun = (uUseQmc == 1) ? qmcR2(globalS, jit) : rand2(rng);
+    vec3 sDir = sampleCone(sunNorm, uSunSoft, uSun);
+    float nds = max(0.0, dot(N, sDir));
+    if (nds > 0.0 && uSunIntensity > 0.01) {
+      float ht; vec3 hn, hc; float he;
+      if (!traceScene(pos + N * 0.008, sDir, 12.0, uUseAnyHit == 1, ht, hn, hc, he)) {
+        sunVis += 1.0;
+      }
+    }
+
+    if (isGround) {
+      vec2 uH = (uUseQmc == 1) ? qmcR2(globalS, jit + vec2(0.41, 0.67)) : rand2(rng);
+      vec3 gDir = sampleCosineHemi(vec3(0.0, 1.0, 0.0), uH);
+      vec3 gOpenSky = skyColor(gDir);
+      openSkyAccum += gOpenSky;
+      float ht; vec3 hn, hc; float he;
+      if (!traceScene(pos + vec3(0.0, 0.008, 0.0), gDir, 6.0, false, ht, hn, hc, he)) {
+        giAccum += gOpenSky;
+      } else if (he > 0.05) {
+        giAccum += hc * (he * 0.45);
+      } else {
+        giAccum += hc * skyColor(hn) * (0.28 * uGiStrength);
+      }
+    } else if (emissive < 0.05) {
+      vec3 throughput = vec3(1.0);
+      vec3 ro = pos + N * 0.008;
+      vec3 cn = N;
+      vec3 rad = vec3(0.0);
+      for (int b = 0; b < 3; b++) {
+        if (b >= uBounces) break;
+        vec2 uH = (uUseQmc == 1 && b == 0) ? qmcR2(globalS, jit + vec2(0.37, 0.73)) : rand2(rng);
+        vec3 rd = sampleCosineHemi(cn, uH);
+        float ht; vec3 hn, hc; float he;
+        if (!traceScene(ro, rd, 6.0, false, ht, hn, hc, he)) {
+          rad += throughput * skyColor(rd);
+          break;
+        }
+        if (he > 0.05) {
+          rad += throughput * hc * (he * 1.4);
+          break;
+        }
+        throughput *= hc * max(0.3, uGiStrength);
+        vec3 bp = ro + rd * ht;
+        float bnds = max(0.0, dot(hn, sunNorm));
+        if (bnds > 0.0 && uSunIntensity > 0.01) {
+          float st; vec3 sn, sc; float se;
+          if (!traceScene(bp + hn * 0.008, sunNorm, 10.0, uUseAnyHit == 1, st, sn, sc, se)) {
+            rad += throughput * sunCol * bnds * 0.6;
+          }
+        }
+        // Russian Roulette sesudah bounce pertama
+        if (uUseRR == 1) {
+          float p = clamp(max(throughput.r, max(throughput.g, throughput.b)), 0.12, 0.95);
+          if (rand2(rng).x > p) break;
+          throughput /= p;
+        }
+        ro = bp + hn * 0.008;
+        cn = hn;
+      }
+      // Firefly clamp
+      giAccum += min(rad, vec3(4.5));
+    }
+  }
+
+  sunVis /= float(spp);
+  vec4 curOut;
+  if (isGround) {
+    // Formula bayangan ground battle2 — IDENTIK dengan jalur legacy (RGB tanpa premultiply)
+    float sunNdy = max(0.0, sunNorm.y);
+    vec3 openSky = openSkyAccum / float(spp);
+    vec3 skyContrib = giAccum / float(spp);
+    float litRefLum = max(0.05, dot(sunCol * sunNdy + openSky, vec3(0.299, 0.587, 0.114)));
+    vec3 totalGround = sunCol * (sunNdy * sunVis) + skyContrib;
+    float lum = dot(totalGround, vec3(0.299, 0.587, 0.114));
+    float alpha = clamp(1.0 - (lum / litRefLum), 0.0, 1.0);
+    vec3 baseShadow = vec3(0.075, 0.090, 0.130);
+    curOut = alpha < 0.01 ? vec4(0.0) : vec4(baseShadow, alpha);
+  } else {
+    // LINEAR HDR — tonemap/gamma dilakukan pass post terpisah (sekali di akhir)
+    vec3 gi = giAccum / float(spp);
+    float ndl = max(0.0, dot(N, sunNorm));
+    vec3 col = albedo * (gi * 0.88 + sunCol * ndl * sunVis * 0.92);
+    if (emissive > 0.05) col = max(col, albedo * (0.9 + emissive * 0.55));
+    curOut = vec4(clamp(col, vec3(0.0), vec3(6.0)), 1.0);
+  }
+
+  if (uPassIndex > 0) {
+    vec4 prev = texelFetch(uAccumTex, pix, 0);
+    float w = float(spp) / float(uPrevSamples + spp);
+    oColor = mix(prev, curOut, w);
+  } else {
+    oColor = curOut;
+  }
+}`;
+
+// Multi-scale à-trous wavelet denoise (kernel B3 spline, weights normal/pos/albedo/luminance)
+const ATROUS_FS = `#version 300 es
+precision highp float;
+
+uniform highp sampler2D uColorTex;
+uniform highp sampler2D uPosTex;
+uniform highp sampler2D uNormTex;
+uniform highp sampler2D uAlbTex;
+uniform int uStepSize;
+
+out vec4 oColor;
+
+const float K[3] = float[3](0.375, 0.25, 0.0625);
+
+void main() {
+  ivec2 pix = ivec2(gl_FragCoord.xy);
+  ivec2 size = textureSize(uColorTex, 0);
+  vec4 pCol = texelFetch(uColorTex, pix, 0);
+  vec4 pPos = texelFetch(uPosTex, pix, 0);
+  if (pPos.w < 0.5) { oColor = vec4(0.0); return; }
+  // Ground/shadow pixels: alpha-nya presisi kritis untuk atlas — JANGAN dihaluskan.
+  if (pPos.w > 1.5) { oColor = pCol; return; }
+  vec4 pNorm = texelFetch(uNormTex, pix, 0);
+  if (pNorm.w > 0.2) { oColor = pCol; return; }
+  vec3 nP = normalize(pNorm.xyz);
+  vec3 aP = texelFetch(uAlbTex, pix, 0).rgb;
+  float lumP = dot(pCol.rgb, vec3(0.299, 0.587, 0.114));
+
+  vec4 sum = vec4(0.0);
+  float wSum = 0.0;
+  bool isGround = pPos.w > 1.5;
+
+  for (int dy = -2; dy <= 2; dy++) {
+    float ky = K[abs(dy)];
+    for (int dx = -2; dx <= 2; dx++) {
+      ivec2 q = clamp(pix + ivec2(dx, dy) * uStepSize, ivec2(0), size - 1);
+      vec4 qPos = texelFetch(uPosTex, q, 0);
+      if (abs(qPos.w - pPos.w) > 0.25) continue;
+      vec4 qCol = texelFetch(uColorTex, q, 0);
+      float w = ky * K[abs(dx)];
+      if (isGround) {
+        w *= exp(-abs(pCol.a - qCol.a) / 0.25);
+      } else {
+        vec3 nQ = normalize(texelFetch(uNormTex, q, 0).xyz);
+        vec3 aQ = texelFetch(uAlbTex, q, 0).rgb;
+        float wN = pow(max(1e-5, dot(nP, nQ)), 24.0);
+        float wD = exp(-abs(dot(qPos.xyz - pPos.xyz, nP)) * 16.0);
+        vec3 da = aP - aQ;
+        float wA = exp(-dot(da, da) * 32.0);
+        float lumQ = dot(qCol.rgb, vec3(0.299, 0.587, 0.114));
+        float wL = exp(-abs(lumP - lumQ) / (0.32 + 0.15 * lumP));
+        w *= wN * wD * wA * wL;
+      }
+      sum += qCol * w;
+      wSum += w;
+    }
+  }
+  oColor = wSum > 1e-5 ? (sum / wSum) : pCol;
+}`;
+
+// Finish pass: tonemap (ACES/none) + gamma untuk pixel mesh; GROUND pass-through
+// identik jalur legacy (RGB ground tidak di-gamma).
+const POST_FS = `#version 300 es
+precision highp float;
+in vec2 vUv;
+uniform highp sampler2D uColTex;
+uniform highp sampler2D uPosTex;
+uniform float uGamma;
+uniform int uToneMap;
+out vec4 oColor;
+void main() {
+  vec4 c = texture(uColTex, vUv);
+  vec4 p = texture(uPosTex, vUv);
+  if (p.w < 0.5) { oColor = vec4(0.0); return; }
+  if (p.w > 1.5) { oColor = c; return; } // ground: pass-through
+  vec3 col = c.rgb;
+  if (uToneMap == 0) {
+    col = (col * (2.51 * col + 0.03)) / (col * (2.43 * col + 0.59) + 0.14);
+  }
+  col = pow(clamp(col, 0.0, 1.0), vec3(1.0 / max(0.2, uGamma)));
+  oColor = vec4(col, c.a);
+}`;
+
+const DENOISE_FS = `#version 300 es
+precision highp float;
+in vec2 vUv;
+uniform sampler2D uColTex;
+uniform sampler2D uPosTex;
+uniform sampler2D uNormTex;
+uniform vec2 uTexel;
+out vec4 oColor;
+
+void main() {
+  vec4 c0 = texture(uColTex, vUv);
+  vec4 p0 = texture(uPosTex, vUv);
+  if (p0.w < 0.5) { oColor = vec4(0.0); return; }
+  vec3 n0 = normalize(texture(uNormTex, vUv).xyz);
+  float isGnd0 = step(1.5, p0.w);
+
+  vec3 sumCol = c0.rgb;
+  float sumA = c0.a;
+  float wSum = 1.0;
+
+  for (int x = -2; x <= 2; x++) {
+    for (int y = -2; y <= 2; y++) {
+      if (x == 0 && y == 0) continue;
+      vec2 uv = vUv + vec2(float(x), float(y)) * uTexel;
+      vec4 p1 = texture(uPosTex, uv);
+      if (p1.w < 0.5) continue;
+      float isGnd1 = step(1.5, p1.w);
+      if (abs(isGnd0 - isGnd1) > 0.5) continue;
+      vec3 n1 = normalize(texture(uNormTex, uv).xyz);
+      float nw = pow(max(0.0, dot(n0, n1)), 12.0);
+      float pw = exp(-length(p1.xyz - p0.xyz) * 8.0);
+      float gw = exp(-float(x * x + y * y) * 0.25);
+      float w = nw * pw * gw;
+      vec4 c1 = texture(uColTex, uv);
+      sumCol += c1.rgb * w;
+      sumA += c1.a * w;
+      wSum += w;
+    }
+  }
+  oColor = vec4(sumCol / wSum, sumA / wSum);
+}`;
+
+function mkShader(gl: WebGL2RenderingContext, type: number, src: string): WebGLShader {
+  const s = gl.createShader(type)!;
+  gl.shaderSource(s, src);
+  gl.compileShader(s);
+  if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) {
+    const log = gl.getShaderInfoLog(s);
+    gl.deleteShader(s);
+    throw new Error('V4 PT shader error: ' + log);
+  }
+  return s;
+}
+
+function mkProg(gl: WebGL2RenderingContext, vSrc: string, fSrc: string): WebGLProgram {
+  const vs = mkShader(gl, gl.VERTEX_SHADER, vSrc);
+  const fs = mkShader(gl, gl.FRAGMENT_SHADER, fSrc);
+  const p = gl.createProgram()!;
+  gl.attachShader(p, vs);
+  gl.attachShader(p, fs);
+  gl.linkProgram(p);
+  gl.deleteShader(vs);
+  gl.deleteShader(fs);
+  if (!gl.getProgramParameter(p, gl.LINK_STATUS)) {
+    throw new Error('V4 PT link error: ' + gl.getProgramInfoLog(p));
+  }
+  return p;
+}
+
+export class V4TrianglePathTracer {
+  private gl: WebGL2RenderingContext;
+  private gbufProg: WebGLProgram;
+  private gndProg: WebGLProgram;
+  private ptProg: WebGLProgram;
+  private ptBvhProg: WebGLProgram;
+  private atrousProg: WebGLProgram;
+  private postProg: WebGLProgram;
+  private denoiseProg: WebGLProgram;
+  private hasFloatRT: boolean;
+  private gFbo: WebGLFramebuffer;
+  private ptFbo: WebGLFramebuffer;
+  private pingFbo: [WebGLFramebuffer, WebGLFramebuffer];
+  private posTex: WebGLTexture | null = null;
+  private normTex: WebGLTexture | null = null;
+  private albTex: WebGLTexture | null = null;
+  private depthRb: WebGLRenderbuffer | null = null;
+  private ptColTex: WebGLTexture | null = null;
+  private pingTex: [WebGLTexture | null, WebGLTexture | null] = [null, null];
+  private triTex: WebGLTexture | null = null;
+  private bvhNodeTex: WebGLTexture | null = null;
+  private dynVao: WebGLVertexArrayObject;
+  private dynVbo: WebGLBuffer;
+  private lastW = 0;
+  private lastH = 0;
+  /** BVH/texture yang SUDAH ter-upload — identitas dipakai untuk skip re-upload. */
+  private uploadedTriBvh: BuiltWorldBvh | null = null;
+  /** Scratch triData jalur legacy — dipakai ulang antar render (zero-GC). */
+  private legacyTriScratch: Float32Array | null = null;
+  /** Guard skip bufferData VBO: hash bit posed + vertCount terakhir. */
+  private lastPosedHash = 0;
+  private lastPosedVerts = -1;
+  private hasPosedUpload = false;
+
+  constructor(gl: WebGL2RenderingContext) {
+    this.gl = gl;
+    this.hasFloatRT = !!gl.getExtension('EXT_color_buffer_float');
+    this.gbufProg = mkProg(gl, GBUF_VS, GBUF_FS);
+    this.gndProg = mkProg(gl, GND_GBUF_VS, GND_GBUF_FS);
+    this.ptProg = mkProg(gl, FULLSCREEN_VS, PT_FS);
+    this.ptBvhProg = mkProg(gl, FULLSCREEN_VS, PT_BVH_FS);
+    this.atrousProg = mkProg(gl, FULLSCREEN_VS, ATROUS_FS);
+    this.postProg = mkProg(gl, FULLSCREEN_VS, POST_FS);
+    this.denoiseProg = mkProg(gl, FULLSCREEN_VS, DENOISE_FS);
+    this.gFbo = gl.createFramebuffer()!;
+    this.ptFbo = gl.createFramebuffer()!;
+    this.pingFbo = [gl.createFramebuffer()!, gl.createFramebuffer()!];
+    this.dynVao = gl.createVertexArray()!;
+    this.dynVbo = gl.createBuffer()!;
+  }
+
+  get supported(): boolean {
+    return this.hasFloatRT;
+  }
+
+  private ensureTargets(w: number, h: number): void {
+    if (this.lastW === w && this.lastH === h) return;
+    const gl = this.gl;
+    for (const t of [this.posTex, this.normTex, this.albTex, this.ptColTex, this.pingTex[0], this.pingTex[1]]) {
+      if (t) gl.deleteTexture(t);
+    }
+    if (this.depthRb) gl.deleteRenderbuffer(this.depthRb);
+
+    const mkFloatTex = (internal: number, type: number, filter: number) => {
+      const t = gl.createTexture()!;
+      gl.bindTexture(gl.TEXTURE_2D, t);
+      gl.texImage2D(gl.TEXTURE_2D, 0, internal, w, h, 0, gl.RGBA, type, null);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, filter);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, filter);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+      return t;
+    };
+
+    this.posTex = mkFloatTex(gl.RGBA32F, gl.FLOAT, gl.NEAREST);
+    this.normTex = mkFloatTex(gl.RGBA16F, gl.HALF_FLOAT, gl.NEAREST);
+    this.albTex = mkFloatTex(gl.RGBA8, gl.UNSIGNED_BYTE, gl.NEAREST);
+    this.ptColTex = mkFloatTex(gl.RGBA8, gl.UNSIGNED_BYTE, gl.LINEAR);
+    this.pingTex[0] = mkFloatTex(gl.RGBA16F, gl.HALF_FLOAT, gl.NEAREST);
+    this.pingTex[1] = mkFloatTex(gl.RGBA16F, gl.HALF_FLOAT, gl.NEAREST);
+    this.depthRb = gl.createRenderbuffer()!;
+    gl.bindRenderbuffer(gl.RENDERBUFFER, this.depthRb);
+    gl.renderbufferStorage(gl.RENDERBUFFER, gl.DEPTH_COMPONENT24, w, h);
+
+    gl.bindFramebuffer(gl.FRAMEBUFFER, this.gFbo);
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, this.posTex, 0);
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT1, gl.TEXTURE_2D, this.normTex, 0);
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT2, gl.TEXTURE_2D, this.albTex, 0);
+    gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.RENDERBUFFER, this.depthRb);
+    gl.drawBuffers([gl.COLOR_ATTACHMENT0, gl.COLOR_ATTACHMENT1, gl.COLOR_ATTACHMENT2]);
+
+    gl.bindFramebuffer(gl.FRAMEBUFFER, this.ptFbo);
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, this.ptColTex, 0);
+    gl.drawBuffers([gl.COLOR_ATTACHMENT0]);
+
+    for (let i = 0; i < 2; i++) {
+      gl.bindFramebuffer(gl.FRAMEBUFFER, this.pingFbo[i]);
+      gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, this.pingTex[i], 0);
+      gl.drawBuffers([gl.COLOR_ATTACHMENT0]);
+    }
+
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    this.lastW = w;
+    this.lastH = h;
+  }
+
+  /**
+   * Trace the already-posed triangles (interleaved 13 floats/vertex: pos3, norm3, col3, mat4).
+   * Writes final RGBA directly to the currently bound default framebuffer (canvas).
+   * `bvhFlags` mengaktifkan jalur BVH + optimasi (port voxelgenerator-v4-bvh).
+   */
+  renderPT(
+    posedInterleaved: Float32Array,
+    vertCount: number,
+    boundsMin: [number, number, number],
+    boundsMax: [number, number, number],
+    params: V4PTParams
+  ): void {
+    const gl = this.gl;
+    const { wSS, hSS } = params;
+    this.ensureTargets(wSS, hSS);
+
+    const triCount = Math.floor(vertCount / 3);
+    // Default BVH ON (port voxelgenerator-v4-bvh) — matikan via panel popup ⚙ BVH.
+    const flags = params.bvhFlags ?? DEFAULT_V4_BVH_FLAGS;
+    const useBvh = flags.bvhEnabled && triCount > 0;
+    // Ryan 23 Des: ukuran sel bolong kanopi — default ½ voxel (0.05 m @ voxel 10 cm)
+    const voxelCm = Math.max(0.0005, params.voxelCm ?? 0.05);
+
+    // Hash konten posed SEKALI — dipakai guard VBO skip & kunci cache BVH.
+    const posedHash = hashPosedBits(posedInterleaved, vertCount);
+
+    let triTexW = 1024;
+    let triTexH = 1;
+    let triData: Float32Array;
+    let bvh: BuiltWorldBvh | null = null;
+
+    if (useBvh) {
+      const flagsKey = `${flags.splitMethod}|${Math.max(1, Math.min(16, Math.round(flags.leafSize)))}|${flags.pack3Texels ? 1 : 0}`;
+      const cacheKey = `${posedHash}#${flagsKey}`;
+      bvh = bvhCacheGet(cacheKey);
+      if (!bvh) {
+        bvh = buildWorldBvhFromPosed(posedInterleaved, vertCount, {
+          splitMethod: flags.splitMethod,
+          leafSize: flags.leafSize,
+          pack3Texels: flags.pack3Texels,
+        });
+        // Cache hanya untuk mesh "sedang" — mesh ekstra besar tidak ditahan di RAM.
+        if (triCount <= BVH_CACHE_MAX_TRIS) bvhCachePut(cacheKey, bvh);
+      }
+      triTexW = BVH_TEX_WIDTH;
+      triTexH = bvh.triTexH;
+      triData = bvh.triData;
+    } else {
+      const texelsNeeded = triCount * 4;
+      triTexH = Math.max(1, Math.ceil(texelsNeeded / triTexW));
+      // Scratch legacy dipakai ulang (grow-only) — tidak ada alokasi MB per render.
+      if (!this.legacyTriScratch || this.legacyTriScratch.length < triTexW * triTexH * 4) {
+        this.legacyTriScratch = new Float32Array(triTexW * triTexH * 4);
+      }
+      triData = this.legacyTriScratch;
+      for (let i = 0; i < triCount; i++) {
+        const a = i * 3 * 13;
+        const b = (i * 3 + 1) * 13;
+        const c = (i * 3 + 2) * 13;
+        const o = i * 16;
+        const v0x = posedInterleaved[a], v0y = posedInterleaved[a + 1], v0z = posedInterleaved[a + 2];
+        triData[o] = v0x; triData[o + 1] = v0y; triData[o + 2] = v0z; triData[o + 3] = posedInterleaved[a + 9];
+        triData[o + 4] = posedInterleaved[b] - v0x;
+        triData[o + 5] = posedInterleaved[b + 1] - v0y;
+        triData[o + 6] = posedInterleaved[b + 2] - v0z;
+        triData[o + 7] = posedInterleaved[a + 10];
+        triData[o + 8] = posedInterleaved[c] - v0x;
+        triData[o + 9] = posedInterleaved[c + 1] - v0y;
+        triData[o + 10] = posedInterleaved[c + 2] - v0z;
+        triData[o + 11] = posedInterleaved[a + 11];
+        triData[o + 12] = (posedInterleaved[a + 6] + posedInterleaved[b + 6] + posedInterleaved[c + 6]) / 3;
+        triData[o + 13] = (posedInterleaved[a + 7] + posedInterleaved[b + 7] + posedInterleaved[c + 7]) / 3;
+        triData[o + 14] = (posedInterleaved[a + 8] + posedInterleaved[b + 8] + posedInterleaved[c + 8]) / 3;
+        // Ryan 23 Des: alpha noise kanopi (mat.w; negatif = kaca → dither di-skip shader)
+        triData[o + 15] = posedInterleaved[a + 12];
+      }
+    }
+
+    if (!this.triTex) {
+      this.triTex = gl.createTexture()!;
+      gl.bindTexture(gl.TEXTURE_2D, this.triTex);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    }
+    // Guard perubahan: bit geometry posed + BVH ter-upload.
+    const posedChanged = !this.hasPosedUpload || this.lastPosedHash !== posedHash || this.lastPosedVerts !== vertCount;
+    // Skip re-upload texture bila BVH/geometry identik dengan render sebelumnya —
+    // texture RGBA32F besar tidak disentuh GPU lagi (hemat bandwidth & memori).
+    // Mode BVH→legacy (atau sebaliknya) mengubah layout triData → paksa upload.
+    const triUploadChanged = useBvh
+      ? this.uploadedTriBvh !== bvh
+      : posedChanged || this.uploadedTriBvh !== null;
+    if (triUploadChanged) {
+      gl.bindTexture(gl.TEXTURE_2D, this.triTex);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA32F, triTexW, triTexH, 0, gl.RGBA, gl.FLOAT, triData);
+    }
+
+    if (useBvh && bvh && triUploadChanged) {
+      if (!this.bvhNodeTex) {
+        this.bvhNodeTex = gl.createTexture()!;
+        gl.bindTexture(gl.TEXTURE_2D, this.bvhNodeTex);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+      } else {
+        gl.bindTexture(gl.TEXTURE_2D, this.bvhNodeTex);
+      }
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA32F, BVH_TEX_WIDTH, bvh.nodeTexH, 0, gl.RGBA, gl.FLOAT, bvh.nodeData);
+    }
+    this.uploadedTriBvh = useBvh ? bvh : null;
+
+    // Upload posed mesh VBO — dilewati bila bit geometry identik (frame statis,
+    // prop tanpa animasi, ruin V4): konten buffer sudah benar di GPU.
+    gl.bindVertexArray(this.dynVao);
+    gl.bindBuffer(gl.ARRAY_BUFFER, this.dynVbo);
+    if (posedChanged) {
+      gl.bufferData(gl.ARRAY_BUFFER, posedInterleaved, gl.DYNAMIC_DRAW);
+      this.lastPosedHash = posedHash;
+      this.lastPosedVerts = vertCount;
+      this.hasPosedUpload = true;
+    }
+    const stride = 13 * 4;
+    gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 3, gl.FLOAT, false, stride, 0);
+    gl.enableVertexAttribArray(1); gl.vertexAttribPointer(1, 3, gl.FLOAT, false, stride, 3 * 4);
+    gl.enableVertexAttribArray(2); gl.vertexAttribPointer(2, 3, gl.FLOAT, false, stride, 6 * 4);
+    gl.enableVertexAttribArray(3); gl.vertexAttribPointer(3, 4, gl.FLOAT, false, stride, 9 * 4);
+
+    // Pass 1: G-Buffer (ground catcher + mesh)
+    gl.bindFramebuffer(gl.FRAMEBUFFER, this.gFbo);
+    gl.viewport(0, 0, wSS, hSS);
+    gl.disable(gl.BLEND);
+    gl.enable(gl.DEPTH_TEST);
+    gl.depthFunc(gl.LEQUAL);
+    gl.disable(gl.CULL_FACE);
+    gl.clearColor(0, 0, 0, 0);
+    gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+
+    if (!params.noGroundShadow) {
+      const gRad = Math.max(2.5, Math.hypot(boundsMax[0] - boundsMin[0], boundsMax[2] - boundsMin[2]) * 1.8);
+      gl.useProgram(this.gndProg);
+      gl.uniform2f(gl.getUniformLocation(this.gndProg, 'uViewport'), wSS, hSS);
+      gl.uniform1f(gl.getUniformLocation(this.gndProg, 'uScale'), params.scaleSS);
+      gl.uniform2f(gl.getUniformLocation(this.gndProg, 'uCenter'), params.centerSS[0], params.centerSS[1]);
+      gl.uniform1f(gl.getUniformLocation(this.gndProg, 'uRadius'), gRad);
+      gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+    }
+
+    gl.useProgram(this.gbufProg);
+    gl.uniform2f(gl.getUniformLocation(this.gbufProg, 'uViewport'), wSS, hSS);
+    gl.uniform1f(gl.getUniformLocation(this.gbufProg, 'uScale'), params.scaleSS);
+    gl.uniform2f(gl.getUniformLocation(this.gbufProg, 'uCenter'), params.centerSS[0], params.centerSS[1]);
+    gl.uniform1f(gl.getUniformLocation(this.gbufProg, 'uDepthScale'), params.depthScale);
+    gl.uniform1f(gl.getUniformLocation(this.gbufProg, 'uVoxelCm'), voxelCm);
+    gl.bindVertexArray(this.dynVao);
+    gl.drawArrays(gl.TRIANGLES, 0, vertCount);
+    gl.bindVertexArray(null);
+
+    if (!useBvh) {
+      // ---- LEGACY PATH (brute-force) ----
+      gl.bindFramebuffer(gl.FRAMEBUFFER, params.denoise ? this.ptFbo : null);
+      gl.viewport(0, 0, wSS, hSS);
+      gl.disable(gl.DEPTH_TEST);
+      gl.disable(gl.BLEND);
+      gl.clearColor(0, 0, 0, 0);
+      gl.clear(gl.COLOR_BUFFER_BIT);
+
+      gl.useProgram(this.ptProg);
+      gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, this.posTex);
+      gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, this.normTex);
+      gl.activeTexture(gl.TEXTURE2); gl.bindTexture(gl.TEXTURE_2D, this.albTex);
+      gl.activeTexture(gl.TEXTURE3); gl.bindTexture(gl.TEXTURE_2D, this.triTex);
+      gl.uniform1i(gl.getUniformLocation(this.ptProg, 'uPosTex'), 0);
+      gl.uniform1i(gl.getUniformLocation(this.ptProg, 'uNormTex'), 1);
+      gl.uniform1i(gl.getUniformLocation(this.ptProg, 'uAlbTex'), 2);
+      gl.uniform1i(gl.getUniformLocation(this.ptProg, 'uTriTex'), 3);
+      gl.uniform1i(gl.getUniformLocation(this.ptProg, 'uTriCount'), triCount);
+      gl.uniform1i(gl.getUniformLocation(this.ptProg, 'uTriTexW'), triTexW);
+      gl.uniform3f(gl.getUniformLocation(this.ptProg, 'uSunDir'), params.sunDir[0], params.sunDir[1], params.sunDir[2]);
+      gl.uniform1f(gl.getUniformLocation(this.ptProg, 'uSunIntensity'), params.sunIntensity);
+      gl.uniform1f(gl.getUniformLocation(this.ptProg, 'uAmbientIntensity'), params.ambientIntensity);
+      gl.uniform1f(gl.getUniformLocation(this.ptProg, 'uSunSoft'), params.softShadows ? params.sunSoftness : 0);
+      gl.uniform1f(gl.getUniformLocation(this.ptProg, 'uGiStrength'), params.giStrength);
+      gl.uniform1i(gl.getUniformLocation(this.ptProg, 'uSpp'), params.spp);
+      gl.uniform1i(gl.getUniformLocation(this.ptProg, 'uBounces'), params.bounces);
+      gl.uniform1f(gl.getUniformLocation(this.ptProg, 'uGamma'), params.gamma ?? 1.15);
+      gl.uniform1i(gl.getUniformLocation(this.ptProg, 'uToneMap'), params.toneMap === 'classic' ? 1 : 0);
+      gl.uniform3f(gl.getUniformLocation(this.ptProg, 'uBoundsMin'), boundsMin[0], boundsMin[1], boundsMin[2]);
+      gl.uniform3f(gl.getUniformLocation(this.ptProg, 'uBoundsMax'), boundsMax[0], boundsMax[1], boundsMax[2]);
+      gl.uniform1f(gl.getUniformLocation(this.ptProg, 'uVoxelCm'), voxelCm);
+      gl.drawArrays(gl.TRIANGLES, 0, 3);
+
+      if (params.denoise) {
+        gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+        gl.viewport(0, 0, wSS, hSS);
+        gl.clearColor(0, 0, 0, 0);
+        gl.clear(gl.COLOR_BUFFER_BIT);
+        gl.useProgram(this.denoiseProg);
+        gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, this.ptColTex);
+        gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, this.posTex);
+        gl.activeTexture(gl.TEXTURE2); gl.bindTexture(gl.TEXTURE_2D, this.normTex);
+        gl.uniform1i(gl.getUniformLocation(this.denoiseProg, 'uColTex'), 0);
+        gl.uniform1i(gl.getUniformLocation(this.denoiseProg, 'uPosTex'), 1);
+        gl.uniform1i(gl.getUniformLocation(this.denoiseProg, 'uNormTex'), 2);
+        gl.uniform2f(gl.getUniformLocation(this.denoiseProg, 'uTexel'), 1 / wSS, 1 / hSS);
+        gl.drawArrays(gl.TRIANGLES, 0, 3);
+      }
+      return;
+    }
+
+    // ---- BVH PATH: progressive ping-pong trace + à-trous + post ----
+    const totalSpp = Math.max(1, Math.min(64, params.spp));
+    const batch = flags!.progressive ? Math.max(1, Math.min(16, Math.round(flags!.samplesPerPass))) : totalSpp;
+    const passes = Math.max(1, Math.ceil(totalSpp / batch));
+    let activePing = 0;
+    let doneSpp = 0;
+
+    gl.useProgram(this.ptBvhProg);
+    gl.bindVertexArray(this.dynVao);
+    gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, this.posTex);
+    gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, this.normTex);
+    gl.activeTexture(gl.TEXTURE2); gl.bindTexture(gl.TEXTURE_2D, this.albTex);
+    gl.activeTexture(gl.TEXTURE4); gl.bindTexture(gl.TEXTURE_2D, this.triTex);
+    gl.activeTexture(gl.TEXTURE5); gl.bindTexture(gl.TEXTURE_2D, this.bvhNodeTex);
+
+    gl.uniform1i(gl.getUniformLocation(this.ptBvhProg, 'uPosTex'), 0);
+    gl.uniform1i(gl.getUniformLocation(this.ptBvhProg, 'uNormTex'), 1);
+    gl.uniform1i(gl.getUniformLocation(this.ptBvhProg, 'uAlbTex'), 2);
+    gl.uniform1i(gl.getUniformLocation(this.ptBvhProg, 'uAccumTex'), 3);
+    gl.uniform1i(gl.getUniformLocation(this.ptBvhProg, 'uTriTex'), 4);
+    gl.uniform1i(gl.getUniformLocation(this.ptBvhProg, 'uBvhNodeTex'), 5);
+    gl.uniform1i(gl.getUniformLocation(this.ptBvhProg, 'uTriCount'), bvh!.triCount);
+    gl.uniform1i(gl.getUniformLocation(this.ptBvhProg, 'uPack3'), flags!.pack3Texels ? 1 : 0);
+    gl.uniform1i(gl.getUniformLocation(this.ptBvhProg, 'uBounces'), params.bounces);
+    gl.uniform1i(gl.getUniformLocation(this.ptBvhProg, 'uUseQmc'), flags!.qmcR2 ? 1 : 0);
+    gl.uniform1i(gl.getUniformLocation(this.ptBvhProg, 'uUseRR'), flags!.russianRoulette ? 1 : 0);
+    gl.uniform1i(gl.getUniformLocation(this.ptBvhProg, 'uUseAnyHit'), flags!.shadowAnyHit ? 1 : 0);
+    gl.uniform3f(gl.getUniformLocation(this.ptBvhProg, 'uSunDir'), params.sunDir[0], params.sunDir[1], params.sunDir[2]);
+    gl.uniform1f(gl.getUniformLocation(this.ptBvhProg, 'uSunIntensity'), params.sunIntensity);
+    gl.uniform1f(gl.getUniformLocation(this.ptBvhProg, 'uAmbientIntensity'), params.ambientIntensity);
+    gl.uniform1f(gl.getUniformLocation(this.ptBvhProg, 'uSunSoft'), params.softShadows ? params.sunSoftness : 0);
+    gl.uniform1f(gl.getUniformLocation(this.ptBvhProg, 'uGiStrength'), params.giStrength);
+    gl.uniform3f(gl.getUniformLocation(this.ptBvhProg, 'uTriMin'), bvh!.triMin[0], bvh!.triMin[1], bvh!.triMin[2]);
+    gl.uniform3f(gl.getUniformLocation(this.ptBvhProg, 'uTriMax'), bvh!.triMax[0], bvh!.triMax[1], bvh!.triMax[2]);
+    gl.uniform1f(gl.getUniformLocation(this.ptBvhProg, 'uVoxelCm'), voxelCm);
+
+    gl.disable(gl.DEPTH_TEST);
+    gl.disable(gl.BLEND);
+    gl.clearColor(0, 0, 0, 0);
+
+    for (let pIdx = 0; pIdx < passes; pIdx++) {
+      const dst = pIdx % 2;
+      const src = 1 - dst;
+      const curSpp = pIdx === passes - 1 ? totalSpp - doneSpp : batch;
+
+      gl.bindFramebuffer(gl.FRAMEBUFFER, this.pingFbo[dst]);
+      gl.viewport(0, 0, wSS, hSS);
+      gl.activeTexture(gl.TEXTURE3);
+      gl.bindTexture(gl.TEXTURE_2D, this.pingTex[src]);
+      gl.uniform1i(gl.getUniformLocation(this.ptBvhProg, 'uPassIndex'), pIdx);
+      gl.uniform1i(gl.getUniformLocation(this.ptBvhProg, 'uSamplesPerPass'), curSpp);
+      gl.uniform1i(gl.getUniformLocation(this.ptBvhProg, 'uPrevSamples'), doneSpp);
+      gl.drawArrays(gl.TRIANGLES, 0, 3);
+      activePing = dst;
+      doneSpp += curSpp;
+    }
+
+    // À-trous wavelet 4-pass (steps 1,2,4,8) atau single-pass bilateral — dalam ruang linear HDR
+    if (params.denoise) {
+      const steps = flags!.atrousDenoise ? [1, 2, 4, 8] : [1];
+      gl.useProgram(this.atrousProg);
+      gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, this.posTex);
+      gl.activeTexture(gl.TEXTURE2); gl.bindTexture(gl.TEXTURE_2D, this.normTex);
+      gl.activeTexture(gl.TEXTURE3); gl.bindTexture(gl.TEXTURE_2D, this.albTex);
+      gl.uniform1i(gl.getUniformLocation(this.atrousProg, 'uColorTex'), 0);
+      gl.uniform1i(gl.getUniformLocation(this.atrousProg, 'uPosTex'), 1);
+      gl.uniform1i(gl.getUniformLocation(this.atrousProg, 'uNormTex'), 2);
+      gl.uniform1i(gl.getUniformLocation(this.atrousProg, 'uAlbTex'), 3);
+      const uStep = gl.getUniformLocation(this.atrousProg, 'uStepSize');
+      for (const step of steps) {
+        const dst = 1 - activePing;
+        gl.bindFramebuffer(gl.FRAMEBUFFER, this.pingFbo[dst]);
+        gl.viewport(0, 0, wSS, hSS);
+        gl.activeTexture(gl.TEXTURE0);
+        gl.bindTexture(gl.TEXTURE_2D, this.pingTex[activePing]);
+        gl.uniform1i(uStep, step);
+        gl.drawArrays(gl.TRIANGLES, 0, 3);
+        activePing = dst;
+      }
+    }
+
+    // Finish pass: tonemap + gamma → target yang dibound caller (canvas/FBO atlas)
+    gl.bindFramebuffer(gl.FRAMEBUFFER, params.denoise ? null : this.ptFbo);
+    gl.viewport(0, 0, wSS, hSS);
+    gl.clearColor(0, 0, 0, 0);
+    if (!params.denoise) gl.clear(gl.COLOR_BUFFER_BIT);
+    gl.useProgram(this.postProg);
+    gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, this.pingTex[activePing]);
+    gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, this.posTex);
+    gl.uniform1i(gl.getUniformLocation(this.postProg, 'uColTex'), 0);
+    gl.uniform1i(gl.getUniformLocation(this.postProg, 'uPosTex'), 1);
+    gl.uniform1f(gl.getUniformLocation(this.postProg, 'uGamma'), params.gamma ?? 1.15);
+    gl.uniform1i(gl.getUniformLocation(this.postProg, 'uToneMap'), params.toneMap === 'classic' ? 1 : 0);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+  }
+}

@@ -30,6 +30,7 @@ import { OfficerPortrait } from './components/HistoricalArt';
 import { SiegeBattleView } from './components/SiegeBattleView';
 import { CAMPAIGN_PACKS } from './data/campaigns';
 import { buildContinuousLandscape, type ContinuousLandscape } from './engine/landscapeGenerator';
+import { buildIslandSkirmishMap, parseIslandMapFile } from './engine/islandMap';
 import { generateSkirmishMap, randomSeedCode } from './engine/skirmishGenerator';
 import { soundFX } from './lib/audio';
 import { listFortressTemplates } from './lib/fortressTemplates';
@@ -284,6 +285,9 @@ export default function App() {
   const [weather, setWeather] = useState<WeatherType>('clear');
   const [timeOfDay, setTimeOfDay] = useState<TimeOfDay>('noon');
   const [customBattleMap, setCustomBattleMap] = useState<FortressMapData | null>(null);
+  // Nama pulau impor (.json dari playground terrainv1.html) yang sedang dipakai.
+  const [importedIslandName, setImportedIslandName] = useState<string | null>(null);
+  const islandFileRef = useRef<HTMLInputElement | null>(null);
   // Launch: bagian Pengaturan di menu utama (collapsed secara default).
   const [launchSettingsOpen, setLaunchSettingsOpen] = useState(false);
   const [voxelThemes, setVoxelThemes] = useState<VoxelThemeSummary[]>([
@@ -551,6 +555,7 @@ export default function App() {
       lakeCount,
     });
     setCustomBattleMap(null);
+    setImportedIslandName(null);
     setGeneratedMap(fresh);
     setAppliedMapKey(key);
     saveMapCache(key, fresh);
@@ -1602,6 +1607,50 @@ export default function App() {
                       )}
                     </div>
                   )}
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <button
+                      type="button"
+                      onClick={() => islandFileRef.current?.click()}
+                      className="imperial-btn px-3 py-1.5 text-xs rounded-sm"
+                    >
+                      {lang === 'id' ? 'Impor Peta Pulau (.json)' : 'Import Island Map (.json)'}
+                    </button>
+                    {importedIslandName && (
+                      <span className="text-[11px] text-[#9BE6B5]">
+                        {lang === 'id' ? `Pulau aktif: ${importedIslandName}` : `Active island: ${importedIslandName}`}
+                      </span>
+                    )}
+                    <input
+                      ref={islandFileRef}
+                      type="file"
+                      accept=".json,application/json"
+                      className="hidden"
+                      onChange={(e) => {
+                        const file = e.target.files?.[0];
+                        e.target.value = '';
+                        if (!file) return;
+                        file
+                          .text()
+                          .then((txt) => {
+                            const island = parseIslandMapFile(JSON.parse(txt));
+                            const base = generateSkirmishMap(seed, biome, battleTheme, {
+                              playerSidePos,
+                              battleSlots,
+                              templatesById,
+                              lakeCount,
+                            });
+                            setCustomBattleMap(buildIslandSkirmishMap(island, base));
+                            setImportedIslandName(island.name ?? 'pulau');
+                            soundFX.playClick();
+                          })
+                          .catch((err) => {
+                            window.alert(
+                              `Gagal impor peta pulau: ${err instanceof Error ? err.message : String(err)}`,
+                            );
+                          });
+                      }}
+                    />
+                  </div>
                   <div className={LAUNCH_MODE ? 'flex flex-col items-stretch gap-2' : 'flex items-center gap-3'}>
                     <button
                       onClick={() => {
@@ -1610,7 +1659,7 @@ export default function App() {
                           setConfirmUnbakedModal(true);
                           return;
                         }
-                        setCustomBattleMap(null);
+                        if (!importedIslandName) setCustomBattleMap(null);
                         soundFX.playHorn();
                         setScreen('SIEGE_BATTLE');
                       }}

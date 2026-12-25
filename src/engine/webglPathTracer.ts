@@ -995,6 +995,11 @@ export class WebGLVoxelPathTracer {
   private uploadedVolumeKey = '';
   private uploadedPaletteKey = '';
 
+  // Scratch upload (8KB per texture) — dialokasikan sekali, dipakai ulang tiap bake.
+  private scratchPaletteData: Float32Array | null = null;
+  private scratchLightData: Float32Array | null = null;
+  private scratchPartMatData: Float32Array | null = null;
+
   // Render targets sized to baseW * ss x baseH * ss
   private rtW = 0;
   private rtH = 0;
@@ -1174,7 +1179,7 @@ export class WebGLVoxelPathTracer {
     const key = `${compiled.palCount}:${frameIdx}`;
     if (this.uploadedPaletteKey === key && this.uploadedAsset === compiled) return;
     const gl = this.gl;
-    const data = new Float32Array(256 * 2 * 4);
+    const data = this.scratchPaletteData ?? (this.scratchPaletteData = new Float32Array(256 * 2 * 4));
     for (let i = 0; i < compiled.palCount && i < 256; i++) {
       let r = compiled.palR[i] / 255;
       let g = compiled.palG[i] / 255;
@@ -1248,40 +1253,46 @@ export class WebGLVoxelPathTracer {
       this.uploadedVolumeKey = volume.versionKey;
     }
 
-    // Upload light tex (includes blink state for current frameIdx)
-    const lightTexData = new Float32Array(256 * 2 * 4);
-    for (let i = 0; i < volume.lightCount; i++) {
-      const s = i * 4;
-      const pId = Math.round(volume.lightPositions[s + 3]);
-      const r0 = i * 4;
-      lightTexData[r0] = volume.lightPositions[s];
-      lightTexData[r0 + 1] = volume.lightPositions[s + 1];
-      lightTexData[r0 + 2] = volume.lightPositions[s + 2];
-      lightTexData[r0 + 3] = 1.0;
+    // Upload light tex (includes blink state for current frameIdx) — scratch
+    // dipakai ulang; lewati bila volume tanpa lampu (shader guard uLightCount).
+    if (volume.lightCount > 0) {
+      const lightTexData = this.scratchLightData ?? (this.scratchLightData = new Float32Array(256 * 2 * 4));
+      for (let i = 0; i < volume.lightCount; i++) {
+        const s = i * 4;
+        const pId = Math.round(volume.lightPositions[s + 3]);
+        const r0 = i * 4;
+        lightTexData[r0] = volume.lightPositions[s];
+        lightTexData[r0 + 1] = volume.lightPositions[s + 1];
+        lightTexData[r0 + 2] = volume.lightPositions[s + 2];
+        lightTexData[r0 + 3] = 1.0;
 
-      const bOn = compiled.palBlinkOn[pId] || 1;
-      const bOff = compiled.palBlinkOff[pId] || 0;
-      const isOn = bOff === 0 || (frameIdx % (bOn + bOff)) < bOn;
-      const glow = isOn ? (compiled.palGlow[pId] || 1.5) : 0.0;
+        const bOn = compiled.palBlinkOn[pId] || 1;
+        const bOff = compiled.palBlinkOff[pId] || 0;
+        const isOn = bOff === 0 || (frameIdx % (bOn + bOff)) < bOn;
+        const glow = isOn ? (compiled.palGlow[pId] || 1.5) : 0.0;
 
-      const r1 = (256 + i) * 4;
-      lightTexData[r1] = (compiled.palR[pId] / 255) * glow;
-      lightTexData[r1 + 1] = (compiled.palG[pId] / 255) * glow;
-      lightTexData[r1 + 2] = (compiled.palB[pId] / 255) * glow;
-      lightTexData[r1 + 3] = isOn ? 1.0 : 0.0;
+        const r1 = (256 + i) * 4;
+        lightTexData[r1] = (compiled.palR[pId] / 255) * glow;
+        lightTexData[r1 + 1] = (compiled.palG[pId] / 255) * glow;
+        lightTexData[r1 + 2] = (compiled.palB[pId] / 255) * glow;
+        lightTexData[r1 + 3] = isOn ? 1.0 : 0.0;
+      }
+      gl.bindTexture(gl.TEXTURE_2D, this.texLight);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA32F, 256, 2, 0, gl.RGBA, gl.FLOAT, lightTexData);
     }
-    gl.bindTexture(gl.TEXTURE_2D, this.texLight);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA32F, 256, 2, 0, gl.RGBA, gl.FLOAT, lightTexData);
   }
 
   private uploadPartMatrices(preparedZero: PreparedPart[]) {
     const gl = this.gl;
     const n = Math.max(1, preparedZero.length);
-    const data = new Float32Array(4 * n * 4);
+    if (!this.scratchPartMatData || this.scratchPartMatData.length < 4 * n * 4) {
+      this.scratchPartMatData = new Float32Array(4 * n * 4);
+    }
+    const data = this.scratchPartMatData;
     for (let i = 0; i < preparedZero.length; i++) {
       const { cp, M, T } = preparedZero[i];
       const base = i * 16;
@@ -1457,6 +1468,8 @@ export class WebGLVoxelPathTracer {
     const tTotal0 = performance.now();
     const gl = this.gl;
     const { yawDeg, frame, animName, viewW, viewH, settings, shouldCancel, onProgress } = options;
+    // flipFacing180 (per-charakter, dari JSON tema): balik arah hadap tanpa ubah data voxel.
+    const effYaw = yawDeg + ((asset as { flipFacing180?: boolean }).flipFacing180 ? 180 : 0);
     const compiled = getCompiledAsset(asset);
     const clip = asset.animations?.[animName];
     const animDur = clip?.duration || 3.6;
@@ -1471,7 +1484,7 @@ export class WebGLVoxelPathTracer {
     this.uploadPartMatrices(preparedZero);
 
     // 2. Compute world-space bounds for sprite framing
-    const preparedWorld = yawDeg === 0 ? preparedZero : resolvePartTransforms(compiled, animName, timeSec, yawDeg);
+    const preparedWorld = effYaw === 0 ? preparedZero : resolvePartTransforms(compiled, animName, timeSec, effYaw);
     const sunWorld = getSunVector(settings.sunAzimuth, settings.sunElevation);
     const sunSoftEff = settings.softShadows ? settings.sunSoftness : 0;
     const bounds = computeSpriteBounds(
@@ -1499,8 +1512,8 @@ export class WebGLVoxelPathTracer {
 
     // 3. G-Buffer Pass (Voxels + Ground Catcher)
     const tGBuf0 = performance.now();
-    const yawMat = rotMatXYZ([0, yawDeg, 0]);
-    const invYawMat = rotMatXYZ([0, -yawDeg, 0]);
+    const yawMat = rotMatXYZ([0, effYaw, 0]);
+    const invYawMat = rotMatXYZ([0, -effYaw, 0]);
     // GLSL mat3 is column-major
     const yawColMajor = new Float32Array([
       yawMat[0], yawMat[3], yawMat[6],

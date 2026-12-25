@@ -20,6 +20,10 @@ export interface VoxelAnimClip {
   duration: number; // seconds
   loop: boolean;
   tracks: Record<string, VoxelKeyframe[]>;
+  /** Jumlah frame bake khusus klip ini (1..8). Bila diisi, mengalahkan
+   *  default unit/artileri dan setting kategori (framesUnit/framesStructure/
+   *  framesFlora) — dipakai untuk menghemat atlas. */
+  frames?: number;
 }
 
 export interface VoxelLightDef {
@@ -33,6 +37,10 @@ export interface VoxelCharacter {
   name?: string;
   /** 'fk' = child tracks are strictly local offsets relative to parent; omitted = legacy auto-compat. */
   rig?: 'fk' | 'flat';
+  /** Render model dengan yaw +180° (balik arah hadap) TANPA mengubah data voxel.
+   * Dipatuhi semua jalur render: bake Canvas2D (resolveWorldPartTransforms), bake
+   * path tracer WebGL (webglPathTracer + voxelPT), dan preview editor. */
+  flipFacing180?: boolean;
   palette: Record<string, string>; // single-char key -> #RRGGBB, "0" = empty
   lights?: Record<string, VoxelLightDef>;
   parts: Record<string, VoxelPart>;
@@ -125,6 +133,13 @@ export interface VoxelBakeSettings {
   ruinSpread: number;
   /** Soot/char scorch mark intensity on collapsed edges & rubble (0..1, default 0.35). */
   ruinScorch: number;
+  /** Berapa lapisan voxel terbawah yang dibuang saat voxelisasi flora besar
+   *  (akar mengambang). 0 = jangan crop (rumput kecil aman), default 2. */
+  floraCropVox: number;
+  /** Resolusi voxelisasi versi HANCUR (multiplier ppv, 0.1..1, default 0.3):
+   *  0.3 = voxelize ulang pada grid ~33cm sebelum collapse — bangunan berat
+   *  tetap ringan. 1 = resolusi penuh. Dipakai preview & baking. */
+  ruinVoxelPpv: number;
   /** Resolusi bake atlas per kategori (texel per voxel, Ryan 20 Des 2026 — bisa
    *  disetting di jendela Tema & Benteng, BUKAN hardcode): Bangunan 0.5..2 (default 1),
    *  Flora Fauna 0.5..2 (default 1), Karakter 0.5..2 (default 2), Bayangan 0.2..1 (default 0.5). */
@@ -132,6 +147,20 @@ export interface VoxelBakeSettings {
   ppvFlora: number;
   ppvCharacter: number;
   ppvShadow: number;
+  /** Jumlah frame bake per klip animasi (Ryan 22 Des 2026 — slider di panel bake
+   *  tema, 1..8): Unit default 4 (idle/walk/attack), Bangunan default 2 (kedip
+   *  lampu), Flora default 4 (sway pohon — di-resample ke 8 key game). */
+  framesUnit: number;
+  framesStructure: number;
+  framesFlora: number;
+  /** Offset fase sampling animasi (0..1 siklus, default 0) — dipakai untuk
+   *  memilih 2 frame loop (walk fauna: pose langkah kiri/kanan). Diatur dari
+   *  Battleforge (preview) dan tersimpan di bakeSettings tema. */
+  phaseOffset: number;
+  /** Override jumlah frame per klip (1..8), kunci `${registryId}:${anim}`,
+   *  mis. `siege.heavy_artillery:walk: 2`. Mengalahkan `clip.frames` dan
+   *  setting kategori. Hanya ada bila diisi (tidak mengotori tema lama). */
+  clipFrames?: Record<string, number>;
 }
 
 export const DEFAULT_VOXEL_BAKE_SETTINGS: VoxelBakeSettings = {
@@ -148,10 +177,16 @@ export const DEFAULT_VOXEL_BAKE_SETTINGS: VoxelBakeSettings = {
   wallRuinHeightRatio: 0.22,
   ruinSpread: 0.16,
   ruinScorch: 0.35,
+  floraCropVox: 2,
+  ruinVoxelPpv: 0.3,
   ppvBuilding: 1,
   ppvFlora: 1,
   ppvCharacter: 2,
   ppvShadow: 0.5,
+  framesUnit: 4,
+  framesStructure: 2,
+  framesFlora: 4,
+  phaseOffset: 0,
 };
 
 export function normalizeVoxelBakeSettings(raw?: Partial<VoxelBakeSettings> | null): VoxelBakeSettings {
@@ -159,6 +194,7 @@ export function normalizeVoxelBakeSettings(raw?: Partial<VoxelBakeSettings> | nu
     const n = typeof v === 'number' && Number.isFinite(v) ? v : def;
     return Math.max(min, Math.min(max, n));
   };
+  const clipFrames = normalizeClipFramesMap(raw?.clipFrames);
   return {
     sunIntensity: Math.round(clamp(raw?.sunIntensity, DEFAULT_VOXEL_BAKE_SETTINGS.sunIntensity, 0, 2) * 100) / 100,
     ambientIntensity: Math.round(clamp(raw?.ambientIntensity, DEFAULT_VOXEL_BAKE_SETTINGS.ambientIntensity, 0, 2) * 100) / 100,
@@ -173,11 +209,81 @@ export function normalizeVoxelBakeSettings(raw?: Partial<VoxelBakeSettings> | nu
     wallRuinHeightRatio: Math.round(clamp(raw?.wallRuinHeightRatio, DEFAULT_VOXEL_BAKE_SETTINGS.wallRuinHeightRatio, 0.08, 0.6) * 100) / 100,
     ruinSpread: Math.round(clamp(raw?.ruinSpread, DEFAULT_VOXEL_BAKE_SETTINGS.ruinSpread, 0.05, 0.4) * 100) / 100,
     ruinScorch: Math.round(clamp(raw?.ruinScorch, DEFAULT_VOXEL_BAKE_SETTINGS.ruinScorch, 0, 1) * 100) / 100,
+    floraCropVox: Math.round(clamp(raw?.floraCropVox, DEFAULT_VOXEL_BAKE_SETTINGS.floraCropVox, 0, 8)),
+    ruinVoxelPpv: Math.round(clamp(raw?.ruinVoxelPpv, DEFAULT_VOXEL_BAKE_SETTINGS.ruinVoxelPpv, 0.1, 1) * 100) / 100,
     ppvBuilding: Math.round(clamp(raw?.ppvBuilding, DEFAULT_VOXEL_BAKE_SETTINGS.ppvBuilding, 0.5, 2) * 20) / 20,
     ppvFlora: Math.round(clamp(raw?.ppvFlora, DEFAULT_VOXEL_BAKE_SETTINGS.ppvFlora, 0.5, 2) * 20) / 20,
     ppvCharacter: Math.round(clamp(raw?.ppvCharacter, DEFAULT_VOXEL_BAKE_SETTINGS.ppvCharacter, 0.5, 2) * 20) / 20,
     ppvShadow: Math.round(clamp(raw?.ppvShadow, DEFAULT_VOXEL_BAKE_SETTINGS.ppvShadow, 0.2, 1) * 20) / 20,
+    framesUnit: Math.round(clamp(raw?.framesUnit, DEFAULT_VOXEL_BAKE_SETTINGS.framesUnit, 1, 8)),
+    framesStructure: Math.round(clamp(raw?.framesStructure, DEFAULT_VOXEL_BAKE_SETTINGS.framesStructure, 1, 8)),
+    framesFlora: Math.round(clamp(raw?.framesFlora, DEFAULT_VOXEL_BAKE_SETTINGS.framesFlora, 1, 8)),
+    phaseOffset: Math.round(clamp(raw?.phaseOffset, DEFAULT_VOXEL_BAKE_SETTINGS.phaseOffset, 0, 1) * 100) / 100,
+    ...(clipFrames ? { clipFrames } : {}),
   };
+}
+
+/** Normalisasi map override frame klip (kunci `regId:anim`, nilai 1..8). */
+export function normalizeClipFramesMap(
+  raw: unknown,
+): Record<string, number> | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const out: Record<string, number> = {};
+  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+    if (!/^[\w.-]+:[\w-]+$/.test(k)) continue;
+    const n = typeof v === 'number' && Number.isFinite(v) ? Math.round(v) : NaN;
+    if (!Number.isFinite(n)) continue;
+    out[k] = Math.max(1, Math.min(8, n));
+  }
+  return Object.keys(out).length ? out : undefined;
+}
+
+/** Default frame bake per klip (Ryan 24 Des 2026): unit biasa idle 2, walk 4,
+ *  attack 4, death 3; artileri idle 1, walk 4, attack 4. Dipakai bila aset
+ *  tidak punya clip.frames dan tema tidak override `clipFrames`. */
+export const DEFAULT_UNIT_CLIP_FRAMES: Readonly<Record<string, number>> = {
+  idle: 2,
+  walk: 4,
+  attack: 4,
+  death: 3,
+};
+export const DEFAULT_ARTILLERY_CLIP_FRAMES: Readonly<Record<string, number>> = {
+  idle: 1,
+  walk: 4,
+  attack: 4,
+};
+const ARTILLERY_REGISTRY_IDS = new Set(['siege.heavy_artillery', 'siege.direct_artillery']);
+
+/** Default frame per klip untuk aset ini; undefined = pakai fallback kategori. */
+export function defaultClipFrameFor(
+  kind: string | undefined,
+  registryId: string | undefined,
+  anim: string,
+): number | undefined {
+  const id = registryId ?? '';
+  if (ARTILLERY_REGISTRY_IDS.has(id)) return DEFAULT_ARTILLERY_CLIP_FRAMES[anim];
+  if (kind === 'character' || id.startsWith('char.') || id === 'support.field_medic') {
+    return DEFAULT_UNIT_CLIP_FRAMES[anim];
+  }
+  return undefined;
+}
+
+/** Jumlah frame efektif satu klip: override tema > clip.frames > default unit/
+ *  artileri > default kategori (1..8). */
+export function resolveClipFrameCount(
+  clip: { frames?: number } | undefined | null,
+  fallback: number,
+  override?: number,
+  defaultFrames?: number,
+): number {
+  const pick = typeof override === 'number' && Number.isFinite(override)
+    ? override
+    : typeof clip?.frames === 'number' && Number.isFinite(clip.frames)
+      ? clip.frames
+      : typeof defaultFrames === 'number' && Number.isFinite(defaultFrames)
+        ? defaultFrames
+        : fallback;
+  return Math.max(1, Math.min(8, Math.round(pick)));
 }
 
 /** Kategori aset untuk ppv bake atlas (Ryan 20 Des 2026 — 4 slider di Tema & Benteng). */
@@ -244,6 +350,40 @@ export interface VoxelPTBakeSettings {
   renderer: 'webgl2' | 'canvas2d';
   /** Voxels per pixel at fit scale: 0 = auto-fit (min 1px), 1..4 = fixed. */
   voxelScale: number;
+  /** Enable full GPU triangle Path Tracing for V4 polygon themes (legacy alias for v4RenderMode === 'v4_pt'). */
+  v4UsePT?: boolean;
+  /** Render/bake pipeline for V4 themes: 'v4_fast' (ShadowMap PCF), 'v4_pt' (Triangle PT), or 'v4_voxel' (voxelize into proven Voxel PT pipeline). */
+  v4RenderMode?: 'v4_fast' | 'v4_pt' | 'v4_voxel';
+  /**
+   * Greedy meshing pada mode V4 → Voxelized (port voxelgenerator3 `meshFromVoxel`):
+   * gabungkan face voxel se-warna se-plan jadi quad besar, lalu render/bake
+   * lewat Triangle PT V4 dengan mesh itu (jauh lebih sedikit primitif).
+   * false = jalur voxel per-voxel yang lama.
+   */
+  v4GreedyMesh?: boolean;
+  /** ===== V4 PT BVH & optimasi (port voxelgenerator-v4-bvh — panel popup V4 renderer) ===== */
+  /** Aktifkan jalur BVH stackless (false = brute-force O(N) legacy). */
+  ptBvhEnabled: boolean;
+  /** Split method BVH: 'sah' (trace terbaik) / 'mid' (build tercepat). */
+  ptBvhSplit: 'sah' | 'mid';
+  /** Triangle per leaf BVH (1..8). */
+  ptBvhLeafSize: number;
+  /** 3-texel bit-pack triangle (48B/tri, albedo RGB di-pack 1 float). */
+  ptPack3Texels: boolean;
+  /** Progressive ping-pong accumulation (SPP dibagi beberapa pass). */
+  ptProgressive: boolean;
+  /** SPP per pass saat progressive (1..16). */
+  ptSppPerPass: number;
+  /** QMC R2 low-discrepancy sampling (vs hash RNG). */
+  ptQmcR2: boolean;
+  /** Russian Roulette bounce termination. */
+  ptRussianRoulette: boolean;
+  /** À-trous wavelet denoise 4-pass (vs bilateral 5×5). */
+  ptAtrous: boolean;
+  /** Shadow anyHit early-out (false = closest-hit penuh untuk shadow ray). */
+  ptShadowAnyHit: boolean;
+  /** Kualitas kompilasi mesh: 'full' (Asli, 100% segmen), 'balanced' (Ringan, 72%), 'lowest' (Lowest, 45%). */
+  ptMeshQuality: 'full' | 'balanced' | 'lowest';
 }
 
 export const DEFAULT_VOXEL_PT_BAKE_SETTINGS: VoxelPTBakeSettings = {
@@ -262,6 +402,20 @@ export const DEFAULT_VOXEL_PT_BAKE_SETTINGS: VoxelPTBakeSettings = {
   aaFilter: 'lanczos',
   renderer: 'webgl2',
   voxelScale: 1,
+  v4UsePT: false,
+  v4RenderMode: 'v4_fast',
+  v4GreedyMesh: true,
+  ptBvhEnabled: true,
+  ptBvhSplit: 'sah',
+  ptBvhLeafSize: 2,
+  ptPack3Texels: true,
+  ptProgressive: true,
+  ptSppPerPass: 4,
+  ptQmcR2: true,
+  ptRussianRoulette: true,
+  ptAtrous: true,
+  ptShadowAnyHit: true,
+  ptMeshQuality: 'full',
 };
 
 export function normalizeVoxelPTBakeSettings(raw?: Partial<VoxelPTBakeSettings> | null): VoxelPTBakeSettings {
@@ -288,6 +442,24 @@ export function normalizeVoxelPTBakeSettings(raw?: Partial<VoxelPTBakeSettings> 
     aaFilter: 'lanczos',
     renderer: 'webgl2',
     voxelScale: Math.round(clamp(raw?.voxelScale, d.voxelScale, 0, 4)),
+    v4UsePT: typeof raw?.v4UsePT === 'boolean' ? raw.v4UsePT : (raw?.v4RenderMode === 'v4_pt'),
+    v4RenderMode: oneOf(
+      raw?.v4RenderMode ?? (raw?.v4UsePT ? 'v4_pt' : 'v4_fast'),
+      d.v4RenderMode ?? 'v4_fast',
+      ['v4_fast', 'v4_pt', 'v4_voxel'] as const,
+    ),
+    v4GreedyMesh: typeof raw?.v4GreedyMesh === 'boolean' ? raw.v4GreedyMesh : d.v4GreedyMesh,
+    ptBvhEnabled: typeof raw?.ptBvhEnabled === 'boolean' ? raw.ptBvhEnabled : d.ptBvhEnabled,
+    ptBvhSplit: oneOf(raw?.ptBvhSplit, d.ptBvhSplit, ['sah', 'mid'] as const),
+    ptBvhLeafSize: Math.round(clamp(raw?.ptBvhLeafSize, d.ptBvhLeafSize, 1, 8)),
+    ptPack3Texels: typeof raw?.ptPack3Texels === 'boolean' ? raw.ptPack3Texels : d.ptPack3Texels,
+    ptProgressive: typeof raw?.ptProgressive === 'boolean' ? raw.ptProgressive : d.ptProgressive,
+    ptSppPerPass: Math.round(clamp(raw?.ptSppPerPass, d.ptSppPerPass, 1, 16)),
+    ptQmcR2: typeof raw?.ptQmcR2 === 'boolean' ? raw.ptQmcR2 : d.ptQmcR2,
+    ptRussianRoulette: typeof raw?.ptRussianRoulette === 'boolean' ? raw.ptRussianRoulette : d.ptRussianRoulette,
+    ptAtrous: typeof raw?.ptAtrous === 'boolean' ? raw.ptAtrous : d.ptAtrous,
+    ptShadowAnyHit: typeof raw?.ptShadowAnyHit === 'boolean' ? raw.ptShadowAnyHit : d.ptShadowAnyHit,
+    ptMeshQuality: oneOf(raw?.ptMeshQuality, d.ptMeshQuality, ['full', 'balanced', 'lowest'] as const),
   };
 }
 
@@ -346,10 +518,12 @@ export function bakeSettingsEqual(a?: Partial<VoxelBakeSettings> | null, b?: Par
     na.wallRuinHeightRatio === nb.wallRuinHeightRatio &&
     na.ruinSpread === nb.ruinSpread &&
     na.ruinScorch === nb.ruinScorch &&
+    na.floraCropVox === nb.floraCropVox &&
     na.ppvBuilding === nb.ppvBuilding &&
     na.ppvFlora === nb.ppvFlora &&
     na.ppvCharacter === nb.ppvCharacter &&
-    na.ppvShadow === nb.ppvShadow
+    na.ppvShadow === nb.ppvShadow &&
+    JSON.stringify(na.clipFrames ?? {}) === JSON.stringify(nb.clipFrames ?? {})
   );
 }
 

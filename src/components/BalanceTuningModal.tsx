@@ -22,12 +22,15 @@ import {
   getBaseRecruitOption,
   getBaseUnitStats,
   resolveUnitProjectileSpec,
+  unitReloadSeconds,
   type SkirmishRecruitOption,
 } from '../engine/siegeEngine';
 import { soundFX } from '../lib/audio';
+import type { PixelSpriteAtlas } from '../engine/spriteAtlas';
 import type { ThemeUnitStats, ThemeUnitStatsEntry, VoxelThemeTextConfig } from '../lib/voxelThemes';
 import type {
   BattleThemeId,
+  FactionSide,
   LanguageMode,
   ProjectileBlendMode,
   ProjectileShape,
@@ -36,7 +39,7 @@ import type {
   UnitProjectileSpec,
   UnitTypeId,
 } from '../types/game';
-import { RECRUIT_ICONS } from './SiegeBattleView';
+import { QueueUnitPortrait, RECRUIT_ICONS } from './SiegeBattleView';
 
 export const ATTACK_SFX_OPTIONS: { id: UnitAttackSfxId; labelId: string; labelEn: string }[] = [
   { id: 'auto', labelId: 'Otomatis (bawaan unit)', labelEn: 'Auto (unit default)' },
@@ -93,6 +96,51 @@ function previewUnitAttackSfx(
   }
 }
 
+const TUNING_LAST_PAGE_KEY = (themeId: string) =>
+  `battle2.balance.tuning.lastPage.${themeId}`;
+
+type TuningLastPage = { unit: 'general' | UnitTypeId; tab: 'stats' | 'fx' };
+
+function loadLastTuningPage(themeId: string): TuningLastPage | null {
+  try {
+    const raw = window.localStorage.getItem(TUNING_LAST_PAGE_KEY(themeId));
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<TuningLastPage>;
+    if (parsed.unit !== 'general' && typeof parsed.unit !== 'string') return null;
+    return { unit: parsed.unit ?? 'general', tab: parsed.tab === 'fx' ? 'fx' : 'stats' };
+  } catch {
+    return null;
+  }
+}
+
+/** Ikon pasukan dari sprite atlas (idle, angle 0); fallback ikon lucide bila atlas/sprite belum ada. */
+function TuningUnitIcon({
+  atlas,
+  unitType,
+  side,
+  sizeClass,
+}: {
+  atlas: PixelSpriteAtlas | null;
+  unitType: UnitTypeId;
+  side: FactionSide;
+  sizeClass: string;
+}) {
+  let hasSprite = false;
+  if (atlas) {
+    const r = atlas.getUnitSprite(unitType, side, 0, 'idle', 0);
+    hasSprite = (r.u1 - r.u0) * atlas.width > 2 && (r.v1 - r.v0) * atlas.height > 2;
+  }
+  if (!hasSprite) {
+    const Icon = RECRUIT_ICONS[unitType] ?? Swords;
+    return <Icon className="w-4 h-4 shrink-0 text-[#E6BA64]" />;
+  }
+  return (
+    <span className={`shrink-0 rounded-full overflow-hidden bg-black/40 ring-1 ring-white/10 ${sizeClass}`}>
+      <QueueUnitPortrait atlas={atlas} unitType={unitType} side={side} className="h-full w-full" />
+    </span>
+  );
+}
+
 export interface BalanceTuningDraft {
   unitStats: ThemeUnitStats;
   textConfig: VoxelThemeTextConfig;
@@ -111,6 +159,10 @@ interface BalanceTuningModalProps {
   initialProjectiles: Partial<Record<string, Partial<UnitProjectileSpec>>>;
   initialImpactFx: Partial<Record<string, UnitImpactFxSpec>>;
   initialUnitType?: UnitTypeId;
+  /** Atlas sprite pasukan (dari Balance Lab). Tanpa ini, roster memakai ikon lucide. */
+  atlas?: PixelSpriteAtlas | null;
+  /** Sisi yang sprite-nya ditampilkan (pasukan pemain = attacker). */
+  side?: FactionSide;
   /** Embed inside a parent overlay (report above, tuning panel below) instead of rendering a modal. */
   embedded?: boolean;
   /** Emits the current draft on every edit so the parent can apply it before a restart. */
@@ -155,6 +207,8 @@ export const BalanceTuningModal: React.FC<BalanceTuningModalProps> = ({
   initialProjectiles,
   initialImpactFx,
   initialUnitType,
+  atlas = null,
+  side = 'attacker',
   embedded = false,
   onDraftChange,
   onApplyLive,
@@ -164,10 +218,35 @@ export const BalanceTuningModal: React.FC<BalanceTuningModalProps> = ({
   const isId = lang !== 'en';
   const T = (id: string, en: string) => (isId ? id : en);
 
-  const [selectedUnit, setSelectedUnit] = useState<UnitTypeId>(
-    initialUnitType ?? catalog[0]?.unitType ?? 'shieldman',
-  );
-  const [tab, setTab] = useState<'stats' | 'fx'>('stats');
+  // Halaman terakhir yang dibuka (per tema, termasuk General) — diingat di localStorage.
+  const lastPage = useMemo(() => loadLastTuningPage(themeId), [themeId]);
+  const [selectedUnit, setSelectedUnit] = useState<UnitTypeId>(() => {
+    if (initialUnitType) return initialUnitType;
+    if (lastPage && lastPage.unit !== 'general' && catalog.some((o) => o.unitType === lastPage.unit)) {
+      return lastPage.unit;
+    }
+    return catalog[0]?.unitType ?? 'shieldman';
+  });
+  // Ryan 22 Des: "General" = pseudo-unit di puncak roster untuk slider ENGINE GLOBAL
+  // (kerapatan formasi, HP benteng, default mundur) — biar tidak tercampur slider
+  // per-unit di Detail Stat.
+  const [generalMode, setGeneralMode] = useState<boolean>(() => {
+    if (initialUnitType) return false;
+    return lastPage?.unit === 'general';
+  });
+  const [tab, setTab] = useState<'stats' | 'fx'>(() => lastPage?.tab ?? 'stats');
+
+  // Simpan halaman terakhir setiap kali pindah (unit / General / tab stats-fx).
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(
+        TUNING_LAST_PAGE_KEY(themeId),
+        JSON.stringify({ unit: generalMode ? 'general' : selectedUnit, tab }),
+      );
+    } catch {
+      // localStorage tidak tersedia — halaman terakhir tidak diingat.
+    }
+  }, [themeId, selectedUnit, generalMode, tab]);
   const [saving, setSaving] = useState<boolean>(false);
   const [savedPing, setSavedPing] = useState<boolean>(false);
 
@@ -206,7 +285,17 @@ export const BalanceTuningModal: React.FC<BalanceTuningModalProps> = ({
     const range = stOv.range ?? baseStats.range ?? 14;
     const siegeDamage = stOv.siegeDamage ?? baseStats.siegeDamage ?? 0;
     const ammo = stOv.ammo ?? baseStats.ammo;
+    const uCat = UNIT_DEFINITIONS[unitId].category;
+    const baseReload = uCat === 'ranged' || uCat === 'siege' ? unitReloadSeconds(unitId, false) : 0.85;
+    const baseAttackRate = baseStats.attackRate ?? Number((1 / Math.max(0.05, baseReload)).toFixed(2));
+    const attackRate = stOv.attackRate ?? baseAttackRate;
+    const projArea = UNIT_DEFINITIONS[unitId].projectile?.areaRadius ?? 0;
+    const baseScatter = baseStats.scatter ?? (projArea >= 10 ? 20 : 16);
+    const scatter = stOv.scatter ?? baseScatter;
     const turnRadius = stOv.turnRadius ?? baseStats.turnRadius ?? 0;
+    const globalRetreatPct = Math.max(0, Math.min(100, Math.round(textConfig.retreatChancePct ?? 20)));
+    const retreatPct = Math.max(0, Math.min(100, Math.round(stOv.retreatChancePct ?? globalRetreatPct)));
+    const hasRetreatOverride = typeof stOv.retreatChancePct === 'number';
     const count = txtOv.count ?? baseOpt?.count ?? 20;
     const goldCost = txtOv.goldCost ?? baseOpt?.goldCost ?? 200;
     const grainCost = txtOv.grainCost ?? baseOpt?.grainCost ?? 100;
@@ -231,7 +320,14 @@ export const BalanceTuningModal: React.FC<BalanceTuningModalProps> = ({
       range,
       siegeDamage,
       ammo,
+      baseAttackRate,
+      attackRate,
+      baseScatter,
+      scatter,
       turnRadius,
+      globalRetreatPct,
+      retreatPct,
+      hasRetreatOverride,
       count,
       goldCost,
       grainCost,
@@ -287,6 +383,19 @@ export const BalanceTuningModal: React.FC<BalanceTuningModalProps> = ({
   };
 
   const retreatPct = Math.max(0, Math.min(100, Math.round(textConfig.retreatChancePct ?? 20)));
+  const structureHpMultPct = Math.max(
+    100,
+    Math.min(1000, Math.round((textConfig.structureHpMult ?? 1) * 100)),
+  );
+  const setStructureHpMultPct = (pctRaw: number) => {
+    const pct = Math.max(100, Math.min(1000, Math.round(pctRaw)));
+    setTextConfig((prev) => {
+      const next = { ...prev };
+      if (pct === 100) delete next.structureHpMult;
+      else next.structureHpMult = pct / 100;
+      return next;
+    });
+  };
   const setRetreatPct = (pctRaw: number) => {
     const pct = Math.max(0, Math.min(100, Math.round(pctRaw)));
     setTextConfig((prev) => {
@@ -519,22 +628,43 @@ export const BalanceTuningModal: React.FC<BalanceTuningModalProps> = ({
         <div className="flex-1 min-h-0 flex flex-col md:flex-row">
           {/* Left Unit Roster */}
           <aside className="w-full md:w-56 shrink-0 border-b md:border-b-0 md:border-r border-[#47331F] bg-[#16100b]/85 overflow-y-auto p-1.5 space-y-1 max-h-36 md:max-h-none">
+            {/* General — pseudo-unit berisi slider engine global */}
+            <button
+              key="__general"
+              type="button"
+              onClick={() => setGeneralMode(true)}
+              className={`w-full text-left px-2 py-1.5 rounded-sm border transition-colors flex items-center gap-2 ${
+                generalMode
+                  ? 'bg-[#362617] border-[#C99A49] text-[#F5DFAD]'
+                  : 'bg-black/20 border-white/5 text-[#D6C5AA] hover:bg-white/5'
+              }`}
+            >
+              <SlidersHorizontal className="w-4 h-4 shrink-0 text-[#E6BA64]" />
+              <div className="flex-1 min-w-0">
+                <div className="text-xs font-semibold truncate">{T('General', 'General')}</div>
+                <div className="text-[10px] text-[#9E8B70] truncate">
+                  {T('Engine global (semua unit)', 'Global engine (all units)')}
+                </div>
+              </div>
+            </button>
             {catalog.map((opt) => {
-              const Icon = RECRUIT_ICONS[opt.unitType] ?? Swords;
               const info = getEffectiveUnitSnapshot(opt.unitType);
-              const isSelected = opt.unitType === selectedUnit;
+              const isSelected = !generalMode && opt.unitType === selectedUnit;
               return (
                 <button
                   key={opt.unitType}
                   type="button"
-                  onClick={() => setSelectedUnit(opt.unitType)}
+                  onClick={() => {
+                    setGeneralMode(false);
+                    setSelectedUnit(opt.unitType);
+                  }}
                   className={`w-full text-left px-2 py-1.5 rounded-sm border transition-colors flex items-center gap-2 ${
                     isSelected
                       ? 'bg-[#362617] border-[#C99A49] text-[#F5DFAD]'
                       : 'bg-black/20 border-white/5 text-[#D6C5AA] hover:bg-white/5'
                   }`}
                 >
-                  <Icon className="w-4 h-4 shrink-0 text-[#E6BA64]" />
+                  <TuningUnitIcon atlas={atlas} unitType={opt.unitType} side={side} sizeClass="h-7 w-7" />
                   <div className="flex-1 min-w-0">
                     <div className="flex items-center gap-1.5">
                       <span className="text-xs font-semibold truncate">{opt.shortLabel}</span>
@@ -570,14 +700,26 @@ export const BalanceTuningModal: React.FC<BalanceTuningModalProps> = ({
           <div className="flex-1 min-w-0 flex flex-col min-h-0">
             {/* Unit Header & Sub-Tabs */}
             <div className="px-3 py-2 border-b border-[#47331F] bg-[#19120C] flex items-center justify-between gap-2 flex-wrap shrink-0">
-              <div className="min-w-0">
+              <div className="min-w-0 flex items-center gap-2">
+                {generalMode ? (
+                  <SlidersHorizontal className="w-6 h-6 shrink-0 text-[#E6BA64]" />
+                ) : (
+                  <TuningUnitIcon atlas={atlas} unitType={selectedUnit} side={side} sizeClass="h-9 w-9" />
+                )}
+                <div className="min-w-0">
                 <div className="font-display text-sm font-bold text-[#F5DFAD] truncate">
-                  {selectedOpt?.label ?? selectedDef.name[isId ? 'id' : 'en']}
+                  {generalMode
+                    ? T('General — Pengaturan Engine Global', 'General — Global Engine Settings')
+                    : selectedOpt?.label ?? selectedDef.name[isId ? 'id' : 'en']}
                 </div>
                 <div className="text-[11px] text-[#9E8B70] font-mono-num tabular-nums">
-                  HP {Math.round(snap.hp)} · ATK {Math.round(snap.attack)} · DEF {Math.round(snap.defense)} · SPD {roundStat(snap.speed, 1)} · RNG {Math.round(snap.range)} · ×{snap.count}
+                  {generalMode
+                    ? T('Slider di sini berlaku untuk SEMUA unit & bangunan', 'Sliders here apply to ALL units & buildings')
+                    : `HP ${Math.round(snap.hp)} · ATK ${Math.round(snap.attack)} · DEF ${Math.round(snap.defense)} · SPD ${roundStat(snap.speed, 1)} · RNG ${Math.round(snap.range)} · ×${snap.count}`}
+                </div>
                 </div>
               </div>
+              {!generalMode && (
               <div className="flex items-center gap-1 imperial-inset p-0.5 rounded-sm shrink-0">
                 <button
                   type="button"
@@ -604,11 +746,142 @@ export const BalanceTuningModal: React.FC<BalanceTuningModalProps> = ({
                   <span>{T('Proyektil & Efek Dampak', 'Projectiles & Impact FX')}</span>
                 </button>
               </div>
+              )}
             </div>
 
             {/* Scrollable Tab Content */}
             <div className="flex-1 min-h-0 overflow-y-auto p-2.5 space-y-2 text-xs">
-              {tab === 'stats' ? (
+              {generalMode ? (
+                /* GENERAL — slider ENGINE GLOBAL (semua unit & bangunan) */
+                <section className="imperial-inset rounded-sm p-2 space-y-2">
+                  <div className="flex items-center gap-1.5">
+                    <Gauge className="w-4 h-4 text-[#E6BA64]" />
+                    <span className="font-display text-xs font-bold text-[#E6BA64]">
+                      {T('Formasi & Pergerakan (Engine)', 'Formation & Movement (Engine)')}
+                    </span>
+                  </div>
+
+                  {/* Global formation density */}
+                  <div className="space-y-1">
+                    <div className="flex items-center justify-between gap-2 flex-wrap">
+                      <span className="text-[11px] text-[#C7B497] flex items-center gap-1.5">
+                        <Users className="w-3.5 h-3.5 text-[#E6BA64]" />
+                        {T('Kerapatan Formasi (semua unit)', 'Formation Density (all units)')}
+                      </span>
+                      <span className="text-[10.5px] text-[#8F7C62] font-mono-num">
+                        {T('Default', 'Default')}: 100%
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <input
+                        type="range"
+                        min={50}
+                        max={200}
+                        step={5}
+                        value={formationDensityPct}
+                        onChange={(e) => setFormationDensityPct(Number(e.target.value))}
+                        className="flex-1 accent-[#E6BA64]"
+                      />
+                      <input
+                        type="number"
+                        min={50}
+                        max={200}
+                        step={5}
+                        value={formationDensityPct}
+                        onChange={(e) => setFormationDensityPct(Number(e.target.value) || 100)}
+                        className="w-16 imperial-inset px-1.5 py-1 rounded-sm font-mono-num tabular-nums text-right text-[#F5DFAD]"
+                      />
+                      <span className="text-[10px] text-[#9E8B70]">%</span>
+                    </div>
+                    <div className="text-[10px] text-[#8F7C62] leading-snug">
+                      {T(
+                        '100% = jarak bawaan · >100% rapat · <100% renggang. Berlaku di Balance Lab & pertempuran utama.',
+                        '100% = default spacing · >100% tighter · <100% wider. Applies in Balance Lab & main battles.',
+                      )}
+                    </div>
+                  </div>
+
+                  {/* Global fortress/building HP multiplier */}
+                  <div className="space-y-1 border-t border-white/5 pt-2">
+                    <div className="flex items-center justify-between gap-2 flex-wrap">
+                      <span className="text-[11px] text-[#C7B497] flex items-center gap-1.5">
+                        <Swords className="w-3.5 h-3.5 text-[#E6BA64]" />
+                        {T('HP Benteng / Tembok (semua bangunan)', 'Fortress / Wall HP (all buildings)')}
+                      </span>
+                      <span className="text-[10.5px] text-[#8F7C62] font-mono-num">
+                        {T('tembok', 'wall')}: {Math.round(950 * (structureHpMultPct / 100))} HP ·{' '}
+                        {T('istana', 'palace')}: {Math.round(2400 * (structureHpMultPct / 100))} HP
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <input
+                        type="range"
+                        min={100}
+                        max={1000}
+                        step={10}
+                        value={structureHpMultPct}
+                        onChange={(e) => setStructureHpMultPct(Number(e.target.value))}
+                        className="flex-1 accent-[#E6BA64]"
+                      />
+                      <input
+                        type="number"
+                        min={100}
+                        max={1000}
+                        step={10}
+                        value={structureHpMultPct}
+                        onChange={(e) => setStructureHpMultPct(Number(e.target.value) || 100)}
+                        className="w-16 imperial-inset px-1.5 py-1 rounded-sm font-mono-num tabular-nums text-right text-[#F5DFAD]"
+                      />
+                      <span className="text-[10px] text-[#9E8B70]">%</span>
+                    </div>
+                    <div className="text-[10px] text-[#8F7C62] leading-snug">
+                      {T(
+                        '420% = rekomendasi: tembok 3.990 HP ≈ 20× serangan trebuchet (atk 200) — kavaleri/infanteri tak lagi membongkar benteng dalam hitungan detik. Berlaku saat pertempuran dimulai / tema dimuat.',
+                        '420% = recommended: wall 3,990 HP ≈ 20× trebuchet attack (atk 200) — cavalry/infantry no longer shred fortresses in seconds. Applies when a battle starts / theme loads.',
+                      )}
+                    </div>
+                  </div>
+
+                  {/* Global autonomous retreat likelihood — theme-wide DEFAULT */}
+                  <div className="space-y-1 border-t border-white/5 pt-2">
+                    <div className="flex items-center justify-between gap-2 flex-wrap">
+                      <span className="text-[11px] text-[#C7B497] flex items-center gap-1.5">
+                        <Swords className="w-3.5 h-3.5 text-[#E6BA64]" />
+                        {T('Default Mundur / Ngeper (semua unit)', 'Default Retreat / Break Likelihood (all units)')}
+                      </span>
+                      <span className="text-[10.5px] text-[#8F7C62] font-mono-num">
+                        {T('Default', 'Default')}: 20% · per-unit: di Detail Stat
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <input
+                        type="range"
+                        min={0}
+                        max={100}
+                        step={5}
+                        value={retreatPct}
+                        onChange={(e) => setRetreatPct(Number(e.target.value))}
+                        className="flex-1 accent-[#E6BA64]"
+                      />
+                      <input
+                        type="number"
+                        min={0}
+                        max={100}
+                        step={5}
+                        value={retreatPct}
+                        onChange={(e) => setRetreatPct(Number(e.target.value) || 0)}
+                        className="w-16 imperial-inset px-1.5 py-1 rounded-sm font-mono-num tabular-nums text-right text-[#F5DFAD]"
+                      />
+                    </div>
+                    <div className="text-[10px] text-[#8F7C62] leading-snug">
+                      {T(
+                        '0% = hampir tidak pernah mundur · 20% = hanya saat moral ekstrim · >60% mudah ngeper. Hanya berlaku di pertempuran utama (Balance Lab tidak pernah ngeper otomatis).',
+                        '0% = almost never retreat · 20% = extreme morale only · >60% breaks easily. Main battles only (Balance Lab never auto-retreats).',
+                      )}
+                    </div>
+                  </div>
+                </section>
+              ) : tab === 'stats' ? (
                 <>
                   {/* 1. Power % Master Slider */}
                   <section className="imperial-inset rounded-sm p-2 space-y-1.5">
@@ -736,138 +1009,6 @@ export const BalanceTuningModal: React.FC<BalanceTuningModalProps> = ({
                         <Sparkles className="w-3.5 h-3.5 text-[#E6BA64]" />
                         <span>{T('Terapkan Estimasi', 'Apply Estimate')}</span>
                       </button>
-                    </div>
-                  </section>
-
-                  {/* 3. Formation Density & Turning Radius */}
-                  <section className="imperial-inset rounded-sm p-2 space-y-2">
-                    <div className="flex items-center gap-1.5">
-                      <Gauge className="w-4 h-4 text-[#E6BA64]" />
-                      <span className="font-display text-xs font-bold text-[#E6BA64]">
-                        {T('Formasi & Pergerakan (Engine)', 'Formation & Movement (Engine)')}
-                      </span>
-                    </div>
-
-                    {/* Global formation density */}
-                    <div className="space-y-1">
-                      <div className="flex items-center justify-between gap-2 flex-wrap">
-                        <span className="text-[11px] text-[#C7B497] flex items-center gap-1.5">
-                          <Users className="w-3.5 h-3.5 text-[#E6BA64]" />
-                          {T('Kerapatan Formasi (semua unit)', 'Formation Density (all units)')}
-                        </span>
-                        <span className="text-[10.5px] text-[#8F7C62] font-mono-num">
-                          {T('Default', 'Default')}: 100%
-                        </span>
-                      </div>
-                      <div className="flex items-center gap-2">
-                        <input
-                          type="range"
-                          min={50}
-                          max={200}
-                          step={5}
-                          value={formationDensityPct}
-                          onChange={(e) => setFormationDensityPct(Number(e.target.value))}
-                          className="flex-1 accent-[#E6BA64]"
-                        />
-                        <input
-                          type="number"
-                          min={50}
-                          max={200}
-                          step={5}
-                          value={formationDensityPct}
-                          onChange={(e) => setFormationDensityPct(Number(e.target.value) || 100)}
-                          className="w-16 imperial-inset px-1.5 py-1 rounded-sm font-mono-num tabular-nums text-right text-[#F5DFAD]"
-                        />
-                        <span className="text-[10px] text-[#9E8B70]">%</span>
-                      </div>
-                      <div className="text-[10px] text-[#8F7C62] leading-snug">
-                        {T(
-                          '100% = jarak bawaan · >100% rapat · <100% renggang. Berlaku di Balance Lab & pertempuran utama.',
-                          '100% = default spacing · >100% tighter · <100% wider. Applies in Balance Lab & main battles.',
-                        )}
-                      </div>
-                    </div>
-
-                    {/* Per-unit minimum turning radius */}
-                    <div className="space-y-1 border-t border-white/5 pt-2">
-                      <div className="flex items-center justify-between gap-2 flex-wrap">
-                        <span className="text-[11px] text-[#C7B497] flex items-center gap-1.5">
-                          <Gauge className="w-3.5 h-3.5 text-[#E6BA64]" />
-                          {T('Minimum Radius Belok', 'Minimum Turning Radius')} — {selectedDef?.name[isId ? 'id' : 'en'] ?? selectedUnit}
-                        </span>
-                        <span className="text-[10.5px] text-[#8F7C62] font-mono-num">
-                          {T('Default', 'Default')}: {roundStat(snap.baseStats.turnRadius ?? 0, 1)}
-                        </span>
-                      </div>
-                      <div className="flex items-center gap-2">
-                        <input
-                          type="range"
-                          min={0}
-                          max={20}
-                          step={0.5}
-                          value={Math.max(0, Math.min(20, roundStat(snap.turnRadius, 1)))}
-                          onChange={(e) => patchUnitStats(selectedUnit, { turnRadius: Number(e.target.value) })}
-                          className="flex-1 accent-[#E6BA64]"
-                        />
-                        <input
-                          type="number"
-                          min={0}
-                          max={50}
-                          step={0.5}
-                          value={roundStat(snap.turnRadius, 1)}
-                          onChange={(e) =>
-                            patchUnitStats(selectedUnit, {
-                              turnRadius: Math.max(0, Math.min(50, Number(e.target.value) || 0)),
-                            })
-                          }
-                          className="w-16 imperial-inset px-1.5 py-1 rounded-sm font-mono-num tabular-nums text-right text-[#F5DFAD]"
-                        />
-                      </div>
-                      <div className="text-[10px] text-[#8F7C62] leading-snug">
-                        {T(
-                          '0 = belok instan · nilai besar = putar arah lebih lebar (kavaleri/artileri).',
-                          '0 = instant turn · higher = wider turning radius (cavalry/artillery).',
-                        )}
-                      </div>
-                    </div>
-
-                    {/* Global autonomous retreat likelihood */}
-                    <div className="space-y-1 border-t border-white/5 pt-2">
-                      <div className="flex items-center justify-between gap-2 flex-wrap">
-                        <span className="text-[11px] text-[#C7B497] flex items-center gap-1.5">
-                          <Swords className="w-3.5 h-3.5 text-[#E6BA64]" />
-                          {T('Kemungkinan Mundur / Ngeper (semua unit)', 'Retreat / Break Likelihood (all units)')}
-                        </span>
-                        <span className="text-[10.5px] text-[#8F7C62] font-mono-num">
-                          {T('Default', 'Default')}: 20%
-                        </span>
-                      </div>
-                      <div className="flex items-center gap-2">
-                        <input
-                          type="range"
-                          min={0}
-                          max={100}
-                          step={5}
-                          value={retreatPct}
-                          onChange={(e) => setRetreatPct(Number(e.target.value))}
-                          className="flex-1 accent-[#E6BA64]"
-                        />
-                        <input
-                          type="number"
-                          min={0}
-                          max={100}
-                          step={5}
-                          value={retreatPct}
-                          onChange={(e) => setRetreatPct(Number(e.target.value) || 0)}
-                          className="w-16 imperial-inset px-1.5 py-1 rounded-sm font-mono-num tabular-nums text-right text-[#F5DFAD]"
-                        />
-                      </div>
-                      <div className="text-[10px] text-[#8F7C62] leading-snug">
-                        {T(
-                          '0% = hampir tidak pernah mundur · 20% = hanya saat moral ekstrim · >60% mudah ngeper. Hanya berlaku di pertempuran utama (Balance Lab tidak pernah ngeper otomatis).',
-                          '0% = almost never retreat · 20% = extreme morale only · >60% breaks easily. Main battles only (Balance Lab never auto-retreats).',
-                        )}
-                      </div>
                     </div>
                   </section>
 
@@ -1081,6 +1222,98 @@ export const BalanceTuningModal: React.FC<BalanceTuningModalProps> = ({
                           </div>
                         </div>
 
+                        {/* Retreat / Break likelihood (per-unit) */}
+                        <div className="space-y-1">
+                          <div className="flex justify-between text-[11px]">
+                            <span className="text-[#C7B497]">{T('Mundur / Ngeper', 'Retreat / Break')}</span>
+                            <span className="text-[#8F7C62] font-mono-num">
+                              {snap.hasRetreatOverride
+                                ? T('override', 'override')
+                                : `${T('Default', 'Default')}: ${snap.globalRetreatPct}%`}
+                            </span>
+                          </div>
+                          <div className="flex items-center gap-2">
+                            <input
+                              type="range"
+                              min={0}
+                              max={100}
+                              step={5}
+                              value={snap.retreatPct}
+                              onChange={(e) => patchUnitStats(selectedUnit, { retreatChancePct: Number(e.target.value) })}
+                              className="flex-1 accent-[#E6BA64]"
+                            />
+                            <input
+                              type="number"
+                              min={0}
+                              max={100}
+                              step={5}
+                              value={snap.retreatPct}
+                              onChange={(e) =>
+                                patchUnitStats(selectedUnit, {
+                                  retreatChancePct: Math.max(0, Math.min(100, Number(e.target.value) || 0)),
+                                })
+                              }
+                              className="w-16 imperial-inset px-1.5 py-1 rounded-sm font-mono-num tabular-nums text-right text-[#F5DFAD]"
+                            />
+                            {snap.hasRetreatOverride && (
+                              <button
+                                type="button"
+                                title={T('Hapus override — pakai default tema', 'Clear override — use theme default')}
+                                onClick={() => patchUnitStats(selectedUnit, { retreatChancePct: undefined })}
+                                className="imperial-btn px-1.5 py-1 text-[10px] rounded-sm"
+                              >
+                                ↺
+                              </button>
+                            )}
+                          </div>
+                          <div className="text-[10px] text-[#8F7C62] leading-snug">
+                            {T(
+                              '0% = hampir tidak pernah mundur · 20% = hanya saat moral ekstrim · >60% mudah ngeper. Override untuk unit ini saja (pertempuran utama; Balance Lab tidak pernah ngeper otomatis).',
+                              '0% = almost never retreats · 20% = extreme morale only · >60% breaks easily. Override for this unit only (main battles; Balance Lab never auto-retreats).',
+                            )}
+                          </div>
+                        </div>
+
+                        {/* Per-unit minimum turning radius (ex-General section) */}
+                        <div className="space-y-1">
+                          <div className="flex justify-between text-[11px]">
+                            <span className="text-[#C7B497]">{T('Radius Belok', 'Turning Radius')}</span>
+                            <span className="text-[#8F7C62] font-mono-num">
+                              {T('Default', 'Default')}: {roundStat(snap.baseStats.turnRadius ?? 0, 1)}
+                            </span>
+                          </div>
+                          <div className="flex items-center gap-2">
+                            <input
+                              type="range"
+                              min={0}
+                              max={20}
+                              step={0.5}
+                              value={Math.max(0, Math.min(20, roundStat(snap.turnRadius, 1)))}
+                              onChange={(e) => patchUnitStats(selectedUnit, { turnRadius: Number(e.target.value) })}
+                              className="flex-1 accent-[#E6BA64]"
+                            />
+                            <input
+                              type="number"
+                              min={0}
+                              max={50}
+                              step={0.5}
+                              value={roundStat(snap.turnRadius, 1)}
+                              onChange={(e) =>
+                                patchUnitStats(selectedUnit, {
+                                  turnRadius: Math.max(0, Math.min(50, Number(e.target.value) || 0)),
+                                })
+                              }
+                              className="w-16 imperial-inset px-1.5 py-1 rounded-sm font-mono-num tabular-nums text-right text-[#F5DFAD]"
+                            />
+                          </div>
+                          <div className="text-[10px] text-[#8F7C62] leading-snug">
+                            {T(
+                              '0 = belok instan · nilai besar = putar arah lebih lebar (kavaleri/artileri).',
+                              '0 = instant turn · higher = wider turning radius (cavalry/artillery).',
+                            )}
+                          </div>
+                        </div>
+
                         {/* Squad Count */}
                         <div className="space-y-1">
                           <div className="flex justify-between text-[11px]">
@@ -1112,6 +1345,74 @@ export const BalanceTuningModal: React.FC<BalanceTuningModalProps> = ({
                                 patchUnitText(selectedUnit, { count: c });
                               }}
                               className="w-16 imperial-inset px-1.5 py-1 rounded-sm font-mono-num tabular-nums text-right text-[#99D17B]"
+                            />
+                          </div>
+                        </div>
+
+                        {/* Rate of Attack (/s) */}
+                        <div className="space-y-1">
+                          <div className="flex justify-between text-[11px]">
+                            <span className="text-[#C7B497]">{T('Rate of Attack (/dtk)', 'Rate of Attack (/s)')}</span>
+                            <span className="text-[#8F7C62] font-mono-num">
+                              {T('Default', 'Default')}: {snap.baseAttackRate.toFixed(2)}/s ({(1 / Math.max(0.05, snap.baseAttackRate)).toFixed(2)}s)
+                            </span>
+                          </div>
+                          <div className="flex items-center gap-2">
+                            <input
+                              type="range"
+                              min={0.1}
+                              max={4}
+                              step={0.05}
+                              value={Math.min(4, Math.max(0.1, snap.attackRate))}
+                              onChange={(e) => patchUnitStats(selectedUnit, { attackRate: Number(e.target.value) })}
+                              className="flex-1 accent-[#E6BA64]"
+                            />
+                            <input
+                              type="number"
+                              min={0.05}
+                              max={10}
+                              step={0.05}
+                              value={Number(snap.attackRate.toFixed(2))}
+                              onChange={(e) =>
+                                patchUnitStats(selectedUnit, {
+                                  attackRate: Math.max(0.05, Math.min(10, Number(e.target.value) || 0.05)),
+                                })
+                              }
+                              className="w-16 imperial-inset px-1.5 py-1 rounded-sm font-mono-num tabular-nums text-right text-[#F5DFAD]"
+                            />
+                          </div>
+                        </div>
+
+                        {/* Scatter (sebaran mendarat proyektil) */}
+                        <div className="space-y-1">
+                          <div className="flex justify-between text-[11px]">
+                            <span className="text-[#C7B497]">{T('Sebaran Tembak (u)', 'Shot Scatter (u)')}</span>
+                            <span className="text-[#8F7C62] font-mono-num">
+                              {T('Default', 'Default')}: {snap.baseScatter} u — {T('makin kecil makin akurat', 'lower = more accurate')}
+                            </span>
+                          </div>
+                          <div className="flex items-center gap-2">
+                            <input
+                              type="range"
+                              min={0}
+                              max={40}
+                              step={1}
+                              value={Math.min(40, Math.max(0, snap.scatter))}
+                              onChange={(e) => patchUnitStats(selectedUnit, { scatter: Number(e.target.value) })}
+                              className="flex-1 accent-[#E6BA64]"
+                            />
+                            <input
+                              type="number"
+                              min={0}
+                              max={60}
+                              step={1}
+                              value={Number(snap.scatter.toFixed(0))}
+                              onChange={(e) =>
+                                patchUnitStats(selectedUnit, {
+                                  scatter: Math.max(0, Math.min(60, Number(e.target.value) || 0)),
+                                })
+                              }
+                              className="w-16 imperial-inset px-1.5 py-1 rounded-sm font-mono-num tabular-nums text-right text-[#F5DFAD]"
                             />
                           </div>
                         </div>

@@ -566,6 +566,14 @@ interface StaticModelCache {
   staticVoxelPal: Uint8Array;
   staticBrickOcc: Uint8Array;
   staticLights: number[]; // x, y, z, palId
+  /** Light statis di-pack sekali — frame statis memakai ulang (zero-copy). */
+  staticLightPositions: Float32Array;
+  staticLightCount: number;
+  /** Scratch pose dinamis per aset — dialokasikan sekali, dipakai ulang tiap frame. */
+  dynVoxelPal?: Uint8Array;
+  dynBrickOcc?: Uint8Array;
+  dynLights?: number[];
+  dynLightPositions?: Float32Array;
 }
 
 const staticVolCache = new WeakMap<CompiledAsset, StaticModelCache>();
@@ -715,48 +723,79 @@ export function buildModelSpaceVolume(
       staticVoxelPal,
       staticBrickOcc,
       staticLights,
+      staticLightPositions: packLights(staticLights),
+      staticLightCount: packedLightCount(staticLights),
     };
     staticVolCache.set(compiled, sc);
   }
 
   const dynBounds = compiled.hasDynamicParts ? computeModelBounds(preparedZero) : sc;
-  const voxelPal = new Uint8Array(sc.staticVoxelPal);
-  const brickOcc = new Uint8Array(sc.staticBrickOcc);
-  const lights = [...sc.staticLights];
 
-  if (compiled.hasDynamicParts) {
-    for (const prt of preparedZero) {
-      if (!prt.cp.isStatic) {
-        stampPartVolume(
-          prt,
-          compiled.palIsLight,
-          voxelPal,
-          brickOcc,
-          sc.bMinX, sc.bMinY, sc.bMinZ,
-          sc.gSx, sc.gSy, sc.gSz,
-          sc.bSx, sc.bSy,
-          lights
-        );
-      }
+  if (!compiled.hasDynamicParts) {
+    // Aset statis murni: volume cache DIPAKAI LANGSUNG (zero-copy per frame) —
+    // versionKey konstan agar uploadVolume melewati re-upload 3D texture di
+    // semua sudut/frame bake (hemat bandwidth & memori).
+    return {
+      preparedZero,
+      volume: {
+        bMinX: sc.bMinX,
+        bMinY: sc.bMinY,
+        bMinZ: sc.bMinZ,
+        gSx: sc.gSx,
+        gSy: sc.gSy,
+        gSz: sc.gSz,
+        bSx: sc.bSx,
+        bSy: sc.bSy,
+        bSz: sc.bSz,
+        wMinX: dynBounds.wMinX,
+        wMaxX: dynBounds.wMaxX,
+        wMinY: dynBounds.wMinY,
+        wMaxY: dynBounds.wMaxY,
+        wMinZ: dynBounds.wMinZ,
+        wMaxZ: dynBounds.wMaxZ,
+        voxelPal: sc.staticVoxelPal,
+        brickOcc: sc.staticBrickOcc,
+        lightPositions: sc.staticLightPositions,
+        lightCount: sc.staticLightCount,
+        versionKey: 'static',
+      },
+    };
+  }
+
+  // Pose dinamis: salin ke scratch per-aset (alokasi sekali, zero-GC per frame).
+  if (!sc.dynVoxelPal) {
+    sc.dynVoxelPal = new Uint8Array(sc.staticVoxelPal.length);
+    sc.dynBrickOcc = new Uint8Array(sc.staticBrickOcc.length);
+    sc.dynLights = [];
+    sc.dynLightPositions = new Float32Array(256 * 4);
+  }
+  const voxelPal = sc.dynVoxelPal;
+  const brickOcc = sc.dynBrickOcc!;
+  voxelPal.set(sc.staticVoxelPal);
+  brickOcc.set(sc.staticBrickOcc);
+  const lights = sc.dynLights!;
+  lights.length = 0;
+  const sl = sc.staticLights;
+  for (let i = 0; i < sl.length; i++) lights.push(sl[i]);
+
+  for (const prt of preparedZero) {
+    if (!prt.cp.isStatic) {
+      stampPartVolume(
+        prt,
+        compiled.palIsLight,
+        voxelPal,
+        brickOcc,
+        sc.bMinX, sc.bMinY, sc.bMinZ,
+        sc.gSx, sc.gSy, sc.gSz,
+        sc.bSx, sc.bSy,
+        lights
+      );
     }
   }
 
   // Subsample light list if > 256 so NEE stays bounded & super fast
-  const rawLightCount = lights.length >>> 2;
-  const maxLights = 256;
-  const step = rawLightCount > maxLights ? Math.ceil(rawLightCount / maxLights) : 1;
-  const lightCount = Math.min(maxLights, Math.ceil(rawLightCount / step));
-  const lightPositions = new Float32Array(maxLights * 4);
-  let outLi = 0;
-  for (let i = 0; i < rawLightCount && outLi < lightCount; i += step) {
-    const src = i * 4;
-    const dst = outLi * 4;
-    lightPositions[dst] = lights[src];
-    lightPositions[dst + 1] = lights[src + 1];
-    lightPositions[dst + 2] = lights[src + 2];
-    lightPositions[dst + 3] = lights[src + 3];
-    outLi++;
-  }
+  const lightPositions = sc.dynLightPositions!;
+  const outLi = unpackLights(lights, lightPositions);
 
   return {
     preparedZero,
@@ -783,6 +822,52 @@ export function buildModelSpaceVolume(
       versionKey: `${anim}:${timeSec.toFixed(4)}`,
     },
   };
+}
+
+/** Pack daftar light mentah (x,y,z,palId)*n ke texture row 256×4 float (maks 256 lampu). */
+function packLights(raw: number[]): Float32Array {
+  const rawLightCount = raw.length >>> 2;
+  const maxLights = 256;
+  const step = rawLightCount > maxLights ? Math.ceil(rawLightCount / maxLights) : 1;
+  const lightCount = Math.min(maxLights, Math.ceil(rawLightCount / step));
+  const packed = new Float32Array(maxLights * 4);
+  let outLi = 0;
+  for (let i = 0; i < rawLightCount && outLi < lightCount; i += step) {
+    const src = i * 4;
+    const dst = outLi * 4;
+    packed[dst] = raw[src];
+    packed[dst + 1] = raw[src + 1];
+    packed[dst + 2] = raw[src + 2];
+    packed[dst + 3] = raw[src + 3];
+    outLi++;
+  }
+  return packed;
+}
+
+function packedLightCount(raw: number[]): number {
+  const rawLightCount = raw.length >>> 2;
+  const maxLights = 256;
+  const step = rawLightCount > maxLights ? Math.ceil(rawLightCount / maxLights) : 1;
+  return Math.min(maxLights, Math.ceil(rawLightCount / step));
+}
+
+/** Pack daftar light dinamis ke buffer scratch yang sudah dialokasikan. */
+function unpackLights(raw: number[], packed: Float32Array): number {
+  const rawLightCount = raw.length >>> 2;
+  const maxLights = 256;
+  const step = rawLightCount > maxLights ? Math.ceil(rawLightCount / maxLights) : 1;
+  const lightCount = Math.min(maxLights, Math.ceil(rawLightCount / step));
+  let outLi = 0;
+  for (let i = 0; i < rawLightCount && outLi < lightCount; i += step) {
+    const src = i * 4;
+    const dst = outLi * 4;
+    packed[dst] = raw[src];
+    packed[dst + 1] = raw[src + 1];
+    packed[dst + 2] = raw[src + 2];
+    packed[dst + 3] = raw[src + 3];
+    outLi++;
+  }
+  return outLi;
 }
 
 export interface SpriteBounds {

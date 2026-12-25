@@ -263,6 +263,19 @@ export const FortressEditorView: React.FC<FortressEditorViewProps> = ({
     setZoomPct(Math.round(clamped * 100));
   };
 
+  const applyZoomRef = useRef(applyZoom);
+  applyZoomRef.current = applyZoom;
+  useEffect(() => {
+    const el = canvasRef.current;
+    if (!el) return;
+    const onWheel = (e: WheelEvent) => {
+      e.preventDefault();
+      applyZoomRef.current(zoomRef.current + (e.deltaY < 0 ? 0.25 : -0.25), e.clientX, e.clientY);
+    };
+    el.addEventListener('wheel', onWheel, { passive: false });
+    return () => el.removeEventListener('wheel', onWheel);
+  }, []);
+
   const recenterCamera = () => {
     const z = zoomRef.current;
     const rect = canvasRef.current?.getBoundingClientRect();
@@ -600,6 +613,7 @@ export const FortressEditorView: React.FC<FortressEditorViewProps> = ({
         timeOfDay: 'noon',
         whiteStudio: true,
         terrainDetail: false,
+        grassShader: false,
         voxelTerrain: false,
         terrainPalette: themeTerrainPaletteRef.current,
         bakeSettings: themeBakeSettingsRef.current,
@@ -1107,10 +1121,6 @@ export const FortressEditorView: React.FC<FortressEditorViewProps> = ({
               hoverLocalRef.current = null;
             }}
             onContextMenu={(e) => e.preventDefault()}
-            onWheel={(e) => {
-              e.preventDefault();
-              applyZoom(zoomRef.current + (e.deltaY < 0 ? 0.25 : -0.25), e.clientX, e.clientY);
-            }}
             className="w-full h-full block cursor-crosshair"
           />
         </div>

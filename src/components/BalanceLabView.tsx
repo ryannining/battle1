@@ -26,13 +26,16 @@ import {
   applyThemeUnitStats,
   buildWebGLFrameData,
   createBalanceLabSimulation,
+  effectiveRangeFor,
   endBalanceLabBattle,
   getBalanceLabCatalog,
   getBalanceLabReport,
   orderBalanceLabAttack,
   spawnBalanceLabSquad,
   stepSiegeSimulation,
+  unitReloadSecondsFor,
   unitSpacingFromVoxelBbox,
+  worldHeadingFromFacing8,
   type BalanceLabReport,
   type BalanceLabUnitStat,
   type SiegeSimulation,
@@ -189,6 +192,24 @@ export const BalanceLabView: React.FC<BalanceLabViewProps> = ({
   useEffect(() => {
     showFootprintRef.current = showFootprint;
   }, [showFootprint]);
+  const [inspectedSoldierId, setInspectedSoldierId] = useState<number | null>(null);
+  const [inspectedTick, setInspectedTick] = useState<number>(0);
+  useEffect(() => {
+    const sim = simRef.current;
+    if (sim) {
+      sim.debugTrailSoldierId = inspectedSoldierId;
+      if (inspectedSoldierId != null) {
+        const s = sim.soldiers.find((u) => u.id === inspectedSoldierId);
+        if (s) {
+          s.debugTrail = [{ x: s.wx, y: s.wy, h: worldHeadingFromFacing8(s.angle) }];
+          s.debugTrailNextAt = sim.timeAccumulator + 0.05;
+        }
+      }
+    }
+    if (!inspectedSoldierId) return;
+    const t = window.setInterval(() => setInspectedTick((n) => n + 1), 150);
+    return () => window.clearInterval(t);
+  }, [inspectedSoldierId]);
   const [speed, setSpeed] = useState<SpeedSetting>(8);
   const [reportOpen, setReportOpen] = useState<boolean>(false);
   const [tuningOpen, setTuningOpen] = useState<boolean>(false);
@@ -203,6 +224,7 @@ export const BalanceLabView: React.FC<BalanceLabViewProps> = ({
   const [resScale, setResScale] = useState<RenderResolutionScale>(savedRenderSettings.resScale ?? 1);
   const [bilinearFilter, setBilinearFilter] = useState<boolean>(savedRenderSettings.bilinearFilter ?? true);
   const [terrainDetail, setTerrainDetail] = useState<boolean>(savedRenderSettings.terrainDetail ?? false);
+  const [grassShader, setGrassShader] = useState<boolean>(savedRenderSettings.grassShader ?? true);
   const [voxelTerrain, setVoxelTerrain] = useState<boolean>(savedRenderSettings.voxelTerrain ?? true);
   const [zEffects, setZEffects] = useState<ZBufferEffects>(() => ({
     ...DEFAULT_ZBUFFER_EFFECTS,
@@ -241,6 +263,8 @@ export const BalanceLabView: React.FC<BalanceLabViewProps> = ({
   bilinearFilterRef.current = bilinearFilter;
   const terrainDetailRef = useRef<boolean>(terrainDetail);
   terrainDetailRef.current = terrainDetail;
+  const grassShaderRef = useRef<boolean>(grassShader);
+  grassShaderRef.current = grassShader;
   const voxelTerrainRef = useRef<boolean>(voxelTerrain);
   voxelTerrainRef.current = voxelTerrain;
   const zEffectsRef = useRef<ZBufferEffects>(zEffects);
@@ -267,8 +291,8 @@ export const BalanceLabView: React.FC<BalanceLabViewProps> = ({
   } | null>(null);
 
   useEffect(() => {
-    saveRenderSettings({ resScale, bilinearFilter, terrainDetail, voxelTerrain, zEffects });
-  }, [resScale, bilinearFilter, terrainDetail, voxelTerrain, zEffects]);
+    saveRenderSettings({ resScale, bilinearFilter, terrainDetail, grassShader, voxelTerrain, zEffects });
+  }, [resScale, bilinearFilter, terrainDetail, grassShader, voxelTerrain, zEffects]);
 
   useEffect(() => {
     rendererRef.current?.setBilinearFiltering(bilinearFilter);
@@ -488,15 +512,20 @@ export const BalanceLabView: React.FC<BalanceLabViewProps> = ({
       setThemeProjectiles(mergedProjectiles);
       setThemeImpactFx(mergedImpactFx);
 
+      // Baked unit footprints from atlas.json (fallback: theme entries).
       // Voxel bbox × 1.2 maps to world-unit spacing (1 voxel = 0.1 m, 1 world unit = 0.3 m).
       const unitSpacing = Object.fromEntries(
-        (data.entries ?? []).flatMap((e) => {
-          const gs = e.gameSlot;
-          if (!gs || (gs.kind !== 'unit' && gs.kind !== 'siege') || !gs.id || !e.character) {
-            return [];
-          }
-          return [[gs.id, unitSpacingFromVoxelBbox(characterFootprintVoxels(e.character))] as const];
-        }),
+        data.unitFootprints
+          ? Object.entries(data.unitFootprints).map(
+              ([id, bbox]) => [id, unitSpacingFromVoxelBbox(bbox)] as const,
+            )
+          : (data.entries ?? []).flatMap((e) => {
+              const gs = e.gameSlot;
+              if (!gs || (gs.kind !== 'unit' && gs.kind !== 'siege') || !gs.id || !e.character) {
+                return [];
+              }
+              return [[gs.id, unitSpacingFromVoxelBbox(characterFootprintVoxels(e.character))] as const];
+            }),
       ) as Partial<Record<UnitTypeId, number>>;
 
       const sim = createBalanceLabSimulation({
@@ -655,7 +684,6 @@ export const BalanceLabView: React.FC<BalanceLabViewProps> = ({
           hudAcc = 0;
           syncHud(sim);
           setReportOpen(true);
-          setTuningOpen(true);
         } else {
           hudAcc += realDt;
           if (hudAcc >= 0.18) {
@@ -709,6 +737,7 @@ export const BalanceLabView: React.FC<BalanceLabViewProps> = ({
             marsTheme: sim.battleTheme === 'wars_on_mars',
             terrainPalette: themeTerrainPaletteRef.current,
             terrainDetail: terrainDetailRef.current,
+            grassShader: grassShaderRef.current,
             voxelTerrain: voxelTerrainRef.current,
             whiteStudio: true,
             studioBrownGray: true,
@@ -889,11 +918,39 @@ export const BalanceLabView: React.FC<BalanceLabViewProps> = ({
   };
 
   const handlePointerEnd = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    const pan = panRef.current;
+    const wasClick =
+      pan &&
+      pan.pointerId === e.pointerId &&
+      Math.hypot(e.clientX - pan.startX, e.clientY - pan.startY) < 6;
     pointersRef.current.delete(e.pointerId);
     try {
       if (e.currentTarget.hasPointerCapture(e.pointerId)) e.currentTarget.releasePointerCapture(e.pointerId);
     } catch {
       /* ignore */
+    }
+    if (wasClick && simRef.current && canvasRef.current) {
+      const sim = simRef.current;
+      const rect = canvasRef.current.getBoundingClientRect();
+      const sx = e.clientX - rect.left;
+      const sy = e.clientY - rect.top;
+      const cam = camRef.current;
+      const z = zoomRef.current;
+      let bestId: number | null = null;
+      let bestD = 36;
+      for (let i = 0; i < sim.soldiers.length; i++) {
+        const s = sim.soldiers[i];
+        if (!s.alive) continue;
+        const iso = worldToIso25D(s.wx, s.wy, sampleHeightAt(sim.landscape, s.wx, s.wy));
+        const px = (iso.x - cam.x) * z;
+        const py = (iso.y - cam.y) * z;
+        const d = Math.hypot(sx - px, sy - py);
+        if (d < bestD) {
+          bestD = d;
+          bestId = s.id;
+        }
+      }
+      setInspectedSoldierId(bestId);
     }
     if (pointersRef.current.size === 0) {
       panRef.current = null;
@@ -973,7 +1030,6 @@ export const BalanceLabView: React.FC<BalanceLabViewProps> = ({
     autoOpenedEndRef.current = true;
     syncHud(sim);
     setReportOpen(true);
-    setTuningOpen(true);
     soundFX.playClick();
   };
 
@@ -1567,6 +1623,17 @@ export const BalanceLabView: React.FC<BalanceLabViewProps> = ({
             <span>{T('Mulai Serang', 'Start')}</span>
           </button>
 
+          <button
+            type="button"
+            onClick={handleReset}
+            disabled={!ready}
+            className="imperial-btn px-2.5 py-1.5 text-xs rounded-sm flex items-center gap-1.5 disabled:opacity-40"
+            title={T('Kosongkan pasukan & mulai ulang battle', 'Clear armies & restart battle')}
+          >
+            <RotateCcw className="w-3.5 h-3.5" />
+            <span>{T('Reset', 'Reset')}</span>
+          </button>
+
           {battleStarted && !battleStopped && (
             <button
               type="button"
@@ -1646,17 +1713,6 @@ export const BalanceLabView: React.FC<BalanceLabViewProps> = ({
             <Settings className="w-3.5 h-3.5" />
             <span>{T('Setting Render', 'Render Settings')}</span>
           </button>
-
-          <button
-            type="button"
-            onClick={handleReset}
-            disabled={!ready}
-            className="imperial-btn px-2.5 py-1.5 text-xs rounded-sm flex items-center gap-1.5 disabled:opacity-40"
-            title={T('Kosongkan pasukan & mulai ulang battle', 'Clear armies & restart battle')}
-          >
-            <RotateCcw className="w-3.5 h-3.5" />
-            <span>{T('Reset', 'Reset')}</span>
-          </button>
         </div>
       </header>
 
@@ -1681,6 +1737,70 @@ export const BalanceLabView: React.FC<BalanceLabViewProps> = ({
             className="absolute inset-0 w-full h-full block touch-none cursor-grab active:cursor-grabbing"
           />
 
+          {(() => {
+            void inspectedTick;
+            const sim = simRef.current;
+            if (!inspectedSoldierId || !sim) return null;
+            const s = sim.soldiers.find((u) => u.id === inspectedSoldierId);
+            if (!s) return null;
+            const sq = sim.squads.find((q) => q.id === s.squadId);
+            const uDef = UNIT_DEFINITIONS[s.unitType];
+            let nearestD = Infinity;
+            for (let i = 0; i < sim.soldiers.length; i++) {
+              const e = sim.soldiers[i];
+              if (!e.alive || e.side === s.side) continue;
+              const d = Math.hypot(e.wx - s.wx, e.wy - s.wy);
+              if (d < nearestD) nearestD = d;
+            }
+            const sqAlive = sim.soldiers.filter((u) => u.alive && u.squadId === s.squadId).length;
+            const outAmmo = uDef.category === 'ranged' && (s.arrowsLeft ?? 0) <= 0;
+            const reloadSec = unitReloadSecondsFor(sim, s.side, s.unitType, outAmmo ? 0.95 : 0.85);
+            const roa = (1 / Math.max(0.05, reloadSec)).toFixed(2);
+            const effRange = outAmmo ? 26 : effectiveRangeFor(sim, s.unitType);
+            return (
+              <div className="absolute bottom-3 left-3 z-20 w-[245px] rounded-sm border border-[#7C5B34] bg-[#18130E]/92 px-3 py-2 text-[11px] text-[#F5DFAD] shadow-xl font-mono-num">
+                <div className="flex items-center justify-between border-b border-[#47331F] pb-1 mb-1.5">
+                  <span className="font-display font-bold text-[#E8C885] truncate">
+                    {s.side} · {s.unitType}
+                  </span>
+                  <button
+                    onClick={() => setInspectedSoldierId(null)}
+                    className="text-[#B6A489] hover:text-white px-1"
+                    title="Tutup"
+                  >
+                    ✕
+                  </button>
+                </div>
+                <div className="grid grid-cols-2 gap-x-2 gap-y-0.5 text-[10px]">
+                  <span className="text-[#B6A489]">HP</span>
+                  <span className="text-right">{Math.round(s.hp)} / {Math.round(s.maxHp)}</span>
+                  <span className="text-[#B6A489]">Ammo</span>
+                  <span className={`text-right font-bold ${outAmmo ? 'text-[#FF6B6B]' : 'text-[#8EE6A4]'}`}>
+                    {uDef.category === 'ranged' ? `${s.arrowsLeft ?? 0}${outAmmo ? ' (HABIS)' : ''}` : '—'}
+                  </span>
+                  <span className="text-[#B6A489]">Rate of Attack</span>
+                  <span className="text-right text-[#F5DFAD]">{roa}/s ({reloadSec.toFixed(2)}s)</span>
+                  <span className="text-[#B6A489]">Range</span>
+                  <span className="text-right">{Math.round(effRange)}u</span>
+                  <span className="text-[#B6A489]">Anim</span>
+                  <span className="text-right">{s.animState}</span>
+                  <span className="text-[#B6A489]">Cooldown</span>
+                  <span className="text-right">{s.cooldown.toFixed(2)}s</span>
+                  <span className="text-[#B6A489]">Speed</span>
+                  <span className="text-right">{Math.hypot(s.vx, s.vy).toFixed(1)}</span>
+                  <span className="text-[#B6A489]">Jarak Musuh</span>
+                  <span className="text-right">{Number.isFinite(nearestD) ? `${nearestD.toFixed(1)}u` : '—'}</span>
+                  <span className="text-[#B6A489]">Stance</span>
+                  <span className="text-right">{sq?.stance ?? '—'}</span>
+                  <span className="text-[#B6A489]">Regu Hidup</span>
+                  <span className="text-right">{sqAlive}</span>
+                  <span className="text-[#B6A489]">Pos</span>
+                  <span className="text-right">{Math.round(s.wx)}, {Math.round(s.wy)}</span>
+                </div>
+              </div>
+            );
+          })()}
+
           {settingsOpen && (
             <GraphicsSettingsPanel
               lang={lang}
@@ -1692,6 +1812,8 @@ export const BalanceLabView: React.FC<BalanceLabViewProps> = ({
               onVoxelTerrain={setVoxelTerrain}
               terrainDetail={terrainDetail}
               onTerrainDetail={setTerrainDetail}
+              grassShader={grassShader}
+              onGrassShader={setGrassShader}
               zEffects={zEffects}
               onZEffects={(updater) => setZEffects((prev) => updater(prev))}
               perfStats={perfStats}
@@ -1891,6 +2013,7 @@ export const BalanceLabView: React.FC<BalanceLabViewProps> = ({
                     type="button"
                     onClick={() => {
                       setReportOpen(false);
+                      setTuningOpen(false);
                       soundFX.playClick();
                     }}
                     className="imperial-btn w-7 h-7 rounded-sm flex items-center justify-center shrink-0"
@@ -1998,6 +2121,8 @@ export const BalanceLabView: React.FC<BalanceLabViewProps> = ({
                 initialProjectiles={themeProjectiles}
                 initialImpactFx={themeImpactFx}
                 initialUnitType={tuningFocusUnit}
+                atlas={atlasRef.current}
+                side="attacker"
                 embedded
                 onDraftChange={(draft) => {
                   tuningDraftRef.current = draft;

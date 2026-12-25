@@ -250,6 +250,7 @@ interface SavedRenderSettings {
   resScale?: RenderResolutionScale;
   bilinearFilter?: boolean;
   terrainDetail?: boolean;
+  grassShader?: boolean;
   voxelTerrain?: boolean;
   showTrajectories?: boolean;
   zEffects?: Partial<ZBufferEffects>;
@@ -264,6 +265,7 @@ function loadSavedRenderSettings(): SavedRenderSettings {
     if (parsed.resScale === 1 || parsed.resScale === 0.75 || parsed.resScale === 0.5) out.resScale = parsed.resScale;
     if (typeof parsed.bilinearFilter === 'boolean') out.bilinearFilter = parsed.bilinearFilter;
     if (typeof parsed.terrainDetail === 'boolean') out.terrainDetail = parsed.terrainDetail;
+    if (typeof parsed.grassShader === 'boolean') out.grassShader = parsed.grassShader;
     if (typeof parsed.voxelTerrain === 'boolean') out.voxelTerrain = parsed.voxelTerrain;
     if (typeof parsed.showTrajectories === 'boolean') out.showTrajectories = parsed.showTrajectories;
     if (parsed.zEffects && typeof parsed.zEffects === 'object') {
@@ -588,6 +590,9 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
   const [terrainDetail, setTerrainDetail] = useState<boolean>(savedRenderSettings.terrainDetail ?? false);
   const terrainDetailRef = useRef<boolean>(terrainDetail);
   terrainDetailRef.current = terrainDetail;
+  const [grassShader, setGrassShader] = useState<boolean>(savedRenderSettings.grassShader ?? true);
+  const grassShaderRef = useRef<boolean>(grassShader);
+  grassShaderRef.current = grassShader;
   const [voxelTerrain, setVoxelTerrain] = useState<boolean>(savedRenderSettings.voxelTerrain ?? true);
   const voxelTerrainRef = useRef<boolean>(voxelTerrain);
   voxelTerrainRef.current = voxelTerrain;
@@ -608,12 +613,12 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
     try {
       window.localStorage.setItem(
         RENDER_SETTINGS_STORAGE_KEY,
-        JSON.stringify({ resScale, bilinearFilter, terrainDetail, voxelTerrain, showTrajectories, zEffects }),
+        JSON.stringify({ resScale, bilinearFilter, terrainDetail, grassShader, voxelTerrain, showTrajectories, zEffects }),
       );
     } catch {
       // ignore storage quota/privacy errors
     }
-  }, [resScale, bilinearFilter, terrainDetail, voxelTerrain, showTrajectories, zEffects]);
+  }, [resScale, bilinearFilter, terrainDetail, grassShader, voxelTerrain, showTrajectories, zEffects]);
   // On small screens the command drawer starts closed so the map is visible
   // first; on desktop it keeps the old default-open behaviour.
   const [commandDrawerOpen, setCommandDrawerOpen] = useState<boolean>(
@@ -876,15 +881,7 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
       initialTime,
       difficulty,
       battleTheme,
-      Object.fromEntries(
-        themeEntriesRef.current
-          .filter((e) => (e.gameSlot?.kind === 'unit' || e.gameSlot?.kind === 'siege') && e.gameSlot.id && e.character)
-          // NOTE: themeEntriesRef is reset to [] above, so this map is always empty
-          // here (fresh-load behaviour). Do NOT re-enable theme spacing without
-          // fixing units first: characterFootprintVoxels returns VOXELS, while
-          // unitSpacing is in world units (1 voxel = 0.1m = 1/3 world unit).
-          .map((e) => [e.gameSlot!.id!, characterFootprintVoxels(e.character as never) * 1.2]),
-      ),
+      undefined,
     );
     simRef.current = sim;
     // HP benteng mengikuti multiplier tema sejak awal (idempoten — dipanggil lagi
@@ -971,15 +968,20 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
         themeUnitStatsRef.current = (Object.keys(mergedStats).length > 0 ? mergedStats : null) as typeof themeUnitStatsRef.current;
         applyThemeUnitStats(themeUnitStatsRef.current);
         if (simRef.current) {
-          simRef.current.unitSpacing = Object.fromEntries(
-            (data?.entries ?? []).flatMap((e) => {
-              const gs = e.gameSlot;
-              if (!gs || (gs.kind !== 'unit' && gs.kind !== 'siege') || !gs.id || !e.character) {
-                return [];
-              }
-              return [[gs.id, unitSpacingFromVoxelBbox(characterFootprintVoxels(e.character))] as const];
-            }),
-          );
+          // Use baked unit footprints from atlas.json; only fall back to theme
+          // entries for old/unbaked themes.
+          const spacingEntries = data?.unitFootprints
+            ? Object.entries(data.unitFootprints).map(
+                ([id, bbox]) => [id, unitSpacingFromVoxelBbox(bbox)] as const,
+              )
+            : (data?.entries ?? []).flatMap((e) => {
+                const gs = e.gameSlot;
+                if (!gs || (gs.kind !== 'unit' && gs.kind !== 'siege') || !gs.id || !e.character) {
+                  return [];
+                }
+                return [[gs.id, unitSpacingFromVoxelBbox(characterFootprintVoxels(e.character))] as const];
+              });
+          simRef.current.unitSpacing = Object.fromEntries(spacingEntries);
           // Existing squads were spawned before the async theme fetch; rescale
           // their HP to the theme override now that it is applied.
           for (const s of simRef.current.soldiers) {
@@ -1547,6 +1549,7 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
             townPalettes: townPalettesRef.current,
             terrainBlendRadius,
             terrainDetail: terrainDetailRef.current,
+            grassShader: grassShaderRef.current,
             voxelTerrain: voxelTerrainRef.current,
             terrainLowRes: true,
             bakeSettings: themeBakeSettingsRef.current,
@@ -2439,6 +2442,18 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
                 {terrainDetail ? 'ON' : 'OFF'}
               </span>
             </button>
+            <button
+              onClick={() => {
+                setGrassShader((v) => !v);
+                soundFX.playClick();
+              }}
+              className="flex items-center justify-between px-2 py-1 text-[10px] rounded-sm bg-[#241B12] hover:bg-[#312519] border border-[#4B3923] text-[#E9DEC7]"
+            >
+              <span>{lang === 'id' ? 'Shader Rumput' : 'Grass Shader'}</span>
+              <span className={grassShader ? 'text-emerald-400 font-bold' : 'text-[#8C7B65]'}>
+                {grassShader ? 'ON' : 'OFF'}
+              </span>
+            </button>
           </div>
 
           <div className="space-y-1.5 border-t border-[#4B3923] pt-2">
@@ -2773,22 +2788,8 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
           Enemy status is intentionally not shown here (see it on the map). */}
       <header className="absolute top-0 left-0 right-0 z-20 flex flex-col items-stretch imperial-panel border-x-0 border-t-0">
         <div className="flex items-center justify-between gap-2 px-3 py-1.5 max-sm:flex-col max-sm:items-stretch max-sm:gap-1 max-sm:px-2 max-sm:py-1">
-        {/* Left: Markas/Citadel Toggle + Population + Civilian Economy + Army Morale */}
+        {/* Left: Population + Civilian Economy + Army Morale (Markas toggle moved to bottom bar) */}
         <div className="flex items-center gap-2.5 min-w-0 max-sm:gap-1.5 max-sm:overflow-x-auto max-sm:w-full max-sm:pb-0.5 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
-          <button
-            onClick={() => {
-              setCommandDrawerOpen((o) => !o);
-              soundFX.playClick();
-            }}
-            className={`inline-flex items-center gap-1 px-2 py-1 text-[11px] font-bold rounded-sm whitespace-nowrap shrink-0 ${
-              commandDrawerOpen ? 'imperial-btn-primary' : 'imperial-btn text-[#F5DFAD]'
-            }`}
-            title={lang === 'en' ? 'Toggle Base / Recruit Panel' : 'Buka / Tutup Panel Markas'}
-          >
-            <Castle className="w-3.5 h-3.5 text-[#E6BA64]" />
-            <span>{themeTextConfig.camBase?.trim() || (lang === 'en' ? 'Base' : 'Markas')}</span>
-          </button>
-
           {(() => {
             const pRateRaw =
               simRef.current?.sideThemeTextConfig?.[playerSide]?.goodsPerGoldRate ??
@@ -3325,8 +3326,8 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
                 }`}
                 title={
                   lang === 'en'
-                    ? 'Toggle structure auto-repair. Repair spends gold (~8.5 x theme HP multiplier per second per damaged structure); pause it to save gold.'
-                    : 'Nyalakan/jeda perbaikan otomatis bangunan. Repair memakai uang (±8,5 × multiplier HP tema per detik per bangunan rusak); jeda untuk menabung.'
+                    ? 'Toggle structure auto-repair. Repair spends gold (~0.85 x theme HP multiplier per second per damaged structure); pause it to save gold.'
+                    : 'Nyalakan/jeda perbaikan otomatis bangunan. Repair memakai uang (±0,85 × multiplier HP tema per detik per bangunan rusak); jeda untuk menabung.'
                 }
               >
                 <HeartPulse className="w-3 h-3 shrink-0" />
@@ -3664,7 +3665,23 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
 
       {/* Bottom Strategic Dock (Fortress Health Bar + Tactical Buffs) */}
       <footer className="absolute bottom-0 left-0 right-0 z-20 flex items-end justify-between gap-2 p-2 pointer-events-none max-sm:gap-1.5 max-sm:p-1.5">
-        <div className="flex items-center gap-1.5 pointer-events-none">
+        <div className="flex flex-col items-start gap-1.5 pointer-events-none">
+          {/* Markas toggle (moved from top bar — thumb reach on phone) */}
+          <button
+            onClick={() => {
+              setCommandDrawerOpen((o) => !o);
+              soundFX.playClick();
+            }}
+            className={`inline-flex items-center gap-1 px-2 py-1 h-8 text-[11px] font-bold rounded-sm whitespace-nowrap shrink-0 pointer-events-auto ${
+              commandDrawerOpen ? 'imperial-btn-primary' : 'imperial-btn text-[#F5DFAD]'
+            }`}
+            title={lang === 'en' ? 'Toggle Base / Recruit Panel' : 'Buka / Tutup Panel Markas'}
+          >
+            <Castle className="w-3.5 h-3.5 text-[#E6BA64]" />
+            <span>{themeTextConfig.camBase?.trim() || (lang === 'en' ? 'Base' : 'Markas')}</span>
+          </button>
+
+          <div className="flex items-center gap-1.5 pointer-events-none">
           {/* Compact Own Fortress Health & Troop Count Pill (click to center on base) */}
           <button
             type="button"
@@ -3769,6 +3786,7 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
               </button>
             );
           })}
+          </div>
         </div>
 
         {/* Right: Compact Live Battle Log (desktop only) */}

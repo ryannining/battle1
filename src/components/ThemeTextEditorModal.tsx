@@ -28,7 +28,7 @@ const ACTIVE_UNITS: { id: UnitTypeId; fallbackShort: string; fallbackLabel: stri
 const RANGED_PROJECTILE_UNITS: { id: UnitTypeId; title: string }[] = [
   { id: 'archer', title: 'Ranged Attacker (archer)' },
   { id: 'fire_archer', title: 'Siege Ranged (fire_archer)' },
-  { id: 'laser_rifle', title: 'Specialist Ranged (laser_rifle)' },
+  { id: 'special_unit', title: 'Specialist Ranged (special_unit)' },
   { id: 'crossbowman', title: 'Precision Ranged (crossbowman)' },
   { id: 'horse_archer', title: 'Mobile Skirmisher (horse_archer)' },
   { id: 'direct_artillery', title: 'Direct Artillery (direct_artillery)' },
@@ -98,8 +98,8 @@ const ERA_PRESETS: { id: string; label: string; config: VoxelThemeTextConfig }[]
     config: {
       commanderName: 'Liu Bei',
       commanderSubtitle: 'Buff Taktis',
-      playerFactionTag: '蜀',
-      enemyFactionTag: '魏',
+      playerFactionTag: 'SHU',
+      enemyFactionTag: 'WEI',
       camBase: 'Benteng',
       camMid: 'Lembah',
       camEnemy: 'Musuh',
@@ -160,7 +160,7 @@ const ERA_PRESETS: { id: string; label: string; config: VoxelThemeTextConfig }[]
         archer: { shape: 'line', speed: 700, length: 12, weight: 0.01, areaRadius: 0, color: [1.0, 0.86, 0.36, 0.88], blendMode: 'normal', trail: false, size: 2 },
         crossbowman: { shape: 'line', speed: 850, length: 14, weight: 0.015, areaRadius: 0, color: [1.0, 0.94, 0.65, 0.92], blendMode: 'normal', size: 2 },
         fire_archer: { shape: 'line', speed: 120, length: 8, weight: 1.8, areaRadius: 9, color: [1.0, 0.45, 0.14, 0.95], blendMode: 'additive', trail: true, size: 3 },
-        laser_rifle: { shape: 'line', speed: 780, length: 13, weight: 0.01, areaRadius: 0, color: [1.0, 0.84, 0.30, 0.90], blendMode: 'normal', size: 2 },
+        special_unit: { shape: 'line', speed: 780, length: 13, weight: 0.01, areaRadius: 0, color: [1.0, 0.84, 0.30, 0.90], blendMode: 'normal', size: 2 },
         horse_archer: { shape: 'line', speed: 620, length: 11, weight: 0.01, areaRadius: 0, color: [1.0, 0.84, 0.36, 0.85], blendMode: 'normal', size: 2 },
         direct_artillery: { shape: 'line', speed: 420, length: 14, weight: 6.5, areaRadius: 6, color: [1.0, 0.72, 0.25, 0.96], blendMode: 'normal', size: 3 },
         heavy_artillery: { shape: 'ball', speed: 52, length: 0, weight: 30, areaRadius: 14, color: [1.0, 0.58, 0.18, 1.0], blendMode: 'normal', trail: true, size: 5 },
@@ -440,6 +440,25 @@ export default function ThemeTextEditorModal({
                   value={draft.goodsLabel ?? draft.grainLabel ?? ''}
                   onChange={(e) => setDraft((p) => ({ ...p, goodsLabel: e.target.value, grainLabel: e.target.value }))}
                   placeholder="Goods"
+                  className="w-full imperial-inset px-2 py-1 rounded-sm text-[#F5DFAD]"
+                />
+              </label>
+              <label className="space-y-1">
+                <span className="text-[10px] text-[#C7B497] block">{L('Kurs Tukar (Goods = 1 Gold)', 'Trade Rate (Goods = 1 Gold)')}</span>
+                <input
+                  type="number"
+                  min={0.5}
+                  max={50}
+                  step={0.5}
+                  value={draft.goodsPerGoldRate ?? 2}
+                  onChange={(e) => {
+                    const v = Number(e.target.value);
+                    setDraft((p) => ({
+                      ...p,
+                      goodsPerGoldRate: Number.isFinite(v) && v >= 0.5 ? Math.min(50, v) : 2,
+                    }));
+                  }}
+                  placeholder="2"
                   className="w-full imperial-inset px-2 py-1 rounded-sm text-[#F5DFAD]"
                 />
               </label>

@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
+  <rect width="512" height="512" rx="96" fill="#18130E"/>
+  <rect x="24" y="24" width="464" height="464" rx="76" fill="none" stroke="#D4A13E" stroke-width="14"/>
+  <!-- Stylized fortress / castle battlement emblem -->
+  <path d="M120 388V196h44v-44h44v44h28v-44h40v44h28v-44h44v44h44v192H120z" fill="#3A2C1D" stroke="#F5C56B" stroke-width="14" stroke-linejoin="round"/>
+  <path d="M214 388v-86a42 42 0 0 1 84 0v86h-84z" fill="#18130E" stroke="#D4A13E" stroke-width="10"/>
+  <!-- Isometric golden cube crown -->
+  <polygon points="256,82 308,112 256,142 204,112" fill="#F5C56B"/>
+  <polygon points="204,112 256,142 256,184 204,154" fill="#B8862B"/>
+  <polygon points="308,112 256,142 256,184 308,154" fill="#D4A13E"/>
+</svg>

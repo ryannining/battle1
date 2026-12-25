@@ -664,6 +664,7 @@ export class SnesMidiEngine {
   private ctx: BaseAudioContext | null = null;
   private noiseBuf: AudioBuffer | null = null;
   private masterGain: GainNode | null = null;
+  private outputGain: GainNode | null = null;
   private echoSend: GainNode | null = null;
 
   private timerId: number | null = null;
@@ -680,41 +681,70 @@ export class SnesMidiEngine {
     this.ctx = ctx;
     this.noiseBuf = noiseBuf;
 
-    const master = ctx.createGain();
-    master.gain.value = this.muted ? 0 : this.volume;
-    master.connect(dest ?? ctx.destination);
-    this.masterGain = master;
+    // Master glue compressor/limiter so orchestral brass & taiko stay huge without clipping
+    const comp = ctx.createDynamicsCompressor();
+    comp.threshold.value = -14;
+    comp.knee.value = 14;
+    comp.ratio.value = 4.2;
+    comp.attack.value = 0.008;
+    comp.release.value = 0.18;
 
-    // SPC700-style stereo echo / damped feedback delay
+    const master = ctx.createGain();
+    master.gain.value = 1.0;
+    const output = ctx.createGain();
+    output.gain.value = this.muted ? 0 : this.volume;
+    master.connect(comp);
+    comp.connect(output);
+    output.connect(dest ?? ctx.destination);
+    this.masterGain = master;
+    this.outputGain = output;
+
+    // Lightweight Stereo Hall Reflection Network (2 damped delay taps — zero ConvolverNode CPU spikes!)
+    const hallL = ctx.createDelay(0.5);
+    hallL.delayTime.value = 0.089;
+    const hallR = ctx.createDelay(0.5);
+    hallR.delayTime.value = 0.127;
+    const hallLpL = ctx.createBiquadFilter();
+    hallLpL.type = 'lowpass';
+    hallLpL.frequency.value = 2600;
+    const hallLpR = ctx.createBiquadFilter();
+    hallLpR.type = 'lowpass';
+    hallLpR.frequency.value = 2200;
+    const fbL = ctx.createGain();
+    fbL.gain.value = 0.34;
+    const fbR = ctx.createGain();
+    fbR.gain.value = 0.32;
+    const hallMix = ctx.createGain();
+    hallMix.gain.value = 0.42;
+
+    // Warm stereo echo input feeding both hall taps (cross-coupled for wide stereo space)
     const echoIn = ctx.createGain();
     echoIn.gain.value = 0.28;
-    const delay = ctx.createDelay(0.6);
-    delay.delayTime.value = 0.175;
-    const damp = ctx.createBiquadFilter();
-    damp.type = 'lowpass';
-    damp.frequency.value = 2100;
-    const fb = ctx.createGain();
-    fb.gain.value = 0.32;
-
-    echoIn.connect(delay);
-    delay.connect(damp);
-    damp.connect(master);
-    damp.connect(fb);
-    fb.connect(delay);
+    echoIn.connect(hallL);
+    echoIn.connect(hallR);
+    hallL.connect(hallLpL);
+    hallR.connect(hallLpR);
+    hallLpL.connect(hallMix);
+    hallLpR.connect(hallMix);
+    hallLpL.connect(fbL);
+    hallLpR.connect(fbR);
+    fbL.connect(hallR);
+    fbR.connect(hallL);
+    hallMix.connect(master);
     this.echoSend = echoIn;
   }
 
   public setMuted(muted: boolean) {
     this.muted = muted;
-    if (this.masterGain && this.ctx) {
-      this.masterGain.gain.setTargetAtTime(muted ? 0 : this.volume, this.ctx.currentTime, 0.03);
+    if (this.outputGain && this.ctx) {
+      this.outputGain.gain.setTargetAtTime(muted ? 0 : this.volume, this.ctx.currentTime, 0.03);
     }
   }
 
   public setVolume(vol: number) {
     this.volume = Math.max(0, Math.min(1, vol));
-    if (this.masterGain && this.ctx && !this.muted) {
-      this.masterGain.gain.setTargetAtTime(this.volume, this.ctx.currentTime, 0.03);
+    if (this.outputGain && this.ctx && !this.muted) {
+      this.outputGain.gain.setTargetAtTime(this.volume, this.ctx.currentTime, 0.03);
     }
   }
 
@@ -802,6 +832,53 @@ export class SnesMidiEngine {
       t += stepDur;
       step += 1;
     }
+  }
+
+  /**
+   * Render any SnesMidiSong offline into a 16-bit stereo PCM WAV data URL
+   * so battle playback uses a single AudioBufferSourceNode (~0.1% CPU, zero stutter).
+   */
+  public static async renderSongToWavDataUrl(song: SnesMidiSong, sampleRate = 32000): Promise<{ dataUrl: string; durationSec: number; bytes: number }> {
+    const stepDur = 60 / song.bpm / 4;
+    const durationSec = Math.max(1, song.totalSteps * stepDur);
+    const tailSec = song.loop ? 0 : 1.8;
+    const totalSamples = Math.max(1, Math.ceil((durationSec + tailSec) * sampleRate));
+    const offCtx = new OfflineAudioContext(2, totalSamples, sampleRate);
+
+    // Seeded noise buffer for snare/hat/taiko/flute
+    const nLen = Math.floor(sampleRate * 0.5);
+    const noiseBuf = offCtx.createBuffer(1, nLen, sampleRate);
+    const nd = noiseBuf.getChannelData(0);
+    let seed = 918273;
+    for (let i = 0; i < nLen; i++) {
+      seed = (seed * 1664525 + 1013904223) >>> 0;
+      nd[i] = (seed / 0xffffffff) * 2 - 1;
+    }
+
+    const tempPlayer = new SnesMidiEngine();
+    // Ryan 22 Des 2026: bake musik di 30% volume supaya hasil baking
+    // tidak terlalu kencang di game (dulu 0.85 = full; 1/2 masih kencang).
+    // Naik 20% dari 30% -> 36% (0.3 * 1.2).
+    tempPlayer.volume = 0.85 * 0.3 * 1.2;
+    tempPlayer.muted = false;
+    tempPlayer.bindContext(offCtx, noiseBuf);
+    if (tempPlayer.echoSend) {
+      tempPlayer.echoSend.gain.setValueAtTime(song.echoWet, 0);
+    }
+
+    let t = 0;
+    for (let step = 0; step < song.totalSteps; step++) {
+      tempPlayer.scheduleStep(song, step, t, stepDur);
+      t += stepDur;
+    }
+
+    const rendered = await offCtx.startRendering();
+    const wavBuf = encodeAudioBufferToWav(rendered);
+    return {
+      dataUrl: arrayBufferToBase64DataUrl(wavBuf, 'audio/wav'),
+      durationSec: rendered.duration,
+      bytes: wavBuf.byteLength,
+    };
   }
 
   private scheduler() {
@@ -933,18 +1010,47 @@ export class SnesMidiEngine {
     }
 
     if (inst === 'taiko') {
-      const osc = ctx.createOscillator();
-      const g = ctx.createGain();
-      osc.type = 'triangle';
-      const baseF = midiNote > 48 ? 145 : 102;
-      osc.frequency.setValueAtTime(baseF, time);
-      osc.frequency.exponentialRampToValueAtTime(34, time + 0.24);
-      g.gain.setValueAtTime(gainAmt * 1.25, time);
-      g.gain.exponentialRampToValueAtTime(0.001, time + 0.28);
-      osc.connect(g);
-      this.routeOut(g, pan, true);
-      osc.start(time);
-      osc.stop(time + 0.3);
+      // 3-layer orchestral war drum: deep sub boom + resonant wood body + leather mallet crack
+      const sub = ctx.createOscillator();
+      const subG = ctx.createGain();
+      sub.type = 'sine';
+      const baseF = midiNote > 48 ? 132 : 94;
+      sub.frequency.setValueAtTime(baseF, time);
+      sub.frequency.exponentialRampToValueAtTime(30, time + 0.32);
+      subG.gain.setValueAtTime(gainAmt * 1.45, time);
+      subG.gain.exponentialRampToValueAtTime(0.001, time + 0.38);
+      sub.connect(subG);
+      this.routeOut(subG, pan, true);
+      sub.start(time);
+      sub.stop(time + 0.4);
+
+      const body = ctx.createOscillator();
+      const bodyG = ctx.createGain();
+      body.type = 'triangle';
+      body.frequency.setValueAtTime(baseF * 1.65, time);
+      body.frequency.exponentialRampToValueAtTime(baseF * 0.55, time + 0.14);
+      bodyG.gain.setValueAtTime(gainAmt * 0.65, time);
+      bodyG.gain.exponentialRampToValueAtTime(0.001, time + 0.18);
+      body.connect(bodyG);
+      this.routeOut(bodyG, pan, true);
+      body.start(time);
+      body.stop(time + 0.2);
+
+      if (this.noiseBuf) {
+        const atk = ctx.createBufferSource();
+        atk.buffer = this.noiseBuf;
+        const bp = ctx.createBiquadFilter();
+        bp.type = 'bandpass';
+        bp.frequency.setValueAtTime(620, time);
+        bp.Q.value = 1.6;
+        const ag = ctx.createGain();
+        ag.gain.setValueAtTime(gainAmt * 0.55, time);
+        ag.gain.exponentialRampToValueAtTime(0.001, time + 0.055);
+        atk.connect(bp);
+        bp.connect(ag);
+        this.routeOut(ag, pan, true);
+        atk.start(time, 0.02, 0.07);
+      }
       return;
     }
 
@@ -954,150 +1060,298 @@ export class SnesMidiEngine {
     const env = ctx.createGain();
 
     if (inst === 'plucked') {
+      // Harp / Koto / Guzheng: fundamental + bright octave overtone + crisp pluck transient
+      const over = ctx.createOscillator();
+      const overG = ctx.createGain();
       osc.type = 'triangle';
+      over.type = 'sawtooth';
+      osc.frequency.setValueAtTime(freq, time);
+      over.frequency.setValueAtTime(freq * 2, time);
+      overG.gain.setValueAtTime(0.28, time);
+      overG.gain.exponentialRampToValueAtTime(0.001, time + Math.min(dur, 0.18));
+
       filter.type = 'lowpass';
-      filter.frequency.setValueAtTime(Math.min(5200, freq * 6), time);
-      filter.frequency.exponentialRampToValueAtTime(Math.max(400, freq * 1.4), time + Math.min(dur, 0.25));
+      filter.Q.value = 1.2;
+      filter.frequency.setValueAtTime(Math.min(6200, freq * 7), time);
+      filter.frequency.exponentialRampToValueAtTime(Math.max(420, freq * 1.45), time + Math.min(dur, 0.35));
+
+      const tail = Math.min(0.95, Math.max(0.2, dur * 1.15));
       env.gain.setValueAtTime(0.001, time);
       env.gain.linearRampToValueAtTime(gainAmt * 1.15, time + 0.004);
-      env.gain.exponentialRampToValueAtTime(0.001, time + Math.min(0.65, Math.max(0.14, dur)));
+      env.gain.exponentialRampToValueAtTime(0.001, time + tail);
+
       osc.connect(filter);
+      over.connect(overG);
+      overG.connect(filter);
       filter.connect(env);
       this.routeOut(env, pan, true);
       osc.start(time);
-      osc.stop(time + Math.min(0.7, Math.max(0.16, dur)) + 0.02);
+      over.start(time);
+      osc.stop(time + tail + 0.03);
+      over.stop(time + tail + 0.03);
       return;
     }
 
     if (inst === 'flute') {
+      // Expressive concert flute: warm sine + faint octave + airy breath noise + vibrato
+      const harm = ctx.createOscillator();
+      const harmG = ctx.createGain();
       osc.type = 'sine';
+      harm.type = 'triangle';
+      osc.frequency.setValueAtTime(freq, time);
+      harm.frequency.setValueAtTime(freq * 2, time);
+      harmG.gain.value = 0.16;
+
       filter.type = 'lowpass';
-      filter.frequency.value = 2600;
+      filter.frequency.value = 3100;
       const lfo = ctx.createOscillator();
       const lfoG = ctx.createGain();
-      lfo.frequency.value = 5.2;
-      lfoG.gain.value = freq * 0.012;
+      lfo.frequency.value = 5.3;
+      lfoG.gain.value = freq * 0.011;
       lfo.connect(lfoG);
       lfoG.connect(osc.frequency);
-      lfo.start(time + 0.06);
-      lfo.stop(time + dur + 0.03);
+      lfoG.connect(harm.frequency);
+      lfo.start(time + 0.07);
+      lfo.stop(time + dur + 0.04);
 
       env.gain.setValueAtTime(0.001, time);
-      env.gain.linearRampToValueAtTime(gainAmt * 0.9, time + 0.055);
-      env.gain.setValueAtTime(gainAmt * 0.78, time + Math.max(0.06, dur * 0.8));
-      env.gain.exponentialRampToValueAtTime(0.001, time + dur + 0.04);
+      env.gain.linearRampToValueAtTime(gainAmt * 0.92, time + 0.06);
+      env.gain.setValueAtTime(gainAmt * 0.8, time + Math.max(0.07, dur * 0.8));
+      env.gain.exponentialRampToValueAtTime(0.001, time + dur + 0.08);
       osc.connect(filter);
+      harm.connect(harmG);
+      harmG.connect(filter);
       filter.connect(env);
       this.routeOut(env, pan, true);
       osc.start(time);
-      osc.stop(time + dur + 0.05);
+      harm.start(time);
+      osc.stop(time + dur + 0.1);
+      harm.stop(time + dur + 0.1);
+
+      if (this.noiseBuf) {
+        const breath = ctx.createBufferSource();
+        breath.buffer = this.noiseBuf;
+        const bp = ctx.createBiquadFilter();
+        bp.type = 'bandpass';
+        bp.frequency.value = Math.min(4800, freq * 2.4);
+        bp.Q.value = 3.0;
+        const bg = ctx.createGain();
+        bg.gain.setValueAtTime(0.001, time);
+        bg.gain.linearRampToValueAtTime(gainAmt * 0.11, time + 0.025);
+        bg.gain.exponentialRampToValueAtTime(0.001, time + Math.min(dur, 0.12));
+        breath.connect(bp);
+        bp.connect(bg);
+        this.routeOut(bg, pan, true);
+        breath.start(time, 0.04, Math.min(dur, 0.14));
+      }
       return;
     }
 
     if (inst === 'synth_lead') {
-      osc.type = 'square';
+      const osc2 = ctx.createOscillator();
+      osc.type = 'sawtooth';
+      osc2.type = 'square';
+      osc.frequency.setValueAtTime(freq * 0.996, time);
+      osc2.frequency.setValueAtTime(freq * 1.004, time);
       filter.type = 'lowpass';
-      filter.Q.value = 3.2;
-      filter.frequency.setValueAtTime(3600, time);
-      filter.frequency.exponentialRampToValueAtTime(1100, time + Math.min(dur, 0.28));
+      filter.Q.value = 2.6;
+      filter.frequency.setValueAtTime(4200, time);
+      filter.frequency.exponentialRampToValueAtTime(1350, time + Math.min(dur, 0.3));
       env.gain.setValueAtTime(0.001, time);
-      env.gain.linearRampToValueAtTime(gainAmt * 0.85, time + 0.008);
-      env.gain.exponentialRampToValueAtTime(0.001, time + dur + 0.02);
+      env.gain.linearRampToValueAtTime(gainAmt * 0.72, time + 0.008);
+      env.gain.exponentialRampToValueAtTime(0.001, time + dur + 0.04);
       osc.connect(filter);
+      osc2.connect(filter);
       filter.connect(env);
       this.routeOut(env, pan, true);
       osc.start(time);
-      osc.stop(time + dur + 0.03);
+      osc2.start(time);
+      osc.stop(time + dur + 0.05);
+      osc2.stop(time + dur + 0.05);
       return;
     }
 
     if (inst === 'bass') {
+      // Rich orchestral contrabass: warm sawtooth + pure sub-sine anchor
+      const sub = ctx.createOscillator();
+      const subG = ctx.createGain();
       osc.type = 'sawtooth';
+      sub.type = 'sine';
+      osc.frequency.setValueAtTime(freq, time);
+      sub.frequency.setValueAtTime(freq, time);
+      subG.gain.value = 0.65;
       filter.type = 'lowpass';
-      filter.frequency.setValueAtTime(1100, time);
-      filter.frequency.exponentialRampToValueAtTime(360, time + Math.min(dur, 0.14));
+      filter.Q.value = 1.4;
+      filter.frequency.setValueAtTime(1250, time);
+      filter.frequency.exponentialRampToValueAtTime(320, time + Math.min(dur, 0.18));
       env.gain.setValueAtTime(0.001, time);
-      env.gain.linearRampToValueAtTime(gainAmt, time + 0.008);
-      env.gain.exponentialRampToValueAtTime(gainAmt * 0.55, time + dur * 0.65);
-      env.gain.exponentialRampToValueAtTime(0.001, time + dur);
+      env.gain.linearRampToValueAtTime(gainAmt * 1.05, time + 0.01);
+      env.gain.exponentialRampToValueAtTime(gainAmt * 0.6, time + dur * 0.68);
+      env.gain.exponentialRampToValueAtTime(0.001, time + dur + 0.04);
       osc.connect(filter);
+      sub.connect(subG);
+      subG.connect(env);
       filter.connect(env);
       this.routeOut(env, pan, false);
       osc.start(time);
-      osc.stop(time + dur + 0.02);
+      sub.start(time);
+      osc.stop(time + dur + 0.05);
+      sub.stop(time + dur + 0.05);
       return;
     }
 
     if (inst === 'arp') {
-      osc.type = 'square';
+      osc.type = 'triangle';
+      const o2 = ctx.createOscillator();
+      o2.type = 'square';
+      const o2g = ctx.createGain();
+      o2g.gain.value = 0.28;
+      osc.frequency.setValueAtTime(freq, time);
+      o2.frequency.setValueAtTime(freq * 1.003, time);
       filter.type = 'lowpass';
-      filter.frequency.setValueAtTime(3200, time);
+      filter.frequency.setValueAtTime(3600, time);
       filter.frequency.exponentialRampToValueAtTime(1400, time + dur);
       env.gain.setValueAtTime(0.001, time);
-      env.gain.linearRampToValueAtTime(gainAmt, time + 0.006);
-      env.gain.exponentialRampToValueAtTime(0.001, time + dur);
+      env.gain.linearRampToValueAtTime(gainAmt * 0.95, time + 0.005);
+      env.gain.exponentialRampToValueAtTime(0.001, time + dur + 0.03);
       osc.connect(filter);
+      o2.connect(o2g);
+      o2g.connect(filter);
       filter.connect(env);
       this.routeOut(env, pan, true);
       osc.start(time);
-      osc.stop(time + dur + 0.02);
+      o2.start(time);
+      osc.stop(time + dur + 0.04);
+      o2.stop(time + dur + 0.04);
       return;
     }
 
     if (inst === 'brass' || inst === 'lead') {
+      // 2-voice detuned orchestral horn section (lighter CPU under heavy battle SFX) + brass filter swell
+      const osc2 = ctx.createOscillator();
       osc.type = 'sawtooth';
+      osc2.type = 'triangle';
+      osc.frequency.setValueAtTime(freq * 0.996, time);
+      osc2.frequency.setValueAtTime(freq * 1.004, time);
       filter.type = 'lowpass';
-      filter.Q.value = inst === 'brass' ? 2.2 : 1.5;
-      filter.frequency.setValueAtTime(inst === 'brass' ? 950 : 2800, time);
-      filter.frequency.linearRampToValueAtTime(inst === 'brass' ? 2900 : 2200, time + 0.06);
+      filter.Q.value = inst === 'brass' ? 2.4 : 1.5;
+      filter.frequency.setValueAtTime(inst === 'brass' ? 520 : 2800, time);
+      filter.frequency.exponentialRampToValueAtTime(inst === 'brass' ? 3600 : 2400, time + (inst === 'brass' ? 0.08 : 0.05));
+      filter.frequency.exponentialRampToValueAtTime(inst === 'brass' ? 1900 : 1800, time + Math.max(0.14, dur * 0.85));
 
-      // Subtle 16-bit vibrato on longer notes
       if (dur > 0.22) {
         const lfo = ctx.createOscillator();
         const lfoGain = ctx.createGain();
-        lfo.frequency.value = 5.6;
-        lfoGain.gain.value = freq * 0.008;
+        lfo.frequency.value = 5.5;
+        lfoGain.gain.value = freq * 0.007;
         lfo.connect(lfoGain);
         lfoGain.connect(osc.frequency);
-        lfo.start(time + 0.08);
-        lfo.stop(time + dur + 0.02);
+        lfoGain.connect(osc2.frequency);
+        lfo.start(time + 0.09);
+        lfo.stop(time + dur + 0.04);
       }
 
       env.gain.setValueAtTime(0.001, time);
-      env.gain.linearRampToValueAtTime(gainAmt, time + (inst === 'brass' ? 0.032 : 0.015));
-      env.gain.setValueAtTime(gainAmt * 0.85, time + dur * 0.82);
-      env.gain.exponentialRampToValueAtTime(0.001, time + dur + 0.03);
+      env.gain.linearRampToValueAtTime(gainAmt * 0.72, time + (inst === 'brass' ? 0.042 : 0.018));
+      env.gain.setValueAtTime(gainAmt * 0.62, time + dur * 0.82);
+      env.gain.exponentialRampToValueAtTime(0.001, time + dur + 0.07);
 
       osc.connect(filter);
+      osc2.connect(filter);
       filter.connect(env);
       this.routeOut(env, pan, true);
       osc.start(time);
-      osc.stop(time + dur + 0.04);
+      osc2.start(time);
+      osc.stop(time + dur + 0.09);
+      osc2.stop(time + dur + 0.09);
       return;
     }
 
-    // strings & pad: dual detuned voices for lush SNES ensemble
+    // strings & pad: 2-voice detuned ensemble + warm sub-octave cello/choral body
     const osc2 = ctx.createOscillator();
+    const subO = ctx.createOscillator();
+    const subG = ctx.createGain();
     osc.type = inst === 'pad' ? 'triangle' : 'sawtooth';
     osc2.type = inst === 'pad' ? 'sine' : 'sawtooth';
-    osc.frequency.setValueAtTime(freq * 0.996, time);
-    osc2.frequency.setValueAtTime(freq * 1.004, time);
+    subO.type = 'sine';
+    osc.frequency.setValueAtTime(freq * 0.994, time);
+    osc2.frequency.setValueAtTime(freq * 1.006, time);
+    subO.frequency.setValueAtTime(freq * 0.5, time);
+    subG.gain.value = inst === 'pad' ? 0.28 : 0.34;
     filter.type = 'lowpass';
-    filter.frequency.value = inst === 'pad' ? 1600 : 2200;
+    filter.Q.value = 0.8;
+    filter.frequency.value = inst === 'pad' ? 1450 : 2100;
 
-    const atk = inst === 'pad' ? 0.14 : 0.07;
+    const atk = inst === 'pad' ? 0.22 : 0.095;
     env.gain.setValueAtTime(0.001, time);
-    env.gain.linearRampToValueAtTime(gainAmt * 0.7, time + atk);
-    env.gain.setValueAtTime(gainAmt * 0.6, time + dur * 0.8);
-    env.gain.exponentialRampToValueAtTime(0.001, time + dur + 0.08);
+    env.gain.linearRampToValueAtTime(gainAmt * 0.52, time + atk);
+    env.gain.setValueAtTime(gainAmt * 0.44, time + dur * 0.8);
+    env.gain.exponentialRampToValueAtTime(0.001, time + dur + 0.22);
 
     osc.connect(filter);
     osc2.connect(filter);
+    subO.connect(subG);
+    subG.connect(filter);
     filter.connect(env);
     this.routeOut(env, pan, true);
     osc.start(time);
     osc2.start(time);
-    osc.stop(time + dur + 0.1);
-    osc2.stop(time + dur + 0.1);
+    subO.start(time);
+    osc.stop(time + dur + 0.24);
+    osc2.stop(time + dur + 0.24);
+    subO.stop(time + dur + 0.24);
   }
+}
+
+export function getBuiltinSong(trackId: SnesTrackId): SnesMidiSong {
+  return SONGS[trackId];
+}
+
+export function encodeAudioBufferToWav(buffer: AudioBuffer): ArrayBuffer {
+  const numCh = buffer.numberOfChannels;
+  const sampleRate = buffer.sampleRate;
+  const numFrames = buffer.length;
+  const bytesPerSample = 2;
+  const dataSize = numFrames * numCh * bytesPerSample;
+  const ab = new ArrayBuffer(44 + dataSize);
+  const view = new DataView(ab);
+
+  const writeStr = (off: number, s: string) => {
+    for (let i = 0; i < s.length; i++) view.setUint8(off + i, s.charCodeAt(i));
+  };
+  writeStr(0, 'RIFF');
+  view.setUint32(4, 36 + dataSize, true);
+  writeStr(8, 'WAVE');
+  writeStr(12, 'fmt ');
+  view.setUint32(16, 16, true);
+  view.setUint16(20, 1, true); // PCM
+  view.setUint16(22, numCh, true);
+  view.setUint32(24, sampleRate, true);
+  view.setUint32(28, sampleRate * numCh * bytesPerSample, true);
+  view.setUint16(32, numCh * bytesPerSample, true);
+  view.setUint16(34, 16, true);
+  writeStr(36, 'data');
+  view.setUint32(40, dataSize, true);
+
+  const chData: Float32Array[] = [];
+  for (let c = 0; c < numCh; c++) chData.push(buffer.getChannelData(c));
+  let offset = 44;
+  for (let i = 0; i < numFrames; i++) {
+    for (let c = 0; c < numCh; c++) {
+      const s = Math.max(-1, Math.min(1, chData[c][i]));
+      view.setInt16(offset, s < 0 ? s * 0x8000 : s * 0x7fff, true);
+      offset += 2;
+    }
+  }
+  return ab;
+}
+
+function arrayBufferToBase64DataUrl(ab: ArrayBuffer, mime: string): string {
+  const bytes = new Uint8Array(ab);
+  let bin = '';
+  const chunk = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunk) {
+    bin += String.fromCharCode(...bytes.subarray(i, i + chunk));
+  }
+  return `data:${mime};base64,${btoa(bin)}`;
 }

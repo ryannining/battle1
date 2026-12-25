@@ -17,7 +17,7 @@ const SLOT_TO_SAMPLE_VARIANT: Record<string, SampleVariant> = {
   'char.ranged': 'archer',
   'char.precision_ranged': 'crossbowman',
   'char.explosive_ranged': 'fire_archer',
-  'char.special_ranged': 'laser_rifle',
+  'char.special_ranged': 'special_unit',
   'char.fast_assault': 'heavy_cavalry',
   'char.mobile_skirmisher': 'horse_archer',
 };

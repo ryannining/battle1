@@ -305,6 +305,10 @@ export interface BattleReplayHeader {
    *  Opsional: replay lama (v1/v2 sebelum 20 Des 2026) tidak punya field ini
    *  dan battlevid menebaknya dari battleTheme. */
   themeId?: string;
+  /** Multi-theme wars: tema voxel tamu per faksi (mis. attacker/defender/faction_2/faction_3). */
+  sideThemeIds?: Partial<Record<FactionSide, string>>;
+  /** Multi-theme wars: tema voxel per slot kota (urut sesuai map.battleSlots) untuk townPalettes. */
+  townThemeIds?: Array<string | null>;
   mapId: string;
   mapSeed: string;
   weather: WeatherType;
@@ -432,11 +436,34 @@ export class BattleRecorder {
     this.prevSoldier = new Map();
     this.snapIndex = 0;
     this.t0 = sim.timeAccumulator;
+    const mainTheme = themeId?.trim() ? themeId.trim() : undefined;
+    const rawSideThemes = sim.sideThemeIds;
+    let sideThemeIds: Partial<Record<FactionSide, string>> | undefined;
+    if (rawSideThemes && typeof rawSideThemes === 'object') {
+      const cleaned: Partial<Record<FactionSide, string>> = {};
+      for (const side of REPLAY_SIDES) {
+        const tid = rawSideThemes[side];
+        if (typeof tid === 'string' && tid.trim() && tid.trim() !== mainTheme) {
+          cleaned[side] = tid.trim();
+        }
+      }
+      if (Object.keys(cleaned).length > 0) sideThemeIds = cleaned;
+    }
+    const rawSlots = sim.map.battleSlots;
+    const townThemeIds =
+      Array.isArray(rawSlots) && rawSlots.some((sl) => typeof sl?.themeId === 'string' && sl.themeId.trim())
+        ? rawSlots.map((sl) => {
+            const tid = typeof sl?.themeId === 'string' ? sl.themeId.trim() : '';
+            return tid && tid !== mainTheme ? tid : null;
+          })
+        : undefined;
     const header: BattleReplayHeader = {
       version: BATTLE_REPLAY_VERSION,
       createdAt: new Date().toISOString(),
       battleTheme: sim.battleTheme,
-      themeId: themeId?.trim() ? themeId.trim() : undefined,
+      themeId: mainTheme,
+      sideThemeIds,
+      townThemeIds,
       mapId: sim.map.id,
       mapSeed,
       weather: sim.weather,
@@ -525,7 +552,8 @@ export class BattleRecorder {
       const x10 = Math.round(s.wx * 10);
       const y10 = Math.round(s.wy * 10);
       const angle = s.angle;
-      const anim = REPLAY_ANIMS.indexOf(s.animState);
+      // 'walk' hanya dipakai render (artileri bergerak); replay menyimpannya sebagai 'idle'.
+      const anim = REPLAY_ANIMS.indexOf(s.animState === 'walk' ? 'idle' : s.animState);
       const hp = Math.round(s.hp);
       const row: ReplaySoldierRow = [s.id, sq, side, unit, x10, y10, angle, anim, hp];
       cur.set(s.id, { sq, side, unit, x10, y10, angle, anim, hp });
@@ -1291,6 +1319,30 @@ export function validateReplay(data: unknown): { ok: true; replay: BattleReplay 
     delete d.header.themeId;
   } else if (typeof d.header.themeId === 'string') {
     d.header.themeId = d.header.themeId.trim();
+  }
+  // Multi-theme wars: bersihkan sideThemeIds & townThemeIds bila ada.
+  if (d.header.sideThemeIds !== undefined) {
+    if (!d.header.sideThemeIds || typeof d.header.sideThemeIds !== 'object') {
+      delete d.header.sideThemeIds;
+    } else {
+      const cleaned: Partial<Record<FactionSide, string>> = {};
+      const src = d.header.sideThemeIds as Record<string, unknown>;
+      for (const side of REPLAY_SIDES) {
+        const v = src[side];
+        if (typeof v === 'string' && v.trim()) cleaned[side] = v.trim();
+      }
+      if (Object.keys(cleaned).length > 0) d.header.sideThemeIds = cleaned;
+      else delete d.header.sideThemeIds;
+    }
+  }
+  if (d.header.townThemeIds !== undefined) {
+    if (!Array.isArray(d.header.townThemeIds)) {
+      delete d.header.townThemeIds;
+    } else {
+      d.header.townThemeIds = (d.header.townThemeIds as unknown[]).map((v) =>
+        typeof v === 'string' && v.trim() ? v.trim() : null,
+      );
+    }
   }
   // v1 lama: normalisasi ke bentuk internal v2 (file aslinya tidak diubah).
   if (d.header.version === 1) {

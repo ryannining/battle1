@@ -23,7 +23,6 @@ cd "$(dirname "$0")/.."
 DEFAULT_THEMES=(perang_majapahit romance_3_kingdom moon_cyberwar default)
 ACTIVE_THEME_DEFAULT="${LAUNCH_ACTIVE_THEME:-perang_majapahit}"
 INCLUDE_MUSIC="${LAUNCH_INCLUDE_MUSIC:-1}"
-INCLUDE_DEPTH="${LAUNCH_INCLUDE_DEPTH:-1}"
 MAKE_ZIP="${LAUNCH_ZIP:-1}"
 ZIP_NAME="${LAUNCH_ZIP_NAME:-battle2-launch.zip}"
 
@@ -55,16 +54,14 @@ seed_cache() { # $1=src asli, $2=cache data, $3=file launch lama
   fi
 }
 for t in "${THEMES[@]}"; do
-  seed_cache "data/voxel-themes/${t}.atlas.png" "data/voxel-themes/${t}.atlas.webp" "launch/voxel-themes/${t}.atlas.webp"
-  seed_cache "data/voxel-themes/${t}.atlas.depth.png" "data/voxel-themes/${t}.atlas.depth.webp" "launch/voxel-themes/${t}.atlas.depth.webp"
   for slot in menu battle victory defeat; do
     seed_cache "data/voxel-themes/${t}.music.${slot}.wav" "data/voxel-themes/${t}.music.${slot}.ogg" "launch/voxel-themes/${t}.music.${slot}.ogg"
   done
 done
 
-# 1) Required files must exist (depth atlas is optional).
+# 1) Required files must exist: baked atlas WebP + JSON only (no PNG, no master theme JSON).
 for t in "${THEMES[@]}"; do
-  for f in "${t}.json" "${t}.atlas.json" "${t}.atlas.png"; do
+  for f in "${t}.atlas.json" "${t}.atlas.webp"; do
     if [ ! -f "data/voxel-themes/$f" ]; then
       echo "ERROR: missing data/voxel-themes/$f" >&2
       exit 1
@@ -96,26 +93,48 @@ status_path = sys.argv[1]
 ids = sys.argv[2:]
 out = {}
 for tid in ids:
-    t = json.load(open(f"data/voxel-themes/{tid}.json"))
+    theme_path = f"data/voxel-themes/{tid}.json"
+    has_theme = os.path.isfile(theme_path)
+    t = json.load(open(theme_path)) if has_theme else {}
     atlas_path = f"data/voxel-themes/{tid}.atlas.json"
     has_atlas = os.path.isfile(atlas_path)
     a = json.load(open(atlas_path)) if has_atlas else {}
-    stamps_ok = has_atlas and (
-        a.get("entriesHash") == t.get("entriesHash")
-        and a.get("assetsUpdatedAt") == t.get("assetsUpdatedAt")
-        and a.get("themeUpdatedAt") == t.get("updatedAt")
-    )
+    rt = a.get("runtime") if isinstance(a.get("runtime"), dict) else {}
+    runtime_ok = bool(rt.get("name") or rt.get("entries"))
+    if has_theme:
+        # Same rule as server inspectAtlas: entriesHash decides visual freshness
+        # when both sides have it; otherwise fall back to asset/theme stamps.
+        if t.get("entriesHash") and a.get("entriesHash"):
+            stamps_ok = has_atlas and runtime_ok and a.get("entriesHash") == t.get("entriesHash")
+        else:
+            stamps_ok = has_atlas and runtime_ok and (
+                a.get("assetsUpdatedAt") == t.get("assetsUpdatedAt")
+                and a.get("themeUpdatedAt") == t.get("updatedAt")
+            )
+        name = t.get("name", tid)
+        updated_at = t.get("updatedAt", 0)
+        entry_count = len(t.get("entries", []))
+    else:
+        # Tanpa JSON tema master: baca metadata runtime hasil bake di atlas.json.
+        stamps_ok = has_atlas and runtime_ok
+        name = rt.get("name", tid)
+        updated_at = a.get("themeUpdatedAt", rt.get("updatedAt", 0))
+        entry_count = len(rt.get("entries", [])) if isinstance(rt.get("entries"), list) else len(a.get("registryIds", []))
     out[tid] = {
         "id": tid,
-        "name": t.get("name", tid),
-        "updatedAt": t.get("updatedAt", 0),
-        "entryCount": len(t.get("entries", [])),
+        "name": name,
+        "updatedAt": updated_at,
+        "entryCount": entry_count,
         "hasBakedAtlas": has_atlas,
         "atlasUpToDate": bool(stamps_ok),
     }
-    print(f"  {tid}: stamps {'OK' if stamps_ok else 'MISMATCH (BLOCKER: re-bake in editor)'}")
-    if not stamps_ok:
-        print(f"      theme: updatedAt={t.get('updatedAt')} assetsUpdatedAt={t.get('assetsUpdatedAt')} entriesHash={t.get('entriesHash')}")
+    if stamps_ok:
+        print(f"  {tid}: stamps OK")
+    else:
+        print(f"  {tid}: MISMATCH (BLOCKER: re-bake in editor)")
+        print(f"      atlas runtime={'OK' if runtime_ok else 'MISSING'}")
+        if has_theme:
+            print(f"      theme: updatedAt={t.get('updatedAt')} assetsUpdatedAt={t.get('assetsUpdatedAt')} entriesHash={t.get('entriesHash')}")
         print(f"      atlas: themeUpdatedAt={a.get('themeUpdatedAt')} assetsUpdatedAt={a.get('assetsUpdatedAt')} entriesHash={a.get('entriesHash')}")
 json.dump(out, open(status_path, "w"))
 PYEOF
@@ -127,82 +146,27 @@ VITE_LAUNCH_MODE=1 npx vite build --base ./ --outDir launch
 # 5) Bundle the full file set for every theme.
 echo "== Bundling theme files =="
 mkdir -p launch/voxel-themes
-convert_to_webp() { # $1=src png, $2=dst webp, $3=lossless 0/1
-  python3 - "$1" "$2" "$3" << 'PYEOF'
-import sys
-from PIL import Image
-src, dst, lossless = sys.argv[1], sys.argv[2], sys.argv[3] == '1'
-im = Image.open(src)
-if lossless:
-    im.save(dst, 'WEBP', lossless=True, quality=100, method=4)
-else:
-    im.save(dst, 'WEBP', quality=90, method=4)
-PYEOF
-}
 for t in "${THEMES[@]}"; do
-  # Strip payload character dari entry yang sudah dibake ke atlas (structure/tree).
-  # Metadata entry + character unit/siege tetap ada untuk unit spacing & portrait.
-  python3 - "$t" << 'PYEOF'
-import json, sys
-tid = sys.argv[1]
-src = f'data/voxel-themes/{tid}.json'
-dst = f'launch/voxel-themes/{tid}.json'
-with open(src, 'r', encoding='utf-8') as fh:
-    data = json.load(fh)
-for e in data.get('entries', []) or []:
-    gs = e.get('gameSlot') if isinstance(e, dict) else None
-    kind = gs.get('kind') if isinstance(gs, dict) else None
-    if kind in ('structure', 'tree') and isinstance(e, dict):
-        e.pop('character', None)
-# Tema format V4: buang mesh build structure/wall/prop (sudah dibake ke atlas);
-# sisakan char/unit/siege/support untuk portrait & unit spacing.
-if isinstance(data.get('assetsV4'), list):
-    data['assetsV4'] = [
-        a for a in data['assetsV4']
-        if not (isinstance(a, dict) and isinstance(a.get('registryId'), str)
-                and a['registryId'].startswith(('structure.', 'wall.', 'prop.')))
-    ]
-with open(dst, 'w', encoding='utf-8') as fh:
-    json.dump(data, fh, separators=(',', ':'))
-PYEOF
+  # Only the baked atlas JSON + WebP are bundled — the JSON carries runtime
+  # metadata, unit measurements, and portrait entries (no master theme JSON).
   cp "data/voxel-themes/${t}.atlas.json" "launch/voxel-themes/${t}.atlas.json"
-  # Cache WebP di data/voxel-themes: pakai ulang selama PNG sumber tidak lebih baru.
-  # Rebake atlas (PUT /api/voxel-themes/:id/atlas) menghapus file cache ini.
-  cwebp="data/voxel-themes/${t}.atlas.webp"
-  srcp="data/voxel-themes/${t}.atlas.png"
-  if [ ! -f "$cwebp" ] || [ "$srcp" -nt "$cwebp" ]; then
-    convert_to_webp "$srcp" "$cwebp" 0
-  fi
-  cp "$cwebp" "launch/voxel-themes/${t}.atlas.webp"
-  if [ "$INCLUDE_DEPTH" = "1" ] && [ -f "data/voxel-themes/${t}.atlas.depth.png" ]; then
-    cdep="data/voxel-themes/${t}.atlas.depth.webp"
-    srcd="data/voxel-themes/${t}.atlas.depth.png"
-    if [ ! -f "$cdep" ] || [ "$srcd" -nt "$cdep" ]; then
-      convert_to_webp "$srcd" "$cdep" 1
-    fi
-    cp "$cdep" "launch/voxel-themes/${t}.atlas.depth.webp"
-    echo "  ${t}: json(strip) + atlas.json + atlas.webp + atlas.depth.webp"
-  elif [ -f "data/voxel-themes/${t}.atlas.depth.png" ]; then
-    echo "  ${t}: json(strip) + atlas.json + atlas.webp (depth atlas dilewati)"
-  else
-    echo "  ${t}: json(strip) + atlas.json + atlas.webp (no depth atlas)"
-  fi
+  cp "data/voxel-themes/${t}.atlas.webp" "launch/voxel-themes/${t}.atlas.webp"
+  echo "  ${t}: atlas.json + atlas.webp"
   if [ "$INCLUDE_MUSIC" = "1" ]; then
     for slot in menu battle victory defeat; do
+      cogg="data/voxel-themes/${t}.music.${slot}.ogg"
       wf="data/voxel-themes/${t}.music.${slot}.wav"
-      if [ -f "$wf" ]; then
-        # Cache OGG juga di data/voxel-themes; dihapus saat rebake WAV.
-        cogg="data/voxel-themes/${t}.music.${slot}.ogg"
-        if [ ! -f "$cogg" ] || [ "$wf" -nt "$cogg" ]; then
-          if command -v ffmpeg >/dev/null 2>&1 && ffmpeg -hide_banner -loglevel error -y -i "$wf" -c:a libvorbis -q:a 5 "$cogg"; then
-            :
-          else
-            rm -f "$cogg"
-            cp "$wf" "launch/voxel-themes/${t}.music.${slot}.wav"
-            echo "  ${t}: + music.${slot}.wav (ffmpeg tidak tersedia, fallback)"
-            continue
-          fi
+      # Bake musik sekarang langsung .ogg; fallback konversi untuk file .wav lama.
+      if [ ! -f "$cogg" ] && [ -f "$wf" ]; then
+        if command -v ffmpeg >/dev/null 2>&1 && ffmpeg -hide_banner -loglevel error -y -i "$wf" -c:a libvorbis -q:a 5 "$cogg"; then
+          :
+        else
+          rm -f "$cogg"
+          echo "  ${t}: music.${slot} dilewati (ffmpeg tidak tersedia)"
+          continue
         fi
+      fi
+      if [ -f "$cogg" ]; then
         cp "$cogg" "launch/voxel-themes/${t}.music.${slot}.ogg"
         echo "  ${t}: + music.${slot}.ogg"
       fi
@@ -249,10 +213,10 @@ echo "== Sanity checks =="
 [ -f launch/index.html ] || { echo "ERROR: launch/index.html missing" >&2; exit 1; }
 [ -f launch/voxel-themes/index.json ] || { echo "ERROR: theme manifest missing" >&2; exit 1; }
 for t in "${THEMES[@]}"; do
-  for f in "${t}.json" "${t}.atlas.json"; do
+  for f in "${t}.atlas.json"; do
     [ -f "launch/voxel-themes/$f" ] || { echo "ERROR: launch/voxel-themes/$f missing" >&2; exit 1; }
   done
-  if [ ! -f "launch/voxel-themes/${t}.atlas.webp" ] && [ ! -f "launch/voxel-themes/${t}.atlas.png" ]; then
+  if [ ! -f "launch/voxel-themes/${t}.atlas.webp" ]; then
     echo "ERROR: launch/voxel-themes/${t}.atlas.webp missing" >&2
     exit 1
   fi
@@ -266,6 +230,12 @@ missing = [i for i in ids if i not in have]
 if missing:
     print(f"ERROR: manifest missing themes: {missing}", file=sys.stderr)
     sys.exit(1)
+for tid in ids:
+    a = json.load(open(f"launch/voxel-themes/{tid}.atlas.json"))
+    if not isinstance(a.get("runtime"), dict):
+        print(f"  WARNING: {tid}.atlas.json has no baked runtime metadata (re-bake in editor)")
+    if not (a.get("measurements") or {}).get("unitFootprints"):
+        print(f"  WARNING: {tid}.atlas.json has no baked unit measurements (re-bake in editor)")
 print(f"  manifest lists {len(have)} theme(s): {', '.join(have)}")
 PYEOF
 if find launch -name 'VoxelGeneratorView-*.js' -o -name 'BalanceLabView-*.js' -o -name 'SandboxView-*.js' | grep -q .; then
@@ -300,7 +270,7 @@ echo "== launch/ size =="
 du -sh launch
 echo "== Bundled atlas sizes =="
 for t in "${THEMES[@]}"; do
-  for ext in atlas.json atlas.webp atlas.depth.webp atlas.png atlas.depth.png; do
+  for ext in atlas.json atlas.webp atlas.png; do
     f="launch/voxel-themes/${t}.${ext}"
     if [ -f "$f" ]; then
       printf "  %-48s %s\n" "$f" "$(du -h "$f" | cut -f1)"

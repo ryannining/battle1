@@ -58,11 +58,12 @@ interface Props {
   zoomPct: number;
   fakeVoxel: boolean;
   terrainDetail: boolean; // checkbox "Detail Noise Tanah" setting render
+  grassShader?: boolean; // checkbox "Shader Rumput" setting render
   fillWidth: number;
   fillHeight: number;
 }
 
-export const TerrainBakePreview: React.FC<Props> = ({ palette, zoomPct, fakeVoxel, terrainDetail, fillWidth, fillHeight }) => {
+export const TerrainBakePreview: React.FC<Props> = ({ palette, zoomPct, fakeVoxel, terrainDetail, grassShader = true, fillWidth, fillHeight }) => {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const rendererRef = useRef<WebGL25DRenderer | null>(null);
   const p = normalizeThemeTerrainPalette(palette);
@@ -117,6 +118,7 @@ export const TerrainBakePreview: React.FC<Props> = ({ palette, zoomPct, fakeVoxe
       timeOfDay: 'noon', // siang tetap — tanpa pilihan time of day
       terrainPalette: p,
       terrainDetail, // checkbox "Detail Noise Tanah" → blok noise shader ON/OFF
+      grassShader, // checkbox "Shader Rumput" → garis rumput ON/OFF
       voxelTerrain: fakeVoxel, // checkbox "Fake Voxel" → terasering ON/OFF
       torchesWorld: [],
       shadows: [],
@@ -125,7 +127,7 @@ export const TerrainBakePreview: React.FC<Props> = ({ palette, zoomPct, fakeVoxe
       lines: [],
       projLines: [],
     });
-  }, [landscape, paletteKey, zoomPct, fakeVoxel, terrainDetail, fillWidth, fillHeight, p]);
+  }, [landscape, paletteKey, zoomPct, fakeVoxel, terrainDetail, grassShader, fillWidth, fillHeight, p]);
 
   return (
     <canvas

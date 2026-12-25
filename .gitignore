@@ -8,3 +8,4 @@ coverage/
 !.env.example
 .aistudio/
 *.battlereplay.json.gz
+ai.txt

@@ -1,0 +1,777 @@
+<!doctype html>
+<html lang="id">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Atlas Inspector — battle2</title>
+<style>
+  :root {
+    --bg: #0e1116; --panel: #161b22; --panel2: #1c222b; --border: #2b3341;
+    --fg: #d7dee8; --dim: #8a94a6; --accent: #4da3ff; --warn: #ffb454; --bad: #ff5d5d;
+    --good: #6ad48a;
+  }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; }
+  body {
+    margin: 0; background: var(--bg); color: var(--fg);
+    font: 13px/1.45 system-ui, "Segoe UI", Roboto, sans-serif;
+    display: flex; flex-direction: column; overflow: hidden;
+  }
+
+  /* ---------- topbar ---------- */
+  #topbar {
+    display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+    padding: 8px 12px; background: var(--panel); border-bottom: 1px solid var(--border);
+    flex: 0 0 auto;
+  }
+  #topbar .title { font-weight: 700; letter-spacing: .3px; white-space: nowrap; }
+  #topbar input[type=text], #topbar select {
+    background: var(--panel2); color: var(--fg); border: 1px solid var(--border);
+    border-radius: 6px; padding: 5px 8px; font: inherit;
+  }
+  #baseUrl { width: 210px; } #themeSel { max-width: 260px; }
+  button {
+    background: #24457a; color: #fff; border: 0; border-radius: 6px;
+    padding: 5px 12px; font: inherit; cursor: pointer; white-space: nowrap;
+  }
+  button:hover { filter: brightness(1.15); }
+  button.ghost { background: var(--panel2); color: var(--fg); border: 1px solid var(--border); }
+  button.small { padding: 2px 8px; font-size: 12px; }
+  #status { color: var(--dim); min-width: 120px; }
+  #status.err { color: var(--bad); } #status.ok { color: var(--good); }
+
+  /* ---------- layout ---------- */
+  #main { flex: 1 1 auto; display: flex; min-height: 0; }
+  #left {
+    width: 250px; flex: 0 0 auto; display: flex; flex-direction: column;
+    background: var(--panel); border-right: 1px solid var(--border); min-height: 0;
+  }
+  #left .head { padding: 8px; border-bottom: 1px solid var(--border); display: flex; flex-direction: column; gap: 6px; }
+  #left .head .row { display: flex; gap: 6px; align-items: center; justify-content: space-between; }
+  #search {
+    width: 100%; background: var(--panel2); color: var(--fg);
+    border: 1px solid var(--border); border-radius: 6px; padding: 5px 8px; font: inherit;
+  }
+  #assetCount { color: var(--dim); font-size: 12px; }
+  #assetList { list-style: none; margin: 0; padding: 4px; overflow-y: auto; flex: 1 1 auto; }
+  #assetList li {
+    display: flex; align-items: center; gap: 8px; padding: 4px 6px; border-radius: 6px;
+    cursor: pointer; border: 1px solid transparent;
+  }
+  #assetList li:hover { background: var(--panel2); }
+  #assetList li.sel { background: #1d3050; border-color: #2f5d9e; }
+  #assetList .thumb {
+    width: 42px; height: 42px; flex: 0 0 auto; border-radius: 4px; border: 1px solid var(--border);
+    background: repeating-conic-gradient(#222a35 0% 25%, #2a3342 0% 50%) 0 0 / 10px 10px;
+  }
+  #assetList .nm { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  #assetList .sub { color: var(--dim); font-size: 11px; }
+  #assetList .badge { margin-left: auto; color: var(--dim); font-size: 11px; flex: 0 0 auto; }
+
+  /* ---------- center ---------- */
+  #center { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; }
+  #assetHead {
+    padding: 8px 12px; border-bottom: 1px solid var(--border); background: var(--panel);
+    display: flex; flex-direction: column; gap: 6px; flex: 0 0 auto;
+  }
+  #assetHead .line1 { display: flex; align-items: baseline; gap: 12px; flex-wrap: wrap; }
+  #assetName { margin: 0; font-size: 17px; }
+  #assetMeta { color: var(--dim); font-size: 12px; }
+  #controls { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; font-size: 12px; color: var(--dim); }
+  #controls input[type=range] { width: 110px; vertical-align: middle; }
+  #controls label { cursor: pointer; user-select: none; color: var(--fg); }
+  #dirSel { display: inline-flex; gap: 2px; }
+  #dirSel .dirchip {
+    padding: 2px 8px; border-radius: 5px; border: 1px solid var(--border); cursor: pointer;
+    background: var(--panel2); color: var(--fg); font-size: 12px; user-select: none;
+  }
+  #dirSel .dirchip.sel { background: #24457a; border-color: #3d6db8; color: #fff; }
+  #dirSel .dirchip.empty { opacity: .35; }
+
+  #previewWrap {
+    flex: 0 0 auto; display: flex; align-items: center; gap: 14px;
+    padding: 8px 12px; border-bottom: 1px solid var(--border); background: var(--panel);
+  }
+  #preview {
+    border: 1px solid var(--border); border-radius: 6px;
+    background: repeating-conic-gradient(#1a2029 0% 25%, #212a36 0% 50%) 0 0 / 16px 16px;
+  }
+  #previewInfo { color: var(--dim); font-size: 12px; white-space: pre-line; }
+
+  #rows { flex: 1 1 auto; overflow: auto; padding: 10px 12px 30px; }
+  .animrow {
+    display: flex; align-items: stretch; gap: 10px; margin-bottom: 10px;
+    background: var(--panel); border: 1px solid var(--border); border-radius: 8px; padding: 8px;
+  }
+  .animrow.selRow { border-color: var(--accent); }
+  .rowhead {
+    flex: 0 0 130px; display: flex; flex-direction: column; gap: 4px; justify-content: center;
+  }
+  .rowhead .an { font-weight: 700; cursor: pointer; }
+  .rowhead .an:hover { color: var(--accent); }
+  .rowhead .cnt { color: var(--dim); font-size: 11px; }
+  .rowhead .warnTxt { color: var(--warn); font-size: 11px; }
+  .strip { display: flex; align-items: flex-end; gap: 6px; flex-wrap: wrap; }
+  .cell { position: relative; }
+  .cell canvas {
+    display: block; border-radius: 3px;
+    background: repeating-conic-gradient(#1a2029 0% 25%, #212a36 0% 50%) 0 0 / 12px 12px;
+    image-rendering: pixelated; cursor: pointer;
+  }
+  .cell .fidx {
+    text-align: center; color: var(--dim); font-size: 10px; margin-top: 1px; user-select: none;
+  }
+  .cell.cur canvas { outline: 2px solid var(--accent); outline-offset: 1px; }
+  .cell.warn canvas { outline: 2px solid var(--warn); outline-offset: 1px; }
+  .missing {
+    width: 46px; height: 46px; border-radius: 3px; border: 1px dashed var(--bad);
+    display: flex; align-items: center; justify-content: center; color: var(--bad); font-size: 11px;
+    background: rgba(255, 93, 93, .06);
+  }
+
+  /* ---------- infobar ---------- */
+  #infoBar {
+    flex: 0 0 auto; border-top: 1px solid var(--border); background: var(--panel);
+    padding: 6px 12px; color: var(--dim); font-size: 12px; min-height: 28px;
+    display: flex; gap: 14px; align-items: center; flex-wrap: wrap;
+  }
+  #infoBar b { color: var(--fg); }
+
+  /* ---------- drop overlay ---------- */
+  #dropOverlay {
+    position: fixed; inset: 0; display: none; align-items: center; justify-content: center;
+    background: rgba(10, 14, 20, .8); color: var(--fg); font-size: 18px; z-index: 50;
+    border: 3px dashed var(--accent); pointer-events: none;
+  }
+  #dropOverlay.show { display: flex; }
+</style>
+</head>
+<body>
+  <div id="dropOverlay">Lepaskan <b>.atlas.json</b> + <b>.atlas.png</b> di sini</div>
+
+  <header id="topbar">
+    <span class="title">🎮 Atlas Inspector</span>
+    <label>Server <input type="text" id="baseUrl" placeholder="http://127.0.0.1:3000"></label>
+    <select id="themeSel"><option value="">— muat daftar tema —</option></select>
+    <button id="btnLoad">Muat dari server</button>
+    <button class="ghost" id="btnCustomUrl">URL JSON…</button>
+    <button class="ghost" id="btnPickJson">JSON lokal</button>
+    <button class="ghost" id="btnPickPng">PNG lokal</button>
+    <input type="file" id="fileJson" accept=".json,application/json" hidden>
+    <input type="file" id="filePng" accept=".png,image/png" hidden>
+    <span id="status">belum ada atlas</span>
+  </header>
+
+  <div id="main">
+    <aside id="left">
+      <div class="head">
+        <input id="search" type="text" placeholder="🔎 cari aset…">
+        <div class="row">
+          <span id="assetCount">0 aset</span>
+          <label style="color:var(--dim);font-size:12px"><input type="checkbox" id="hideShadow" checked> sembunyikan gshadow</label>
+        </div>
+      </div>
+      <ul id="assetList"></ul>
+    </aside>
+
+    <section id="center">
+      <div id="assetHead">
+        <div class="line1">
+          <h2 id="assetName">Pilih aset di kiri</h2>
+          <span id="assetMeta"></span>
+        </div>
+        <div id="controls">
+          <span id="dirWrap" style="display:none">arah: <span id="dirSel"></span></span>
+          <span>zoom <input type="range" id="zoom" min="10" max="400" value="100"> <b id="zoomVal">100%</b></span>
+          <span>fps <input type="range" id="fps" min="1" max="24" value="10"> <b id="fpsVal">10</b></span>
+          <label><input type="checkbox" id="showAnchor"> titik anchor</label>
+          <label><input type="checkbox" id="showAnomaly" checked> tandai anomali</label>
+          <button class="ghost small" id="btnPlayAll">▶ mainkan semua</button>
+        </div>
+      </div>
+
+      <div id="previewWrap" style="display:none">
+        <canvas id="preview" width="220" height="220"></canvas>
+        <div id="previewInfo">klik nama anim pada baris untuk pratinjau berjalan</div>
+      </div>
+
+      <div id="rows">
+        <div style="color:var(--dim);padding:20px 6px">
+          <b>Atlas Inspector</b> — alat debug aset:<br>
+          1. Server default <code>http://127.0.0.1:3000</code> (server battle2) — pilih tema → <i>Muat dari server</i>.<br>
+          2. Atau jatuhkan file <code>*.atlas.json</code> + <code>*.atlas.png</code> langsung ke halaman ini.<br>
+          3. Panel kiri: daftar aset. Tengah: 1 baris per animasi, berisi potongan frame 0..terakhir dari PNG atlas.<br>
+          Frame dengan <span style="color:var(--warn);border:1px solid var(--warn);border-radius:3px;padding:0 4px">outline kuning</span>
+          = ukuran/anchor beda dari frame pertama (biang keruh animasi patah-patah),
+          <span style="color:var(--bad);border:1px dashed var(--bad);border-radius:3px;padding:0 4px">kotak merah</span> = nomor frame hilang.
+        </div>
+      </div>
+    </section>
+  </div>
+
+  <footer id="infoBar">klik sebuah frame untuk detail rect…</footer>
+
+<script>
+'use strict';
+/* ============================================================================
+   Atlas Inspector — memuat <theme>.atlas.json + .atlas.png dari server dan
+   menampilkan potongan frame tiap animasi. Format yang didukung:
+   - Format game battle2 : { rects: { "<aset>_<dir>_<anim>_<frame>": {x,y,w,h,anchorX,anchorY,ppv} } }
+   - TexturePacker hash  : { frames: { key: { frame:[x,y,w,h], pivot:{x,y} } } }
+   - TexturePacker array : { frames: [ { filename, frame:{x,y,w,h}, pivot } ] }
+============================================================================ */
+
+const $ = (id) => document.getElementById(id);
+const els = {
+  base: $('baseUrl'), theme: $('themeSel'), load: $('btnLoad'), status: $('status'),
+  custom: $('btnCustomUrl'), pickJson: $('btnPickJson'), pickPng: $('btnPickPng'),
+  fileJson: $('fileJson'), filePng: $('filePng'),
+  search: $('search'), hideShadow: $('hideShadow'), count: $('assetCount'), list: $('assetList'),
+  name: $('assetName'), meta: $('assetMeta'), dirWrap: $('dirWrap'), dirSel: $('dirSel'),
+  zoom: $('zoom'), zoomVal: $('zoomVal'), fps: $('fps'), fpsVal: $('fpsVal'),
+  showAnchor: $('showAnchor'), showAnomaly: $('showAnomaly'), playAll: $('btnPlayAll'),
+  previewWrap: $('previewWrap'), preview: $('preview'), previewInfo: $('previewInfo'),
+  rows: $('rows'), info: $('infoBar'), drop: $('dropOverlay'),
+};
+
+const state = {
+  img: null, pngRevoke: null,
+  assets: [],            // [{ name, rows: [{anim, dirs: Map<dir, Map<frame, rect>>}] }]
+  byName: new Map(),
+  sel: null,             // nama aset terpilih
+  selRow: null,          // anim terpilih untuk preview
+  dir: 0,
+  playingAnims: new Set(),
+  playT: 0,              // detik fraksi antar frame global
+  rafLast: 0,
+};
+
+const ANIM_ORDER = ['idle', 'walk', 'attack', 'death', 'rest', 'breached', 'static'];
+const DIR_LABEL = { 0:'SE↘',1:'S↓',2:'SW↙',3:'W←',4:'NW↖',5:'N↑',6:'NE↗',7:'E→' };
+const ANIM_FPS_HINT = { walk: 10, idle: 6, rest: 4, attack: 14, death: 10 };
+
+/* ============================ parsing atlas ============================ */
+
+function normalizeRect(r) {
+  // battle2: {x,y,w,h,anchorX,anchorY,ppv}; TP hash: frame:[x,y,w,h]; TP array: frame:{x,y,w,h}
+  let x, y, w, h, ax = 0.5, ay = 1, ppv = r.ppv ?? 1;
+  if (Array.isArray(r.frame)) [x, y, w, h] = r.frame;
+  else if (r.frame && typeof r.frame === 'object') ({ x, y, w, h } = r.frame);
+  else ({ x, y, w, h } = r);
+  if (typeof r.anchorX === 'number') ax = r.anchorX;
+  if (typeof r.anchorY === 'number') ay = r.anchorY;
+  if (r.pivot) { ax = r.pivot.x; ay = r.pivot.y; }
+  return { x, y, w, h, anchorX: ax, anchorY: ay, ppv };
+}
+
+/** Kelompokkan semua key rect menjadi aset → animasi → arah → frame. */
+function parseAtlas(doc) {
+  let entries;
+  if (doc.rects && typeof doc.rects === 'object') entries = Object.entries(doc.rects);
+  else if (Array.isArray(doc.frames)) entries = doc.frames.map((f) => [f.filename, f]);
+  else if (doc.frames && typeof doc.frames === 'object') entries = Object.entries(doc.frames);
+  else throw new Error('JSON tidak dikenali: tidak ada "rects" atau "frames"');
+
+  const assets = new Map();
+  const ensureAsset = (name) => {
+    let a = assets.get(name);
+    if (!a) { a = { name, rows: new Map() }; assets.set(name, a); } // rows: anim -> dir -> frame -> rect
+    return a;
+  };
+  const put = (a, anim, dir, frame, rect) => {
+    let d = a.rows.get(anim);
+    if (!d) { d = new Map(); a.rows.set(anim, d); }
+    let f = d.get(dir);
+    if (!f) { f = new Map(); d.set(dir, f); }
+    f.set(frame, rect);
+  };
+
+  for (const [key, raw] of entries) {
+    const rect = normalizeRect(raw);
+    let m;
+    // 1) <aset>_<dir>_<anim>_<frame>   (unit & siege: archer_attacker_0_attack_2)
+    if ((m = key.match(/^(.+)_(\d+)_([a-z]+)_(\d+)$/))) {
+      put(ensureAsset(m[1]), m[3], +m[2], +m[4], rect);
+      continue;
+    }
+    // 2) <aset>_<dir>_breached
+    if ((m = key.match(/^(.+)_(\d+)_breached$/))) {
+      put(ensureAsset(m[1]), 'breached', +m[2], 0, rect);
+      continue;
+    }
+    // 3) <base>_<idx>_<frame>  (struct_gatehouse_0_2, scatter_fauna_deer_3_4, tree_<var>_<f>)
+    if ((m = key.match(/^(.+)_(\d+)_(\d+)$/))) {
+      const base = m[1], idx = +m[2], frame = +m[3];
+      if (base === 'tree') put(ensureAsset('tree'), 'var ' + idx, 0, frame, rect);
+      // Slot fauna_* di atlas berisi frame klip `walk` (lihat mapFramesToGameKeys);
+      // key-nya hanya menyimpan arah+frame, jadi inspector yang memberi label walk.
+      else put(ensureAsset(base), base.startsWith('scatter_fauna_') ? 'walk' : 'idle', idx, frame, rect);
+      continue;
+    }
+    // 4) <base>_<idx>  (tree_8 statis, gshadow_struct_barracks_0..3, banner_…)
+    if ((m = key.match(/^(.+)_(\d+)$/))) {
+      put(ensureAsset(m[1]), 'static', 0, +m[2], rect);
+      continue;
+    }
+    // 5) tanpa suffix angka (scatter_grass_tuft, gshadow_scatter_fauna_deer)
+    put(ensureAsset(key), 'static', 0, 0, rect);
+  }
+
+  const out = [];
+  for (const a of assets.values()) {
+    // Konvensi game untuk unit: rect key `idle` berisi klip march/walk (dan `rest`
+    // berisi idle diam); field_medic memakai klip walk di key `idle`. Tampilkan
+    // sebagai `walk` supaya inspector tidak menyesatkan. Artileri (siege tanpa
+    // `rest`/`death`) memakai baris eksplisit: `idle` (diam), `walk` (bergerak —
+    // hanya ada bila aset membake klip walk), `attack`. Tanpa klip walk, artileri
+    // hanya `idle` + `attack` dan game memakai `idle` saat bergerak.
+    if (a.rows.has('idle') && (a.rows.has('rest') || a.rows.has('death'))) {
+      const idleRow = a.rows.get('idle');
+      a.rows.delete('idle');
+      a.rows.set('walk', idleRow);
+    }
+    const anims = [...a.rows.keys()].sort((x, y) => {
+      const ix = ANIM_ORDER.indexOf(x), iy = ANIM_ORDER.indexOf(y);
+      return (ix < 0 ? 99 : ix) - (iy < 0 ? 99 : iy) || x.localeCompare(y, undefined, { numeric: true });
+    });
+    const dirs = new Set();
+    let frames = 0, animCount = 0;
+    for (const an of anims) {
+      const d = a.rows.get(an);
+      if (an !== 'static') animCount++;
+      for (const [dir, f] of d) { dirs.add(dir); frames += f.size; }
+    }
+    // thumb: frame pertama yang ada
+    let thumb = null;
+    outer: for (const an of anims) for (const f of a.rows.get(an).values()) for (const r of f.values()) { thumb = r; break outer; }
+    out.push({ name: a.name, anims, rows: a.rows, dirs: [...dirs].sort((p, q) => p - q), frames, animCount, thumb });
+  }
+  out.sort((a, b) => a.name.localeCompare(b.name));
+  return { assets: out, totalRects: entries.length };
+}
+
+/* ============================ memuat data ============================ */
+
+function setStatus(msg, cls) { els.status.textContent = msg; els.status.className = cls || ''; }
+
+function setAtlas(doc, pngBlobUrl) {
+  const { assets, totalRects } = parseAtlas(doc);
+  if (!assets.length) throw new Error('tidak ada rect di atlas');
+  if (state.pngRevoke) { URL.revokeObjectURL(state.pngRevoke); state.pngRevoke = null; }
+  state.assets = assets;
+  state.byName = new Map(assets.map((a) => [a.name, a]));
+  state.sel = null; state.selRow = null; state.playingAnims.clear();
+
+  const img = new Image();
+  img.onload = () => {
+    state.img = img;
+    setStatus(`✔ ${assets.length} aset · ${totalRects} rect · sheet ${img.width}×${img.height}`, 'ok');
+    renderList();
+  };
+  img.onerror = () => setStatus('✖ PNG atlas gagal dimuat', 'err');
+  if (pngBlobUrl) { state.pngRevoke = pngBlobUrl; img.src = pngBlobUrl; }
+  else { state.img = null; setStatus(`⚠ ${assets.length} aset terparse — PNG gagal dimuat (cache/CORS). Muat ulang halaman dgn Ctrl+Shift+R, restart server, atau pilih "PNG lokal"`, 'err'); renderList(); }
+}
+
+/** Muat PNG atlas, dua lapis:
+ *  1. fetch fresh (cache:'reload' + cache-bust) → canvas bersih (tidak tainted).
+ *  2. Bila fetch gagal (CORS/cache/mixed-content): <img> polos TANPA crossOrigin —
+ *     pemuatan gambar biasa tidak melalui pemeriksaan CORS sama sekali. Canvas
+ *     jadi tainted, tapi inspector hanya MENGGAMBAR (tak pernah baca piksel),
+ *     jadi tetap berfungsi normal. */
+function loadImgElement(url) {
+  return new Promise((resolve, reject) => {
+    const probe = new Image();
+    probe.onload = () => resolve(url);
+    probe.onerror = () => reject(new Error('gambar gagal dimuat (server tidak terjangkau / mixed-content https→http)'));
+    probe.src = url;
+  });
+}
+
+async function loadPngFromUrl(url) {
+  const bust = url + (url.includes('?') ? '&' : '?') + 't=' + Date.now();
+  try {
+    const res = await fetch(bust, { cache: 'reload' });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const blob = await res.blob();
+    return URL.createObjectURL(blob);
+  } catch (e) {
+    console.warn('[atlas-inspector] fetch PNG gagal, fallback <img> polos:', e);
+    await loadImgElement(bust);
+    return bust;
+  }
+}
+
+async function loadFromServer() {
+  const base = els.base.value.replace(/\/+$/, '');
+  const id = els.theme.value;
+  if (!id) { setStatus('pilih tema dulu', 'err'); return; }
+  localStorage.setItem('atlasinsp_base', base);
+  localStorage.setItem('atlasinsp_theme', id);
+  setStatus('memuat…');
+  try {
+    const res = await fetch(`${base}/api/voxel-themes/${encodeURIComponent(id)}/atlas.json?t=${Date.now()}`, { cache: 'reload' });
+    if (!res.ok) throw new Error(`atlas.json ${res.status} (apakah tema sudah di-bake?)`);
+    const doc = await res.json();
+    let pngUrl = null, pngErr = null;
+    try { pngUrl = await loadPngFromUrl(`${base}/api/voxel-themes/${encodeURIComponent(id)}/atlas.png`); }
+    catch (e) { pngErr = e?.message || String(e); }
+    setAtlas(doc, pngUrl);
+    if (!pngUrl) setStatus(`${els.status.textContent} · alasan PNG: ${pngErr ?? '?'}`, 'err');
+  } catch (e) {
+    setStatus('✖ ' + e.message, 'err');
+  }
+}
+
+async function loadThemeList() {
+  const base = els.base.value.replace(/\/+$/, '');
+  setStatus('mengambil daftar tema…');
+  try {
+    const res = await fetch(`${base}/api/voxel-themes`, { cache: 'reload' });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const data = await res.json();
+    const themes = Array.isArray(data) ? data : (data.themes || []);
+    els.theme.innerHTML = '';
+    for (const t of themes) {
+      const opt = document.createElement('option');
+      opt.value = t.id ?? t.themeId ?? t.name;
+      const bake = t.hasBakedAtlas ? (t.atlasUpToDate ? '' : ' (perlu re-bake)') : ' (belum ada atlas)';
+      opt.textContent = (t.name || t.id) + bake;
+      els.theme.appendChild(opt);
+    }
+    const saved = localStorage.getItem('atlasinsp_theme');
+    if (saved && themes.some((t) => (t.id ?? t.name) === saved)) els.theme.value = saved;
+    setStatus(`✔ ${themes.length} tema`, 'ok');
+  } catch (e) {
+    setStatus('✖ gagal ambil tema: ' + e.message + ' (CORS/server mati? pakai file lokal)', 'err');
+  }
+}
+
+/* ============================ panel kiri ============================ */
+
+function renderList() {
+  const q = els.search.value.trim().toLowerCase();
+  const hideShadow = els.hideShadow.checked;
+  els.list.innerHTML = '';
+  let shown = 0;
+  for (const a of state.assets) {
+    if (hideShadow && a.name.startsWith('gshadow')) continue;
+    if (q && !a.name.toLowerCase().includes(q)) continue;
+    shown++;
+    const li = document.createElement('li');
+    li.dataset.name = a.name;
+    if (a.name === state.sel) li.classList.add('sel');
+    const th = document.createElement('canvas'); th.className = 'thumb'; th.width = 42; th.height = 42;
+    if (state.img && a.thumb) drawThumb(th, a.thumb);
+    const box = document.createElement('div'); box.style.minWidth = '0';
+    const nm = document.createElement('div'); nm.className = 'nm'; nm.textContent = a.name; nm.title = a.name;
+    const sub = document.createElement('div'); sub.className = 'sub';
+    sub.textContent = `${a.animCount} anim · ${a.dirs.length} arah`;
+    box.append(nm, sub);
+    const badge = document.createElement('span'); badge.className = 'badge'; badge.textContent = a.frames;
+    li.append(th, box, badge);
+    li.onclick = () => selectAsset(a.name);
+    els.list.appendChild(li);
+  }
+  els.count.textContent = `${shown} aset`;
+}
+
+function drawThumb(canvas, rect) {
+  const ctx = canvas.getContext('2d');
+  ctx.imageSmoothingEnabled = false;
+  const z = Math.min(canvas.width / rect.w, canvas.height / rect.h, 8);
+  const w = Math.max(1, rect.w * z), h = Math.max(1, rect.h * z);
+  ctx.drawImage(state.img, rect.x, rect.y, rect.w, rect.h, (canvas.width - w) / 2, (canvas.height - h) / 2, w, h);
+}
+
+/* ============================ panel tengah ============================ */
+
+function selectAsset(name) {
+  state.sel = name;
+  state.selRow = null;
+  state.playingAnims.clear();
+  const a = state.byName.get(name);
+  // arah default: 0 kalau ada, else arah pertama
+  state.dir = a.dirs.includes(0) ? 0 : (a.dirs[0] ?? 0);
+  // zoom auto-fit terhadap frame terbesar
+  let maxDim = 1;
+  for (const an of a.anims) for (const f of a.rows.get(an).values()) for (const r of f.values()) maxDim = Math.max(maxDim, r.w, r.h);
+  const fit = Math.round(Math.min(4, 170 / maxDim) * 100);
+  els.zoom.value = Math.max(10, Math.min(400, fit));
+  for (const li of els.list.children) li.classList.toggle('sel', li.dataset.name === name);
+  renderAssetView();
+}
+
+function currentFrames(a, anim, dir) {
+  const d = a.rows.get(anim);
+  if (!d) return null;
+  const f = d.has(dir) ? d.get(dir) : (d.size === 1 ? [...d.values()][0] : null);
+  return f;
+}
+
+function renderAssetView() {
+  const a = state.byName.get(state.sel);
+  els.rows.innerHTML = '';
+  els.previewWrap.style.display = 'none';
+  if (!a) return;
+
+  els.name.textContent = a.name;
+  const unitHint = a.dirs.length === 8 ? ' (dir8)' : (a.dirs.length === 4 ? ' (4 sudut)' : '');
+  els.meta.textContent = `${a.animCount} animasi · ${a.dirs.length} arah${unitHint} · ${a.frames} rect`;
+
+  // selector arah
+  els.dirWrap.style.display = a.dirs.length > 1 ? '' : 'none';
+  els.dirSel.innerHTML = '';
+  const maxDir = Math.max(0, ...a.dirs);
+  for (let d = 0; d <= maxDir; d++) {
+    const chip = document.createElement('span');
+    chip.className = 'dirchip' + (d === state.dir ? ' sel' : '') + (a.dirs.includes(d) ? '' : ' empty');
+    const lbl = a.dirs.length === 8 ? `${d} ${DIR_LABEL[d] || ''}` : `${d}`;
+    chip.textContent = lbl;
+    chip.title = a.dirs.includes(d) ? `arah ${d}` : `arah ${d} tidak ada di atlas`;
+    chip.onclick = () => { state.dir = d; state.selRow = null; state.playingAnims.clear(); renderAssetView(); };
+    els.dirSel.appendChild(chip);
+  }
+
+  const z = els.zoom.value / 100;
+  let anyWarn = false;
+
+  for (const anim of a.anims) {
+    const fmap = currentFrames(a, anim, state.dir);
+    if (!fmap) continue; // animasi ini tidak punya arah terpilih → lewati (dianggap beda keluarga arah)
+    const idxs = [...fmap.keys()];
+    const maxF = Math.max(...idxs);
+    const ref = fmap.get(Math.min(...idxs));
+    const rowEl = document.createElement('div'); rowEl.className = 'animrow';
+
+    // --- kepala baris
+    const head = document.createElement('div'); head.className = 'rowhead';
+    const an = document.createElement('div'); an.className = 'an'; an.textContent = anim;
+    an.title = 'klik: pratinjau animasi ini berjalan';
+    an.onclick = () => { state.selRow = { anim }; state.playingAnims.add(anim); renderAssetView(); };
+    const cnt = document.createElement('div'); cnt.className = 'cnt';
+    cnt.textContent = `${fmap.size} frame${fmap.size !== maxF + 1 ? ` (0..${maxF}, ada lubang)` : ''}`;
+    if (ANIM_FPS_HINT[anim]) cnt.textContent += ` · ~${ANIM_FPS_HINT[anim]} fps`;
+    const btn = document.createElement('button'); btn.className = 'ghost small'; btn.textContent = '▶ main';
+    btn.onclick = () => {
+      state.selRow = { anim };
+      if (state.playingAnims.has(anim)) state.playingAnims.delete(anim); else state.playingAnims.add(anim);
+      renderAssetView();
+    };
+    head.append(an, cnt, btn);
+
+    // --- strip frame
+    const strip = document.createElement('div'); strip.className = 'strip';
+    let rowWarn = 0;
+    for (let i = 0; i <= maxF; i++) {
+      const rect = fmap.get(i);
+      const cell = document.createElement('div');
+      if (!rect) {
+        cell.className = 'missing'; cell.textContent = '✗ ' + i;
+        cell.title = `frame ${i} hilang untuk anim "${anim}" arah ${state.dir}`;
+        strip.appendChild(cell);
+        rowWarn++; continue;
+      }
+      const anomalous = els.showAnomaly.checked && ref && (
+        rect.w !== ref.w || rect.h !== ref.h ||
+        Math.abs(rect.anchorX - ref.anchorX) > 0.02 || Math.abs(rect.anchorY - ref.anchorY) > 0.02);
+      if (anomalous) rowWarn++;
+      cell.className = 'cell' + (anomalous ? ' warn' : '');
+      const cv = document.createElement('canvas');
+      cv.width = Math.max(1, Math.round(rect.w * z));
+      cv.height = Math.max(1, Math.round(rect.h * z));
+      const key = `${a.name} | ${anim} | arah ${state.dir} | frame ${i}`;
+      cv.title = `${key}\nrect: x=${rect.x} y=${rect.y} w=${rect.w} h=${rect.h}\nanchor: ${rect.anchorX.toFixed(3)}, ${rect.anchorY.toFixed(3)} · ppv ${rect.ppv}`;
+      if (state.img) {
+        const ctx = cv.getContext('2d');
+        ctx.imageSmoothingEnabled = false;
+        ctx.drawImage(state.img, rect.x, rect.y, rect.w, rect.h, 0, 0, cv.width, cv.height);
+        if (els.showAnchor.checked) {
+          ctx.fillStyle = '#ff5d5d';
+          ctx.strokeStyle = '#fff'; ctx.lineWidth = 1;
+          ctx.beginPath();
+          ctx.arc(rect.anchorX * cv.width, rect.anchorY * cv.height, Math.max(2.5, cv.width * 0.03), 0, Math.PI * 2);
+          ctx.fill(); ctx.stroke();
+        }
+      } else {
+        cv.style.opacity = .25;
+      }
+      cv.onclick = () => {
+        els.info.innerHTML = `<b>${key}</b> <span>rect:</span> <b>x=${rect.x}, y=${rect.y}</b> <span>·</span> <b>${rect.w}×${rect.h}px</b> <span>·</span> <span>anchor</span> <b>${rect.anchorX.toFixed(3)}, ${rect.anchorY.toFixed(3)}</b> <span>·</span> <span>ppv</span> <b>${rect.ppv}</b>`;
+      };
+      const fidx = document.createElement('div'); fidx.className = 'fidx'; fidx.textContent = i;
+      cell.append(cv, fidx);
+      cell.dataset.frame = i;
+      strip.appendChild(cell);
+    }
+
+    if (rowWarn) {
+      anyWarn = true;
+      const wt = document.createElement('div'); wt.className = 'warnTxt';
+      wt.textContent = `⚠ ${rowWarn} frame beda ukuran/anchor/hilang`;
+      head.appendChild(wt);
+    }
+    rowEl.append(head, strip);
+    if (state.selRow && state.selRow.anim === anim) rowEl.classList.add('selRow');
+    els.rows.appendChild(rowEl);
+  }
+  if (anyWarn) els.info.textContent = '⚠ kuning = w/h/anchor berbeda dari frame pertama baris itu · merah = frame hilang. Itu penyebab umum animasi "aneh"/patah-patah.';
+}
+
+/* ============================ playback loop ============================ */
+
+function tick(ts) {
+  requestAnimationFrame(tick);
+  if (!state.img || !state.sel) return;
+  if (!state.playingAnims.size && !state.selRow) return;
+  const dt = Math.min(0.1, (ts - (state.rafLast || ts)) / 1000);
+  state.rafLast = ts;
+  state.playT += dt;
+  const fps = +els.fps.value;
+
+  const a = state.byName.get(state.sel);
+  const step = (anim) => {
+    const fmap = currentFrames(a, anim, state.dir);
+    if (!fmap) return null;
+    const idxs = [...fmap.keys()].sort((x, y) => x - y);
+    const n = idxs.length;
+    const i = idxs[Math.floor(state.playT * fps) % n];
+    return { rect: fmap.get(i), frame: i };
+  };
+
+  // outline sel yang sedang main di tiap baris
+  for (const rowEl of els.rows.querySelectorAll('.animrow')) {
+    const animName = rowEl.querySelector('.rowhead .an').textContent;
+    const playing = state.playingAnims.has(animName) || (state.selRow && state.selRow.anim === animName);
+    const cur = playing ? step(animName) : null;
+    rowEl.querySelectorAll('.cell').forEach((c) => c.classList.toggle('cur', !!cur && +c.dataset.frame === cur.frame));
+  }
+
+  // preview besar
+  if (state.selRow) {
+    const r = step(state.selRow.anim);
+    if (r) {
+      const pv = els.preview, ctx = pv.getContext('2d');
+      ctx.imageSmoothingEnabled = false;
+      ctx.clearRect(0, 0, pv.width, pv.height);
+      const z = Math.min(pv.width / r.rect.w, pv.height / r.rect.h, 6);
+      const w = r.rect.w * z, h = r.rect.h * z;
+      ctx.drawImage(state.img, r.rect.x, r.rect.y, r.rect.w, r.rect.h, (pv.width - w) / 2, (pv.height - h) / 2, w, h);
+      ctx.fillStyle = '#ff5d5d'; ctx.strokeStyle = '#fff'; ctx.lineWidth = 1.5;
+      ctx.beginPath();
+      ctx.arc((pv.width - w) / 2 + r.rect.anchorX * w, (pv.height - h) / 2 + r.rect.anchorY * h, 4, 0, Math.PI * 2);
+      ctx.fill(); ctx.stroke();
+      els.previewWrap.style.display = '';
+      const dirLbl = a.dirs.length === 8 ? ` ${DIR_LABEL[state.dir] || ''}` : '';
+      els.previewInfo.textContent = `${state.sel}\n${state.selRow.anim} · frame ${r.frame}/${[...currentFrames(a, state.selRow.anim, state.dir).keys()].sort((x, y) => x - y).length - 1} · arah ${state.dir}${dirLbl}\n${fps} fps`;
+    }
+  }
+}
+requestAnimationFrame(tick);
+
+/* ============================ wiring ============================ */
+
+els.load.onclick = loadFromServer;
+els.theme.onfocus = () => { if (els.theme.options.length <= 1) loadThemeList(); };
+els.base.onchange = () => { localStorage.setItem('atlasinsp_base', els.base.value); els.theme.innerHTML = '<option value="">— muat daftar tema —</option>'; };
+els.custom.onclick = async () => {
+  const url = prompt('URL lengkap file atlas JSON:\n(PNG dicari otomatis di path yang sama, .json → .png)', localStorage.getItem('atlasinsp_custom') || '');
+  if (!url) return;
+  localStorage.setItem('atlasinsp_custom', url);
+  setStatus('memuat…');
+  try {
+    const res = await fetch(url, { cache: 'reload' });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const doc = await res.json();
+    let pngUrl = null;
+    try { pngUrl = await loadPngFromUrl(url.replace(/\.json(\?.*)?$/, '.png')); } catch (e) { console.warn(e); }
+    setAtlas(doc, pngUrl);
+  } catch (e) { setStatus('✖ ' + e.message, 'err'); }
+};
+els.pickJson.onclick = () => els.fileJson.click();
+els.pickPng.onclick = () => els.filePng.click();
+// lastDoc = JSON atlas terakhir, dipakai kalau PNG dipilih belakangan
+let lastDoc = null;
+function applyAtlas(doc, pngBlobUrl) { lastDoc = doc; setAtlas(doc, pngBlobUrl); }
+
+els.fileJson.onchange = async () => {
+  const f = els.fileJson.files[0];
+  if (!f) return;
+  try {
+    applyAtlas(JSON.parse(await f.text()), null);
+    setStatus('JSON terparse — sekarang pilih / drop PNG atlasnya', 'err');
+  } catch (e) { setStatus('✖ JSON: ' + e.message, 'err'); }
+};
+els.filePng.onchange = () => {
+  const f = els.filePng.files[0];
+  if (!f) return;
+  if (!lastDoc) { setStatus('pilih JSON atlas dulu, baru PNG-nya', 'err'); return; }
+  applyAtlas(lastDoc, URL.createObjectURL(f));
+};
+
+els.search.oninput = renderList;
+els.hideShadow.onchange = renderList;
+els.zoom.oninput = () => { els.zoomVal.textContent = els.zoom.value + '%'; renderAssetView(); };
+els.fps.oninput = () => { els.fpsVal.textContent = els.fps.value; };
+els.showAnchor.onchange = renderAssetView;
+els.showAnomaly.onchange = renderAssetView;
+els.playAll.onclick = () => {
+  const a = state.byName.get(state.sel);
+  if (!a) return;
+  state.selRow = { anim: a.anims[0] };
+  const allPlaying = a.anims.every((x) => state.playingAnims.has(x));
+  state.playingAnims = new Set(allPlaying ? [] : a.anims);
+  renderAssetView();
+};
+
+// drag & drop JSON + PNG
+window.addEventListener('dragover', (e) => { e.preventDefault(); els.drop.classList.add('show'); });
+window.addEventListener('dragleave', (e) => { if (!e.relatedTarget) els.drop.classList.remove('show'); });
+window.addEventListener('drop', async (e) => {
+  e.preventDefault(); els.drop.classList.remove('show');
+  const files = [...e.dataTransfer.files];
+  const jf = files.find((f) => f.name.endsWith('.json'));
+  const pf = files.find((f) => f.name.endsWith('.png'));
+  try {
+    if (jf) {
+      const doc = JSON.parse(await jf.text());
+      const pngUrl = pf ? URL.createObjectURL(pf) : null;
+      applyAtlas(doc, pngUrl);
+      if (!pngUrl) setStatus('JSON terparse — sekarang drop / pilih PNG atlasnya', 'err');
+    } else if (pf && lastDoc) {
+      applyAtlas(lastDoc, URL.createObjectURL(pf));
+    } else if (pf) {
+      setStatus('drop JSON atlas dulu, baru PNG-nya', 'err');
+    }
+  } catch (err) { setStatus('✖ ' + err.message, 'err'); }
+});
+
+/* init: pilih base server, isi input, ambil daftar tema */
+async function pickBase() {
+  const saved = localStorage.getItem('atlasinsp_base') || '';
+  // Halaman dilayani server battle2 sendiri? → pakai origin yang SAMA; semua
+  // fetch jadi same-origin dan CORS tidak pernah berperan. Ingat:
+  // 'localhost:3000' dan '127.0.0.1:3000' adalah DUA origin berbeda —
+  // jangan sampai field base memakai ejaan host yang beda dari halaman.
+  if (location.protocol.startsWith('http')) {
+    try {
+      const r = await fetch('/api/health');
+      if (r.ok) return location.origin;
+    } catch { /* bukan origin battle2 (mis. vite :5173) → lanjut */ }
+    // ejaan host beda tapi port sama dengan halaman → samakan ke origin halaman
+    try {
+      if (saved && new URL(saved).port === location.port) return location.origin;
+    } catch { /* saved rusak → pakai apa adanya */ }
+  }
+  return saved || 'http://127.0.0.1:3000';
+}
+
+(async () => {
+  els.base.value = await pickBase();
+  localStorage.setItem('atlasinsp_base', els.base.value);
+  els.zoomVal.textContent = els.zoom.value + '%';
+  await loadThemeList();
+})();
+</script>
+</body>
+</html>

@@ -433,8 +433,135 @@ export function buildContinuousLandscape(
   gen.hillHeight = Math.max(0, Math.min(2, gen.hillHeight));
   gen.riverCount = Math.max(0, Math.min(2, Math.round(gen.riverCount)));
   gen.riverWidth = Math.max(10, Math.min(40, gen.riverWidth));
+  gen.archipelago = !!gen.archipelago;
+  gen.islandCount = Math.max(1, Math.min(8, Math.round(gen.islandCount)));
+  gen.islandSize = Math.max(40, Math.min(300, gen.islandSize));
+  gen.cliffHeight = Math.max(2, Math.min(20, gen.cliffHeight));
+  // Dasar galian danau/laut harus selalu di bawah level air supaya danau benar-benar berair.
+  const deepFloor = Math.min(-gen.lakeDepth, gen.waterLevel - 0.5);
   // Hash lokal ber-seed untuk semua hash2d di dalam fungsi ini (pohon/scatter/danau/sungai).
   const sh = (a: number, b: number) => hash2d(a + gen.seed * 104729, b + gen.seed * 7919);
+
+  // Pulau metaball: bentuk organik (lekuk + semenanjung), bukan kotak.
+  // - Mode Pulau (islandMode): 1 pulau alami di tengah peta (menang atas mode kepulauan).
+  // - Mode Kepulauan (archipelago): beberapa pulau di grid ber-jitter, dipisah laut.
+  interface IslandLobe { x: number; y: number; r: number }
+  const singleIsland = !!gen.islandMode;
+  const useArchipelago = !!gen.archipelago && !singleIsland;
+  const islandWarpAmt = worldSize * 0.045;
+  const archIslands: { x: number; y: number; r: number; lobes: IslandLobe[] }[] = [];
+  if (singleIsland || useArchipelago) {
+    const ihsh = (a: number, b: number) => sh(a + 911, b + 577);
+    const addIsland = (i: number, cx: number, cy: number, radius: number) => {
+      const lobes: IslandLobe[] = [];
+      lobes.push({
+        x: cx + (ihsh(i * 7 + 1, 7) - 0.5) * radius * 0.25,
+        y: cy + (ihsh(i * 7 + 2, 11) - 0.5) * radius * 0.25,
+        r: radius * (0.82 + ihsh(i * 7 + 3, 13) * 0.14),
+      });
+      const lobeCount = 5 + Math.floor(ihsh(i * 7 + 4, 17) * 3);
+      const rot = ihsh(i * 7 + 5, 19) * Math.PI * 2;
+      for (let k = 0; k < lobeCount; k++) {
+        const ang = rot + (k / lobeCount) * Math.PI * 2 + (ihsh(i * 29 + k * 3, 23) - 0.5) * 0.9;
+        const dist = radius * (0.26 + ihsh(i * 31 + k * 3, 29) * 0.26);
+        const lr = radius * (0.30 + ihsh(i * 37 + k * 3, 31) * 0.26);
+        lobes.push({ x: cx + Math.cos(ang) * dist, y: cy + Math.sin(ang) * dist, r: lr });
+      }
+      // Semenanjung asimetris supaya garis pantai tidak bulat simetris.
+      const penCount = 2 + Math.floor(ihsh(i * 41 + 2, 37) * 2);
+      for (let k = 0; k < penCount; k++) {
+        const ang = rot + ihsh(i * 43 + k * 5, 41) * Math.PI * 2;
+        const dist = radius * (0.52 + ihsh(i * 47 + k * 5, 43) * 0.24);
+        const lr = radius * (0.24 + ihsh(i * 53 + k * 5, 47) * 0.16);
+        lobes.push({ x: cx + Math.cos(ang) * dist, y: cy + Math.sin(ang) * dist, r: lr });
+      }
+      archIslands.push({ x: cx, y: cy, r: radius * 1.3, lobes });
+    };
+    if (singleIsland) {
+      // Pulau tunggal: bentuk lebar & alami supaya muat 2 benteng perang.
+      // Ukuran diatur "Ukuran Pulau" (60..300); "Lebar Laut Tepi" membatasi maksimum.
+      const sizeT = (Math.max(60, Math.min(300, gen.islandSize)) - 60) / 240;
+      const seaCap = worldSize * 0.5 - Math.max(gen.islandWidth, 20) - worldSize * 0.02;
+      const targetR = Math.min(worldSize * (0.16 + 0.24 * sizeT), seaCap);
+      const RI = Math.max(worldSize * 0.10, targetR / 0.84);
+      const cx = worldSize * 0.5 + (ihsh(3, 41) - 0.5) * worldSize * 0.03;
+      const cy = worldSize * 0.5 + (ihsh(5, 59) - 0.5) * worldSize * 0.03;
+      const lobes: IslandLobe[] = [];
+      lobes.push({
+        x: cx + (ihsh(1, 7) - 0.5) * RI * 0.10,
+        y: cy + (ihsh(2, 11) - 0.5) * RI * 0.10,
+        r: RI * 0.80,
+      });
+      const ringCount = 8 + Math.floor(ihsh(4, 17) * 3);
+      const rot = ihsh(5, 19) * Math.PI * 2;
+      for (let k = 0; k < ringCount; k++) {
+        const ang = rot + (k / ringCount) * Math.PI * 2 + (ihsh(29 + k * 3, 23) - 0.5) * 0.45;
+        const dist = RI * (0.46 + ihsh(31 + k * 3, 29) * 0.14);
+        const lr = RI * (0.44 + ihsh(37 + k * 3, 31) * 0.18);
+        lobes.push({ x: cx + Math.cos(ang) * dist, y: cy + Math.sin(ang) * dist, r: lr });
+      }
+      // Semenanjung asimetris supaya garis pantai tidak bulat simetris.
+      const penCount = 2 + Math.floor(ihsh(41 + 2, 37) * 2);
+      for (let k = 0; k < penCount; k++) {
+        const ang = rot + ihsh(43 + k * 5, 41) * Math.PI * 2;
+        const dist = RI * (0.72 + ihsh(47 + k * 5, 43) * 0.14);
+        const lr = RI * (0.24 + ihsh(53 + k * 5, 47) * 0.12);
+        lobes.push({ x: cx + Math.cos(ang) * dist, y: cy + Math.sin(ang) * dist, r: lr });
+      }
+      archIslands.push({ x: cx, y: cy, r: RI * 1.2, lobes });
+    } else {
+      const edgeMargin = 70;
+      const cols = Math.ceil(Math.sqrt(gen.islandCount));
+      const rows = Math.ceil(gen.islandCount / cols);
+      const cellW = (worldSize - edgeMargin * 2) / cols;
+      const cellH = (worldSize - edgeMargin * 2) / rows;
+      const maxR = Math.max(40, Math.min(cellW, cellH) * 0.6);
+      for (let i = 0; i < gen.islandCount; i++) {
+        const col = i % cols;
+        const row = Math.floor(i / cols);
+        const cx = edgeMargin + (col + 0.5) * cellW + (ihsh(i * 13 + 3, 41) - 0.5) * cellW * 0.08;
+        const cy = edgeMargin + (row + 0.5) * cellH + (ihsh(i * 13 + 3, 59) - 0.5) * cellH * 0.08;
+        const radius = Math.max(30, Math.min(gen.islandSize, maxR)) * (0.86 + ihsh(i * 17 + 5, 83) * 0.14);
+        addIsland(i, cx, cy, radius);
+      }
+    }
+  }
+  // Field metaball pulau (0 = laut, makin besar = makin ke tengah daratan).
+  // Mode pulau tunggal diberi distorsi noise supaya garis pantai berlekuk alami.
+  const islandFieldAt = (wx: number, wy: number): number => {
+    let sx = wx;
+    let sy = wy;
+    if (singleIsland) {
+      sx += (smoothNoise(wx * 0.007 + 11, wy * 0.007 + 3, gen.seed + 101) - 0.5) * islandWarpAmt * 2;
+      sy += (smoothNoise(wx * 0.007 + 37, wy * 0.007 + 19, gen.seed + 211) - 0.5) * islandWarpAmt * 2;
+    }
+    let sum = 0;
+    for (let ii = 0; ii < archIslands.length; ii++) {
+      const lobes = archIslands[ii].lobes;
+      for (let bi = 0; bi < lobes.length; bi++) {
+        const lb = lobes[bi];
+        const dx = sx - lb.x;
+        const dy = sy - lb.y;
+        const d2 = (dx * dx + dy * dy) / (lb.r * lb.r);
+        if (d2 < 1) {
+          const k = 1 - d2;
+          sum += k * k;
+        }
+      }
+    }
+    return sum;
+  };
+  // Danau di mode pulau tunggal harus muat di dalam daratan (tidak bocor ke laut).
+  const lakeFitsIsland = (cx: number, cy: number, radius: number): boolean => {
+    if (!singleIsland) return true;
+    if (islandFieldAt(cx, cy) < 0.5) return false;
+    const rr = radius * 1.75;
+    for (let a = 0; a < 8; a++) {
+      const ang = (a / 8) * Math.PI * 2;
+      if (islandFieldAt(cx + Math.cos(ang) * rr, cy + Math.sin(ang) * rr) < 0.5) return false;
+    }
+    return true;
+  };
 
   // Batas kota dipakai lebih awal (penghindar danau & sungai prosedural).
   const townBounds: FortressBounds[] =
@@ -493,32 +620,73 @@ export function buildContinuousLandscape(
   };
   const lakes: LakeBlob[] = [];
   {
-    const lakeOuterR = gen.lakeRadius * 1.75;
+    // Radius efektif dibatasi agar danau muat di peta kecil; nilai UI tetap disimpan di gen.
+    const baseLakeRadius = Math.min(gen.lakeRadius, Math.max(40, worldSize * 0.13));
+    // Pad benteng default hanya ada saat map tidak mendefinisikan townBounds sendiri.
+    // Map dengan townBounds eksplisit (Sandbox/Skirmish) tidak boleh diblokir area ini.
+    const usingDefaultTown = !map.townBounds;
     const padRect = { minX: 400, minY: 100, maxX: 910, maxY: 665 };
-    const avoid: { x: number; y: number; r: number }[] = [
-      ...townBounds.map((tb) => ({ x: (tb.minX + tb.maxX) / 2, y: (tb.minY + tb.maxY) / 2, r: Math.max(tb.maxX - tb.minX, tb.maxY - tb.minY) / 2 + lakeOuterR + 60 })),
-      { x: (padRect.minX + padRect.maxX) / 2, y: (padRect.minY + padRect.maxY) / 2, r: Math.max(padRect.maxX - padRect.minX, padRect.maxY - padRect.minY) / 2 + lakeOuterR + 60 },
-      { x: map.attackerSpawn.x, y: map.attackerSpawn.y, r: lakeOuterR + 60 },
-      { x: map.defenderSpawn.x, y: map.defenderSpawn.y, r: lakeOuterR + 60 },
-    ];
-    // Margin agar seluruh lobe (termasuk lengan) tetap di dalam batas peta —
-    // kalau menembus border heightmap, kontur poligon terpotong garis lurus.
-    const lakeMargin = Math.min(lakeOuterR + 8, worldSize * 0.44);
-    const span = Math.max(40, worldSize - lakeMargin * 2);
-    for (let li = 0; li < gen.lakeCount; li++) {
-      let placed = false;
-      for (let attempt = 0; attempt < 40 && !placed; attempt++) {
-        const cx = lakeMargin + sh(li * 7 + attempt * 13 + 1, 11) * span;
-        const cy = lakeMargin + sh(li * 7 + attempt * 13 + 1, 29) * span;
-        const clear =
-          avoid.every((a) => Math.hypot(cx - a.x, cy - a.y) > a.r) &&
-          lakes.every((l) => Math.hypot(cx - l.x, cy - l.y) > (l.r + lakeOuterR) * 0.9);
-        if (clear) {
-          lakes.push(makeLakeBlob(cx, cy, gen.lakeRadius, li));
-          placed = true;
+    const placeLakes = (radius: number): LakeBlob[] => {
+      const outerR = radius * 1.75;
+      const avoid: { x: number; y: number; r: number }[] = [
+        ...townBounds.map((tb) => ({ x: (tb.minX + tb.maxX) / 2, y: (tb.minY + tb.maxY) / 2, r: Math.max(tb.maxX - tb.minX, tb.maxY - tb.minY) / 2 + outerR + 25 })),
+        ...(usingDefaultTown
+          ? [{ x: (padRect.minX + padRect.maxX) / 2, y: (padRect.minY + padRect.maxY) / 2, r: Math.max(padRect.maxX - padRect.minX, padRect.maxY - padRect.minY) / 2 + outerR + 25 }]
+          : []),
+        { x: map.attackerSpawn.x, y: map.attackerSpawn.y, r: outerR + 25 },
+        { x: map.defenderSpawn.x, y: map.defenderSpawn.y, r: outerR + 25 },
+      ];
+      // Margin agar seluruh lobe (termasuk lengan) tetap di dalam batas peta —
+      // kalau menembus border heightmap, kontur poligon terpotong garis lurus.
+      const lakeMargin = Math.min(outerR + 8, worldSize * 0.44);
+      const span = Math.max(40, worldSize - lakeMargin * 2);
+      const placedLakes: LakeBlob[] = [];
+      const clearAt = (cx: number, cy: number) =>
+        avoid.every((a) => Math.hypot(cx - a.x, cy - a.y) > a.r) &&
+        placedLakes.every((l) => Math.hypot(cx - l.x, cy - l.y) > (l.r + outerR) * 0.9) &&
+        lakeFitsIsland(cx, cy, radius);
+      for (let li = 0; li < gen.lakeCount; li++) {
+        let placed = false;
+        for (let attempt = 0; attempt < 160 && !placed; attempt++) {
+          const cx = lakeMargin + sh(li * 7 + attempt * 13 + 1, 11) * span;
+          const cy = lakeMargin + sh(li * 7 + attempt * 13 + 1, 29) * span;
+          if (clearAt(cx, cy)) {
+            placedLakes.push(makeLakeBlob(cx, cy, radius, li));
+            placed = true;
+          }
+        }
+        if (!placed) {
+          // Fallback deterministik: pilih titik grid dengan jarak aman terbesar.
+          let best: { cx: number; cy: number; score: number } | null = null;
+          const grid = 24;
+          for (let gy = 0; gy <= grid; gy++) {
+            for (let gx = 0; gx <= grid; gx++) {
+                              const cx = lakeMargin + (gx / grid) * span;
+                const cy = lakeMargin + (gy / grid) * span;
+                if (!lakeFitsIsland(cx, cy, radius)) continue;
+                let score = Infinity;
+              for (const a of avoid) score = Math.min(score, Math.hypot(cx - a.x, cy - a.y) - a.r);
+              for (const l of placedLakes) score = Math.min(score, Math.hypot(cx - l.x, cy - l.y) - (l.r + outerR) * 0.9);
+              if (!best || score > best.score) best = { cx, cy, score };
+            }
+          }
+          if (best && best.score > 0) {
+            placedLakes.push(makeLakeBlob(best.cx, best.cy, radius, li));
+            placed = true;
+          }
         }
       }
+      return placedLakes;
+    };
+    let bestLakes = placeLakes(baseLakeRadius);
+    if (bestLakes.length < gen.lakeCount) {
+      for (const scale of [0.8, 0.65, 0.5, 0.35]) {
+        const candidate = placeLakes(Math.max(24, baseLakeRadius * scale));
+        if (candidate.length > bestLakes.length) bestLakes = candidate;
+        if (bestLakes.length >= gen.lakeCount) break;
+      }
     }
+    lakes.push(...bestLakes);
   }
 
   const sampledRivers = [
@@ -556,15 +724,16 @@ export function buildContinuousLandscape(
       const wx = (ix / (heightSize - 1)) * worldSize;
       const wy = (iy / (heightSize - 1)) * worldSize;
       const idx = iy * heightSize + ix;
+      const hasCustomHeight = !!map.heightmap && map.heightmap.length === heightSize * heightSize;
 
       // Base heightmap: user sculpted or procedural rolling Chinese hills
-      let h = map.heightmap?.[idx] ?? (
-        (smoothNoise(wx * 0.006, wy * 0.006, gen.seed) * 12 +
-          smoothNoise(wx * 0.018, wy * 0.018, gen.seed) * 4) * gen.hillHeight
-      );
+      let h = hasCustomHeight
+        ? map.heightmap![idx]
+        : (smoothNoise(wx * 0.006, wy * 0.006, gen.seed) * 12 +
+            smoothNoise(wx * 0.018, wy * 0.018, gen.seed) * 4) * gen.hillHeight;
 
       // Level fortress & outer moat terrace so walls and courtyard roads sit crisp & continuous
-      if (!map.heightmap) {
+      if (!hasCustomHeight) {
         const inCitadelPad = wx >= 400 && wx <= 910 && wy >= 100 && wy <= 665;
         if (inCitadelPad) {
           h = h * 0.15 + 6.5;
@@ -605,35 +774,58 @@ export function buildContinuousLandscape(
         h -= trenchFactor * 1.4;
       }
 
-      // PLAN-AIR-DALAM: laut tepi peta (mode pulau) — sabuk tepi turun ke -lakeDepth.
-      if (gen.islandMode) {
-        const edge = Math.min(wx, wy, worldSize - wx, worldSize - wy);
-        if (edge < gen.islandWidth) {
-          const t = 1 - edge / gen.islandWidth;
-          const f = t * t * (3 - 2 * t);
-          h = h * (1 - f) + -gen.lakeDepth * f;
+      // Peta impor (heightmap tersimpan) tidak diubah lagi oleh generator.
+      // Mode pulau/kepulauan + danau hanya untuk peta prosedural.
+      let landS = 1;
+      if (!hasCustomHeight) {
+        if (singleIsland || useArchipelago) {
+          // Peta pulau/kepulauan: daratan = field metaball pulau; di luar pulau laut dalam.
+          const islSum = islandFieldAt(wx, wy);
+          // Transisi sempit (0.38..0.46) = tepi pulau curam -> tebing di renderer Fake Voxel.
+          const land = Math.max(0, Math.min(1, (islSum - 0.38) / 0.08));
+          landS = land * land * (3 - 2 * land);
+          if (singleIsland) {
+            // Jaga pulau tidak menyentuh tepi peta: selalu ada laut di pinggir.
+            const edgeDist = Math.min(wx, wy, worldSize - wx, worldSize - wy);
+            const bs = Math.max(0, Math.min(1, (edgeDist - worldSize * 0.012) / (worldSize * 0.038)));
+            landS *= bs * bs * (3 - 2 * bs);
+          }
+          const topBase = gen.waterLevel + gen.cliffHeight;
+          const topVar =
+            (smoothNoise(wx * 0.006, wy * 0.006, gen.seed + 17) * 3.0 +
+              smoothNoise(wx * 0.018, wy * 0.018, gen.seed + 31) * 1.2) *
+            gen.hillHeight *
+            0.5;
+          const topH = topBase + topVar;
+          // Lereng dasar laut landai (field 0.07..0.38): dari tepi pantai turun bertahap
+          // ke deepFloor supaya gradasi warna dasar laut terlihat.
+          const shelfT = Math.max(0, Math.min(1, (islSum - 0.07) / 0.31));
+          const shelfS = shelfT * shelfT * (3 - 2 * shelfT);
+          const baseH = deepFloor + (Math.min(gen.waterLevel - 0.4, topH) - deepFloor) * shelfS;
+          h = baseH + (topH - baseH) * landS;
         }
-      }
-      // PLAN-AIR-DALAM: danau prosedural — blob metaball: jumlahkan kontribusi
-      // semua lobe lalu saturasi halus (1 - exp(-k*sum)) supaya pantai organik
-      // tanpa sambungan tajam antar-lobe.
-      let lakeSum = 0;
-      for (let li = 0; li < lakes.length; li++) {
-        const lobes = lakes[li].lobes;
-        for (let bi = 0; bi < lobes.length; bi++) {
-          const lb = lobes[bi];
-          const dx = wx - lb.x;
-          const dy = wy - lb.y;
-          const d2 = (dx * dx + dy * dy) / (lb.r * lb.r);
-          if (d2 < 1) {
-            const k = 1 - d2;
-            lakeSum += k * k;
+        // PLAN-AIR-DALAM: danau prosedural — blob metaball: jumlahkan kontribusi
+        // semua lobe lalu saturasi halus (1 - exp(-k*sum)) supaya pantai organik
+        // tanpa sambungan tajam antar-lobe.
+        let lakeSum = 0;
+        for (let li = 0; li < lakes.length; li++) {
+          const lobes = lakes[li].lobes;
+          for (let bi = 0; bi < lobes.length; bi++) {
+            const lb = lobes[bi];
+            const dx = wx - lb.x;
+            const dy = wy - lb.y;
+            const d2 = (dx * dx + dy * dy) / (lb.r * lb.r);
+            if (d2 < 1) {
+              const k = 1 - d2;
+              lakeSum += k * k;
+            }
           }
         }
-      }
-      if (lakeSum > 0) {
-        const f = 1 - Math.exp(-lakeSum * 2.5);
-        h = h * (1 - f) + -gen.lakeDepth * f;
+        if (lakeSum > 0 && !useArchipelago) {
+          // Di pulau tunggal danau dibatasi di dalam daratan (tidak bocor ke laut).
+          const f = (1 - Math.exp(-lakeSum * 2.5)) * (singleIsland ? landS : 1);
+          h = h * (1 - f) + deepFloor * f;
+        }
       }
 
       // Danau TIDAK ditulis ke mask R (supaya shader terrain tidak mengecat air);
@@ -657,6 +849,42 @@ export function buildContinuousLandscape(
   const pushTree = (t: { x: number; y: number; variant: number; flip: boolean; sizeTier: 0 | 1; tint: number }) => {
     trees.push({ ...t, hp: TREE_MAX_HP, maxHp: TREE_MAX_HP, collapsed: false });
   };
+  // Peta impor (pulau JSON): flora & scatter memakai posisi yang disimpan persis.
+  if (Array.isArray(map.placedTrees) || Array.isArray(map.placedScatters)) {
+    for (const t of map.placedTrees ?? []) {
+      pushTree({
+        x: t.x,
+        y: t.y,
+        variant: t.variant,
+        flip: !!t.flip,
+        sizeTier: t.sizeTier === 1 ? 1 : 0,
+        tint: t.tint ?? 1,
+      });
+    }
+    const scatters: ContinuousLandscape['scatters'] = (map.placedScatters ?? []).map((sc) => ({
+      x: sc.x,
+      y: sc.y,
+      kind: sc.kind,
+      tint: sc.tint ?? 1,
+    }));
+    report(1);
+    return {
+      worldSize,
+      heightSize,
+      heightmap,
+      terrainMasks,
+      sampledRivers,
+      sampledRoads,
+      sampledTrenches,
+      sampledMoats,
+      forestZones,
+      deepWaterLevel: gen.waterLevel,
+      terrainGen: gen,
+      trees,
+      scatters,
+      townBounds,
+    };
+  }
   if (map.noAutoNature) {
     report(1);
     return {

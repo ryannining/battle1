@@ -1,0 +1,20 @@
+{
+  "name": "Voxel Siege Battle",
+  "short_name": "Voxel Siege",
+  "description": "RTS 2D isometrik perang benteng voxel multi-tema — kelola ekonomi, rekrut pasukan, dan serbu benteng musuh.",
+  "start_url": "./",
+  "scope": "./",
+  "display": "fullscreen",
+  "display_override": ["fullscreen", "standalone"],
+  "orientation": "landscape",
+  "background_color": "#18130E",
+  "theme_color": "#18130E",
+  "icons": [
+    {
+      "src": "./pwa-icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

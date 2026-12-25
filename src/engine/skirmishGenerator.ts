@@ -69,6 +69,10 @@ export interface SkirmishGenerateOptions {
   playerSidePos?: 'left' | 'right' | 'random';
   battleSlots?: BattleSlotSpec[];
   templatesById?: Record<string, FortressTemplate>;
+  /** Jumlah danau prosedural (0..6) yang ditempatkan di luar benteng & jalur spawn. */
+  lakeCount?: number;
+  lakeRadius?: number;
+  lakeDepth?: number;
 }
 
 const DEFAULT_SLOTS: BattleSlotSpec[] = [
@@ -137,6 +141,132 @@ function pushOutsideFortresses(
     py = Math.max(margin, Math.min(worldSize - margin, py));
   }
   return { x: px, y: py };
+}
+
+interface AvoidCircle {
+  x: number;
+  y: number;
+  r: number;
+}
+
+function segmentClearanceToPoint(
+  ax: number,
+  ay: number,
+  bx: number,
+  by: number,
+  px: number,
+  py: number,
+): number {
+  const dx = bx - ax;
+  const dy = by - ay;
+  const len2 = dx * dx + dy * dy;
+  let t = len2 > 0 ? ((px - ax) * dx + (py - ay) * dy) / len2 : 0;
+  t = Math.max(0, Math.min(1, t));
+  return Math.hypot(px - (ax + dx * t), py - (ay + dy * t));
+}
+
+/**
+ * Bangun rute jalan yang selalu keluar dulu dari gerbang benteng asal, mengitari
+ * lingkaran benteng yang menghalangi, lalu masuk ke gerbang benteng tujuan.
+ * Pintu keluar/masuk mendarat di tepi lingkaran bersih benteng sehingga ruas
+ * jalan tidak pernah menembus halaman/istana.
+ */
+function routeRoadAroundFortresses(
+  start: SplinePoint,
+  startFort: number,
+  end: SplinePoint,
+  endFort: number | null,
+  circles: AvoidCircle[],
+): SplinePoint[] {
+  const NODE_MARGIN = 18;
+  const ARC_NODES = 24;
+  const EDGE_MARGIN = 2;
+
+  const boundaryPoint = (c: AvoidCircle, px: number, py: number): SplinePoint => {
+    let dx = px - c.x;
+    let dy = py - c.y;
+    const len = Math.hypot(dx, dy) || 1;
+    dx /= len;
+    dy /= len;
+    return { x: c.x + dx * (c.r + NODE_MARGIN), y: c.y + dy * (c.r + NODE_MARGIN) };
+  };
+
+  const exitPt = boundaryPoint(circles[startFort], start.x, start.y);
+  const entryPt = endFort != null ? boundaryPoint(circles[endFort], end.x, end.y) : end;
+
+  // Node 0 = titik keluar gerbang asal, node 1 = titik masuk gerbang tujuan / hub
+  const nodes: SplinePoint[] = [exitPt, entryPt];
+  for (const c of circles) {
+    for (let k = 0; k < ARC_NODES; k++) {
+      const a = (k / ARC_NODES) * Math.PI * 2;
+      nodes.push({ x: c.x + Math.cos(a) * (c.r + NODE_MARGIN), y: c.y + Math.sin(a) * (c.r + NODE_MARGIN) });
+    }
+  }
+
+  const isSegmentClear = (a: SplinePoint, b: SplinePoint): boolean => {
+    for (const c of circles) {
+      if (segmentClearanceToPoint(a.x, a.y, b.x, b.y, c.x, c.y) < c.r + EDGE_MARGIN) return false;
+    }
+    return true;
+  };
+
+  // Dijkstra sederhana pada visibility graph
+  const n = nodes.length;
+  const dist = new Array<number>(n).fill(Infinity);
+  const prev = new Array<number>(n).fill(-1);
+  const done = new Array<boolean>(n).fill(false);
+  dist[0] = 0;
+  for (let iter = 0; iter < n; iter++) {
+    let u = -1;
+    for (let k = 0; k < n; k++) {
+      if (!done[k] && (u === -1 || dist[k] < dist[u])) u = k;
+    }
+    if (u === -1 || dist[u] === Infinity) break;
+    done[u] = true;
+    if (u === 1) break;
+    for (let v = 0; v < n; v++) {
+      if (done[v]) continue;
+      const w = Math.hypot(nodes[u].x - nodes[v].x, nodes[u].y - nodes[v].y);
+      if (dist[u] + w >= dist[v]) continue;
+      if (!isSegmentClear(nodes[u], nodes[v])) continue;
+      dist[v] = dist[u] + w;
+      prev[v] = u;
+    }
+  }
+
+  const mid: SplinePoint[] = [];
+  if (prev[1] !== -1) {
+    for (let k = 1; k !== -1; k = prev[k]) mid.push(nodes[k]);
+    mid.reverse();
+  } else {
+    mid.push(entryPt);
+  }
+
+  const raw: SplinePoint[] = [start, ...mid, end];
+  // Rapatkan titik kontrol tiap ~22 unit supaya spline Catmull-Rom mengikuti rute
+  // (tidak melengkung masuk ke halaman benteng saat belokan tajam).
+  const STEP = 22;
+  const dense: SplinePoint[] = [];
+  for (let i = 0; i < raw.length - 1; i++) {
+    const a = raw[i];
+    const b = raw[i + 1];
+    const len = Math.hypot(b.x - a.x, b.y - a.y);
+    const n = Math.max(1, Math.ceil(len / STEP));
+    for (let k = 0; k < n; k++) {
+      const t = k / n;
+      dense.push({ x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t });
+    }
+  }
+  dense.push(raw[raw.length - 1]);
+
+  const out: SplinePoint[] = [];
+  for (const p of dense) {
+    const q = { x: Math.round(p.x), y: Math.round(p.y) };
+    const last = out[out.length - 1];
+    if (last && Math.hypot(last.x - q.x, last.y - q.y) < 2) continue;
+    out.push(q);
+  }
+  return out;
 }
 
 export function generateSkirmishMap(
@@ -249,8 +379,10 @@ export function generateSkirmishMap(
       // Flatten ground smoothly around EVERY placed fortress so structures & gates sit completely level!
       for (const fc of placedCenters) {
         const dist = Math.hypot(wx - fc.x, wy - fc.y);
-        const flatR = fc.radius + 46;
-        const fadeR = fc.radius + 118;
+        // Ryan 24 Des: forge kini di luar tembok (outwork, ~185u dari pusat) —
+        // perluas plateau datar supaya bengkel & palisade luar tidak melayang di lereng.
+        const flatR = fc.radius + 80;
+        const fadeR = fc.radius + 126;
         if (dist <= flatR) {
           h = targetFortHeight;
         } else if (dist < fadeR) {
@@ -298,6 +430,10 @@ export function generateSkirmishMap(
     gy: number;
     outX: number;
     outY: number;
+    // Arah keluar gerbang (normal luar), dipakai agar jalan selalu keluar dulu
+    // dari gerbang lalu mengitari benteng, tidak memotong bagian dalam istana.
+    nx: number;
+    ny: number;
   }
   const fortGateAnchors: GateAnchor[][] = [];
 
@@ -372,6 +508,8 @@ export function generateSkirmishMap(
           gy: hasManualBridge ? wy : outY,
           outX,
           outY,
+          nx: dir.ux,
+          ny: dir.uy,
         });
       }
     }
@@ -379,6 +517,7 @@ export function generateSkirmishMap(
     // Fallback road anchor if template had no gatehouse
     if (localGates.length === 0) {
       const off = rotateLocalOffset(radius + (tpl.hasMoat ? 62 : 42), 0, rot);
+      const offLen = Math.hypot(off.lx, off.ly) || 1;
       localGates.push({
         slotIdx: i,
         side: sl.side,
@@ -386,6 +525,8 @@ export function generateSkirmishMap(
         gy: cy + off.ly * 0.6,
         outX: cx + off.lx,
         outY: cy + off.ly,
+        nx: off.lx / offLen,
+        ny: off.ly / offLen,
       });
     }
 
@@ -393,7 +534,9 @@ export function generateSkirmishMap(
   }
 
   // 4) Automatic Winding River(s) Passing Through the Open Battlefield All the Way to Map Edges
-  const fortClearList = placedCenters.map((fc) => ({ x: fc.x, y: fc.y, clearRadius: fc.radius + 88 }));
+  // Ryan 24 Des: forge luar tembok (~185u + footprint) — jaga jalan/sungai agar
+  // tidak menabrak bangunan outwork.
+  const fortClearList = placedCenters.map((fc) => ({ x: fc.x, y: fc.y, clearRadius: fc.radius + 116 }));
   const riverWidth = biome === 'river_valley' ? 27 : biome === 'highland_pass' ? 21 : 16;
 
   // Choose an axis roughly orthogonal to the vector from Slot 0 to Slot 1 (or map center angle)
@@ -509,23 +652,27 @@ export function generateSkirmishMap(
     180,
   );
 
-  const buildObstacleAwareRoad = (id: string, ax: number, ay: number, bx: number, by: number, width = 20) => {
-    const midX = (ax + bx) * 0.5 + (rng() - 0.5) * 70;
-    const midY = (ay + by) * 0.5 + (rng() - 0.5) * 70;
-    const safeMid = pushOutsideFortresses(midX, midY, fortClearList, worldSize, 65);
-    const q1 = pushOutsideFortresses((ax + safeMid.x) * 0.5, (ay + safeMid.y) * 0.5, fortClearList, worldSize, 65);
-    const q3 = pushOutsideFortresses((safeMid.x + bx) * 0.5, (safeMid.y + by) * 0.5, fortClearList, worldSize, 65);
+  // Lingkaran bersih tiap benteng (radius tembok + area outwork). Jalan tidak boleh
+  // masuk ke lingkaran ini kecuali ruas pendek dari gerbang ke tepinya.
+  const roadCircles: AvoidCircle[] = placedCenters.map((fc) => ({
+    x: fc.x,
+    y: fc.y,
+    r: fc.radius + 116,
+  }));
+
+  const buildObstacleAwareRoad = (
+    id: string,
+    start: { x: number; y: number },
+    startFort: number,
+    end: { x: number; y: number },
+    endFort: number | null,
+    width = 20,
+  ) => {
     splines.push({
       id,
       kind: 'road',
       width,
-      points: [
-        { x: Math.round(ax), y: Math.round(ay) },
-        { x: Math.round(q1.x), y: Math.round(q1.y) },
-        { x: Math.round(safeMid.x), y: Math.round(safeMid.y) },
-        { x: Math.round(q3.x), y: Math.round(q3.y) },
-        { x: Math.round(bx), y: Math.round(by) },
-      ],
+      points: routeRoadAroundFortresses(start, startFort, end, endFort, roadCircles),
     });
   };
 
@@ -533,12 +680,21 @@ export function generateSkirmishMap(
   for (let i = 0; i < fortGateAnchors.length; i++) {
     const gates = fortGateAnchors[i];
     const mainGate = gates[0];
-    buildObstacleAwareRoad(`road_hub_${i}`, mainGate.gx, mainGate.gy, hubPos.x, hubPos.y, 22);
-    // Secondary gates connect to next neighbor or hub via flank road
+    buildObstacleAwareRoad(`road_hub_${i}`, { x: mainGate.gx, y: mainGate.gy }, i, hubPos, null, 22);
+    // Secondary gates connect to next neighbor or hub via flank road (keluar gerbang dulu,
+    // lalu mengitari benteng — tidak memotong halaman istana).
     for (let gi = 1; gi < gates.length; gi++) {
       const g = gates[gi];
-      const nextGate = fortGateAnchors[(i + 1) % fortGateAnchors.length][0];
-      buildObstacleAwareRoad(`road_flank_${i}_${gi}`, g.gx, g.gy, nextGate.outX, nextGate.outY, 18);
+      const nextFort = (i + 1) % fortGateAnchors.length;
+      const nextGate = fortGateAnchors[nextFort][0];
+      buildObstacleAwareRoad(
+        `road_flank_${i}_${gi}`,
+        { x: g.gx, y: g.gy },
+        i,
+        { x: nextGate.outX, y: nextGate.outY },
+        nextFort,
+        18,
+      );
     }
   }
 
@@ -548,7 +704,14 @@ export function generateSkirmishMap(
     if (slots.length === 2 && i > 0) break;
     const ga = fortGateAnchors[i][0];
     const gb = fortGateAnchors[j][0];
-    buildObstacleAwareRoad(`road_direct_${i}_${j}`, ga.outX, ga.outY, gb.outX, gb.outY, 20);
+    buildObstacleAwareRoad(
+      `road_direct_${i}_${j}`,
+      { x: ga.outX, y: ga.outY },
+      i,
+      { x: gb.outX, y: gb.outY },
+      j,
+      20,
+    );
   }
 
   // Forward defensive palisades near first hub approach for each faction
@@ -596,5 +759,11 @@ export function generateSkirmishMap(
     biome,
     attackerSpawn: { x: g0.outX, y: g0.outY },
     defenderSpawn: { x: g1.outX, y: g1.outY },
+    terrainGen: {
+      seed: Math.floor(seedOffset),
+      lakeCount: Math.max(0, Math.min(6, Math.round(opts.lakeCount ?? 0))),
+      lakeRadius: Math.max(40, Math.min(200, opts.lakeRadius ?? 90)),
+      lakeDepth: Math.max(4, Math.min(20, opts.lakeDepth ?? 12)),
+    },
   };
 }

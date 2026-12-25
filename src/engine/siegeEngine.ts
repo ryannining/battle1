@@ -4084,7 +4084,40 @@ export function createInitialSiegeSimulation(
   }
 
   // Seed roaming Mars Fauna (Sand-Crawlers) & Colony Recon Drones in the open valley
-  if (isMars) {
+  if (sourceMap.placedFauna && sourceMap.placedFauna.length > 0) {
+    // Peta pulau impor: fauna memakai posisi yang disimpan di file JSON.
+    let wSeed = 0;
+    for (const f of sourceMap.placedFauna) {
+      wSeed++;
+      const species = f.species.startsWith('fauna_') ? f.species : `fauna_${f.species}`;
+      const spread = f.spread ?? (species === 'fauna_deer' ? 52 : species === 'fauna_drone' ? 46 : 28);
+      const speed =
+        f.speed ??
+        (species === 'fauna_deer' ? 8 : species === 'fauna_lizard' ? 5.5 : species === 'fauna_junglefowl' ? 4.2 : species === 'fauna_crawler' ? 5.5 : 9);
+      const wps = ringWaypoints(f.x, f.y, spread, wSeed, ws, 85);
+      ambientCitizens.push({
+        id: cid++,
+        side: 'attacker',
+        role: species === 'fauna_drone' ? 'drone' : 'fauna',
+        wx: wps[0].x,
+        wy: wps[0].y,
+        safeX: wps[0].x,
+        safeY: wps[0].y,
+        waypoints: wps,
+        wpIdx: 1,
+        waitTimer: (wSeed % 5) * 0.45,
+        speed,
+        angle: (wSeed % 4) as FacingAngle,
+        animSeed: wSeed,
+        tintR: 1,
+        tintG: 1,
+        tintB: 1,
+        visualType: 'spearman',
+        customScatterId: species,
+        isMoving: true,
+      });
+    }
+  } else if (isMars) {
     const scatters = landscape.scatters ?? [];
     const crawlerCount = 16;
     for (let i = 0; i < crawlerCount; i++) {
@@ -6688,6 +6721,7 @@ function findNearestEnemyStructureTarget(
       !isHostileFn(st.ownerSide, mySide) ||
       st.breached ||
       st.hp <= 0 ||
+      st.isRepairing ||
       st.type === 'none' ||
       st.type === 'moat' ||
       st.type === 'bridge' ||
@@ -6726,6 +6760,7 @@ function findEnemyStructureTargetInRange(
       !isHostileFn(st.ownerSide, mySide) ||
       st.breached ||
       st.hp <= 0 ||
+      st.isRepairing ||
       st.type === 'none' ||
       st.type === 'moat' ||
       st.type === 'bridge'
@@ -7874,7 +7909,9 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
       const excessDist = Math.max(0, distFromFortress - 150);
       const distSpeedMult = Math.max(0.22, 1 / (1 + excessDist / 190));
 
-      const goldCostRate = (isWallOrGate ? 6.5 : 8.5) * distSpeedMult;
+      // Ryan 25 Des: biaya perbaikan dipotong ke 10% — tarif lama (8,5/dtk x mult HP
+      // tema) membuat total perbaikan satu bangunan jauh melebihi biaya bangunnya.
+      const goldCostRate = (isWallOrGate ? 0.65 : 0.85) * distSpeedMult;
       // Ryan 22 Des: rate perbaikan TIDAK BOLEH melebihi kecepatan serangan satu
       // regu trebuchet milik sisi pemilik struktur. Cap = 30% × voli teoretis
       // 1 regu HA (siegeDamage × attackRate × count tema) × structureHpMult.
@@ -12398,17 +12435,15 @@ export function buildWebGLFrameData(
     };
     if (st.type === 'gatehouse' && ext) {
       // PLAN-BBOX-1M F9: gerbang diemisikan sebagai 6 strip vertikal (ganti
-      // split-2 F7) — tiap strip sortY/depth sendiri dari titik tanah di
-      // tengah stripnya. Batas strip dari geometri sprite terukur
-      // (computeGatehouseStrips): lubang di UV ~[0.25,0.57] horizontal /
-      // ~[0.43,0.75] vertikal, pusat bergeser +/-0.10 dari anchorX. F7 memakai
-      // setengah collider (+/-17 unit) sehingga rentang sortY hanya 19 unit
-      // iso padahal sprite membentang ~42 unit iso — gerbang berperilaku
-      // hampir seperti satu sprite; strip ini memakai rentang penuh.
+      // split-2 F7) — tiap strip sortY sendiri dari titik tanah di tengah
+      // stripnya. Base depth tetap depth pusat gerbang: depth atlas sudah
+      // menyimpan z absolut tiap voxel relatif origin model, jadi menggeser
+      // base depth per strip akan menghitung offset sumbu dua kali.
       const horizGate = ext.hx >= ext.hy;
       const x0 = iso.x - r.w * r.anchorX;
       const sortOff = ext?.sortOffset ?? 0;
       const uSpan = r.u1 - r.u0;
+      const gateDepth = iso.y + h * 1.70;
       for (const strip of computeGatehouseStrips(r.w, r.anchorX, horizGate)) {
         const ax = horizGate ? st.x + strip.axisOffset : st.x;
         const ay = horizGate ? st.y : st.y + strip.axisOffset;
@@ -12419,7 +12454,7 @@ export function buildWebGLFrameData(
           x0 + strip.u0 * r.w,
           (strip.u1 - strip.u0) * r.w,
           gIso.y + sortOff,
-          gIso.y + h * 1.70,
+          gateDepth,
         );
       }
     } else {
@@ -12481,9 +12516,8 @@ export function buildWebGLFrameData(
       if (cooling) {
         const maxCd = Math.max(1, st.rebuildCooldownMax ?? 10);
         const cdRatio = Math.max(0, Math.min(1, (st.rebuildCooldown ?? 0) / maxCd));
-        const cdCol = st.repairBlockedByEnemy
-          ? { r: 0.88, g: 0.25, b: 0.22 }
-          : { r: 0.68, g: 0.62, b: 0.54 };
+        // Rubble waiting for rebuild: always grey. Red read as full HP on a collapsed building.
+        const cdCol = { r: 0.68, g: 0.62, b: 0.54 };
         rects.push({ x: sx - barW * 0.5, y: sy, w: Math.max(1, barW * cdRatio), h: barH, ...cdCol, a: 0.92 });
       } else {
         const ratio = Math.max(0, Math.min(1, st.hp / st.maxHp));
@@ -13333,6 +13367,7 @@ export function buildWebGLFrameData(
 // DO NOT edit the appended copy by hand — edit this file, then re-run the sync.
 export function createCustomSandboxSimulation(opts: {
   worldSize?: number;
+  heightSize?: number;
   battleTheme?: BattleThemeId;
   weather?: WeatherType;
   timeOfDay?: TimeOfDay;
@@ -13350,6 +13385,7 @@ export function createCustomSandboxSimulation(opts: {
     description: 'Custom diorama sandbox battlefield.',
     gridSize: 32,
     worldSize: ws,
+    heightSize: opts.heightSize,
     terrain: [],
     structures: [],
     attackerSpawn: { x: ws * 0.25, y: ws * 0.5 },

@@ -72,6 +72,7 @@ import {
   type VoxelThemeData,
   type VoxelThemeSummary,
 } from '../lib/voxelThemes';
+import { isIslandMapJson, islandMapToSandboxScene, parseIslandMapFile } from '../engine/islandMap';
 import { DEFAULT_TERRAIN_GEN } from '../types/game';
 import type {
   FacingAngle,
@@ -225,7 +226,7 @@ export const SandboxView: React.FC<{ onBack?: () => void }> = ({ onBack }) => {
   const [splineWidth, setSplineWidth] = useState<number>(26);
   const [terrainSeed, setTerrainSeed] = useState<string>('studio');
   // PLAN-AIR-DALAM: opsi generator terrain (danau/laut/air dalam) + kepadatan hutan.
-  const [terrainGen, setTerrainGen] = useState<TerrainGenOptions>({ ...DEFAULT_TERRAIN_GEN });
+  const [terrainGen, setTerrainGen] = useState<TerrainGenOptions>({ ...DEFAULT_TERRAIN_GEN, lakeCount: 1 });
   const terrainGenRef = useRef(terrainGen);
   terrainGenRef.current = terrainGen;
   const [forestDensity, setForestDensity] = useState<number>(1);
@@ -266,6 +267,7 @@ export const SandboxView: React.FC<{ onBack?: () => void }> = ({ onBack }) => {
         bilinearFilter: boolean;
         voxelTerrain: boolean;
         terrainDetail: boolean;
+        grassShader: boolean;
         showUnitArrows: boolean;
         showSquadLabels: boolean;
         gfxEffects: { softParticles: boolean; dynamicGlow: boolean; depthOfField: boolean; ssr: boolean };
@@ -281,6 +283,7 @@ export const SandboxView: React.FC<{ onBack?: () => void }> = ({ onBack }) => {
   const [bilinearFilter, setBilinearFilter] = useState<boolean>(() => savedGfxRef.current.bilinearFilter ?? false);
   const [voxelTerrain, setVoxelTerrain] = useState<boolean>(() => savedGfxRef.current.voxelTerrain ?? false);
   const [terrainDetail, setTerrainDetail] = useState<boolean>(() => savedGfxRef.current.terrainDetail ?? false);
+  const [grassShader, setGrassShader] = useState<boolean>(() => savedGfxRef.current.grassShader ?? true);
   const [showUnitArrows, setShowUnitArrows] = useState<boolean>(() => savedGfxRef.current.showUnitArrows ?? false);
   const [showSquadLabels, setShowSquadLabels] = useState<boolean>(() => savedGfxRef.current.showSquadLabels ?? true);
   const showSquadLabelsRef = useRef(showSquadLabels);
@@ -298,12 +301,12 @@ export const SandboxView: React.FC<{ onBack?: () => void }> = ({ onBack }) => {
     try {
       localStorage.setItem(
         GFX_STORAGE_KEY,
-        JSON.stringify({ cinematicGfx, resScale, bilinearFilter, voxelTerrain, terrainDetail, showUnitArrows, showSquadLabels, gfxEffects }),
+        JSON.stringify({ cinematicGfx, resScale, bilinearFilter, voxelTerrain, terrainDetail, grassShader, showUnitArrows, showSquadLabels, gfxEffects }),
       );
     } catch {
       // ignore storage quota errors
     }
-  }, [cinematicGfx, resScale, bilinearFilter, voxelTerrain, terrainDetail, showUnitArrows, showSquadLabels, gfxEffects]);
+  }, [cinematicGfx, resScale, bilinearFilter, voxelTerrain, terrainDetail, grassShader, showUnitArrows, showSquadLabels, gfxEffects]);
   const [muted, setMuted] = useState(soundFX.muted);
   const [aspectPreset, setAspectPreset] = useState<SandboxAspectPreset>('full');
   const aspectPresetRef = useRef<SandboxAspectPreset>(aspectPreset);
@@ -413,7 +416,13 @@ export const SandboxView: React.FC<{ onBack?: () => void }> = ({ onBack }) => {
     sim.unitProjectiles = mergedProjectiles;
     sim.unitImpactFx = mergedImpactFx;
 
-    if (data?.entries) {
+    if (data?.unitFootprints) {
+      sim.unitSpacing = Object.fromEntries(
+        Object.entries(data.unitFootprints).map(
+          ([id, bbox]) => [id, unitSpacingFromVoxelBbox(bbox)] as const,
+        ),
+      ) as Partial<Record<UnitTypeId, number>>;
+    } else if (data?.entries) {
       sim.unitSpacing = Object.fromEntries(
         data.entries.flatMap((e) => {
           const gs = e.gameSlot;
@@ -1197,6 +1206,7 @@ export const SandboxView: React.FC<{ onBack?: () => void }> = ({ onBack }) => {
           terrainBlendRadius,
           voxelTerrain,
           terrainDetail,
+          grassShader,
           bakeSettings,
           zEffects: {
             ...DEFAULT_ZBUFFER_EFFECTS,
@@ -1457,7 +1467,7 @@ export const SandboxView: React.FC<{ onBack?: () => void }> = ({ onBack }) => {
     };
     raf = requestAnimationFrame(loop);
     return () => cancelAnimationFrame(raf);
-  }, [mainThemeId, spawnThemeId, terrainBlendRadius, bakeSettings, cinematicGfx, resScale, bilinearFilter, voxelTerrain, terrainDetail, gfxEffects, tool, selectedStructure, selectedTemplateId, rotation, placeBreached, templates, selectedUnit, selectedSide, unitCount, floraCount, floraRadius, sculptRadius]);
+  }, [mainThemeId, spawnThemeId, terrainBlendRadius, bakeSettings, cinematicGfx, resScale, bilinearFilter, voxelTerrain, terrainDetail, grassShader, gfxEffects, tool, selectedStructure, selectedTemplateId, rotation, placeBreached, templates, selectedUnit, selectedSide, unitCount, floraCount, floraRadius, sculptRadius]);
 
   const placeAtWorld = useCallback((wx: number, wy: number) => {
     const sim = simRef.current;
@@ -1878,6 +1888,7 @@ export const SandboxView: React.FC<{ onBack?: () => void }> = ({ onBack }) => {
     setSplineCount(splinesRef.current.length);
     const sim = createCustomSandboxSimulation({
       worldSize: scene.worldSize || 1200,
+      heightSize: scene.heightSize,
       battleTheme: battleThemeIdForVoxelTheme(scene.mainThemeId || mainThemeId),
       weather: scene.weather || 'clear',
       timeOfDay: scene.timeOfDay || 'noon',
@@ -2337,7 +2348,17 @@ export const SandboxView: React.FC<{ onBack?: () => void }> = ({ onBack }) => {
               const file = e.target.files?.[0];
               if (!file) return;
               file.text()
-                .then((txt) => loadSceneData(JSON.parse(txt) as SandboxSceneData))
+                .then((txt) => {
+                  const raw = JSON.parse(txt) as unknown;
+                  // Peta pulau (ekspor playground terrainv1.html) juga bisa dimuat di sini.
+                  if (isIslandMapJson(raw)) {
+                    const island = parseIslandMapFile(raw);
+                    loadSceneData(islandMapToSandboxScene(island, mainThemeId) as unknown as SandboxSceneData);
+                    notify(`Pulau "${island.name ?? 'impor'}" dimuat: ${island.worldSize}² · heightmap ${island.heightSize}² · ${island.trees?.length ?? 0} pohon · ${island.scatters?.length ?? 0} scatter`);
+                    return;
+                  }
+                  loadSceneData(raw as SandboxSceneData);
+                })
                 .catch((err) => {
                   console.error('[battlesandbox] gagal load scene JSON:', err);
                   notify(`Gagal load JSON: ${err instanceof Error ? err.message : String(err)}`);
@@ -3027,6 +3048,9 @@ export const SandboxView: React.FC<{ onBack?: () => void }> = ({ onBack }) => {
             </button>
             <button onClick={() => setTerrainDetail((v) => !v)} className="flex justify-between px-2 py-1 rounded-sm bg-[#241B12] border border-[#4B3923]">
               <span>Detail Noise</span><span className={terrainDetail ? 'text-emerald-400 font-bold' : 'text-[#8C7B65]'}>{terrainDetail ? 'ON' : 'OFF'}</span>
+            </button>
+            <button onClick={() => setGrassShader((v) => !v)} className="flex justify-between px-2 py-1 rounded-sm bg-[#241B12] border border-[#4B3923]">
+              <span>Shader Rumput</span><span className={grassShader ? 'text-emerald-400 font-bold' : 'text-[#8C7B65]'}>{grassShader ? 'ON' : 'OFF'}</span>
             </button>
             <button onClick={() => setCinematicGfx((v) => !v)} className="flex justify-between px-2 py-1 rounded-sm bg-[#241B12] border border-[#4B3923]">
               <span>Shake/Vignette</span><span className={cinematicGfx ? 'text-emerald-400 font-bold' : 'text-[#8C7B65]'}>{cinematicGfx ? 'ON' : 'OFF'}</span>
