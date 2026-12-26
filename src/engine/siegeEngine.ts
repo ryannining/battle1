@@ -824,6 +824,24 @@ export const ATTACK_ANIM_FRAMES = 4;
 export const ATTACK_ANIM_FPS = 12;
 export const ATTACK_ANIM_BASE_SEC = ATTACK_ANIM_FRAMES / ATTACK_ANIM_FPS;
 
+// [anim-debug] Debug state animasi attack: track unit ber-id tertentu
+// (default 1 = unit pertama yang direkrut). Log SETIAP PERUBAHAN state.
+// Set ANIM_DEBUG = false setelah bug selesai.
+let animDebugId: number | null = 1;
+let animDebugLastLog = -1;
+const animDebugLastState = new Map<number, string>();
+const ANIM_DEBUG = true;
+function animDebugLog(sim: SiegeSimulation, s: Soldier, tag: string): void {
+  if (!ANIM_DEBUG) return;
+  console.log(
+    `[anim-debug] ${tag} id=${s.id} type=${s.unitType} state=${s.animState} ` +
+      `attackActive=${attackAnimActive(sim, s)} dur=${(s.attackAnimDur ?? 0).toFixed(2)} ` +
+      `sinceStart=${(sim.timeAccumulator - (s.attackAnimStart ?? 0)).toFixed(2)} ` +
+      `cooldown=${s.cooldown.toFixed(2)} pendingShot=${s.pendingShot ? 'ya' : 'tidak'} ` +
+      `vx=${s.vx.toFixed(2)} vy=${s.vy.toFixed(2)} wx=${s.wx.toFixed(1)} wy=${s.wy.toFixed(1)} t=${sim.timeAccumulator.toFixed(2)}`,
+  );
+}
+
 /** Sinkronkan jumlah frame klip attack asli dari atlas ke sim — dipakai
  *  startAttackAnim agar durasi klip = frameCount/12fps (klip utuh, kecepatan
  *  menyesuaikan rate of fire). Panggil sekali setelah atlas siap (dari view). */
@@ -876,6 +894,7 @@ function startAttackAnim(sim: SiegeSimulation, s: Soldier, reloadSec: number): n
   s.attackAnimStart = sim.timeAccumulator;
   s.attackAnimDur = dur;
   s.animState = 'attack';
+  if (ANIM_DEBUG && s.id === animDebugId) animDebugLog(sim, s, 'attack-start');
   return dur;
 }
 
@@ -9918,9 +9937,18 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
     // tembakan tertunda yang sudah kedaluwarsa.
     if (s.pendingShot) {
       if (sim.timeAccumulator >= s.pendingShot.releaseAt) {
+        if (ANIM_DEBUG && s.id === animDebugId) animDebugLog(sim, s, 'proyektil-lepas');
         firePendingShot(sim, s);
       } else if (sim.timeAccumulator >= s.pendingShot.releaseAt + 2) {
         s.pendingShot = undefined;
+      }
+    }
+    // [anim-debug] log HANYA saat perubahan state animasi.
+    if (ANIM_DEBUG && s.id === animDebugId) {
+      const prev = animDebugLastState.get(s.id);
+      if (prev !== s.animState) {
+        animDebugLastState.set(s.id, s.animState);
+        animDebugLog(sim, s, prev === undefined ? 'state-awal' : `STATE-BERUBAH ${prev} -> ${s.animState}`);
       }
     }
 
@@ -10468,6 +10496,11 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
 
         if (canHit) {
           faceSoldierToward(s, st.x - s.wx, st.y - s.wy, dt);
+          // Unit stasioner menembak: nolkan velocity — vx/vy basi dari mars
+          // terakhir membuat override siegeMoving di renderer memutar klip
+          // walk terus di sisa cooldown (harusnya idle/berhenti).
+          s.vx = 0;
+          s.vy = 0;
 
           if (s.unitType === 'heavy_artillery' || s.unitType === 'direct_artillery') {
             const minRange = s.unitType === 'heavy_artillery' ? 95 : 28;
@@ -11435,7 +11468,15 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
           s.stuckFrames = 0;
         }
 
-        s.animState = attackAnimActive(sim, s) ? 'attack' : 'idle';
+        // Konvensi atlas: game-key 'idle' = klip stride JALAN, 'rest' = berdiri
+        // diam. Jadi 'idle' hanya saat benar-benar berpindah (movedStep cukup);
+        // unit yang terhalang/micro-step saja harus 'rest' (berdiri), bukan
+        // jalan di tempat. Animasi attack tetap prioritas.
+        s.animState = attackAnimActive(sim, s)
+          ? 'attack'
+          : movedStep > step * 0.25
+            ? 'idle'
+            : 'rest';
         s.attackStaggerDone = false;
       } else {
         s.vx = 0;
@@ -11443,7 +11484,9 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
         s.stuckFrames = 0;
         s.reversing = false;
         s.attackStaggerDone = false;
-        s.animState = attackAnimActive(sim, s) ? 'attack' : nearestEnemy ? 'idle' : 'rest';
+        // Berdiri diam (sisa cooldown attack / nunggu) = 'rest', BUKAN 'idle'
+        // — 'idle' akan memutar klip jalan sehingga unit jalan di tempat.
+        s.animState = attackAnimActive(sim, s) ? 'attack' : 'rest';
       }
     }
   }
@@ -12942,6 +12985,20 @@ export function buildWebGLFrameData(
       s.alive ? (siegeMoving ? 'walk' : s.animState) : 'death',
       unitFrame,
     );
+    // [anim-debug] log sisi renderer HANYA saat state/anim ATAU sprite berubah.
+    if (ANIM_DEBUG && s.id === animDebugId) {
+      const animUsed = siegeMoving ? 'walk(OVERRIDE siege)' : s.animState;
+      const spriteSig = `${r.u0.toFixed(4)},${r.v0.toFixed(4)},${r.w}x${r.h}`;
+      const prevRender = animDebugLastState.get(-s.id);
+      const prevKey = animDebugLastState.get(-s.id - 100000) ?? '';
+      if (prevRender !== animUsed || prevKey !== spriteSig) {
+        animDebugLastState.set(-s.id, animUsed);
+        animDebugLastState.set(-s.id - 100000, spriteSig);
+        console.log(
+          `[anim-debug] render id=${s.id} anim=${animUsed} frame=${unitFrame} rect=${spriteSig} angle=${s.angle} wx=${s.wx.toFixed(1)} wy=${s.wy.toFixed(1)}`,
+        );
+      }
+    }
 
     const fTint = getFaction(sim, s.side).soldTint;
     const isSiegeWreck = !s.alive && (s.unitType === 'heavy_artillery' || s.unitType === 'direct_artillery');
