@@ -11,6 +11,7 @@ import {
   normalizeVoxelBakeSettings,
   normalizeVoxelPTBakeSettings,
   resolveClipFrameCount,
+  ruinVoxelCm,
   type VoxelAnimClip,
   type VoxelAngleId,
   type VoxelAssetKind,
@@ -27,16 +28,21 @@ import {
 } from '../types/voxel';
 import { VOXEL_ASSET_REGISTRY, VOXEL_REGISTRY_BY_ID, resolveRegistryId } from '../data/voxelAssetRegistry';
 import { applyVoxelRuinV4 } from './ruinV4';
+import { voxelizeV4AssetFast } from './voxelV4Port';
 import { bakeSheetKey, hashBakeSource, hasBakeSheet, loadBakeSheet, storeBakeSheet, type BakeSheetKeyInput } from '../lib/bakeSheetCache';
 import type { ThemeTerrainPalette } from '../lib/voxelThemes';
-import { V4MeshRenderer, setV4MeshTessBoost, getV4MeshTessBoost } from '../standalone/v4MeshRenderer';
+import { V4MeshRenderer, setV4MeshTessBoost, getV4MeshTessBoost, tessellateV4Part } from '../standalone/v4MeshRenderer';
 import { expandDustforgeToForgeV4, isDustforgeAsset } from '../standalone/svgCadExpand';
 import {
   forgeMeshV4ToVoxelAsset,
+  forgeMeshV4ToVoxelAssetAsync,
   groundV4Source,
   marsV4ToVoxelAsset,
+  marsV4ToVoxelAssetAsync,
   type GreedyMeshResult,
+  type VoxelProgress,
 } from '../standalone/voxelSources';
+export type { VoxelProgress } from '../standalone/voxelSources';
 import {
   createPTRenderer,
   measurePTBakeBounds,
@@ -5884,6 +5890,24 @@ function frameTimeRatio(
     if (anim === 'attack') return 0.56;
     return 0;
   }
+  // Sampling KEYFRAME PERSIS (sinkron dengan editor/preview battleforge):
+  // bila jumlah keyframe klip == jumlah frame bake, frame i menampilkan
+  // keyframe i apa adanya — tanpa grid interpolasi dan tanpa offset fase.
+  // Dulu grid i/N tidak pernah menyentuh keyframe terakhir (t=1), sehingga
+  // pose terakhir hasil edit battleforge hilang dari bake.
+  if (clip?.tracks) {
+    const kfTs = new Set<number>();
+    for (const keys of Object.values(clip.tracks)) {
+      for (const k of keys ?? []) {
+        const t = Array.isArray(k) ? k[0] : undefined;
+        if (typeof t === 'number' && Number.isFinite(t)) kfTs.add(t);
+      }
+    }
+    if (kfTs.size === cols) {
+      const sorted = [...kfTs].sort((a, b) => a - b);
+      return sorted[Math.max(0, Math.min(cols - 1, f))];
+    }
+  }
   if (clip?.loop) {
     // Loop 2 frame (walk fauna): siklus jalan punya 4 fase — fase 1 & 3 kaki
     // merapat (netral), fase 2 & 4 langkah kaki berlawanan. Ambil pasangan
@@ -6255,9 +6279,124 @@ export interface V4VoxelizeOptions {
   /** Ukuran voxel saat voxelisasi dalam cm (default 10). Untuk versi hancur dipakai
    *  lebih kasar (mis. 33cm @ ppv 0.3) supaya collapse bangunan berat tetap ringan. */
   voxelCm?: number;
+  /** Surface-only ala v4.html (26 Des): hanya cangkang permukaan (1 sample +
+   *  buang interior). Dipakai jalur sprite UTUH (preview + bake). Jalur RUNTUH
+   *  tidak mengirim ini (tetap volume-fill). Default false. */
+  surfaceOnly?: boolean;
 }
 
 const _v4VoxelizedCache = new WeakMap<Record<string, unknown>, Map<string, VoxelCharacter>>();
+
+/** Cache voxelisasi berdasarkan ID aset + hash konten (Fase 3): selamat dari
+ *  re-parse/re-paste (WeakMap di atas hanya kenal identitas objek). Kunci
+ *  mencakup id + hash SELURUH isi sumber + cropKey, jadi aset yang diubah
+ *  (id sama, isi beda) TIDAK pernah kena hit basi. LRU max 8 entri. */
+const _v4VoxelizedById = new Map<string, VoxelCharacter>();
+const _v4GreedyMeshById = new Map<string, VoxelCharacter>();
+const ID_CACHE_MAX = 8;
+
+function voxelSourceIdKey(v4Src: Record<string, unknown>, cropKey: string): string | null {
+  const id = typeof v4Src.id === 'string' && v4Src.id ? v4Src.id : null;
+  if (!id) return null;
+  try {
+    let h = 2166136261 >>> 0;
+    const s = JSON.stringify(v4Src);
+    for (let i = 0; i < s.length; i++) {
+      h ^= s.charCodeAt(i);
+      h = Math.imul(h, 16777619) >>> 0;
+    }
+    return `${id}|${cropKey}|h${h}`;
+  } catch {
+    return null;
+  }
+}
+
+function idCacheGet(map: Map<string, VoxelCharacter>, key: string | null): VoxelCharacter | undefined {
+  if (!key) return undefined;
+  const hit = map.get(key);
+  if (hit) {
+    map.delete(key);
+    map.set(key, hit);
+  }
+  return hit;
+}
+
+function idCacheSet(map: Map<string, VoxelCharacter>, key: string | null, val: VoxelCharacter): void {
+  if (!key) return;
+  map.set(key, val);
+  while (map.size > ID_CACHE_MAX) {
+    const oldest = map.keys().next().value;
+    if (oldest === undefined) break;
+    map.delete(oldest);
+  }
+}
+
+/**
+ * Triangle surface voxelizer (agen 68, 26 Des) — samakan voxelgenerator4.html:
+ * tessellate tiap part V4 jadi segitiga (buildPrimitiveGeometry), sample
+ * permukaan segitiga (barycentric, tanpa cap 48), bangun VoxelCharacter
+ * dengan format yang SAMA seperti forgeMeshV4ToVoxelAsset (parts/palette/
+ * voxelCm/voxelCount/dims + animasi + grounding + partParents — semua ekor
+ * converter dipakai ulang, hanya loop isi bbox yang diganti sampling
+ * segitiga). v4.html: citadel 20cm = 0,3 dtk vs game 17 dtk (bbox).
+ * Dipakai jalur surfaceOnly (sprite utuh + RUNTUH). Mars murni belum
+ * didukung (skala/fitHeight khusus Mars) — fallback jalur bbox surface-only.
+ * Cermin X mengikuti sumber (resolveV4MirrorX, di dalam converter).
+ */
+export function surfaceVoxelizeV4ViaMesh(
+  v4Src: Record<string, unknown>,
+  opts: V4VoxelizeOptions & { straightenLimbs?: boolean; greedyMesh?: boolean } = {},
+): VoxelCharacter | null {
+  const crop = Math.max(0, Math.min(8, Math.round(Number.isFinite(opts.floraCropVox) ? (opts.floraCropVox as number) : 2)));
+  const voxelCm = Math.max(1, Math.min(200, Number.isFinite(opts.voxelCm) ? (opts.voxelCm as number) : 10));
+  try {
+    const unifiedSrc = isDustforgeAsset(v4Src) ? expandDustforgeToForgeV4(v4Src) : v4Src;
+    const grounded = groundV4Source(unifiedSrc);
+    if (!Array.isArray(grounded.parts)) {
+      const { asset } = marsV4ToVoxelAsset(grounded, { voxelCm, keepCustomParts: true, floraCropVox: crop });
+      return asset as unknown as VoxelCharacter;
+    }
+    const { asset } = forgeMeshV4ToVoxelAsset(grounded, {
+      voxelCm, keepCustomParts: true, floraCropVox: crop,
+      surfaceOnly: true, surfaceMesh: true, tessellatePart: tessellateV4Part,
+      straightenLimbs: opts.straightenLimbs ?? true,
+      ...(opts.greedyMesh ? { greedyMesh: true } : {}),
+    });
+    return asset as unknown as VoxelCharacter;
+  } catch (err) {
+    console.warn('[v4->voxel-tri] triangle voxelization failed:', err);
+    return null;
+  }
+}
+
+/** Varian async bertahap dari surfaceVoxelizeV4ViaMesh — hasil identik. */
+export async function surfaceVoxelizeV4ViaMeshAsync(
+  v4Src: Record<string, unknown>,
+  opts: V4VoxelizeOptions & { straightenLimbs?: boolean; greedyMesh?: boolean; onProgress?: (p: VoxelProgress) => void } = {},
+): Promise<VoxelCharacter | null> {
+  const crop = Math.max(0, Math.min(8, Math.round(Number.isFinite(opts.floraCropVox) ? (opts.floraCropVox as number) : 2)));
+  const voxelCm = Math.max(1, Math.min(200, Number.isFinite(opts.voxelCm) ? (opts.voxelCm as number) : 10));
+  try {
+    const unifiedSrc = isDustforgeAsset(v4Src) ? expandDustforgeToForgeV4(v4Src) : v4Src;
+    const grounded = groundV4Source(unifiedSrc);
+    if (!Array.isArray(grounded.parts)) {
+      const { asset } = await marsV4ToVoxelAssetAsync(grounded, { voxelCm, keepCustomParts: true, floraCropVox: crop, onProgress: opts.onProgress });
+      return asset as unknown as VoxelCharacter;
+    }
+    const { asset } = await forgeMeshV4ToVoxelAssetAsync(grounded, {
+      voxelCm, keepCustomParts: true, floraCropVox: crop,
+      surfaceOnly: true, surfaceMesh: true, tessellatePart: tessellateV4Part,
+      straightenLimbs: opts.straightenLimbs ?? true,
+      ...(opts.greedyMesh ? { greedyMesh: true } : {}),
+      onProgress: opts.onProgress,
+    });
+    return asset as unknown as VoxelCharacter;
+  } catch (err) {
+    console.warn('[v4->voxel-tri] triangle voxelization failed:', err);
+    return null;
+  }
+}
+
 export function getOrVoxelizeV4(
   v4Src: Record<string, unknown>,
   opts: V4VoxelizeOptions = {},
@@ -6268,7 +6407,7 @@ export function getOrVoxelizeV4(
   // meng-sample mesh dengan tessellation aktif, jadi hasil kualitas beda harus
   // voxelize ulang — dulu cache buta kualitas membuat 'Lowest' bisa menampilkan
   // mesh halus sisa bake 'Asli' sebelumnya.
-  const cropKey = `${crop}@${voxelCm}@q${getV4MeshTessBoost()}`;
+  const cropKey = `${crop}@${voxelCm}@q${getV4MeshTessBoost()}${opts.surfaceOnly ? '@surf' : ''}`;
   let byCrop = _v4VoxelizedCache.get(v4Src);
   if (!byCrop) {
     byCrop = new Map();
@@ -6276,6 +6415,12 @@ export function getOrVoxelizeV4(
   }
   const hit = byCrop.get(cropKey);
   if (hit) return hit;
+  const idKey = voxelSourceIdKey(v4Src, cropKey);
+  const idHit = idCacheGet(_v4VoxelizedById, idKey);
+  if (idHit) {
+    byCrop.set(cropKey, idHit);
+    return idHit;
+  }
   try {
     // primitives[] dengan kind gaya forge (box/beveledBox/…) = dustforge:
     // expand ke parts[] dulu — routing bawah hanya cek `parts`, dan converter
@@ -6284,17 +6429,100 @@ export function getOrVoxelizeV4(
     const grounded = groundV4Source(unifiedSrc);
     // Konvensi cermin X mengikuti sumber (resolveV4MirrorX): field `mirrorX` JSON,
     // lalu default per-format (Mars = tanpa cermin, forge-mesh-v4 murni = cermin battle2).
-    const common = { voxelCm, keepCustomParts: true, floraCropVox: crop };
+    const common = { voxelCm, keepCustomParts: true, floraCropVox: crop, surfaceOnly: opts.surfaceOnly };
     const { asset } = Array.isArray(grounded.parts)
-      ? forgeMeshV4ToVoxelAsset(grounded, { ...common, straightenLimbs: true })
+      ? forgeMeshV4ToVoxelAsset(grounded, { ...common, straightenLimbs: true, ...(opts.surfaceOnly ? { surfaceMesh: true, tessellatePart: tessellateV4Part } : {}) })
       : marsV4ToVoxelAsset(grounded, common);
     const out = asset as unknown as VoxelCharacter;
     byCrop.set(cropKey, out);
+    idCacheSet(_v4VoxelizedById, idKey, out);
     return out;
   } catch (err) {
     console.warn('[v4->voxel] voxelization failed:', err);
     return null;
   }
+}
+
+// Voxelisasi async yang sedang jalan (hindari duplikat saat preview + bake memanggil bersamaan).
+const _v4VoxelizedInflight = new WeakMap<Record<string, unknown>, Map<string, Promise<VoxelCharacter | null>>>();
+
+/**
+ * Varian async bertahap dari getOrVoxelizeV4 (PLAN-VOXELIZER-CEPAT Fase 1):
+ * hasil IDENTIK dengan versi sync (cache sama), tapi yield ke browser antar
+ * irisan + melaporkan progress, sehingga tidak ada popup "Page unresponsive".
+ */
+export async function getOrVoxelizeV4Async(
+  v4Src: Record<string, unknown>,
+  opts: V4VoxelizeOptions & { onProgress?: (p: VoxelProgress) => void } = {},
+): Promise<VoxelCharacter | null> {
+  const crop = Math.max(0, Math.min(8, Math.round(Number.isFinite(opts.floraCropVox) ? (opts.floraCropVox as number) : 2)));
+  const voxelCm = Math.max(1, Math.min(200, Number.isFinite(opts.voxelCm) ? (opts.voxelCm as number) : 10));
+  const cropKey = `${crop}@${voxelCm}@q${getV4MeshTessBoost()}${opts.surfaceOnly ? '@surf' : ''}`;
+  let byCrop = _v4VoxelizedCache.get(v4Src);
+  if (!byCrop) {
+    byCrop = new Map();
+    _v4VoxelizedCache.set(v4Src, byCrop);
+  }
+  const hit = byCrop.get(cropKey);
+  if (hit) return hit;
+  const idKey = voxelSourceIdKey(v4Src, cropKey);
+  const idHit = idCacheGet(_v4VoxelizedById, idKey);
+  if (idHit) {
+    byCrop.set(cropKey, idHit);
+    return idHit;
+  }
+  let byInflight = _v4VoxelizedInflight.get(v4Src);
+  if (!byInflight) {
+    byInflight = new Map();
+    _v4VoxelizedInflight.set(v4Src, byInflight);
+  }
+  const inflight = byInflight.get(cropKey);
+  if (inflight) return inflight;
+  const run = (async (): Promise<VoxelCharacter | null> => {
+    try {
+      const unifiedSrc = isDustforgeAsset(v4Src) ? expandDustforgeToForgeV4(v4Src) : v4Src;
+      const grounded = groundV4Source(unifiedSrc);
+      const common = { voxelCm, keepCustomParts: true, floraCropVox: crop, surfaceOnly: opts.surfaceOnly };
+      const { asset } = Array.isArray(grounded.parts)
+        ? await forgeMeshV4ToVoxelAssetAsync(grounded, { ...common, straightenLimbs: true, ...(opts.surfaceOnly ? { surfaceMesh: true, tessellatePart: tessellateV4Part } : {}), onProgress: opts.onProgress })
+        : await marsV4ToVoxelAssetAsync(grounded, { ...common, onProgress: opts.onProgress });
+      const out = asset as unknown as VoxelCharacter;
+      byCrop.set(cropKey, out);
+      idCacheSet(_v4VoxelizedById, idKey, out);
+      return out;
+    } catch (err) {
+      console.warn('[v4->voxel] voxelization failed:', err);
+      return null;
+    } finally {
+      byInflight.delete(cropKey);
+    }
+  })();
+  byInflight.set(cropKey, run);
+  return run;
+}
+
+/**
+ * voxelCm preview kasar ala v4.html (PLAN-VOXELIZER-CEPAT Fase 2):
+ * step = max(base, maxSpan/68) — objek dibatasi ±68 voxel pada sumbu terpanjang
+ * (main gate 27,6 m -> ~40,6 cm, secepat v4.html). Span dihitung dari extent
+ * proxy/voxel char (grid 10cm: 1 voxel = 0,1 m). Hanya untuk PREVIEW mode
+ * v4_voxel — bake & preview Hancur TIDAK boleh memakai ini.
+ */
+export function coarsePreviewVoxelCm(char: VoxelCharacter, baseVoxelCm = 10): number {
+  let minX = Infinity, minY = Infinity, minZ = Infinity;
+  let maxX = -Infinity, maxY = -Infinity, maxZ = -Infinity;
+  for (const p of Object.values(char.parts ?? {})) {
+    minX = Math.min(minX, p.offset[0]);
+    minY = Math.min(minY, p.offset[1]);
+    minZ = Math.min(minZ, p.offset[2]);
+    maxX = Math.max(maxX, p.offset[0] + p.size[0]);
+    maxY = Math.max(maxY, p.offset[1] + p.size[1]);
+    maxZ = Math.max(maxZ, p.offset[2] + p.size[2]);
+  }
+  const spanVox = Math.max(maxX - minX, maxY - minY, maxZ - minZ);
+  if (!Number.isFinite(spanVox) || spanVox <= 0) return baseVoxelCm;
+  const spanM = (spanVox * baseVoxelCm) / 100;
+  return Math.max(baseVoxelCm, Math.min(200, (spanM * 100) / 68));
 }
 
 /**
@@ -6311,7 +6539,7 @@ export function getOrGreedyMeshV4(
 ): VoxelCharacter | null {
   const crop = Math.max(0, Math.min(8, Math.round(Number.isFinite(opts.floraCropVox) ? (opts.floraCropVox as number) : 2)));
   const voxelCm = Math.max(1, Math.min(200, Number.isFinite(opts.voxelCm) ? (opts.voxelCm as number) : 10));
-  const cropKey = `${crop}@${voxelCm}@q${getV4MeshTessBoost()}`;
+  const cropKey = `${crop}@${voxelCm}@q${getV4MeshTessBoost()}${opts.surfaceOnly ? '@surf' : ''}`;
   let byCrop = _v4GreedyMeshCache.get(v4Src);
   if (!byCrop) {
     byCrop = new Map();
@@ -6319,20 +6547,80 @@ export function getOrGreedyMeshV4(
   }
   const hit = byCrop.get(cropKey);
   if (hit) return hit;
+  const idKey = voxelSourceIdKey(v4Src, cropKey);
+  const idHit = idCacheGet(_v4GreedyMeshById, idKey);
+  if (idHit) {
+    byCrop.set(cropKey, idHit);
+    return idHit;
+  }
   try {
     const unifiedSrc = isDustforgeAsset(v4Src) ? expandDustforgeToForgeV4(v4Src) : v4Src;
     const grounded = groundV4Source(unifiedSrc);
-    const common = { voxelCm, keepCustomParts: true, floraCropVox: crop };
+    const common = { voxelCm, keepCustomParts: true, floraCropVox: crop, surfaceOnly: opts.surfaceOnly };
     const { asset } = Array.isArray(grounded.parts)
-      ? forgeMeshV4ToVoxelAsset(grounded, { ...common, straightenLimbs: true, greedyMesh: true })
+      ? forgeMeshV4ToVoxelAsset(grounded, { ...common, straightenLimbs: true, greedyMesh: true, ...(opts.surfaceOnly ? { surfaceMesh: true, tessellatePart: tessellateV4Part } : {}) })
       : marsV4ToVoxelAsset(grounded, common);
     const out = asset as unknown as VoxelCharacter;
     byCrop.set(cropKey, out);
+    idCacheSet(_v4GreedyMeshById, idKey, out);
     return out;
   } catch (err) {
     console.warn('[v4->greedy mesh] voxelization failed:', err);
     return null;
   }
+}
+
+const _v4GreedyMeshInflight = new WeakMap<Record<string, unknown>, Map<string, Promise<VoxelCharacter | null>>>();
+
+/** Varian async bertahap dari getOrGreedyMeshV4 (Fase 1) — hasil identik, yield ke browser. */
+export async function getOrGreedyMeshV4Async(
+  v4Src: Record<string, unknown>,
+  opts: V4VoxelizeOptions & { onProgress?: (p: VoxelProgress) => void } = {},
+): Promise<VoxelCharacter | null> {
+  const crop = Math.max(0, Math.min(8, Math.round(Number.isFinite(opts.floraCropVox) ? (opts.floraCropVox as number) : 2)));
+  const voxelCm = Math.max(1, Math.min(200, Number.isFinite(opts.voxelCm) ? (opts.voxelCm as number) : 10));
+  const cropKey = `${crop}@${voxelCm}@q${getV4MeshTessBoost()}${opts.surfaceOnly ? '@surf' : ''}`;
+  let byCrop = _v4GreedyMeshCache.get(v4Src);
+  if (!byCrop) {
+    byCrop = new Map();
+    _v4GreedyMeshCache.set(v4Src, byCrop);
+  }
+  const hit = byCrop.get(cropKey);
+  if (hit) return hit;
+  const idKey = voxelSourceIdKey(v4Src, cropKey);
+  const idHit = idCacheGet(_v4GreedyMeshById, idKey);
+  if (idHit) {
+    byCrop.set(cropKey, idHit);
+    return idHit;
+  }
+  let byInflight = _v4GreedyMeshInflight.get(v4Src);
+  if (!byInflight) {
+    byInflight = new Map();
+    _v4GreedyMeshInflight.set(v4Src, byInflight);
+  }
+  const inflight = byInflight.get(cropKey);
+  if (inflight) return inflight;
+  const run = (async (): Promise<VoxelCharacter | null> => {
+    try {
+      const unifiedSrc = isDustforgeAsset(v4Src) ? expandDustforgeToForgeV4(v4Src) : v4Src;
+      const grounded = groundV4Source(unifiedSrc);
+      const common = { voxelCm, keepCustomParts: true, floraCropVox: crop, surfaceOnly: opts.surfaceOnly };
+      const { asset } = Array.isArray(grounded.parts)
+        ? await forgeMeshV4ToVoxelAssetAsync(grounded, { ...common, straightenLimbs: true, greedyMesh: true, ...(opts.surfaceOnly ? { surfaceMesh: true, tessellatePart: tessellateV4Part } : {}), onProgress: opts.onProgress })
+        : await marsV4ToVoxelAssetAsync(grounded, { ...common, onProgress: opts.onProgress });
+      const out = asset as unknown as VoxelCharacter;
+      byCrop.set(cropKey, out);
+      idCacheSet(_v4GreedyMeshById, idKey, out);
+      return out;
+    } catch (err) {
+      console.warn('[v4->greedy mesh] voxelization failed:', err);
+      return null;
+    } finally {
+      byInflight.delete(cropKey);
+    }
+  })();
+  byInflight.set(cropKey, run);
+  return run;
 }
 
 let _sharedV4Renderer: V4MeshRenderer | null = null;
@@ -6441,10 +6729,14 @@ export async function bakeSpritesheetNativePT(
     const v4Src = (char as VoxelCharacter & { __v4?: Record<string, unknown> }).__v4;
     const v4Mode = pt.v4RenderMode ?? (pt.v4UsePT ? 'v4_pt' : 'v4_fast');
     let greedyMeshActive = false;
+    // PENJAGA mode v4 PT (Fase 1b): voxelisasi UTUH hanya di cabang v4_voxel ini.
+    // Di mode v4_pt / v4_fast, bake memakai mesh langsung (di bawah) — TIDAK PERNAH
+    // voxelize, kecuali untuk keruntuhan (resolveRubble). Jangan pindahkan blok
+    // ini keluar dari cabang v4_voxel.
     if (v4Src && v4Mode === 'v4_voxel') {
       if (pt.v4GreedyMesh !== false) {
         const v4 = getSharedV4Renderer();
-        const gmChar = v4 ? getOrGreedyMeshV4(v4Src, { floraCropVox: bs.floraCropVox }) : null;
+        const gmChar = v4 ? await getOrGreedyMeshV4Async(v4Src, { floraCropVox: bs.floraCropVox, surfaceOnly: true }) : null;
         const gm = gmChar
           ? (gmChar as VoxelCharacter & { __greedyMesh?: GreedyMeshResult }).__greedyMesh
           : undefined;
@@ -6459,7 +6751,7 @@ export async function bakeSpritesheetNativePT(
         }
       }
       if (!greedyMeshActive) {
-        const voxChar = getOrVoxelizeV4(v4Src, { floraCropVox: bs.floraCropVox });
+        const voxChar = await getOrVoxelizeV4Async(v4Src, { floraCropVox: bs.floraCropVox, surfaceOnly: true });
         if (voxChar) {
           return bakeSpritesheetNativePT(voxChar, opts, ptRenderer);
         }
@@ -6643,6 +6935,82 @@ const collapseCharCache = new WeakMap<VoxelCharacter, Map<string, VoxelCharacter
  * Large meshes run fracture/rubble simulation on 20cm (2×2×2) flat TypedArrays (zero-GC BFS)
  * then upsample back to 10cm while keeping crisp 10cm lower wall detail. Cached per char+tuning.
  */
+/**
+ * Upsample VoxelCharacter x k per sumbu (nearest-neighbor) — dipakai setelah
+ * voxelisasi HANCUR yang kasar (Fase 1b): hasil collapse di-upsample balik ke
+ * grid 10cm supaya ukuran dunia tetap benar (renderer menghitung ukuran dari
+ * jumlah voxel x 0,1 m dan TIDAK membaca voxelCm — bug 23 Des).
+ */
+export function upsampleVoxelCharacter(char: VoxelCharacter, k: number): VoxelCharacter {
+  if (k <= 1) return char;
+  const parts: Record<string, VoxelPart> = {};
+  for (const [name, p] of Object.entries(char.parts ?? {})) {
+    const [sx, sy, sz] = p.size;
+    const layers: string[] = [];
+    for (let y = 0; y < sy; y++) {
+      const layer = p.layers[y] ?? '';
+      const upRows: string[] = [];
+      for (let z = 0; z < sz; z++) {
+        let seg = '';
+        for (let x = 0; x < sx; x++) {
+          seg += (layer[z * sx + x] ?? '0').repeat(k);
+        }
+        for (let rz = 0; rz < k; rz++) upRows.push(seg);
+      }
+      const upLayer = upRows.join('');
+      for (let ry = 0; ry < k; ry++) layers.push(upLayer);
+    }
+    parts[name] = {
+      ...p,
+      size: [sx * k, sy * k, sz * k],
+      offset: [p.offset[0] * k, p.offset[1] * k, p.offset[2] * k],
+      pivot: [p.pivot[0] * k, p.pivot[1] * k, p.pivot[2] * k],
+      layers,
+    };
+  }
+  return { ...char, parts };
+}
+
+/** Cache hasil voxelisasi HANCUR yang sudah di-upsample (per sumber V4). */
+const _v4CollapseCache = new WeakMap<Record<string, unknown>, Map<string, VoxelCharacter>>();
+
+/**
+ * Voxelize V4 KHUSUS untuk keruntuhan (Fase 1b, async bertahap): resolusi
+ * mengikuti `ruinVoxelPpv` (0.5 -> 20cm, 0.3 -> 30cm, 1 -> 10cm), lalu
+ * hasilnya di-upsample balik ke grid 10cm supaya ukuran dunia tetap benar.
+ * Dipakai preview Hancur + rubble bake + atlas — BUKAN untuk aset hidup.
+ * Di mode v4 PT, inilah SATU-SATUNYA voxelisasi yang boleh jalan.
+ */
+export async function getOrVoxelizeV4ForCollapse(
+  v4Src: Record<string, unknown>,
+  bs: Pick<VoxelBakeSettings, 'ruinVoxelPpv' | 'floraCropVox'>,
+  opts: V4VoxelizeOptions & { onProgress?: (p: VoxelProgress) => void } = {},
+): Promise<VoxelCharacter | null> {
+  const rcm = ruinVoxelCm(bs);
+  const cropRaw = opts.floraCropVox ?? bs.floraCropVox;
+  const key = `collapse@${rcm}@crop${cropRaw}@q${getV4MeshTessBoost()}`;
+  let byKey = _v4CollapseCache.get(v4Src);
+  if (!byKey) {
+    byKey = new Map();
+    _v4CollapseCache.set(v4Src, byKey);
+  }
+  const hit = byKey.get(key);
+  if (hit) return hit;
+  // Port langsung `voxelizeMesh` dari public/voxelgenerator4.html: sampling
+  // permukaan segitiga + palet quantize + key integer packed. Input sama,
+  // output voxel sama dengan v4.html, jauh lebih cepat dari konverter lama.
+  let vox: VoxelCharacter | null = null;
+  try {
+    vox = voxelizeV4AssetFast(v4Src, { voxelCm: rcm });
+  } catch {
+    vox = null;
+  }
+  if (!vox) return null;
+  const out = rcm <= 10 ? vox : upsampleVoxelCharacter(vox, rcm / 10);
+  byKey.set(key, out);
+  return out;
+}
+
 export function collapseVoxelCharacter(
   char: VoxelCharacter,
   options?: VoxelCollapseOptions,
@@ -7743,12 +8111,12 @@ export async function bakeDefaultThemeAtlas(
     /** Character used for bounds measurement & sheet-cache keys (V4 = lightweight proxy). */
     char: VoxelCharacter;
     /** Resolve the character actually rendered — V4 mesh is voxelized only on cache miss. */
-    resolveRenderChar: () => VoxelCharacter;
+    resolveRenderChar: () => Promise<VoxelCharacter>;
     /** Character used to measure the rubble sheet (voxel assets only; V4 rubble is
      *  shorter than its proxy AABB, so measuring it would overestimate the atlas). */
     measureRubbleChar: VoxelCharacter | null;
     /** Resolve the collapsed rubble character lazily (V4 = voxelize + collapse on cache miss). */
-    resolveRubble: (() => VoxelCharacter | null) | null;
+    resolveRubble: (() => Promise<VoxelCharacter | null>) | null;
     /** Stable V4 source hash so incremental bakes can skip unchanged assets entirely. */
     sourceHash?: string;
     /** V4 render mode tag (separates direct-mesh vs voxelized sheet cache entries). */
@@ -7777,13 +8145,17 @@ export async function bakeDefaultThemeAtlas(
     // conversion only runs inside loadOrBake's run() (cache miss), so an
     // incremental bake does NOT voxelize assets whose sheet is already cached.
     const char = rawChar;
-    const resolveV4Voxel = (): VoxelCharacter => (rawV4 ? (getOrVoxelizeV4(rawV4, { floraCropVox: bs.floraCropVox }) ?? rawChar) : rawChar);
+    const resolveV4Voxel = async (): Promise<VoxelCharacter> =>
+      rawV4 ? (await getOrVoxelizeV4Async(rawV4, { floraCropVox: bs.floraCropVox, surfaceOnly: true }) ?? rawChar) : rawChar;
     // Greedy Meshing aktif: kirim char ASAL (bawa __v4) ke bakeSpritesheetNativePT
     // supaya jalur greedy mesh di sana yang menangani render/bake (geometry quad
     // gabungan), bukan voxelisasi per-voxel.
     const greedyVoxelMode = rawV4 && v4Mode === 'v4_voxel' && pt.v4GreedyMesh !== false;
-    const resolveRenderChar = (): VoxelCharacter =>
-      rawV4 && v4Mode === 'v4_voxel' ? (greedyVoxelMode ? rawChar : resolveV4Voxel()) : rawChar;
+    // PENJAGA mode v4 PT (Fase 1b): aset hidup di-voxelize HANYA di mode v4_voxel.
+    // Di mode v4_pt / v4_fast, renderChar = char asal (mesh langsung). Voxelisasi
+    // untuk keruntuhan ada di resolveRubble (di bawah) — itu satu-satunya pengecualian.
+    const resolveRenderChar = async (): Promise<VoxelCharacter> =>
+      rawV4 && v4Mode === 'v4_voxel' ? (greedyVoxelMode ? rawChar : await resolveV4Voxel()) : rawChar;
     const wantGroundShadow = !def.id.startsWith('fx.');
     const anims = Object.keys(char.animations ?? {});
     if (anims.length === 0) anims.push('idle');
@@ -7823,16 +8195,17 @@ export async function bakeDefaultThemeAtlas(
     const rubbleChar = hasRubble && !rawV4 ? collapse(char) : null;
     let rubbleCache: VoxelCharacter | null | undefined;
     const resolveRubble = hasRubble
-      ? () => {
+      ? async () => {
           if (rubbleCache !== undefined) return rubbleCache;
-          // Ryan 23 Des (fix UKURAN): V4 di-voxelize pada skala yang SAMA dengan
-          // aset hidup (10 cm) — tanpa override voxelCm kasar. Dulu grid ~33cm
-          // membuat pohon/bangunan hancur dirender ~3.3× lebih kecil dari aslinya
-          // (ukuran dunia = jumlah voxel × 0.1 m; voxelCm tidak dibaca renderer).
-          // Kehalusan/kaskadean runtuh kini diatur `ruinVoxelPpv` sebagai grid
-          // compute 36..112 sel di dalam collapse (output di-upsample balik).
+          // Fase 1b (26 Des): V4 di-voxelize untuk runtuh pada resolusi
+          // `ruinVoxelPpv` (0.5 -> 20cm, 0.3 -> 30cm) lalu di-upsample balik
+          // ke grid 10cm (getOrVoxelizeV4ForCollapse) — ukuran dunia tetap
+          // benar (fix 23 Des tetap terjaga: dulu grid kasar TANPA upsample
+          // membuat reruntuhan ~3.3× lebih kecil). Kehalusan/kaskadean runtuh
+          // juga diatur `ruinVoxelPpv` sebagai grid compute 36..112 sel
+          // di dalam collapse (output di-upsample balik).
           rubbleCache = rawV4
-            ? collapse(getOrVoxelizeV4(rawV4, { floraCropVox: bs.floraCropVox }) ?? resolveV4Voxel())
+            ? collapse((await getOrVoxelizeV4ForCollapse(rawV4, bs)) ?? (await resolveV4Voxel()))
             : rubbleChar;
           return rubbleCache;
         }
@@ -8323,8 +8696,8 @@ export async function bakeDefaultThemeAtlas(
     // returns immediately without re-voxelizing the mesh.
     const baked = await loadOrBake(
       mainSheetKey(p),
-      () => {
-        const renderChar = p.resolveRenderChar();
+      async () => {
+        const renderChar = await p.resolveRenderChar();
         return usePT
                       ? bakeSpritesheetNativePT(renderChar, {
               angles: p.def.defaultDir8,
@@ -8370,8 +8743,8 @@ export async function bakeDefaultThemeAtlas(
           cacheScope: opts?.cacheScope,
           tag: (usePT ? `pt|gshadow2|q${pt.ptMeshQuality}|${paletteTag}` : `gshadow2|q${pt.ptMeshQuality}`) + v4CacheTag(p),
         }),
-        () => {
-          const renderChar = p.resolveRenderChar();
+        async () => {
+          const renderChar = await p.resolveRenderChar();
           return usePT
             ? bakeSpritesheetNativePT(renderChar, {
                 angles: p.def.defaultDir8,
@@ -8413,8 +8786,8 @@ export async function bakeDefaultThemeAtlas(
           cacheScope: opts?.cacheScope,
           tag: usePT ? `pt|noshad|rubble|q${pt.ptMeshQuality}|${ruinTag}|${paletteTag}` : `noshad|rubble|q${pt.ptMeshQuality}|${ruinTag}`,
         }),
-        () => {
-          const rubbleChar = p.resolveRubble!()!;
+        async () => {
+          const rubbleChar = (await p.resolveRubble!())!;
           return usePT
             ? bakeSpritesheetNativePT(rubbleChar, {
                 angles: p.def.defaultDir8,
@@ -8475,8 +8848,8 @@ export async function bakeDefaultThemeAtlas(
             cacheScope: opts?.cacheScope,
             tag: usePT ? `pt|gshadow2|rubble|${ruinTag}|${paletteTag}` : `gshadow2|rubble|${ruinTag}`,
           }),
-          () => {
-            const rubbleChar = p.resolveRubble!()!;
+          async () => {
+            const rubbleChar = (await p.resolveRubble!())!;
             return usePT
               ? bakeSpritesheetNativePT(rubbleChar, {
                   angles: p.def.defaultDir8,

@@ -55,16 +55,18 @@ import {
   buildSampleCharacter,
   chatVoxelLLM,
   collapseVoxelCharacter,
+  coarsePreviewVoxelCm,
   fetchLlmModels,
   getCollapseKindForRegistryId,
-  getOrVoxelizeV4,
+  getOrVoxelizeV4Async,
+  getOrVoxelizeV4ForCollapse,
   getSharedPTRenderer,
   inferKind,
   mergeSingleAssetAtlas,
   repairCharacter,
   validateCharacter,
 } from '../engine/voxel';
-import type { ThemeAtlasManifest } from '../engine/voxel';
+import type { ThemeAtlasManifest, VoxelProgress } from '../engine/voxel';
 import type {
   VoxelBakeSettings,
   VoxelCharacter,
@@ -620,38 +622,80 @@ export function VoxelGeneratorView({ lang, onBack, initialThemeId, initialTab, o
     const unitSlot = !selectedSlotDef || selectedSlotDef.kind === 'character' || selectedSlotDef.kind === 'siege';
     return previewClipFrames(current, anim, isFauna, unitSlot, selectedSlotDef?.kind);
   };
+  // Fase 1/1b/2: hasil voxelisasi async + progress. Selama loading, preview
+  // menampilkan `current` (proxy/mesh) supaya tidak kosong. Cache di
+  // getOrVoxelizeV4Async membuat ganti nama/edit kecil tidak mengulang kerja.
+  const [asyncVoxelChar, setAsyncVoxelChar] = useState<VoxelCharacter | null>(null);
+  const [voxelProgress, setVoxelProgress] = useState<VoxelProgress | null>(null);
+  const voxelRunRef = useRef(0);
+  useEffect(() => {
+    const v4Src = (current as VoxelCharacter & { __v4?: Record<string, unknown> }).__v4;
+    if (!v4Src) {
+      setAsyncVoxelChar(null);
+      setVoxelProgress(null);
+      return;
+    }
+    const v4Mode = ptSettings.v4RenderMode ?? (ptSettings.v4UsePT ? 'v4_pt' : 'v4_fast');
+    // PENJAGA mode v4 PT (Fase 1b): di mode v4 PT / v4_fast TIDAK PERNAH voxelize
+    // kecuali untuk keruntuhan (preview Hancur). v4_voxel saja yang memvoxelize utuh.
+    const needVoxel = showBreachedPreview || (v4Mode === 'v4_voxel' && ptSettings.v4GreedyMesh === false);
+    if (!needVoxel) {
+      setAsyncVoxelChar(null);
+      setVoxelProgress(null);
+      return;
+    }
+    const runId = ++voxelRunRef.current;
+    let cancelled = false;
+    setVoxelProgress({ partIndex: 0, partCount: 0, voxelsDone: 0 });
+    (async () => {
+      try {
+        const onProgress = (p: VoxelProgress) => {
+          if (!cancelled) setVoxelProgress(p);
+        };
+        // Hancur: voxelisasi ruin-res (ruinVoxelPpv) + upsample 10cm — bentuk
+        // runtuhnya SAMA dengan game (paritas 23 Des tetap terjaga via upsample).
+        // v4_voxel: preview kasar ala v4.html (clamp maxSpan/68) — secepat v4.html.
+        const vox = showBreachedPreview
+          ? await getOrVoxelizeV4ForCollapse(v4Src, bakeSettings, { onProgress })
+          : await getOrVoxelizeV4Async(v4Src, {
+              floraCropVox: bakeSettings.floraCropVox,
+              voxelCm: coarsePreviewVoxelCm(current),
+              surfaceOnly: true,
+              onProgress,
+            });
+        if (cancelled || voxelRunRef.current !== runId) return;
+        setAsyncVoxelChar(vox);
+        setVoxelProgress(null);
+      } catch {
+        if (!cancelled) setVoxelProgress(null);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [current, showBreachedPreview, ptSettings.v4RenderMode, ptSettings.v4UsePT, ptSettings.v4GreedyMesh, bakeSettings.floraCropVox, bakeSettings.ruinVoxelPpv]);
+
   const previewCharacter = useMemo(() => {
     const v4Src = (current as VoxelCharacter & { __v4?: Record<string, unknown> }).__v4;
     if (v4Src) {
       const v4Mode = ptSettings.v4RenderMode ?? (ptSettings.v4UsePT ? 'v4_pt' : 'v4_fast');
       if (showBreachedPreview) {
-        // Ryan 23 Des (paritas preview ⇄ game): voxelize pada skala YANG SAMA
-        // dengan jalur rubble bake (10 cm, tanpa override voxelCm kasar) —
-        // dulu 33 cm membuat bentuk runtuh preview BERBEDA dari di game.
-        // Kehalusan diturunkan lewat grid compute maxGrid di dalam collapse.
-        const vox = getOrVoxelizeV4(v4Src, {
-          floraCropVox: bakeSettings.floraCropVox,
-        });
-        if (vox) {
-          return collapseVoxelCharacter(vox, { kind: collapseKind, bakeSettings });
-        }
+        // Hasil voxelisasi Hancur dari effect async (ruin res + upsample 10cm);
+        // selama loading, tampilkan current supaya preview tidak kosong.
+        if (asyncVoxelChar) return collapseVoxelCharacter(asyncVoxelChar, { kind: collapseKind, bakeSettings });
       } else if (v4Mode === 'v4_voxel') {
         // Greedy Meshing (port voxelgenerator3 meshFromVoxel): render lewat mesh
         // quad gabungan — kirim char ASAL (bawa __v4) agar bakeSpritesheetNativePT
         // memakai jalur greedy mesh, bukan voxel per-voxel.
         if (ptSettings.v4GreedyMesh !== false) return current;
-        const vox = getOrVoxelizeV4(v4Src, {
-          floraCropVox: bakeSettings.floraCropVox,
-          voxelCm: 10,
-        });
-        if (vox) return vox;
+        if (asyncVoxelChar) return asyncVoxelChar;
       }
       return current;
     }
     return showBreachedPreview
       ? collapseVoxelCharacter(current, { kind: collapseKind, bakeSettings })
       : current;
-  }, [showBreachedPreview, current, collapseKind, bakeSettings, ptSettings.v4RenderMode, ptSettings.v4UsePT, ptSettings.v4GreedyMesh]);
+  }, [showBreachedPreview, current, collapseKind, bakeSettings, ptSettings.v4RenderMode, ptSettings.v4UsePT, ptSettings.v4GreedyMesh, asyncVoxelChar]);
   const previewVoxelCount = useMemo(() => {
     let n = 0;
     for (const p of Object.values(previewCharacter.parts ?? {})) for (const layer of p.layers ?? []) for (const ch of layer) if (ch !== '0') n++;
@@ -3196,6 +3240,11 @@ export function VoxelGeneratorView({ lang, onBack, initialThemeId, initialTab, o
                   <button key={a} onClick={() => { setPreviewAnim(a); timeRef.current = 0; }} className={`px-1.5 py-0.5 text-[10px] rounded-sm ${a === activeAnim ? 'imperial-btn-primary' : 'imperial-btn'}`} title={L('Jumlah frame bake klip ini', 'Baked frame count for this clip')}>{a} <span className="opacity-70 font-mono-num">{assetClipFrames(a)}f</span></button>
                 ))}
               </div>
+              {voxelProgress && (
+                <div className="text-[10px] text-[#E9C46A] px-1 py-0.5">
+                  {L('Memvoxelize…', 'Voxelizing…')} {L('part', 'part')} {voxelProgress.partIndex + 1}/{voxelProgress.partCount} · {voxelProgress.voxelsDone.toLocaleString('id-ID')} voxel
+                </div>
+              )}
             </div>
 
             <div

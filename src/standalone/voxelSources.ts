@@ -139,6 +139,18 @@ const MARS_PART_MAP: Record<string, string> = {
   rightThigh: 'legR',
   rightShin: 'shinR',
   rightFoot: 'shinR',
+  // Nama kanonik yang ditulis langsung oleh authoring Mars/forge: identitas,
+  // jangan sampai jatuh ke part kustom `x_*` (hierarki & pivot humanoid hilang).
+  armL: 'armL',
+  forearmL: 'forearmL',
+  armR: 'armR',
+  forearmR: 'forearmR',
+  legL: 'legL',
+  shinL: 'shinL',
+  legR: 'legR',
+  shinR: 'shinR',
+  weaponR: 'weaponR',
+  shieldL: 'shieldL',
 };
 
 const CANON_PARENTS: Record<string, string> = {
@@ -159,7 +171,7 @@ const CANON_PARENTS: Record<string, string> = {
   legR: 'pelvis',
   shinR: 'legR',
 };
-const CANON_ORDER = ['pelvis', 'torso', 'head', 'armL', 'forearmL', 'armR', 'forearmR', 'legL', 'shinL', 'legR', 'shinR'];
+const CANON_ORDER = ['pelvis', 'torso', 'head', 'armL', 'forearmL', 'armR', 'forearmR', 'legL', 'shinL', 'legR', 'shinR', 'weaponR', 'shieldL'];
 
 interface MarsPrim {
   kind: string;
@@ -203,12 +215,17 @@ function ditherKeeps(ix: number, iy: number, iz: number, alpha: number): boolean
   return thresh < alpha;
 }
 
-function rasterizeMars(
+function* rasterizeMars(
   p: MarsPrim,
   K: number,
   set: (x: number, y: number, z: number, key: string) => void,
-  key: (hex: string) => string
-): void {
+  key: (hex: string) => string,
+  prog: { voxelsDone: number },
+): Generator<void, void, void> {
+  // Fase 1: penghitung kunjungan + waktu yield terakhir (generator).
+  let voxVisited = 0;
+  let lastYieldVox = 0;
+  let lastYieldAt = performance.now();
   if (p.kind === 'ellipsoid') {
     const cx = -num(p, 'cx') * K, cy = num(p, 'cy') * K, cz = num(p, 'cz') * K;
     const rx = Math.max(num(p, 'rx') * K, 1e-6), ry = Math.max(num(p, 'ry') * K, 1e-6), rz = Math.max(num(p, 'rz') * K, 1e-6);
@@ -216,6 +233,15 @@ function rasterizeMars(
     for (let ix = Math.floor(cx - rx) - 1; ix <= Math.ceil(cx + rx) + 1; ix++)
       for (let iy = Math.floor(cy - ry) - 1; iy <= Math.ceil(cy + ry) + 1; iy++)
         for (let iz = Math.floor(cz - rz) - 1; iz <= Math.ceil(cz + rz) + 1; iz++) {
+          if ((++voxVisited & 1023) === 0) {
+            const now = performance.now();
+            if (now - lastYieldAt >= 50) {
+              lastYieldAt = now;
+              prog.voxelsDone += voxVisited - lastYieldVox;
+              lastYieldVox = voxVisited;
+              yield;
+            }
+          }
           const dx = (ix + 0.5 - cx) / rx, dy = (iy + 0.5 - cy) / ry, dz = (iz + 0.5 - cz) / rz;
           if (dx * dx + dy * dy + dz * dz > 1.05) continue;
           set(ix, iy, iz, pickColor(p, iy + 0.5, yMin, yMax, key));
@@ -237,6 +263,15 @@ function rasterizeMars(
     for (let ix = minX; ix <= maxX; ix++)
       for (let iy = minY; iy <= maxY; iy++)
         for (let iz = minZ; iz <= maxZ; iz++) {
+          if ((++voxVisited & 1023) === 0) {
+            const now = performance.now();
+            if (now - lastYieldAt >= 50) {
+              lastYieldAt = now;
+              prog.voxelsDone += voxVisited - lastYieldVox;
+              lastYieldVox = voxVisited;
+              yield;
+            }
+          }
           const px = ix + 0.5 - ax, py = iy + 0.5 - ay, pz = iz + 0.5 - az;
           let t = (px * abx + py * aby + pz * abz) / ab2;
           t = Math.max(0, Math.min(1, t));
@@ -291,13 +326,16 @@ export interface MarsV4Options {
   floraCropVox?: number;
 }
 
-export function marsV4ToVoxelAsset(rawSrc: Record<string, unknown>, opts: MarsV4Options = {}): ConvertResult {
+function* marsV4ToVoxelAssetGen(
+  rawSrc: Record<string, unknown>,
+  opts: MarsV4Options = {},
+): Generator<VoxelProgress, ConvertResult, void> {
   const warnings: string[] = [];
   // primitives[] dengan kind gaya forge (box/beveledBox/lathe/tube/…) = asset
   // dustforge: delegasikan ke converter forge — converter Mars hanya kenal kind
   // Mars murni (cylinder/cone/ellipsoid) dan akan MEMBUANG part forge-style.
   if (isDustforgeAsset(rawSrc)) {
-    return forgeMeshV4ToVoxelAsset(expandDustforgeToForgeV4(rawSrc), opts as ForgeMeshV4Options);
+    return yield* forgeMeshV4ToVoxelAssetGen(expandDustforgeToForgeV4(rawSrc), opts as ForgeMeshV4Options);
   }
   // Grounding post-process sebelum rasterisasi (flora/bangunan/karakter/fauna darat,
   // kecuali drone/burung/pesawat/fx/senjata).
@@ -341,7 +379,10 @@ export function marsV4ToVoxelAsset(rawSrc: Record<string, unknown>, opts: MarsV4
 
   const unmapped = new Set<string>();
   const zeroYield: string[] = [];
-  for (const p of prims) {
+  // Fase 1: progress kumulatif untuk rasterizeMars.
+  const prog = { voxelsDone: 0 };
+  for (let pi = 0; pi < prims.length; pi++) {
+    const p = prims[pi];
     let target = MARS_PART_MAP[p.part];
     if (!target) {
       const raw = String(p.part || 'extra');
@@ -365,11 +406,13 @@ export function marsV4ToVoxelAsset(rawSrc: Record<string, unknown>, opts: MarsV4
     const partAlpha = opacityOverride ?? parseDitherAlpha(p.opacity ?? p.density ?? p.dither);
     let shapeYielded = 0;
     try {
-      rasterizeMars(p, K, (x, y, z, key) => {
+      for (const _ of rasterizeMars(p, K, (x, y, z, key) => {
         shapeYielded++;
         if (partAlpha !== null && !ditherKeeps(x, y, z, partAlpha)) return;
         store.set(`${x},${y},${z}`, key);
-      }, (hex) => pal.key(hex));
+      }, (hex) => pal.key(hex), prog)) {
+        yield { partIndex: pi, partCount: prims.length, voxelsDone: prog.voxelsDone };
+      }
     } catch (e) {
       warnings.push((e as Error).message);
       continue;
@@ -510,13 +553,33 @@ export function marsV4ToVoxelAsset(rawSrc: Record<string, unknown>, opts: MarsV4
   const presetAnims = buildRigPresetAnims('auto', parts, opts);
   // Ambil animasi keyframe dari file (customAnimations) dan timpa preset stok,
   // sehingga gerakan attack/slash/thrust mengikuti file sumber.
+  const marsVoxelM = K > 0 ? 1 / K : VOX;
+  let marsHMin = Infinity, marsHMax = -Infinity;
+  for (const p of prims) {
+    try {
+      const k = p.kind;
+      if (k === 'ellipsoid') {
+        marsHMin = Math.min(marsHMin, num(p, 'cy') - num(p, 'ry'));
+        marsHMax = Math.max(marsHMax, num(p, 'cy') + num(p, 'ry'));
+      } else if (k === 'cylinder' || k === 'cone') {
+        marsHMin = Math.min(marsHMin, num(p, 'y0'), num(p, 'y1'));
+        marsHMax = Math.max(marsHMax, num(p, 'y0'), num(p, 'y1'));
+      }
+    } catch { /* skip */ }
+  }
+  const pelP = parts.pelvis?.pivot;
   const customClips = convertCustomKeyframeAnimations(
     src.customAnimations,
     {},
     parts,
-    K > 0 ? 1 / K : VOX,
+    marsVoxelM,
     mirror,
-    warnings
+    warnings,
+    {
+      source: 'mars',
+      rootPivotMeters: pelP ? [pelP[0] * marsVoxelM, pelP[1] * marsVoxelM, pelP[2] * marsVoxelM] : undefined,
+      heightMeters: Number.isFinite(marsHMax - marsHMin) ? marsHMax - marsHMin : undefined,
+    },
   );
   const animations = { ...presetAnims, ...customClips };
   const asset: VoxelAssetOut = {
@@ -542,6 +605,33 @@ export function marsV4ToVoxelAsset(rawSrc: Record<string, unknown>, opts: MarsV4
   return { asset, warnings };
 }
 
+/** Driver sync (perilaku lama): jalankan generator sampai selesai tanpa jeda. */
+export function marsV4ToVoxelAsset(
+  rawSrc: Record<string, unknown>,
+  opts: MarsV4Options = {},
+): ConvertResult {
+  const gen = marsV4ToVoxelAssetGen(rawSrc, opts);
+  let r = gen.next();
+  while (!r.done) r = gen.next();
+  return r.value;
+}
+
+/** Driver async bertahap (Fase 1): sama persis dengan versi sync, tapi yield ke browser. */
+export async function marsV4ToVoxelAssetAsync(
+  rawSrc: Record<string, unknown>,
+  opts: MarsV4Options & { onProgress?: (p: VoxelProgress) => void } = {},
+): Promise<ConvertResult> {
+  const { onProgress, ...rest } = opts;
+  const gen = marsV4ToVoxelAssetGen(rawSrc, rest);
+  let r = gen.next();
+  while (!r.done) {
+    onProgress?.(r.value);
+    await new Promise<void>((res) => setTimeout(res, 0));
+    r = gen.next();
+  }
+  return r.value;
+}
+
 // ------------------------------------------- forge-mesh-v4 -> voxel ---
 
 export type CombatKind = 'sword' | 'spear' | 'bow' | 'pistol' | 'rifle' | 'unarmed';
@@ -556,6 +646,22 @@ export interface ForgeMeshV4Options {
   volumeOffsetCm?: number;
   /** Ambang rasio sub-sample 3x3x3 (default 0.45). */
   fillThreshold?: number;
+  /** Surface-only ala v4.html (26 Des): voxelisasi hanya cangkang permukaan
+   *  (1 sample tengah + buang voxel interior). Dipakai jalur sprite UTUH
+   *  (preview + bake) supaya secepat v4.html. Jalur RUNTUH tidak memakai ini
+   *  (tetap volume-fill, interior dibutuhkan simulasi fraktur). Default false. */
+  surfaceOnly?: boolean;
+  /**
+   * Triangle surface sampling ala voxelgenerator4.html (agen 68, 26 Des):
+   * voxelisasi cangkang permukaan dengan men-sampling segitiga hasil
+   * tessellasi (barycentric, tanpa cap 48), BUKAN iterasi bbox. Hanya aktif
+   * bila `surfaceMesh: true` DAN `tessellatePart` diisi. Tessellator
+   * di-inject dari voxel.ts — voxelSources TIDAK BOLEH mengimpor
+   * v4MeshRenderer (circular import: v4MeshRenderer mengimpor voxelSources).
+   * Bila tessellasi satu part gagal, part itu jatuh kembali ke jalur bbox.
+   */
+  surfaceMesh?: boolean;
+  tessellatePart?: (p: Record<string, unknown>) => { pos: number[]; col: number[]; mat: number[] };
   /** Luruskan limb miring (armL/R, legL/R) ke sumbu vertikal saat voxelisasi + kembalikan sudutnya di track FK (default true). */
   straightenLimbs?: boolean;
   /** Straighten SEMUA part group miring via matrix OBB/PCA (A = world->straight,
@@ -1109,7 +1215,7 @@ function normalizeForgePart(p: MeshPart): MeshPart {
  * analitik (support function), cocok dengan semantik voxelizer:
  * cylinder/cone bertutup datar, tube = sapuan bola (kapsul), ellipsoid/box eksak.
  */
-export function v4PartWorldMinY(raw: MeshPart): number {
+export function v4PartWorldYExtent(raw: MeshPart): [number, number] {
   const q = normalizeForgePart(raw);
   const pos = (Array.isArray(q.pos) ? q.pos : [0, 0, 0]) as [number, number, number];
   const R = eulerMat(q.rot);
@@ -1125,18 +1231,26 @@ export function v4PartWorldMinY(raw: MeshPart): number {
     const perp = Math.sqrt(Math.max(0, rowLen * rowLen - rd * rd));
     return dot(c) - Math.max(0, r) * perp;
   };
+  const discMax = (c: number[], d: number[], r: number) => {
+    const rd = dot(d);
+    const perp = Math.sqrt(Math.max(0, rowLen * rowLen - rd * rd));
+    return dot(c) + Math.max(0, r) * perp;
+  };
   switch (q.kind) {
     case 'ellipsoid': {
       const rx = n('rx', 0.1), ry = n('ry', 0.1), rz = n('rz', 0.1);
-      return pos[1] - Math.hypot(row[0] * rx, row[1] * ry, row[2] * rz);
+      const d = Math.hypot(row[0] * rx, row[1] * ry, row[2] * rz);
+      return [pos[1] - d, pos[1] + d];
     }
     case 'box': case 'beveledBox': case 'roundedBox': {
       const hw = n('w', 0.1) / 2, hh = n('h', 0.1) / 2, hd = n('d', 0.1) / 2;
-      return pos[1] - (Math.abs(row[0]) * hw + Math.abs(row[1]) * hh + Math.abs(row[2]) * hd);
+      const d = Math.abs(row[0]) * hw + Math.abs(row[1]) * hh + Math.abs(row[2]) * hd;
+      return [pos[1] - d, pos[1] + d];
     }
     case 'capsule': {
       const r = n('radius', 0.05), hl = n('length', 0.2) / 2;
-      return pos[1] - Math.abs(row[1]) * hl - r * rowLen;
+      const d = Math.abs(row[1]) * hl + r * rowLen;
+      return [pos[1] - d, pos[1] + d];
     }
     case 'cylinder': case 'cone': {
       const r0 = n('rBot', n('r', n('radius', n('radiusBot', 0.05))));
@@ -1153,25 +1267,77 @@ export function v4PartWorldMinY(raw: MeshPart): number {
       }
       const L = Math.hypot(b[0] - a[0], b[1] - a[1], b[2] - a[2]) || 1e-9;
       const d = [(b[0] - a[0]) / L, (b[1] - a[1]) / L, (b[2] - a[2]) / L];
-      return pos[1] + Math.min(discMin(a, d, r0), discMin(b, d, r1));
+      return [
+        pos[1] + Math.min(discMin(a, d, r0), discMin(b, d, r1)),
+        pos[1] + Math.max(discMax(a, d, r0), discMax(b, d, r1)),
+      ];
     }
     case 'tube': {
       const pts = (q.points as Array<{ x: number; y: number; z: number; r?: number; rx?: number }> | undefined) ?? [];
       if (pts.length) {
-        let mn = Infinity;
-        for (const pt of pts) mn = Math.min(mn, dot([pt.x, pt.y, pt.z]) - (pt.r ?? pt.rx ?? 0.03) * rowLen);
-        return pos[1] + mn;
+        let mn = Infinity, mx = -Infinity;
+        for (const pt of pts) {
+          const rr = (pt.r ?? pt.rx ?? 0.03) * rowLen;
+          const v = dot([pt.x, pt.y, pt.z]);
+          mn = Math.min(mn, v - rr); mx = Math.max(mx, v + rr);
+        }
+        return [pos[1] + mn, pos[1] + mx];
       }
       break;
     }
   }
   try {
     const bnd = meshPartLocalBounds(q, 0);
-    let mn = Infinity;
-    for (const x of [bnd.x0, bnd.x1]) for (const y of [bnd.y0, bnd.y1]) for (const z of [bnd.z0, bnd.z1]) mn = Math.min(mn, dot([x, y, z]));
-    return pos[1] + (Number.isFinite(mn) ? mn : 0);
+    let mn = Infinity, mx = -Infinity;
+    for (const x of [bnd.x0, bnd.x1]) for (const y of [bnd.y0, bnd.y1]) for (const z of [bnd.z0, bnd.z1]) {
+      const v = dot([x, y, z]); mn = Math.min(mn, v); mx = Math.max(mx, v);
+    }
+    if (!Number.isFinite(mn)) return [pos[1], pos[1]];
+    return [pos[1] + mn, pos[1] + mx];
   } catch {
-    return pos[1];
+    return [pos[1], pos[1]];
+  }
+}
+
+/** Titik Y terendah (meter, world) yang benar-benar terisi oleh sebuah part V4. */
+export function v4PartWorldMinY(raw: MeshPart): number {
+  return v4PartWorldYExtent(raw)[0];
+}
+
+/**
+ * AABB world (meter) aproximatif sebuah part V4: bounds lokal per-kind
+ * dirotasi Euler + scale lalu digeser pos. Dipakai untuk pivot panggul dan
+ * tinggi aset (skala root motion, sama dengan heightMeters Battleforge).
+ */
+function v4PartWorldAABB(raw: MeshPart): { x0: number; x1: number; y0: number; y1: number; z0: number; z1: number } | null {
+  try {
+    const q = normalizeForgePart(raw);
+    const pos = (Array.isArray(q.pos) ? q.pos : [0, 0, 0]) as [number, number, number];
+    const R = eulerMat(q.rot);
+    const s = (Array.isArray(q.scale) ? q.scale : [1, 1, 1]) as [number, number, number];
+    let b: { x0: number; x1: number; y0: number; y1: number; z0: number; z1: number };
+    const n = (k: string, fb: number) => mnum(q, k, fb);
+    if (q.kind === 'ellipsoid') {
+      const rx = n('rx', 0.1), ry = n('ry', 0.1), rz = n('rz', 0.1);
+      b = { x0: -rx, x1: rx, y0: -ry, y1: ry, z0: -rz, z1: rz };
+    } else if (q.kind === 'box' || q.kind === 'beveledBox' || q.kind === 'roundedBox') {
+      const hw = n('w', n('sx', 0.1)) / 2, hh = n('h', n('sy', 0.1)) / 2, hd = n('d', n('sz', 0.1)) / 2;
+      b = { x0: -hw, x1: hw, y0: -hh, y1: hh, z0: -hd, z1: hd };
+    } else {
+      b = meshPartLocalBounds(q, 0);
+    }
+    let x0 = Infinity, x1 = -Infinity, y0 = Infinity, y1 = -Infinity, z0 = Infinity, z1 = -Infinity;
+    for (const cx of [b.x0, b.x1]) for (const cy of [b.y0, b.y1]) for (const cz of [b.z0, b.z1]) {
+      const w = applyMat(R, [cx * (s[0] || 1), cy * (s[1] || 1), cz * (s[2] || 1)]);
+      const wx = pos[0] + w[0], wy = pos[1] + w[1], wz = pos[2] + w[2];
+      if (wx < x0) x0 = wx; if (wx > x1) x1 = wx;
+      if (wy < y0) y0 = wy; if (wy > y1) y1 = wy;
+      if (wz < z0) z0 = wz; if (wz > z1) z1 = wz;
+    }
+    if (![x0, x1, y0, y1, z0, z1].every(Number.isFinite)) return null;
+    return { x0, x1, y0, y1, z0, z1 };
+  } catch {
+    return null;
   }
 }
 
@@ -1506,13 +1672,25 @@ function convertForgeAnimations(
  * menjadi klip FK battle2 (`[t, [rx,ry,rz]°, [dx,dy,dz] voxel]`).
  * Rotasi/keyframe dalam radian & posisi root dalam meter.
  */
+export interface CustomAnimConvertOptions {
+  /** 'forge' = ikuti nama part asli rig forge (exact, seperti bone Battleforge); 'mars' = taxonomy MARS. */
+  source?: 'mars' | 'forge';
+  /** Pivot root part (meter, world) tempat rotasi rootPos/rootRot dikompensasi. */
+  rootPivotMeters?: [number, number, number];
+  /** Tinggi aset (meter) — skala rootPos seperti heightScale Battleforge. */
+  heightMeters?: number;
+  /** True bila target renderer punya bone virtual spine/neck (V4MeshRenderer). */
+  virtualBones?: boolean;
+}
+
 function convertCustomKeyframeAnimations(
   clips: unknown,
   partNameMap: Record<string, string>,
   existingParts: Record<string, unknown>,
   voxelM: number,
   mirror: boolean,
-  warnings: string[]
+  warnings: string[],
+  opts: CustomAnimConvertOptions = {},
 ): Record<string, unknown> {
   const out: Record<string, unknown> = {};
   if (!Array.isArray(clips)) return out;
@@ -1523,7 +1701,49 @@ function convertCustomKeyframeAnimations(
     const x = Number(raw[0]), y = Number(raw[1]), z = Number(raw[2]);
     return [Number.isFinite(x) ? x : 0, Number.isFinite(y) ? y : 0, Number.isFinite(z) ? z : 0];
   };
+  const mul3 = (a: number[], b: number[]): number[] => {
+    const o: number[] = [];
+    for (let r = 0; r < 3; r++) for (let c = 0; c < 3; c++) {
+      let v = 0;
+      for (let k = 0; k < 3; k++) v += a[r * 3 + k] * b[k * 3 + c];
+      o.push(v);
+    }
+    return o;
+  };
+  // Euler XYZ ala THREE (dipakai Battleforge & engine voxelPT): R = Rx * Ry * Rz.
+  // Beda dari eulerMat() milik normalisasi primitif (Rz * Ry * Rx).
+  const poseEulerMat = (rot: [number, number, number]): number[] => {
+    const [rx, ry, rz] = rot;
+    const cx = Math.cos(rx), sx = Math.sin(rx);
+    const cy = Math.cos(ry), sy = Math.sin(ry);
+    const cz = Math.cos(rz), sz = Math.sin(rz);
+    const rxM = [1, 0, 0, 0, cx, -sx, 0, sx, cx];
+    const ryM = [cy, 0, sy, 0, 1, 0, -sy, 0, cy];
+    const rzM = [cz, -sz, 0, sz, cz, 0, 0, 0, 1];
+    return mul3(rxM, mul3(ryM, rzM));
+  };
+  const poseMatToEuler = (m: number[]): [number, number, number] => {
+    const sy = Math.max(-1, Math.min(1, m[2]));
+    const ry = Math.asin(sy);
+    if (Math.abs(sy) < 0.99999) {
+      return [Math.atan2(-m[5], m[8]), ry, Math.atan2(-m[1], m[0])];
+    }
+    return [Math.atan2(m[3], m[4]) * (sy >= 0 ? 1 : -1), ry, 0];
+  };
+  const isForge = opts.source === 'forge';
+  const hasVirtual = isForge && !!opts.virtualBones;
   const mapBone = (bone: string): string | null => {
+    if (isForge) {
+      // Rig Battleforge punya bone bernama part asli (mis. armR/legR) plus
+      // spine & neck sintetis. Key taxonomy MARS (rightUpperArm, ...) TIDAK
+      // dipakai bila part tersebut tidak ada di sumber forge — jangan sampai
+      // double-rotate (armR + rightUpperArm dijumlahkan).
+      const direct = partNameMap[bone];
+      if (direct && existingParts[direct]) return direct;
+      if (bone === 'spine' && existingParts.torso) return hasVirtual ? 'spine' : 'torso';
+      if (bone === 'neck' && existingParts.head) return hasVirtual ? 'neck' : 'head';
+      return null;
+    }
     const target = MARS_PART_MAP[bone] ?? partNameMap[bone] ?? bone;
     return existingParts[target] ? target : null;
   };
@@ -1532,6 +1752,8 @@ function convertCustomKeyframeAnimations(
     : existingParts.torso
       ? 'torso'
       : Object.keys(existingParts)[0] ?? 'pelvis';
+  const rootPivot = opts.rootPivotMeters ?? [0, 0, 0];
+  const heightScale = Math.max(0.4, Math.min(2.2, opts.heightMeters ?? 1));
 
   for (const rawClip of clips as Array<Record<string, unknown>>) {
     if (!rawClip || typeof rawClip !== 'object') continue;
@@ -1557,9 +1779,11 @@ function convertCustomKeyframeAnimations(
     const frames: Array<{
       t: number;
       rot: Map<string, [number, number, number]>;
-      pos?: [number, number, number];
+      pos: Map<string, [number, number, number]>;
+      rootRot: [number, number, number];
+      rootPos: [number, number, number];
     }> = [];
-    let hasRootPos = false;
+    let hasRootMotion = false;
     for (const { kf, t } of sorted) {
       const agg = new Map<string, [number, number, number]>();
       const addRot = (target: string, r: [number, number, number]) => {
@@ -1573,38 +1797,99 @@ function convertCustomKeyframeAnimations(
         if (!target) continue;
         addRot(target, vec3(rRaw));
       }
-      const rootRot = vec3(kf.rootRot);
-      if (rootRot[0] || rootRot[1] || rootRot[2]) addRot(rootPart, rootRot);
-      let pos: [number, number, number] | undefined;
-      if (Array.isArray(kf.rootPos) && voxelM > 0) {
-        const rp = vec3(kf.rootPos);
-        const px = Math.round(((mirror ? -1 : 1) * rp[0] / voxelM) * 10) / 10;
-        const py = Math.round((rp[1] / voxelM) * 10) / 10;
-        const pz = Math.round((rp[2] / voxelM) * 10) / 10;
-        if (Math.abs(px) > 0.01 || Math.abs(py) > 0.01 || Math.abs(pz) > 0.01) {
-          pos = [px, py, pz];
-          hasRootPos = true;
-        }
+      // Translasi part (partsPos, meter author) — dipakai gizmo Translate
+      // Battleforge. Dikonversi ke voxel (offset / voxelM) supaya ikut tampil
+      // di game dan bake, bukan cuma di preview Battleforge.
+      const aggPos = new Map<string, [number, number, number]>();
+      const partsPosPose = (kf.partsPos && typeof kf.partsPos === 'object' ? kf.partsPos : {}) as Record<string, unknown>;
+      for (const [bone, pRaw] of Object.entries(partsPosPose)) {
+        const target = mapBone(bone);
+        if (!target) continue;
+        const d = vec3(pRaw);
+        const cur = aggPos.get(target) ?? [0, 0, 0];
+        cur[0] += d[0]; cur[1] += d[1]; cur[2] += d[2];
+        aggPos.set(target, cur);
       }
-      frames.push({ t, rot: agg, pos });
+      const rootRot = vec3(kf.rootRot);
+      const rootPos = vec3(kf.rootPos);
+      if (rootRot[0] || rootRot[1] || rootRot[2] || rootPos[0] || rootPos[1] || rootPos[2]) {
+        hasRootMotion = true;
+      }
+      frames.push({ t, rot: agg, pos: aggPos, rootRot, rootPos });
     }
 
     const touched = new Set<string>();
-    for (const f of frames) for (const k of f.rot.keys()) touched.add(k);
-    if (hasRootPos) touched.add(rootPart);
+    for (const f of frames) {
+      for (const k of f.rot.keys()) touched.add(k);
+      for (const k of f.pos.keys()) touched.add(k);
+    }
+    if (hasRootMotion) touched.add(rootPart);
     const tracks: Record<string, unknown> = {};
     for (const target of touched) {
-      if (!existingParts[target]) continue;
+      if (!existingParts[target] && !(hasVirtual && (target === 'spine' || target === 'neck'))) continue;
       const keys: unknown[] = [];
       for (const f of frames) {
-        const r = f.rot.get(target) ?? [0, 0, 0];
-        const rotDeg: [number, number, number] = [
-          round1(r[0] * rad2deg),
-          round1((mirror ? -1 : 1) * r[1] * rad2deg),
-          round1((mirror ? -1 : 1) * r[2] * rad2deg),
-        ];
-        if (target === rootPart && hasRootPos) {
-          keys.push([f.t, rotDeg, f.pos ?? [0, 0, 0]]);
+        const own = f.rot.get(target) ?? [0, 0, 0];
+        let rotDeg: [number, number, number];
+        let rootPosVox: [number, number, number] = [0, 0, 0];
+        const ownPos = f.pos.get(target) ?? [0, 0, 0];
+        let posVox: [number, number, number] = [0, 0, 0];
+        if (voxelM > 0) {
+          posVox = [
+            round1(((mirror ? -1 : 1) * ownPos[0]) / voxelM),
+            round1(ownPos[1] / voxelM),
+            round1(ownPos[2] / voxelM),
+          ];
+        }
+        if (target === rootPart && hasRootMotion) {
+          // Battleforge: motionRoot memutar seluruh rig di origin lalu posisi
+          // rootPos dikali heightScale; root part (pelvis) berputar di pivot P.
+          // Dalam satu bone battle2: R = R_root * R_own dan translasi bone
+          // d = T_root + (R_root - I) * P (kompensasi pivot agar titik P tidak
+          // ikut berpindah saat root berputar).
+          const Rroot = poseEulerMat(f.rootRot);
+          const Rtot = mul3(Rroot, poseEulerMat(own));
+          const e = poseMatToEuler(Rtot);
+          rotDeg = [
+            round1(e[0] * rad2deg),
+            round1((mirror ? -1 : 1) * e[1] * rad2deg),
+            round1((mirror ? -1 : 1) * e[2] * rad2deg),
+          ];
+          const tr: [number, number, number] = [
+            f.rootPos[0] * heightScale,
+            f.rootPos[1] * heightScale,
+            f.rootPos[2] * heightScale,
+          ];
+          const P: [number, number, number] = [
+            rootPivot[0] ?? 0,
+            rootPivot[1] ?? 0,
+            rootPivot[2] ?? 0,
+          ];
+          const dx = tr[0] + (Rroot[0] - 1) * P[0] + Rroot[1] * P[1] + Rroot[2] * P[2];
+          const dy = tr[1] + Rroot[3] * P[0] + (Rroot[4] - 1) * P[1] + Rroot[5] * P[2];
+          const dz = tr[2] + Rroot[6] * P[0] + Rroot[7] * P[1] + (Rroot[8] - 1) * P[2];
+          if (voxelM > 0) {
+            rootPosVox = [
+              round1(((mirror ? -1 : 1) * dx) / voxelM),
+              round1(dy / voxelM),
+              round1(dz / voxelM),
+            ];
+          }
+        } else {
+          rotDeg = [
+            round1(own[0] * rad2deg),
+            round1((mirror ? -1 : 1) * own[1] * rad2deg),
+            round1((mirror ? -1 : 1) * own[2] * rad2deg),
+          ];
+        }
+        if (target === rootPart && hasRootMotion) {
+          keys.push([f.t, rotDeg, [
+            round1(rootPosVox[0] + posVox[0]),
+            round1(rootPosVox[1] + posVox[1]),
+            round1(rootPosVox[2] + posVox[2]),
+          ]]);
+        } else if (posVox[0] || posVox[1] || posVox[2]) {
+          keys.push([f.t, rotDeg, posVox]);
         } else {
           keys.push([f.t, rotDeg]);
         }
@@ -1634,7 +1919,24 @@ function convertCustomKeyframeAnimations(
  * Konversi blueprint forge-mesh-v4 (forge3D v4MeshEngine) -> aset voxel battle2.
  * Tiap part di-rasterisasi di ruang lokal lalu di-splat ke grid dunia (dengan rotasi Euler + pos).
  */
-export function forgeMeshV4ToVoxelAsset(rawSrc: Record<string, unknown>, opts: ForgeMeshV4Options = {}): ConvertResult {
+/** Progress voxelisasi bertahap (PLAN-VOXELIZER-CEPAT Fase 1): satu yield = satu irisan kerja. */
+export interface VoxelProgress {
+  partIndex: number;
+  partCount: number;
+  voxelsDone: number;
+}
+
+/**
+ * Generator inti converter forge (dulu `forgeMeshV4ToVoxelAsset` sync).
+ * Yield tiap ~12 ms kerja di dalam loop isi volume supaya browser sempat
+ * bernapas; driver sync mengabaikan yield (perilaku lama), driver async
+ * menunggu macrotask di tiap yield. Hasil (asset + warnings) IDENTIK
+ * di kedua driver — yield tidak mengubah satu pun voxel.
+ */
+function* forgeMeshV4ToVoxelAssetGen(
+  rawSrc: Record<string, unknown>,
+  opts: ForgeMeshV4Options = {},
+): Generator<VoxelProgress, ConvertResult, void> {
   const warnings: string[] = [];
   // Post-process grounding sumber sebelum voxelisasi: flora/bangunan/karakter
   // (kecuali drone/burung/pesawat) selalu menapak tanah minY = 0.
@@ -1792,8 +2094,12 @@ export function forgeMeshV4ToVoxelAsset(rawSrc: Record<string, unknown>, opts: F
   const unsupported = new Set<string>();
   const partNameMap: Record<string, string> = {};
   let skippedCustomParts = 0;
+  // Fase 1: penghitung kunjungan voxel + waktu yield terakhir (generator).
+  let voxVisited = 0;
+  let lastYieldAt = performance.now();
 
-  for (const p of parts) {
+  for (let pi = 0; pi < parts.length; pi++) {
+    const p = parts[pi];
     let target = MARS_PART_MAP[p.part];
     if (!target) {
       const raw = String(p.part || 'extra');
@@ -1885,7 +2191,7 @@ export function forgeMeshV4ToVoxelAsset(rawSrc: Record<string, unknown>, opts: F
     let shapeYielded = 0;
     let storedAny = 0;
     const fillThreshold = Math.max(0.04, Math.min(0.95, opts.fillThreshold ?? 0.45));
-    const SS = 3; // subsample 3×3×3 per target voxel
+    const SS = opts.surfaceOnly ? 1 : 3; // subsample 3×3×3 per target voxel (surface-only: 1×1×1, sample tengah saja)
     const totalSamples = SS * SS * SS;
     const minHits = Math.max(1, Math.ceil(fillThreshold * totalSamples));
     const sxInv = 1 / (s[0] || 1), syInv = 1 / (s[1] || 1), szInv = 1 / (s[2] || 1);
@@ -1901,10 +2207,118 @@ export function forgeMeshV4ToVoxelAsset(rawSrc: Record<string, unknown>, opts: F
       const loc = applyMat(invPartR, [umx, umy, umz]);
       return [loc[0] * sxInv, loc[1] * syInv, loc[2] * szInv];
     };
-    if (!thinExtrudePoly) {
+    // Triangle surface sampling ala voxelgenerator4.html (agen 68, 26 Des):
+    // tessellate part jadi segitiga, sample permukaan tiap segitiga
+    // (barycentric, st tanpa cap 48), tandai voxel yang dilewati permukaan.
+    // Menggantikan iterasi SELURUH bbox (jutaan voxel) — v4.html: citadel
+    // 20cm = 0,3 dtk vs game 17 dtk. Warna per segitiga = pickColorLocal di
+    // Y lokal centroid (sama seperti warna per-voxel jalur bbox — gradien
+    // 3 warna per part, palet tidak meledak). Dither memakai indeks voxel
+    // dunia (pola beda dari jalur bbox yang memakai indeks lokal, densitas
+    // sama). Bila tessellasi gagal, triDone tetap false -> jalur bbox.
+    let triDone = false;
+    const useTriMesh = opts.surfaceMesh === true && typeof opts.tessellatePart === 'function';
+    if (useTriMesh) {
+      try {
+        const mesh = opts.tessellatePart!(p as unknown as Record<string, unknown>);
+        const triPos = mesh.pos;
+        const triCount = Math.floor(triPos.length / 9);
+        const VOX_EPS = 1e-6;
+        // Indeks voxel dunia dari titik dunia (meter) — rumus yang sama
+        // dengan wx/wy/wz jalur bbox (floor(W*K), cermin X bila mirror;
+        // align: peta dulu ke frame aligned via invR).
+        const worldVoxel = (wxM: number, wyM: number, wzM: number): [number, number, number] => {
+          if (!align) {
+            return [
+              Math.floor((mirror ? -1 : 1) * wxM * K + VOX_EPS),
+              Math.floor(wyM * K + VOX_EPS),
+              Math.floor(wzM * K + VOX_EPS),
+            ];
+          }
+          const mx = (mirror ? -1 : 1) * wxM;
+          const st = applyMat(align.invR, [mx - align.pivotW[0], wyM - align.pivotW[1], wzM - align.pivotW[2]]);
+          return [
+            Math.floor((st[0] + align.pivotW[0]) * K + VOX_EPS),
+            Math.floor((st[1] + align.pivotW[1]) * K + VOX_EPS),
+            Math.floor((st[2] + align.pivotW[2]) * K + VOX_EPS),
+          ];
+        };
+        const triColorKey = (cx: number, cy: number, cz: number): string => {
+          let pyC: number;
+          if (!align) {
+            pyC = applyMat(invPartR, [cx - pos[0], cy - pos[1], cz - pos[2]])[1];
+          } else {
+            const mx = (mirror ? -1 : 1) * cx;
+            const st = applyMat(align.invR, [mx - align.pivotW[0], cy - align.pivotW[1], cz - align.pivotW[2]]);
+            pyC = toLocal(st[0] + align.pivotW[0], st[1] + align.pivotW[1], st[2] + align.pivotW[2])[1];
+          }
+          return pickColorLocal(p, pyC, yMinM, yMaxM, base, pal);
+        };
+        let triPassed = 0;
+        for (let t = 0; t < triCount; t++) {
+          const i0 = t * 9;
+          const ax = triPos[i0], ay = triPos[i0 + 1], az = triPos[i0 + 2];
+          const bx = triPos[i0 + 3], by = triPos[i0 + 4], bz = triPos[i0 + 5];
+          const cx = triPos[i0 + 6], cy = triPos[i0 + 7], cz = triPos[i0 + 8];
+          const maxE = Math.max(
+            Math.hypot(bx - ax, by - ay, bz - az),
+            Math.hypot(cx - ax, cy - ay, cz - az),
+            Math.hypot(cx - bx, cy - by, cz - bz),
+          ) * K;
+          // Tanpa cap 48 (v4.html 26 Des): st >= sisi terpanjang (voxel)
+          // supaya jarak antar sample <= 1 voxel, tidak ada celah.
+          const st = Math.max(1, Math.ceil(maxE * 1.45));
+          const key = triColorKey((ax + bx + cx) / 3, (ay + by + cy) / 3, (az + bz + cz) / 3);
+          const put = (px: number, py: number, pz: number): void => {
+            const [wx, wy, wz] = worldVoxel(px, py, pz);
+            if (partAlpha !== null && !ditherKeeps(wx, wy, wz, partAlpha)) return;
+            const vk = `${wx},${wy},${wz}`;
+            if (!store.has(vk)) {
+              store.set(vk, key);
+              storedAny++;
+            }
+            triPassed++;
+            voxVisited++;
+          };
+          if (st === 1) {
+            put((ax + bx + cx) / 3, (ay + by + cy) / 3, (az + bz + cz) / 3);
+          } else {
+            for (let i = 0; i <= st; i++) {
+              const u = i / st, mj = st - i;
+              for (let j = 0; j <= mj; j++) {
+                const v = j / st, w = 1 - u - v;
+                put(w * ax + u * bx + v * cx, w * ay + u * by + v * cy, w * az + u * bz + v * cz);
+              }
+            }
+          }
+          // Yield berkala (satu part besar bisa ribuan segitiga).
+          if ((t & 63) === 0) {
+            const now = performance.now();
+            if (now - lastYieldAt >= 50) {
+              lastYieldAt = now;
+              yield { partIndex: pi, partCount: parts.length, voxelsDone: voxVisited };
+            }
+          }
+        }
+        shapeYielded = triPassed;
+        triDone = true;
+      } catch (e) {
+        unsupported.add(`tessellasi gagal (${p.part}/${p.kind}): ${(e as Error).message}`);
+      }
+    }
+    if (!triDone && !thinExtrudePoly) {
       for (let ix = gx0; ix <= gx1; ix++)
         for (let iy = gy0; iy <= gy1; iy++)
           for (let iz = gz0; iz <= gz1; iz++) {
+            // Fase 1: yield berkala di dalam loop isi volume (part besar
+            // sendirian bisa makan belasan detik — chunk per-part saja tidak cukup).
+            if ((++voxVisited & 1023) === 0) {
+              const now = performance.now();
+              if (now - lastYieldAt >= 50) {
+                lastYieldAt = now;
+                yield { partIndex: pi, partCount: parts.length, voxelsDone: voxVisited };
+              }
+            }
             let hits = 0;
             sampleLoop:
             for (let ax = 0; ax < SS; ax++)
@@ -1973,7 +2387,7 @@ export function forgeMeshV4ToVoxelAsset(rawSrc: Record<string, unknown>, opts: F
         storedAny++;
       }
     };
-    if (thinExtrudePoly) {
+    if (thinExtrudePoly && !triDone) {
       // Rasterisasi sheet 2D: sapuan area poligon pada bidang extrude, lalu
       // dicap pada bidang tengah (1 voxel tebal) untuk depth < ~1.4 voxel.
       const poly = thinExtrudePoly;
@@ -2049,6 +2463,8 @@ export function forgeMeshV4ToVoxelAsset(rawSrc: Record<string, unknown>, opts: F
       // sub-voxel -> 1 voxel di pusat part (pos dunia)
       stampWorld([0, 0, 0], base);
     }
+    // Fase 1: yield antar part (banyak part kecil).
+    yield { partIndex: pi, partCount: parts.length, voxelsDone: voxVisited };
   }
   if (unsupported.size) {
     for (const u of unsupported) warnings.push(u);
@@ -2101,6 +2517,29 @@ export function forgeMeshV4ToVoxelAsset(rawSrc: Record<string, unknown>, opts: F
     );
   }
 
+  // Surface-only (26 Des, samakan v4.html): buang voxel interior — simpan
+  // hanya voxel yang punya tetangga kosong (cangkang permukaan saja).
+  // Per-part (store tiap part); greedy mesh builder nanti tetap men-cull
+  // muka interior antar-part via occupancy global. Jalur runtuh tidak
+  // memakai ini (getOrVoxelizeV4ForCollapse tidak mengirim surfaceOnly).
+  if (opts.surfaceOnly) {
+    for (const store of voxels.values()) {
+      const toDrop: string[] = [];
+      for (const k of store.keys()) {
+        const [x, y, z] = k.split(',').map(Number);
+        if (
+          store.has(`${x + 1},${y},${z}`) &&
+          store.has(`${x - 1},${y},${z}`) &&
+          store.has(`${x},${y + 1},${z}`) &&
+          store.has(`${x},${y - 1},${z}`) &&
+          store.has(`${x},${y},${z + 1}`) &&
+          store.has(`${x},${y},${z - 1}`)
+        ) toDrop.push(k);
+      }
+      for (const k of toDrop) store.delete(k);
+    }
+  }
+
   const built = buildPartsFromVoxelGrids(voxels, allNames, customOrder);
   const { parts: partsOut, height } = built;
 
@@ -2134,8 +2573,29 @@ export function forgeMeshV4ToVoxelAsset(rawSrc: Record<string, unknown>, opts: F
   }
 
   const voxelM = K > 0 ? 1 / K : VOX; // ukuran 1 voxel dalam meter (dari K)
+  // Tinggi geometri & pivot pelvis (meter) untuk skala/kompensasi root motion
+  // custom clip — samakan dengan heightMeters + motionRoot Battleforge.
+  let geoMinY = Infinity, geoMaxY = -Infinity;
+  for (const p of ((src.parts as MeshPart[] | undefined) ?? [])) {
+    const [y0, y1] = v4PartWorldYExtent(p);
+    if (y0 < geoMinY) geoMinY = y0;
+    if (y1 > geoMaxY) geoMaxY = y1;
+  }
+  const heightMeters = Number.isFinite(geoMaxY - geoMinY) ? geoMaxY - geoMinY : undefined;
+  const pelPivot = partsOut.pelvis?.pivot;
+  const rootPivotMeters: [number, number, number] | undefined = pelPivot
+    ? [pelPivot[0] * voxelM, pelPivot[1] * voxelM, pelPivot[2] * voxelM]
+    : undefined;
   const forgeClips = convertForgeAnimations(src.animations as Array<Record<string, unknown>> | undefined, partNameMap, voxelM, warnings);
-  const customClips = convertCustomKeyframeAnimations(src.customAnimations, partNameMap, partsOut, voxelM, mirror, warnings);
+  const customClips = convertCustomKeyframeAnimations(
+    src.customAnimations,
+    partNameMap,
+    partsOut,
+    voxelM,
+    mirror,
+    warnings,
+    { source: 'forge', rootPivotMeters, heightMeters },
+  );
   const combatKind = detectCombatKind(src, opts.combatKind);
   const preset = buildRigPresetAnims(rigKindToPreset(src.rigKind), partsOut, { ...opts, combatKind });
   const fileClips = { ...forgeClips, ...customClips };
@@ -2210,6 +2670,37 @@ export function forgeMeshV4ToVoxelAsset(rawSrc: Record<string, unknown>, opts: F
     );
   }
   return { asset, warnings };
+}
+
+/** Driver sync (perilaku lama): jalankan generator sampai selesai tanpa jeda. */
+export function forgeMeshV4ToVoxelAsset(
+  rawSrc: Record<string, unknown>,
+  opts: ForgeMeshV4Options = {},
+): ConvertResult {
+  const gen = forgeMeshV4ToVoxelAssetGen(rawSrc, opts);
+  let r = gen.next();
+  while (!r.done) r = gen.next();
+  return r.value;
+}
+
+/**
+ * Driver async bertahap (PLAN-VOXELIZER-CEPAT Fase 1): sama persis dengan
+ * versi sync, tapi menunggu macrotask di tiap yield + melaporkan progress,
+ * sehingga main thread tidak diblokir dan tidak ada popup "Page unresponsive".
+ */
+export async function forgeMeshV4ToVoxelAssetAsync(
+  rawSrc: Record<string, unknown>,
+  opts: ForgeMeshV4Options & { onProgress?: (p: VoxelProgress) => void } = {},
+): Promise<ConvertResult> {
+  const { onProgress, ...rest } = opts;
+  const gen = forgeMeshV4ToVoxelAssetGen(rawSrc, rest);
+  let r = gen.next();
+  while (!r.done) {
+    onProgress?.(r.value);
+    await new Promise<void>((res) => setTimeout(res, 0));
+    r = gen.next();
+  }
+  return r.value;
 }
 
 /**
@@ -2392,10 +2883,41 @@ export function buildV4BoundsProxy(
     }
   }
 
+  // Tinggi geometri & pusat panggul (meter) untuk skala/kompensasi root
+  // motion custom clip — cocokkan dengan V4MeshRenderer (pivot pelvis =
+  // pusat bbox pelvis) dan motioRoot Battleforge (heightScale = tinggi aset).
+  let geoMinY = Infinity, geoMaxY = -Infinity;
+  let pMinX = Infinity, pMaxX = -Infinity, pMinY = Infinity, pMaxY = -Infinity, pMinZ = Infinity, pMaxZ = -Infinity;
+  for (const p of parts) {
+    const a = v4PartWorldAABB(p);
+    if (!a) continue;
+    const [ey0, ey1] = v4PartWorldYExtent(p);
+    if (ey0 < geoMinY) geoMinY = ey0;
+    if (ey1 > geoMaxY) geoMaxY = ey1;
+    const rawName = String(p.part || 'base');
+    if ((MARS_PART_MAP[rawName] ?? rawName) === 'pelvis') {
+      pMinX = Math.min(pMinX, a.x0); pMaxX = Math.max(pMaxX, a.x1);
+      pMinY = Math.min(pMinY, a.y0); pMaxY = Math.max(pMaxY, a.y1);
+      pMinZ = Math.min(pMinZ, a.z0); pMaxZ = Math.max(pMaxZ, a.z1);
+    }
+  }
+  const heightMeters = Number.isFinite(geoMaxY - geoMinY) ? geoMaxY - geoMinY : undefined;
+  const rootPivotMeters: [number, number, number] | undefined = Number.isFinite(pMinX)
+    ? [(pMinX + pMaxX) / 2, (pMinY + pMaxY) / 2, (pMinZ + pMaxZ) / 2]
+    : undefined;
+
   const warnings: string[] = [];
   const voxelM = K > 0 ? 1 / K : 0.1;
   const forgeClips = convertForgeAnimations(src.animations as Array<Record<string, unknown>> | undefined, partNameMap, voxelM, warnings);
-  const customClips = convertCustomKeyframeAnimations(src.customAnimations, partNameMap, partsOut, voxelM, true, warnings);
+  const customClips = convertCustomKeyframeAnimations(
+    src.customAnimations,
+    partNameMap,
+    partsOut,
+    voxelM,
+    resolveV4MirrorX(src),
+    warnings,
+    { source: 'forge', rootPivotMeters, heightMeters, virtualBones: true },
+  );
   const combatKind = detectCombatKind(src, opts.combatKind);
   const preset = buildRigPresetAnims(rigKindToPreset(src.rigKind), partsOut, { voxelCm, combatKind });
   const animations = { ...preset, ...forgeClips, ...customClips };
@@ -2522,9 +3044,18 @@ function buildPartsFromVoxelGrids(
   }
   // Joint-aware pivots for humanoid limbs/torso/head so FK animations rotate at joints, not ground (0,0,0)
   if (parts.pelvis && parts.torso) {
-    const hipY = Math.round(parts.pelvis.offset[1] + parts.pelvis.size[1] * 0.5);
-    parts.pelvis.pivot = [0, hipY, 0];
-    parts.torso.pivot = [0, hipY, 0];
+    const p = parts.pelvis;
+    parts.pelvis.pivot = [
+      Math.round((p.offset[0] + p.size[0] * 0.5) * 10) / 10,
+      Math.round((p.offset[1] + p.size[1] * 0.5) * 10) / 10,
+      Math.round((p.offset[2] + p.size[2] * 0.5) * 10) / 10,
+    ];
+    const t = parts.torso;
+    parts.torso.pivot = [
+      Math.round((t.offset[0] + t.size[0] * 0.5) * 10) / 10,
+      t.offset[1],
+      Math.round((t.offset[2] + t.size[2] * 0.5) * 10) / 10,
+    ];
   }
   for (const limb of ['armL', 'forearmL', 'armR', 'forearmR', 'legL', 'shinL', 'legR', 'shinR'] as const) {
     const pt = parts[limb];
@@ -2540,6 +3071,16 @@ function buildPartsFromVoxelGrids(
       Math.round(parts.head.offset[0] + parts.head.size[0] * 0.5),
       parts.head.offset[1],
       Math.round(parts.head.offset[2] + parts.head.size[2] * 0.5),
+    ];
+  }
+  // Senjata/perisai menggantung di pergelangan tangan (bottom center forearm).
+  for (const [att, parent] of [['weaponR', 'forearmR'], ['shieldL', 'forearmL']] as const) {
+    const ap = parts[att], fp = parts[parent];
+    if (!ap || !fp) continue;
+    ap.pivot = [
+      Math.round((fp.offset[0] + fp.size[0] * 0.5) * 10) / 10,
+      fp.offset[1],
+      Math.round((fp.offset[2] + fp.size[2] * 0.5) * 10) / 10,
     ];
   }
   for (const n of customOrder) {

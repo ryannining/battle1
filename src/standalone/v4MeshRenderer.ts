@@ -166,6 +166,19 @@ function eulerDegToMat3(deg: Vec3): Mat3 {
   return eulerXYZRad((deg[0] || 0) * d, (deg[1] || 0) * d, (deg[2] || 0) * d);
 }
 
+/** Euler pose ala THREE 'XYZ' (R = Rx * Ry * Rz) — samakan dengan Battleforge. */
+function poseEulerDegToMat3(deg: Vec3): Mat3 {
+  const d = Math.PI / 180;
+  const rx = (deg[0] || 0) * d, ry = (deg[1] || 0) * d, rz = (deg[2] || 0) * d;
+  const cx = Math.cos(rx), sx = Math.sin(rx);
+  const cy = Math.cos(ry), sy = Math.sin(ry);
+  const cz = Math.cos(rz), sz = Math.sin(rz);
+  const mx: Mat3 = [1, 0, 0, 0, cx, -sx, 0, sx, cx];
+  const my: Mat3 = [cy, 0, sy, 0, 1, 0, -sy, 0, cy];
+  const mz: Mat3 = [cz, -sz, 0, sz, cz, 0, 0, 0, 1];
+  return mulMat3(mx, mulMat3(my, mz));
+}
+
 function applyMat3(m: Mat3, v: Vec3): Vec3 {
   return [
     m[0] * v[0] + m[1] * v[1] + m[2] * v[2],
@@ -775,6 +788,25 @@ function buildPrimitiveGeometry(p: Record<string, unknown>, dst: RawMeshBuilder)
   xformBuilder(tmp, sc, rotMat, pos, dst);
 }
 
+/**
+ * Tessellate satu part V4 menjadi segitiga (pos/norm/col/mat, posisi dalam
+ * meter dunia, BELUM mirrorX — cermin diterapkan pemanggil saat menghitung
+ * indeks voxel). Dipakai triangle surface voxelizer (voxel.ts) — samakan
+ * voxelgenerator4.html: sample permukaan segitiga, bukan iterasi bbox.
+ * buildPrimitiveGeometry sendiri tidak diekspor (RawMeshBuilder privat).
+ */
+export interface TessellatedV4Part {
+  pos: number[];
+  norm: number[];
+  col: number[];
+  mat: number[];
+}
+export function tessellateV4Part(p: Record<string, unknown>): TessellatedV4Part {
+  const dst: RawMeshBuilder = { pos: [], norm: [], col: [], mat: [] };
+  buildPrimitiveGeometry(p, dst);
+  return dst;
+}
+
 const VS = `#version 300 es
 precision highp float;
 layout(location = 0) in vec3 aPos;
@@ -1020,6 +1052,8 @@ export class V4MeshRenderer {
   private pt: V4TrianglePathTracer | null = null;
   private parts: PartGeo[] = [];
   private partMap = new Map<string, PartGeo>();
+  /** Bone virtual humanoid tanpa geometri: spine & neck (pivot overall center). */
+  private virtualBones = new Map<string, { pivot: Vec3; parent: string }>();
   private bounds = { min: [0, 0, 0] as Vec3, max: [0, 1, 0] as Vec3, height: 1, radius: 1 };
   private animations: Record<string, V4AnimClip> = {};
   public triCount = 0;
@@ -1098,6 +1132,7 @@ export class V4MeshRenderer {
     }
     this.parts = [];
     this.partMap.clear();
+    this.virtualBones.clear();
     this.animations = {};
     this.triCount = 0;
     this.partCount = 0;
@@ -1238,8 +1273,13 @@ export class V4MeshRenderer {
 
       // Joint-aware pivots matching humanoid rigs
       const cxP = (mnX + mxX) / 2, cyP = (mnY + mxY) / 2, czP = (mnZ + mxZ) / 2;
-      if (name === 'pelvis' || name === 'torso') {
-        geo.pivot = [0, mnY, 0];
+      if (name === 'pelvis') {
+        // Pusat panggul (anchor 'center' Battleforge) — bukan (0,hipY,0),
+        // karena badan aset bisa bergeser di X/Z (mis. senjata menggeser bbox).
+        geo.pivot = [cxP, cyP, czP];
+      } else if (name === 'torso') {
+        // Pangkal bawah torso (anchor 'bottom' Battleforge).
+        geo.pivot = [cxP, mnY, czP];
       } else if (name === 'head') {
         geo.pivot = [cxP, mnY, czP];
       } else if (
@@ -1338,14 +1378,9 @@ export class V4MeshRenderer {
       part.parent = parent === part.name ? '' : parent;
     }
 
-    // Align pivots for shared pelvis/torso hip pivot and hand-attached weapon/shield
-    const pelvis = this.partMap.get('pelvis');
-    const torso = this.partMap.get('torso');
-    if (pelvis && torso) {
-      const hipY = (pelvis.min[1] + pelvis.max[1]) * 0.5;
-      pelvis.pivot = [0, hipY, 0];
-      torso.pivot = [0, hipY, 0];
-    }
+    // Pivot pelvis/torso sudah memakai pusat geometri masing-masing (sama
+    // dengan anchor Battleforge: pelvis 'center', torso 'bottom'). Jangan
+    // dipaksa ke (0,hipY,0) — itu hanya benar bila badan tepat di X/Z=0.
     const weaponR = this.partMap.get('weaponR');
     const forearmR = this.partMap.get('forearmR');
     if (weaponR && forearmR) {
@@ -1355,6 +1390,22 @@ export class V4MeshRenderer {
     const forearmL = this.partMap.get('forearmL');
     if (shieldL && forearmL) {
       shieldL.pivot = [(forearmL.min[0] + forearmL.max[0]) * 0.5, forearmL.min[1], (forearmL.min[2] + forearmL.max[2]) * 0.5];
+    }
+
+    // Bone virtual ala rig Battleforge: pelvis -> spine (overall center) -> torso
+    // -> neck (overall center) -> head. Hanya aktif bila ada pelvis+torso;
+    // rotasi nol pada spine/neck = identitas (aman untuk anim preset).
+    const pelvis = this.partMap.get('pelvis');
+    const torso = this.partMap.get('torso');
+    if (pelvis && torso) {
+      const oCenter: Vec3 = [(gMinX + gMaxX) * 0.5, (gMinY + gMaxY) * 0.5, (gMinZ + gMaxZ) * 0.5];
+      this.virtualBones.set('spine', { pivot: oCenter, parent: 'pelvis' });
+      torso.parent = 'spine';
+      const head = this.partMap.get('head');
+      if (head) {
+        this.virtualBones.set('neck', { pivot: oCenter, parent: 'torso' });
+        head.parent = 'neck';
+      }
     }
 
     // Build shared animation table
@@ -1475,15 +1526,18 @@ export class V4MeshRenderer {
       const hit = boneCache.get(name);
       if (hit) return hit;
       const part = this.partMap.get(name);
-      if (!part || visiting.has(name)) {
+      const vbone = part ? undefined : this.virtualBones.get(name);
+      if ((!part && !vbone) || visiting.has(name)) {
         return { R: [1, 0, 0, 0, 1, 0, 0, 0, 1], t: [0, 0, 0] };
       }
       visiting.add(name);
       const pose = trackPose.get(name) || { rot: [0, 0, 0] as Vec3, pos: [0, 0, 0] as Vec3 };
-      const localR = eulerDegToMat3(pose.rot);
-      const piv: Vec3 = [part.pivot[0] * mirrorX, part.pivot[1], part.pivot[2]];
+      const localR = poseEulerDegToMat3(pose.rot);
+      const pivSrc = part ? part.pivot : vbone!.pivot;
+      const piv: Vec3 = [pivSrc[0] * mirrorX, pivSrc[1], pivSrc[2]];
       const localT = sub3(add3(piv, pose.pos), applyMat3(localR, piv));
-      const parentName = part.parent && this.partMap.has(part.parent) ? part.parent : '';
+      const parentRaw = part ? part.parent : vbone!.parent;
+      const parentName = parentRaw && (this.partMap.has(parentRaw) || this.virtualBones.has(parentRaw)) ? parentRaw : '';
       let res: { R: Mat3; t: Vec3 };
       if (parentName) {
         const P = computeBone(parentName);
@@ -1622,15 +1676,18 @@ export class V4MeshRenderer {
       const hit = boneCache.get(name);
       if (hit) return hit;
       const part = this.partMap.get(name);
-      if (!part || visiting.has(name)) {
+      const vbone = part ? undefined : this.virtualBones.get(name);
+      if ((!part && !vbone) || visiting.has(name)) {
         return { R: [1, 0, 0, 0, 1, 0, 0, 0, 1], t: [0, 0, 0] };
       }
       visiting.add(name);
       const pose = trackPose.get(name) || { rot: [0, 0, 0] as Vec3, pos: [0, 0, 0] as Vec3 };
-      const localR = eulerDegToMat3(pose.rot);
-      const piv: Vec3 = [part.pivot[0] * mirrorX, part.pivot[1], part.pivot[2]];
+      const localR = poseEulerDegToMat3(pose.rot);
+      const pivSrc = part ? part.pivot : vbone!.pivot;
+      const piv: Vec3 = [pivSrc[0] * mirrorX, pivSrc[1], pivSrc[2]];
       const localT = sub3(add3(piv, pose.pos), applyMat3(localR, piv));
-      const parentName = part.parent && this.partMap.has(part.parent) ? part.parent : '';
+      const parentRaw = part ? part.parent : vbone!.parent;
+      const parentName = parentRaw && (this.partMap.has(parentRaw) || this.virtualBones.has(parentRaw)) ? parentRaw : '';
       let res: { R: Mat3; t: Vec3 };
       if (parentName) {
         const P = computeBone(parentName);

@@ -18,6 +18,8 @@ export interface SavedRenderSettings {
   acesToneMap?: boolean;
   voxelTerrain?: boolean;
   showTrajectories?: boolean;
+  /** Ryan 26 Des: true = mayat tetap terbaring (biar ngeri), tidak pudar/hilang. */
+  keepCorpses?: boolean;
   zEffects?: Partial<ZBufferEffects>;
 }
 
@@ -39,6 +41,7 @@ export function loadSavedRenderSettings(): SavedRenderSettings {
     if (typeof parsed.acesToneMap === 'boolean') out.acesToneMap = parsed.acesToneMap;
     if (typeof parsed.voxelTerrain === 'boolean') out.voxelTerrain = parsed.voxelTerrain;
     if (typeof parsed.showTrajectories === 'boolean') out.showTrajectories = parsed.showTrajectories;
+    if (typeof parsed.keepCorpses === 'boolean') out.keepCorpses = parsed.keepCorpses;
     if (parsed.zEffects && typeof parsed.zEffects === 'object') {
       out.zEffects = {
         enabled: typeof parsed.zEffects.enabled === 'boolean' ? parsed.zEffects.enabled : DEFAULT_ZBUFFER_EFFECTS.enabled,

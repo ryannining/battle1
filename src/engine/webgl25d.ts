@@ -47,6 +47,117 @@ export function sampleHeightAt(landscape: ContinuousLandscape, wx: number, wy: n
   return (h00 * (1 - fx) + h10 * fx) * (1 - fy) + (h01 * (1 - fx) + h11 * fx) * fy;
 }
 
+/**
+ * Geometri air terjun (port terrainv3.html): pita vertikal mengikuti garis
+ * tengah sungai pada ruas yang menurun (slope > 0.08, total drop >= 1.2).
+ * Fungsi murni — bisa diuji harness node tanpa WebGL. Mengembalikan array
+ * vertex datar, 6 float per vertex: (x, y, z, u, v, totalArc).
+ */
+export function buildWaterfallVerts(
+  landscape: ContinuousLandscape,
+  waterLevel: number,
+): number[] {
+  const wfVerts: number[] = [];
+  const wfCols = 8;
+  const emitWaterfallRun = (
+    runPts: { x: number; y: number; w: number; z: number }[],
+    descending: boolean,
+  ) => {
+    if (runPts.length < 2) return;
+    const ordered = descending ? runPts : runPts.slice().reverse();
+    const totalDrop = Math.max(0, ordered[0].z - ordered[ordered.length - 1].z);
+    if (totalDrop < 1.2) return;
+    const arc = [0];
+    for (let k = 1; k < ordered.length; k++)
+      arc.push(
+        arc[k - 1] +
+          Math.hypot(ordered[k].x - ordered[k - 1].x, ordered[k].y - ordered[k - 1].y),
+      );
+    const totalArc = Math.max(1, arc[arc.length - 1]);
+    const rings: { x: number; y: number; z: number; u: number; v: number }[][] = [];
+    for (let k = 0; k < ordered.length; k++) {
+      const p = ordered[k];
+      const prev = ordered[Math.max(0, k - 1)];
+      const next = ordered[Math.min(ordered.length - 1, k + 1)];
+      const tx = next.x - prev.x;
+      const ty = next.y - prev.y;
+      const tLen = Math.hypot(tx, ty) || 1;
+      const nx = -ty / tLen;
+      const ny = tx / tLen;
+      const halfW = p.w * 0.68;
+      const vCoord = arc[k] / totalArc;
+      const ring: { x: number; y: number; z: number; u: number; v: number }[] = [];
+      for (let c = 0; c <= wfCols; c++) {
+        const u = c / wfCols;
+        const off = (u * 2 - 1) * halfW;
+        const wx = p.x + nx * off;
+        const wy = p.y + ny * off;
+        ring.push({
+          x: wx,
+          y: wy,
+          z: Math.max(sampleHeightAt(landscape, wx, wy) + 0.18, waterLevel + 0.12),
+          u,
+          v: vCoord,
+        });
+      }
+      rings.push(ring);
+    }
+    for (let k = 0; k < rings.length - 1; k++) {
+      const rA = rings[k];
+      const rB = rings[k + 1];
+      for (let c = 0; c < wfCols; c++) {
+        const a0 = rA[c];
+        const a1 = rA[c + 1];
+        const b0 = rB[c];
+        const b1 = rB[c + 1];
+        wfVerts.push(
+          a0.x, a0.y, a0.z, a0.u, a0.v, totalArc,
+          a1.x, a1.y, a1.z, a1.u, a1.v, totalArc,
+          b1.x, b1.y, b1.z, b1.u, b1.v, totalArc,
+        );
+        wfVerts.push(
+          a0.x, a0.y, a0.z, a0.u, a0.v, totalArc,
+          b1.x, b1.y, b1.z, b1.u, b1.v, totalArc,
+          b0.x, b0.y, b0.z, b0.u, b0.v, totalArc,
+        );
+      }
+    }
+  };
+  for (const sp of landscape.sampledRivers || []) {
+    const pts = sp.pts || [];
+    if (pts.length < 2) continue;
+    let run: { x: number; y: number; w: number; z: number }[] = [];
+    let runDir = 0;
+    for (let i = 0; i < pts.length - 1; i++) {
+      const a = pts[i];
+      const b = pts[i + 1];
+      const segLen = Math.hypot(b.x - a.x, b.y - a.y);
+      if (segLen < 0.5) continue;
+      const za = sampleHeightAt(landscape, a.x, a.y);
+      const zb = sampleHeightAt(landscape, b.x, b.y);
+      const slope = (za - zb) / segLen;
+      const segDir = slope > 0.08 ? 1 : slope < -0.08 ? -1 : 0;
+      if (segDir !== 0 && (runDir === 0 || segDir === runDir)) {
+        if (run.length === 0)
+          run.push({ x: a.x, y: a.y, w: a.width ?? sp.width, z: za });
+        run.push({ x: b.x, y: b.y, w: b.width ?? sp.width, z: zb });
+        runDir = segDir;
+      } else {
+        if (run.length >= 2) emitWaterfallRun(run, runDir > 0);
+        run = [];
+        runDir = 0;
+        if (segDir !== 0) {
+          run.push({ x: a.x, y: a.y, w: a.width ?? sp.width, z: za });
+          run.push({ x: b.x, y: b.y, w: b.width ?? sp.width, z: zb });
+          runDir = segDir;
+        }
+      }
+    }
+    if (run.length >= 2) emitWaterfallRun(run, runDir > 0);
+  }
+  return wfVerts;
+}
+
 export function screenIsoToWorld(
   landscape: ContinuousLandscape,
   ix: number,
@@ -885,63 +996,84 @@ void main() {
     wetSpecular = wetFactor * 0.22;
   }
 
-  // Water spline: natural river banks outside, crisp stone-lined moat embankment near fortresses
-  // Wherever a road crosses water/moat, blend into a shallow water ford mixing road + water colors!
+  // Jembatan ford tetap dipakai grassBlend di bawah (port shader sungai terrainv3).
   float fordMask = smoothstep(0.14, 0.56, road);
-  // Pita pasir putih tipis di tepi danau (tinggi terrain sedikit di atas muka air),
-  // blend halus ke terrain dan air.
-  float sandBand = (1.0 - smoothstep(uWaterLevel + 0.15, uWaterLevel + 1.9, hitZ)) * (1.0 - smoothstep(0.25, 0.70, water));
-  // Ryan: bankColor diderahkan & kekuatan mix dibatasi 0.6 — dulu pasir basis
-  // 0.88/0.84/0.72 dengan mix 1.0 membuat ring tampak "tidak kena lighting"
-  // (jauh lebih terang dari terrain sekitarnya).
-  vec3 bankColor = nearFortress
-    ? colStone * 0.94
-    : mix(colSoilDry * 0.82, vec3(0.66, 0.61, 0.49), 0.45);
-  // DEBUG: ring pasir dinonaktifkan sementara — tinggal hapus komentar baris
-  // di bawah untuk menyalakannya kembali.
-  // ground = mix(ground, bankColor, sandBand * 0.6 * (1.0 - fordMask * 0.75));
 
+  // Procedural Rivers / Streams Water Shader — PORT terrainv3.html
+  // (matching lake depth ramp, bank-directed waves & steep-slope waterfall)
   float waterReflect = 0.0;
   if (water > 0.02) {
-    // Fortress moat (moatZone): calm, still, darker deep water; open river: flowing current & bright shallow edge
-    float flowSpd = mix(1.0, 0.08, moatZone);
-    float rFine1 = noise(voxPos * 0.85 + vec2(uTime * 0.55 * flowSpd, -uTime * 0.38 * flowSpd));
-    float rFine2 = noise(voxPos * 1.45 - vec2(uTime * 0.45 * flowSpd, uTime * 0.62 * flowSpd));
+    float stepWaveT = floor(uTime * 5.0) / 5.0;
+    vec2 qRiverPos = floor(hitPos / 0.9 + 0.5) * 0.9;
+    // Balanced counter-scrolling ripples so water shimmers calmly without 1-way treadmill look
+    float rFine1 = noise(qRiverPos * 0.82 + vec2(uTime * 0.22, -uTime * 0.16));
+    float rFine2 = noise(qRiverPos * 1.42 + vec2(-uTime * 0.20, uTime * 0.18));
     float ripple = (rFine1 * 0.6 + rFine2 * 0.4) - 0.5;
-    float glint = smoothstep(0.22, 0.34, ripple) * (1.0 - moatZone);
+    float glint = smoothstep(0.24, 0.35, ripple);
 
-    vec3 riverDeep = colWaterDeep;
-    vec3 riverShallow = colWaterShallow;
-    vec3 moatDeep = mix(colWaterDeep, vec3(0.13, 0.26, 0.33), 0.35);
-    vec3 moatShallow = mix(colWaterShallow, colWaterDeep * 1.25, 0.45);
+    // Seamless depth-graded blue ramp matching WATER_FILL_FS (shallow turquoise -> cerulean -> deep navy)
+    float wDepth = clamp((uWaterLevel - bedSmooth) / max(3.0, uWaterDepthMax), 0.0, 1.0);
+    float bankToMid = smoothstep(0.06, 0.68, water);
+    float depthNorm = clamp(max(bankToMid * 0.52, wDepth), 0.0, 1.0);
+    vec3 cShallow = mix(colWaterShallow * 1.15, vec3(0.36, 0.84, 0.88), 0.28);
+    vec3 cMid = mix(colWaterShallow * 0.70, colWaterDeep, 0.65);
+    vec3 cDeep = colWaterDeep * vec3(0.36, 0.48, 0.75);
+    vec3 waterCol = uAaaEnabled > 0.5
+      ? mix(mix(cShallow, cMid, smoothstep(0.02, 0.44, depthNorm)), cDeep, smoothstep(0.34, 0.94, depthNorm))
+      : mix(colWaterShallow, colWaterDeep, clamp(0.18 + depthNorm * 0.82, 0.0, 1.0));
 
-    vec3 deepWater = mix(riverDeep, moatDeep, moatZone);
-    vec3 shallowWater = mix(riverShallow, moatShallow, moatZone);
-    // Gradasi kedalaman: makin ke tengah danau (makin dalam) makin gelap.
-    // Dihitung dari tinggi dasar halus karena permukaan air datar.
-    float wDepth = clamp((uWaterLevel - bedSmooth) / max(1.0, uWaterDepthMax), 0.0, 1.0);
-    float depthMix = smoothstep(0.04, 0.94, wDepth);
-    vec3 waterCol = mix(shallowWater, deepWater, max(depthMix, smoothstep(0.24, 0.92, water) * 0.35));
-    waterCol *= mix(1.0, 0.70, depthMix);
-    if (uAaaEnabled > 0.5 && uAaaCaustics > 0.01) {
-      float caus = causticPattern(voxPos * 0.38, uTime) * (1.0 - depthMix * 0.55);
-      waterCol += vec3(0.18, 0.30, 0.34) * caus * uAaaCaustics * 0.55;
+    waterCol += vec3(0.06, 0.11, 0.14) * ripple + vec3(0.15, 0.20, 0.23) * glint;
+
+    // Bank-directed foam waves (water=0 at banks, water=1 at center -> +stepWaveT rolls OUTWARD to BOTH banks)
+    float edgeFoamAmt = 0.0;
+    if (uAaaEnabled > 0.5 && uAaaShoreFoam > 0.01) {
+      if (uVoxelTerrain > 0.5) {
+        float riverSubVox = VOX_W * 0.5;
+        vec2 riverSubId = floor(hitPos / riverSubVox);
+        vec2 riverVoxPos = (riverSubId + 0.5) * riverSubVox;
+        float blockCell = hash(floor(riverSubId / 1.0));
+        float swayNoise = noise(riverVoxPos * 0.65 + vec2(stepWaveT * 0.22, -stepWaveT * 0.18));
+        float ringWave = sin(water * 14.0 + stepWaveT * 2.6 + (swayNoise - 0.5) * 1.4) * 0.5 + 0.5;
+        float rimBand = step(0.06, water) * (1.0 - step(0.28, water));
+        float midBand = step(0.28, water) * (1.0 - step(0.62, water));
+        float f1 = rimBand * step(0.42, swayNoise * 0.58 + blockCell * 0.34 + ringWave * 0.22);
+        float f2 = midBand * smoothstep(0.42, 0.88, ringWave) * step(0.56, swayNoise * 0.6 + blockCell * 0.4);
+        edgeFoamAmt = clamp((f1 * 0.32 + f2 * 0.20) * uAaaShoreFoam, 0.0, 0.36);
+      } else {
+        float bankZone = smoothstep(0.04, 0.16, water) * (1.0 - smoothstep(0.24, 0.84, water));
+        float surfWave = sin(water * 14.0 + stepWaveT * 2.6 + (rFine1 - 0.5) * 2.0) * 0.5 + 0.5;
+        float foamCrest = pow(surfWave, 2.2) * smoothstep(0.30, 0.72, rFine1);
+        float rimEdge = (1.0 - smoothstep(0.08, 0.36, water)) * smoothstep(0.28, 0.74, rFine2);
+        edgeFoamAmt = clamp((foamCrest * 0.28 + rimEdge * 0.22) * bankZone * uAaaShoreFoam, 0.0, 0.34);
+      }
+    } else if (uAaaEnabled <= 0.5) {
+      float bankZone = smoothstep(0.06, 0.22, water) * (1.0 - smoothstep(0.34, 0.72, water));
+      float surfWave = sin(water * 12.0 + uTime * 2.6) * 0.5 + 0.5;
+      edgeFoamAmt = clamp(bankZone * (0.16 + 0.22 * surfWave), 0.0, 0.32);
     }
-    // Subtle bright edge highlight / foam along shallow river bank (fades smoothly around moat)
-    float edgeFoam = smoothstep(0.12, 0.30, water) * (1.0 - smoothstep(0.34, 0.56, water)) * smoothstep(0.42, 0.72, rFine1) * (1.0 - moatZone);
-    waterCol += vec3(0.20, 0.27, 0.30) * edgeFoam * mix(0.60, 1.10, uAaaShoreFoam * uAaaEnabled);
-    waterCol += vec3(0.09, 0.14, 0.17) * ripple * mix(1.0, 0.35, moatZone) + vec3(0.16, 0.21, 0.24) * glint;
 
-    // Shallow crossing ford: wet road gravel/stone mixed smoothly with translucent turquoise water & fine ripples
-    vec3 wetRoad = mix(roadColor * 0.82, vec3(0.54, 0.57, 0.49), 0.28);
-    vec3 fordCol = mix(wetRoad, shallowWater + vec3(0.04, 0.08, 0.08), 0.44);
-    fordCol += vec3(0.08, 0.10, 0.10) * abs(ripple) * (0.5 + 0.5 * n2);
+    vec3 foamTint = vec3(0.84, 0.90, 0.95);
+    waterCol = mix(waterCol, foamTint, edgeFoamAmt);
 
-    vec3 finalWater = mix(waterCol, fordCol, fordMask);
-    // Transparansi bertingkat: makin tipis di tepi supaya menyatu dengan pasir/terrain.
-    float waterAlpha = smoothstep(0.05, 0.55, water) * mix(1.0, 0.82, fordMask);
-    waterReflect = waterAlpha * (1.0 - fordMask * 0.85);
-    ground = mix(ground, finalWater, waterAlpha);
+    // Soft dynamic steep-slope waterfall transition underneath the continuous 3D waterfall ribbon
+    float isSteepWater = smoothstep(0.12, 0.68, slopeRock);
+    if (hitFace > 0) isSteepWater = max(isSteepWater, 0.45);
+    if (isSteepWater > 0.02) {
+      vec2 fallDir = normalize(vNormal.xy + vec2(1e-4, 0.0));
+      vec2 crossDir = vec2(-fallDir.y, fallDir.x);
+      float uAcross = dot(hitPos, crossDir);
+      float vAlong = hitFace > 0 ? hitZ : -dot(hitPos, fallDir);
+      float fallClock = uVoxelTerrain > 0.5 ? stepWaveT * 1.4 : uTime;
+      float streak1 = noise(vec2(uAcross * 0.72, vAlong * 0.32 + fallClock * 3.2));
+      float streak2 = noise(vec2(uAcross * 0.44 + 3.1, vAlong * 0.22 + fallClock * 2.4));
+      float froth = smoothstep(0.45, 0.82, streak1 * 0.6 + streak2 * 0.4);
+      vec3 cascadeCol = mix(cMid * 1.08, vec3(0.84, 0.91, 0.96), froth * 0.55 + 0.08);
+      waterCol = mix(waterCol, cascadeCol, isSteepWater * 0.62);
+    }
+
+    float waterAlpha = smoothstep(0.05, 0.48, water);
+    waterReflect = waterAlpha;
+    ground = mix(ground, waterCol, waterAlpha);
   }
 
   // Flat studio mode: 1 = off-white (Fortress Editor), 2 = warm gray-brown (Balance Lab)
@@ -1320,18 +1452,19 @@ void main() {
   float ripple = (r1 * 0.6 + r2 * 0.4) - 0.5;
   float glint = smoothstep(0.24, 0.35, ripple) * (uAaaEnabled > 0.5 ? cliffCastShadow : 1.0);
 
-  // Subtle Procedural Caustics shimmer strongest on shallow shelves, calm in deep navy ocean
-  if (uAaaEnabled > 0.5 && uAaaCaustics > 0.01) {
+  // Caustics hanya untuk danau/laut. Sungai (mask R) tidak memakai caustic.
+  float riverMask = texture(uMaskTex, uv).r;
+  float riverCausticGate = 1.0 - smoothstep(0.05, 0.25, riverMask);
+  if (uAaaEnabled > 0.5 && uAaaCaustics > 0.01 && riverCausticGate > 0.01) {
     float cAmt = causticNet(qPos, uTime);
     float shallowBias = mix(0.85, 0.14, smoothstep(0.05, 0.72, depthNorm));
-    float causMask = cAmt * shallowBias * cliffCastShadow * uAaaCaustics;
+    float causMask = cAmt * shallowBias * cliffCastShadow * uAaaCaustics * riverCausticGate;
     col += vec3(0.18, 0.30, 0.35) * causMask * 0.42;
   }
 
   col += vec3(0.06, 0.11, 0.14) * ripple + vec3(0.18, 0.23, 0.26) * glint;
 
-  float riverMask = texture(uMaskTex, uv).r;
-  float foamGate = 1.0 - smoothstep(0.05, 0.25, riverMask);
+  float foamGate = riverCausticGate;
 
   // Smooth organic edge when Fake Voxel is OFF, voxel-aligned edge when Fake Voxel is ON
   float voxEdgeNoise = (uVoxelTerrain > 0.5 && shoreDist < 2.2) ? (hash(floor(subVoxPos / 0.9)) - 0.5) * 0.14 : 0.0;
@@ -1365,10 +1498,17 @@ void main() {
       float hW2 = quantizeHeightAt(voxPos - vec2(VOX_W * 2.0, 0.0), VOX_H);
       float maxRing2 = max(max(hN2, hS2), max(hE2, hW2));
 
+      float hN3 = quantizeHeightAt(voxPos + vec2(0.0, VOX_W * 3.0), VOX_H);
+      float hS3 = quantizeHeightAt(voxPos - vec2(0.0, VOX_W * 3.0), VOX_H);
+      float hE3 = quantizeHeightAt(voxPos + vec2(VOX_W * 3.0, 0.0), VOX_H);
+      float hW3 = quantizeHeightAt(voxPos - vec2(VOX_W * 3.0, 0.0), VOX_H);
+      float maxRing3 = max(max(hN3, hS3), max(hE3, hW3));
+
 
 
       float onShore1 = step(uSurfaceZ - 0.25, maxRing1);
       float onShore2 = step(uSurfaceZ - 0.25, maxRing2) * (1.0 - onShore1);
+      float onShore3 = step(uSurfaceZ - 0.25, maxRing3) * (1.0 - max(onShore1, onShore2));
       float shallowEdge = step(waterDepth, 0.85) * smoothstep(0.0, 0.15, waterDepth);
       float ring1Mask = max(onShore1, shallowEdge);
 
@@ -1382,8 +1522,9 @@ void main() {
 
       float foamR1 = ring1Mask * step(0.42, swayNoise * 0.58 + blockCell * 0.34 + ringWave * 0.22);
       float foamR2 = onShore2 * smoothstep(0.42, 0.88, ringWave) * step(0.56, swayNoise * 0.6 + blockCell * 0.4);
+      float foamR3 = onShore3 * smoothstep(0.50, 0.92, ringWave) * step(0.70, blockCell * 0.55 + swayNoise * 0.45);
 
-      foamAlpha = clamp((foamR1 * 0.34 + foamR2 * 0.22) * waterPresent * foamGate * uAaaShoreFoam, 0.0, 0.38);
+      foamAlpha = clamp((foamR1 * 0.34 + foamR2 * 0.22 + foamR3 * 0.14) * waterPresent * foamGate * uAaaShoreFoam, 0.0, 0.38);
     } else {
       // Smooth terrain mode: waves roll INWARD from lake/sea toward shore (+stepWaveT)
       float shoreBand = (1.0 - smoothstep(0.55, 2.35, shoreDist)) * waterPresent;
@@ -1428,6 +1569,146 @@ void main() {
   outColor = vec4(outRgb, uColor.a * outA);
 }
 `;
+
+
+// Air terjun di sungai yang menurun — port LANGSUNG dari public/terrainv3.html
+// (WATERFALL_VS / WATERFALL_FS verbatim). Dirender setelah water fill, sebelum skirt.
+const WATERFALL_VS = `#version 300 es
+precision highp float;
+layout(location = 0) in vec2 aWorldPos;
+layout(location = 1) in float aZ;
+layout(location = 2) in vec2 aUv;
+layout(location = 3) in float aDrop;
+uniform vec2 uCam;
+uniform vec2 uViewport;
+uniform float uZoom;
+uniform float uDepthMax;
+out vec2 vWorldPos;
+out float vZ;
+out vec2 vUv;
+out float vDrop;
+void main() {
+  vWorldPos = aWorldPos;
+  vZ = aZ;
+  vUv = aUv;
+  vDrop = aDrop;
+  float isoX = ((aWorldPos.x - aWorldPos.y) * 1.12 - uCam.x) * uZoom;
+  float isoY = ((aWorldPos.x + aWorldPos.y) * 0.56 - aZ * 1.25 - uCam.y) * uZoom;
+  float depthWorld = (aWorldPos.x + aWorldPos.y) * 0.56 + aZ * 0.45 - 0.8;
+  float ndcX = (isoX / uViewport.x) * 2.0 - 1.0;
+  float ndcY = 1.0 - (isoY / uViewport.y) * 2.0;
+  float ndcZ = 1.0 - 2.0 * clamp(depthWorld / max(1.0, uDepthMax), 0.001, 0.999);
+  gl_Position = vec4(ndcX, ndcY, ndcZ, 1.0);
+}`;
+
+const WATERFALL_FS = `#version 300 es
+precision highp float;
+in vec2 vWorldPos;
+in float vZ;
+in vec2 vUv;
+in float vDrop;
+uniform float uTime;
+uniform float uWorldSize;
+uniform float uVoxelTerrain;
+uniform vec2 uFragViewport;
+uniform vec3 uColShallow;
+uniform vec3 uColDeep;
+uniform vec3 uSunColor;
+uniform vec3 uAmbientColor;
+uniform float uAaaEnabled;
+uniform float uAaaCliffShadow;
+uniform float uAaaAces;
+uniform sampler2D uGiTex;
+uniform sampler2D uShadowLightTex;
+uniform sampler2D uFogExploreTex;
+uniform sampler2D uMaskTex;
+out vec4 outColor;
+
+float hash(vec2 p) {
+  vec3 p3 = fract(vec3(p.xyx) * 0.1031);
+  p3 += dot(p3, p3.yzx + 33.33);
+  return fract((p3.x + p3.y) * p3.z);
+}
+
+float noise(vec2 p) {
+  vec2 i = floor(p);
+  vec2 f = fract(p);
+  vec2 u = f * f * (3.0 - 2.0 * f);
+  return mix(
+    mix(hash(i + vec2(0.0, 0.0)), hash(i + vec2(1.0, 0.0)), u.x),
+    mix(hash(i + vec2(0.0, 1.0)), hash(i + vec2(1.0, 1.0)), u.x),
+    u.y
+  );
+}
+
+vec3 acesFilmic(vec3 x) {
+  return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), 0.0, 1.0);
+}
+
+void main() {
+  vec2 uv = clamp(vWorldPos / max(1.0, uWorldSize), 0.0, 1.0);
+  // Tightly mask to actual river water footprint so foam never bleeds onto dry green banks
+  float riverMask = texture(uMaskTex, uv).r;
+  float maskFade = smoothstep(0.16, 0.52, riverMask);
+  float sideFade = smoothstep(0.02, 0.24, vUv.x) * (1.0 - smoothstep(0.76, 0.98, vUv.x));
+  if (sideFade * maskFade < 0.02) discard;
+
+  // Continuous world-space arc coordinate (vDrop carries total arc length scale factor)
+  float tClock = uVoxelTerrain > 0.5 ? floor(uTime * 7.0) / 7.0 : uTime;
+  vec2 worldQ = uVoxelTerrain > 0.5
+    ? floor(vWorldPos / 1.35 + 0.5) * 1.35
+    : vWorldPos;
+  float uFlow = uVoxelTerrain > 0.5 ? floor(vUv.x * 18.0) / 18.0 : vUv.x;
+  float vFlow = uVoxelTerrain > 0.5 ? floor(vUv.y * max(10.0, vDrop * 1.1)) / max(10.0, vDrop * 1.1) : vUv.y;
+
+  // Softly organic jittered start & end fade so top lip and plunge pool never form a straight cut line
+  float edgeWarp = (noise(worldQ * 0.22) - 0.5) * 0.14;
+  float topFade = smoothstep(0.0, 0.20, vUv.y + edgeWarp);
+  float botFade = 1.0 - smoothstep(0.78, 1.0, vUv.y + edgeWarp * 0.8);
+  float endFade = topFade * botFade;
+  if (endFade < 0.02) discard;
+
+  float fallSpeed = 1.65 + clamp(vDrop * 0.05, 0.0, 1.2);
+  float flowScale = max(2.0, vDrop * 0.18);
+  float s1 = noise(vec2(uFlow * 9.5 + (noise(worldQ * 0.15) - 0.5) * 1.2, vFlow * flowScale - tClock * fallSpeed));
+  float s2 = noise(vec2(uFlow * 16.5 + 4.7, vFlow * (flowScale * 1.75) - tClock * fallSpeed * 1.38));
+  float streaks = smoothstep(0.40, 0.80, s1 * 0.60 + s2 * 0.40);
+
+  // Broken organic crest near real top spill and bubbling splash mist near real bottom pool
+  float lipBand = smoothstep(0.04, 0.16, vUv.y + edgeWarp) * (1.0 - smoothstep(0.16, 0.34, vUv.y + edgeWarp));
+  float lipFoam = lipBand * smoothstep(0.32, 0.78, s2 + s1 * 0.35) * 0.55;
+  float splashPulse = sin(tClock * 4.2 + uFlow * 10.5) * 0.5 + 0.5;
+  float splashBand = smoothstep(0.68, 0.84, vUv.y + edgeWarp * 0.7) * (1.0 - smoothstep(0.86, 1.0, vUv.y + edgeWarp * 0.7));
+  float splashFoam = splashBand * smoothstep(0.28, 0.74, s1 + splashPulse * 0.25) * 0.68;
+
+  vec3 cShallow = mix(uColShallow * 1.08, vec3(0.34, 0.80, 0.86), 0.24);
+  vec3 cDeep = mix(uColShallow * 0.68, uColDeep, 0.62);
+  vec3 coreCol = mix(cDeep, cShallow, 0.30 + streaks * 0.45);
+  vec3 foamCol = vec3(0.85, 0.91, 0.96);
+
+  float foamAmt = clamp(streaks * 0.48 + lipFoam + splashFoam, 0.0, 0.95);
+  vec3 rgb = mix(coreCol, foamCol, foamAmt) * (uAmbientColor + uSunColor * 0.60);
+
+  vec4 giData = texture(uGiTex, uv);
+  float cliffCastShadow = mix(1.0, giData.r, clamp(uAaaCliffShadow, 0.0, 1.4));
+  float shoreCrevice = giData.g;
+  vec3 cliffShadowTint = uAaaEnabled > 0.5 ? mix(vec3(0.36, 0.46, 0.62), vec3(1.0), cliffCastShadow) : vec3(1.0);
+  vec3 aoTint = uAaaEnabled > 0.5 ? mix(vec3(0.45, 0.50, 0.58), vec3(1.0), shoreCrevice) : vec3(1.0);
+  vec3 shadowLight = texture(uShadowLightTex, gl_FragCoord.xy / max(vec2(1.0), uFragViewport)).rgb;
+  rgb *= min(min(cliffShadowTint, aoTint), shadowLight);
+
+  float explore = texture(uFogExploreTex, uv).r;
+  float visBright = mix(0.22, 0.72, smoothstep(0.05, 0.50, explore));
+  visBright = mix(visBright, 1.0, smoothstep(0.60, 0.95, explore));
+  rgb *= visBright;
+
+  if (uAaaEnabled > 0.5 && uAaaAces > 0.5) {
+    rgb = acesFilmic(rgb * 1.04);
+  }
+
+  float alpha = sideFade * maskFade * endFade * clamp(0.48 + foamAmt * 0.36, 0.0, 0.82);
+  outColor = vec4(rgb, alpha);
+}`;
 
 // Dinding samping diorama peta (tepi +X dan +Y yang menghadap kamera): penutup laut
 // turun ke dasar + lempeng tanah/batu. Area air memakai warna air tapi lebih gelap
@@ -2051,6 +2332,12 @@ export class WebGL25DRenderer {
   /** Tekstur field air (blur sub 0..1) untuk foam tepi & gradasi kedalaman polygon. */
   private waterFieldTex: WebGLTexture | null = null;
   private waterFillVertexCount = 0;
+
+  // Air terjun (port terrainv3.html): program + geometri pita sungai menurun.
+  private waterfallProg: WebGLProgram | null = null;
+  private waterfallVao: WebGLVertexArrayObject | null = null;
+  private waterfallVbo: WebGLBuffer | null = null;
+  private waterfallVertexCount = 0;
   private waterDepthMax = 4;
   private maskTex: WebGLTexture;
   private heightTex: WebGLTexture;
@@ -2138,6 +2425,7 @@ export class WebGL25DRenderer {
 
     this.terrainProg = compileProgram(gl, TERRAIN_VS, TERRAIN_FS);
     this.waterFillProg = compileProgram(gl, WATER_FILL_VS, WATER_FILL_FS);
+    this.waterfallProg = compileProgram(gl, WATERFALL_VS, WATERFALL_FS);
     this.skirtProg = compileProgram(gl, SKIRT_VS, SKIRT_FS);
     this.terrainDepthProg = compileProgram(
       gl,
@@ -2991,6 +3279,30 @@ export class WebGL25DRenderer {
     this.skirtVertexCount = skirtVerts.length / 5;
     gl.bindVertexArray(null);
     gl.bindBuffer(gl.ARRAY_BUFFER, null);
+
+    // ---- Air terjun di sungai yang menurun (port terrainv3.html) ----
+    // Geometri dihitung fungsi murni buildWaterfallVerts (di atas); di sini
+    // tinggal upload ke VBO. Logika sama persis dengan terrainv3.
+    const wfVerts = buildWaterfallVerts(landscape, this.waterLevel);
+    if (!this.waterfallVao) {
+      this.waterfallVao = gl.createVertexArray()!;
+      this.waterfallVbo = gl.createBuffer()!;
+      gl.bindVertexArray(this.waterfallVao);
+      gl.bindBuffer(gl.ARRAY_BUFFER, this.waterfallVbo);
+      gl.enableVertexAttribArray(0);
+      gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 24, 0);
+      gl.enableVertexAttribArray(1);
+      gl.vertexAttribPointer(1, 1, gl.FLOAT, false, 24, 8);
+      gl.enableVertexAttribArray(2);
+      gl.vertexAttribPointer(2, 2, gl.FLOAT, false, 24, 12);
+      gl.enableVertexAttribArray(3);
+      gl.vertexAttribPointer(3, 1, gl.FLOAT, false, 24, 20);
+    }
+    gl.bindBuffer(gl.ARRAY_BUFFER, this.waterfallVbo);
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(wfVerts), gl.DYNAMIC_DRAW);
+    this.waterfallVertexCount = wfVerts.length / 6;
+    gl.bindVertexArray(null);
+    gl.bindBuffer(gl.ARRAY_BUFFER, null);
   }
 
   /** Debug: nyalakan/matikan wireframe triangle terrain. Persist di localStorage. */
@@ -3578,6 +3890,55 @@ export class WebGL25DRenderer {
       gl.uniform3fv(this.uLoc(this.waterFillProg, 'uLightTint'), wLight);
       gl.bindVertexArray(this.waterFillVao);
       gl.drawArrays(gl.TRIANGLES, 0, this.waterFillVertexCount);
+      gl.bindVertexArray(null);
+    }
+
+    // Air terjun di sungai yang menurun (port terrainv3.html): dirender SETELAH
+    // water fill, SEBELUM skirt — sama seperti terrainv3.
+    if (
+      this.waterPolygonVisible &&
+      this.waterfallVertexCount > 0 &&
+      this.waterfallVao &&
+      this.waterfallProg
+    ) {
+      gl.enable(gl.BLEND);
+      gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+      gl.useProgram(this.waterfallProg);
+      gl.uniform2f(this.uLoc(this.waterfallProg, 'uCam'), camX, camY);
+      gl.uniform2f(this.uLoc(this.waterfallProg, 'uViewport'), viewportW, viewportH);
+      gl.uniform2f(this.uLoc(this.waterfallProg, 'uFragViewport'), terrainW, terrainH);
+      gl.uniform1f(this.uLoc(this.waterfallProg, 'uZoom'), zoom);
+      gl.uniform1f(this.uLoc(this.waterfallProg, 'uDepthMax'), depthMax);
+      gl.uniform1f(this.uLoc(this.waterfallProg, 'uTime'), timeSec);
+      gl.uniform1f(this.uLoc(this.waterfallProg, 'uWorldSize'), this.worldSize);
+      gl.uniform1f(this.uLoc(this.waterfallProg, 'uVoxelTerrain'), voxelTerrain ? 1.0 : 0.0);
+      gl.uniform3fv(
+        this.uLoc(this.waterfallProg, 'uColShallow'),
+        hexToRgb01(terrainPalette?.waterShallow, defWaterS),
+      );
+      gl.uniform3fv(
+        this.uLoc(this.waterfallProg, 'uColDeep'),
+        hexToRgb01(terrainPalette?.waterDeep, defWaterD),
+      );
+      gl.uniform3fv(this.uLoc(this.waterfallProg, 'uSunColor'), sunColor);
+      gl.uniform3fv(this.uLoc(this.waterfallProg, 'uAmbientColor'), ambientColor);
+      gl.uniform1f(this.uLoc(this.waterfallProg, 'uAaaEnabled'), aaaEnabled ? 1.0 : 0.0);
+      gl.uniform1f(this.uLoc(this.waterfallProg, 'uAaaCliffShadow'), aaa.cliffShadow);
+      gl.uniform1f(this.uLoc(this.waterfallProg, 'uAaaAces'), aaa.acesToneMap ? 1.0 : 0.0);
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D, this.maskTex);
+      gl.uniform1i(this.uLoc(this.waterfallProg, 'uMaskTex'), 0);
+      gl.activeTexture(gl.TEXTURE2);
+      gl.bindTexture(gl.TEXTURE_2D, this.fogTex);
+      gl.uniform1i(this.uLoc(this.waterfallProg, 'uFogExploreTex'), 2);
+      gl.activeTexture(gl.TEXTURE4);
+      gl.bindTexture(gl.TEXTURE_2D, this.lightTex);
+      gl.uniform1i(this.uLoc(this.waterfallProg, 'uShadowLightTex'), 4);
+      gl.activeTexture(gl.TEXTURE7);
+      gl.bindTexture(gl.TEXTURE_2D, this.giTex);
+      gl.uniform1i(this.uLoc(this.waterfallProg, 'uGiTex'), 7);
+      gl.bindVertexArray(this.waterfallVao);
+      gl.drawArrays(gl.TRIANGLES, 0, this.waterfallVertexCount);
       gl.bindVertexArray(null);
     }
     // Dinding samping diorama peta (warna air lebih gelap + lempeng tanah/batu).

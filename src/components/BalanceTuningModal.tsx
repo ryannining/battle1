@@ -250,6 +250,15 @@ export const BalanceTuningModal: React.FC<BalanceTuningModalProps> = ({
   const [saving, setSaving] = useState<boolean>(false);
   const [savedPing, setSavedPing] = useState<boolean>(false);
 
+  // Draft harga (gold/grain) saat mengetik — commit (clamp) hanya saat blur/Enter,
+  // supaya ketik "250" tidak langsung dijepit ke minimal (ketik "2" -> 10).
+  const [goldCostDraft, setGoldCostDraft] = useState<string | null>(null);
+  const [grainCostDraft, setGrainCostDraft] = useState<string | null>(null);
+  useEffect(() => {
+    setGoldCostDraft(null);
+    setGrainCostDraft(null);
+  }, [selectedUnit]);
+
   useEffect(() => {
     if (initialUnitType) setSelectedUnit(initialUnitType);
   }, [initialUnitType]);
@@ -503,6 +512,8 @@ export const BalanceTuningModal: React.FC<BalanceTuningModalProps> = ({
   };
 
   const resetUnit = (unitId: UnitTypeId) => {
+    setGoldCostDraft(null);
+    setGrainCostDraft(null);
     setUnitStats((prev) => {
       const next = { ...prev };
       delete next[unitId];
@@ -959,10 +970,15 @@ export const BalanceTuningModal: React.FC<BalanceTuningModalProps> = ({
                           min={10}
                           max={5000}
                           step={5}
-                          value={snap.goldCost}
-                          onChange={(e) => {
-                            const v = Math.max(10, Math.min(5000, Math.round(Number(e.target.value) || 10)));
+                          value={goldCostDraft ?? String(snap.goldCost)}
+                          onChange={(e) => setGoldCostDraft(e.target.value)}
+                          onBlur={() => {
+                            const v = Math.max(10, Math.min(5000, Math.round(Number(goldCostDraft) || 10)));
                             patchUnitText(selectedUnit, { goldCost: v });
+                            setGoldCostDraft(null);
+                          }}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter') (e.target as HTMLInputElement).blur();
                           }}
                           className="w-full imperial-inset px-2 py-1 rounded-sm font-mono-num tabular-nums text-xs text-[#F0C665]"
                         />
@@ -976,10 +992,15 @@ export const BalanceTuningModal: React.FC<BalanceTuningModalProps> = ({
                           min={5}
                           max={5000}
                           step={5}
-                          value={snap.grainCost}
-                          onChange={(e) => {
-                            const v = Math.max(5, Math.min(5000, Math.round(Number(e.target.value) || 5)));
+                          value={grainCostDraft ?? String(snap.grainCost)}
+                          onChange={(e) => setGrainCostDraft(e.target.value)}
+                          onBlur={() => {
+                            const v = Math.max(5, Math.min(5000, Math.round(Number(grainCostDraft) || 5)));
                             patchUnitText(selectedUnit, { grainCost: v });
+                            setGrainCostDraft(null);
+                          }}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter') (e.target as HTMLInputElement).blur();
                           }}
                           className="w-full imperial-inset px-2 py-1 rounded-sm font-mono-num tabular-nums text-xs text-[#99D17B]"
                         />

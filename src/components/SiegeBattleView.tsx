@@ -94,6 +94,7 @@ import {
   setPlayerRallyPoint,
   setSquadCommandMode,
   stepSiegeSimulation,
+  syncAttackClipFrames,
   type ProductionQueueItem,
   type SiegeSimulation,
   type SquadConditionSnapshot,
@@ -255,6 +256,8 @@ interface SavedRenderSettings {
   acesToneMap?: boolean;
   voxelTerrain?: boolean;
   showTrajectories?: boolean;
+  fogOfWar?: boolean;
+  keepCorpses?: boolean;
   zEffects?: Partial<ZBufferEffects>;
 }
 
@@ -276,6 +279,8 @@ function loadSavedRenderSettings(): SavedRenderSettings {
     if (typeof parsed.acesToneMap === 'boolean') out.acesToneMap = parsed.acesToneMap;
     if (typeof parsed.voxelTerrain === 'boolean') out.voxelTerrain = parsed.voxelTerrain;
     if (typeof parsed.showTrajectories === 'boolean') out.showTrajectories = parsed.showTrajectories;
+    if (typeof parsed.fogOfWar === 'boolean') out.fogOfWar = parsed.fogOfWar;
+    if (typeof parsed.keepCorpses === 'boolean') out.keepCorpses = parsed.keepCorpses;
     if (parsed.zEffects && typeof parsed.zEffects === 'object') {
       out.zEffects = {
         enabled: typeof parsed.zEffects.enabled === 'boolean' ? parsed.zEffects.enabled : DEFAULT_ZBUFFER_EFFECTS.enabled,
@@ -560,6 +565,10 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
   const [showTrajectories, setShowTrajectories] = useState<boolean>(() => loadSavedRenderSettings().showTrajectories ?? false);
   const showTrajectoriesRef = useRef(showTrajectories);
   showTrajectoriesRef.current = showTrajectories;
+  // Ryan 26 Des: Fog of War on/off (default nyala).
+  const [fogOfWar, setFogOfWar] = useState<boolean>(() => loadSavedRenderSettings().fogOfWar ?? true);
+  // Ryan 26 Des: Biarkan Mayat (default mati = perilaku lama, mayat pudar).
+  const [keepCorpses, setKeepCorpses] = useState<boolean>(() => loadSavedRenderSettings().keepCorpses ?? false);
   const [showAtlasModal, setShowAtlasModal] = useState(false);
   const [atlasViewerTab, setAtlasViewerTab] = useState<'assets' | 'sheet'>('assets');
   const [assetFilter, setAssetFilter] = useState<'all' | 'struct' | 'nature' | 'unit' | 'ruin'>('all');
@@ -627,12 +636,24 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
     try {
       window.localStorage.setItem(
         RENDER_SETTINGS_STORAGE_KEY,
-        JSON.stringify({ resScale, bilinearFilter, terrainDetail, grassShader, brightness, acesToneMap, voxelTerrain, showTrajectories, zEffects }),
+        JSON.stringify({ resScale, bilinearFilter, terrainDetail, grassShader, brightness, acesToneMap, voxelTerrain, showTrajectories, fogOfWar, keepCorpses, zEffects }),
       );
     } catch {
       // ignore storage quota/privacy errors
     }
-  }, [resScale, bilinearFilter, terrainDetail, grassShader, brightness, acesToneMap, voxelTerrain, showTrajectories, zEffects]);
+  }, [resScale, bilinearFilter, terrainDetail, grassShader, brightness, acesToneMap, voxelTerrain, showTrajectories, fogOfWar, keepCorpses, zEffects]);
+  // Ryan 26 Des: Fog of War on/off — terapkan ke sim yang sedang jalan.
+  useEffect(() => {
+    if (simRef.current) {
+      simRef.current.fogOfWar = fogOfWar;
+    }
+  }, [fogOfWar]);
+  // Ryan 26 Des: Biarkan Mayat — terapkan ke sim yang sedang jalan.
+  useEffect(() => {
+    if (simRef.current) {
+      simRef.current.keepCorpses = keepCorpses;
+    }
+  }, [keepCorpses]);
   // On small screens the command drawer starts closed so the map is visible
   // first; on desktop it keeps the old default-open behaviour.
   const [commandDrawerOpen, setCommandDrawerOpen] = useState<boolean>(
@@ -898,6 +919,10 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
       undefined,
     );
     simRef.current = sim;
+    // Ryan 26 Des: Fog of War dari config (default nyala).
+    sim.fogOfWar = loadSavedRenderSettings().fogOfWar ?? true;
+    // Ryan 26 Des: Biarkan Mayat dari config (default mati).
+    sim.keepCorpses = loadSavedRenderSettings().keepCorpses ?? false;
     // HP benteng mengikuti multiplier tema sejak awal (idempoten — dipanggil lagi
     // saat tema lokal/server selesai dimuat).
     applyThemeStructureHp(sim);
@@ -1407,6 +1432,8 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
       const canvas = mainCanvasRef.current;
 
       if (sim && renderer && atlas && canvas && atlasReadyRef.current) {
+        // Sinkronkan jumlah frame klip attack asli (sekali, setelah atlas siap).
+        if (!sim.attackClipFrames) syncAttackClipFrames(sim, atlas);
         const tSim0 = performance.now();
         stepSiegeSimulation(sim, dt);
 
@@ -2605,6 +2632,32 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
           <div className="space-y-1.5 border-t border-[#4B3923] pt-2">
             <button
               onClick={() => {
+                setFogOfWar((prev) => !prev);
+                soundFX.playClick();
+              }}
+              title="OFF = seluruh peta terlihat, termasuk pasukan & bangunan musuh"
+              className="w-full flex items-center justify-between px-2 py-1 text-[10px] rounded-sm bg-[#241B12] hover:bg-[#312519] border border-[#4B3923] text-[#E9DEC7]"
+            >
+              <span>Fog of War</span>
+              <span className={fogOfWar ? 'text-emerald-400 font-bold' : 'text-[#8C7B65]'}>
+                {fogOfWar ? 'ON' : 'OFF'}
+              </span>
+            </button>
+            <button
+              onClick={() => {
+                setKeepCorpses((prev) => !prev);
+                soundFX.playClick();
+              }}
+              title="ON = mayat tetap terbaring (biar ngeri), OFF = mayat pudar setelah ±24 detik"
+              className="w-full flex items-center justify-between px-2 py-1 text-[10px] rounded-sm bg-[#241B12] hover:bg-[#312519] border border-[#4B3923] text-[#E9DEC7]"
+            >
+              <span>{lang === 'id' ? 'Biarkan Mayat' : 'Keep Corpses'}</span>
+              <span className={keepCorpses ? 'text-emerald-400 font-bold' : 'text-[#8C7B65]'}>
+                {keepCorpses ? 'ON' : 'OFF'}
+              </span>
+            </button>
+            <button
+              onClick={() => {
                 setShowTrajectories((prev) => !prev);
                 soundFX.playClick();
               }}
@@ -2836,52 +2889,7 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
         <div className="flex items-center justify-between gap-2 px-3 py-1.5 max-sm:flex-col max-sm:items-stretch max-sm:gap-1 max-sm:px-2 max-sm:py-1">
         {/* Left: Population + Civilian Economy + Army Morale (Markas toggle moved to bottom bar) */}
         <div className="flex items-center gap-2.5 min-w-0 max-sm:gap-1.5 max-sm:overflow-x-auto max-sm:w-full max-sm:pb-0.5 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
-          {(() => {
-            const pRateRaw =
-              simRef.current?.sideThemeTextConfig?.[playerSide]?.goodsPerGoldRate ??
-              themeTextConfig.goodsPerGoldRate;
-            const tradeRate =
-              typeof pRateRaw === 'number' && Number.isFinite(pRateRaw) && pRateRaw > 0
-                ? Math.min(50, Math.max(0.5, pRateRaw))
-                : 2;
-            const tradeGoods = 100;
-            const tradeGold = Math.max(1, Math.floor(tradeGoods / tradeRate));
-            const canTrade = hudState.grain >= tradeGoods;
-            const gName = themeTextConfig.goodsLabel?.trim() || themeTextConfig.grainLabel?.trim() || 'Goods';
-            const mName = themeTextConfig.moneyLabel?.trim() || themeTextConfig.goldLabel?.trim() || (lang === 'en' ? 'Gold' : 'Uang');
-            return (
-              <button
-                type="button"
-                disabled={!canTrade}
-                onClick={() => {
-                  const sim = simRef.current;
-                  if (!sim) return;
-                  const res = tradeGoodsForGold(sim, playerSide, tradeGoods);
-                  if (res.ok) {
-                    setHudState((prev) => ({
-                      ...prev,
-                      gold: Math.floor(sim.playerEconomy.gold),
-                      grain: Math.floor(sim.playerEconomy.grain),
-                    }));
-                    showNotice(
-                      lang === 'en'
-                        ? `Traded ${res.goodsSpent} ${gName} → +${res.goldGained} ${mName}`
-                        : `Tukar ${res.goodsSpent} ${gName} → +${res.goldGained} ${mName}`,
-                    );
-                    soundFX.playClick();
-                  }
-                }}
-                className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-bold font-mono-num tabular-nums rounded-sm whitespace-nowrap shrink-0 imperial-btn text-[#F0C665] disabled:opacity-40 disabled:cursor-not-allowed"
-                title={
-                  lang === 'en'
-                    ? `Trade ${tradeGoods} ${gName} for ${tradeGold} ${mName} (rate ${tradeRate}:1)`
-                    : `Tukar ${tradeGoods} ${gName} → ${tradeGold} ${mName} (kurs ${tradeRate}:1)`
-                }
-              >
-                <span>⇄ +{tradeGold}$</span>
-              </button>
-            );
-          })()}
+          {/* Trade button moved to bottom bar, next to Markas toggle */}
 
           {/* Own Fortress HP & Troops moved to minimap (no Chinese characters in top bar) */}
           {hudState.factionSnapshots.length > 2 && (
@@ -3712,20 +3720,70 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
       {/* Bottom Strategic Dock (Fortress Health Bar + Tactical Buffs) */}
       <footer className="absolute bottom-0 left-0 right-0 z-20 flex items-end justify-between gap-2 p-2 pointer-events-none max-sm:gap-1.5 max-sm:p-1.5">
         <div className="flex flex-col items-start gap-1.5 pointer-events-none">
-          {/* Markas toggle (moved from top bar — thumb reach on phone) */}
-          <button
-            onClick={() => {
-              setCommandDrawerOpen((o) => !o);
-              soundFX.playClick();
-            }}
-            className={`inline-flex items-center gap-1 px-2 py-1 h-8 text-[11px] font-bold rounded-sm whitespace-nowrap shrink-0 pointer-events-auto ${
-              commandDrawerOpen ? 'imperial-btn-primary' : 'imperial-btn text-[#F5DFAD]'
-            }`}
-            title={lang === 'en' ? 'Toggle Base / Recruit Panel' : 'Buka / Tutup Panel Markas'}
-          >
-            <Castle className="w-3.5 h-3.5 text-[#E6BA64]" />
-            <span>{themeTextConfig.camBase?.trim() || (lang === 'en' ? 'Base' : 'Markas')}</span>
-          </button>
+          <div className="flex items-center gap-1.5 pointer-events-none">
+            {/* Markas toggle (moved from top bar — thumb reach on phone) */}
+            <button
+              onClick={() => {
+                setCommandDrawerOpen((o) => !o);
+                soundFX.playClick();
+              }}
+              className={`inline-flex items-center gap-1 px-2 py-1 h-8 text-[11px] font-bold rounded-sm whitespace-nowrap shrink-0 pointer-events-auto ${
+                commandDrawerOpen ? 'imperial-btn-primary' : 'imperial-btn text-[#F5DFAD]'
+              }`}
+              title={lang === 'en' ? 'Toggle Base / Recruit Panel' : 'Buka / Tutup Panel Markas'}
+            >
+              <Castle className="w-3.5 h-3.5 text-[#E6BA64]" />
+              <span>{themeTextConfig.camBase?.trim() || (lang === 'en' ? 'Base' : 'Markas')}</span>
+            </button>
+
+            {/* Trade button (moved from top bar — next to Markas) */}
+            {(() => {
+              const pRateRaw =
+                simRef.current?.sideThemeTextConfig?.[playerSide]?.goodsPerGoldRate ??
+                themeTextConfig.goodsPerGoldRate;
+              const tradeRate =
+                typeof pRateRaw === 'number' && Number.isFinite(pRateRaw) && pRateRaw > 0
+                  ? Math.min(50, Math.max(0.5, pRateRaw))
+                  : 2;
+              const tradeGoods = 100;
+              const tradeGold = Math.max(1, Math.floor(tradeGoods / tradeRate));
+              const canTrade = hudState.grain >= tradeGoods;
+              const gName = themeTextConfig.goodsLabel?.trim() || themeTextConfig.grainLabel?.trim() || 'Goods';
+              const mName = themeTextConfig.moneyLabel?.trim() || themeTextConfig.goldLabel?.trim() || (lang === 'en' ? 'Gold' : 'Uang');
+              return (
+                <button
+                  type="button"
+                  disabled={!canTrade}
+                  onClick={() => {
+                    const sim = simRef.current;
+                    if (!sim) return;
+                    const res = tradeGoodsForGold(sim, playerSide, tradeGoods);
+                    if (res.ok) {
+                      setHudState((prev) => ({
+                        ...prev,
+                        gold: Math.floor(sim.playerEconomy.gold),
+                        grain: Math.floor(sim.playerEconomy.grain),
+                      }));
+                      showNotice(
+                        lang === 'en'
+                          ? `Traded ${res.goodsSpent} ${gName} → +${res.goldGained} ${mName}`
+                          : `Tukar ${res.goodsSpent} ${gName} → +${res.goldGained} ${mName}`,
+                      );
+                      soundFX.playClick();
+                    }
+                  }}
+                  className="inline-flex items-center gap-1 px-2 py-1 h-8 text-[11px] font-bold font-mono-num tabular-nums rounded-sm whitespace-nowrap shrink-0 pointer-events-auto imperial-btn text-[#F0C665] disabled:opacity-40 disabled:cursor-not-allowed"
+                  title={
+                    lang === 'en'
+                      ? `Trade ${tradeGoods} ${gName} for ${tradeGold} ${mName} (rate ${tradeRate}:1)`
+                      : `Tukar ${tradeGoods} ${gName} → ${tradeGold} ${mName} (kurs ${tradeRate}:1)`
+                  }
+                >
+                  <span>⇄ +{tradeGold}$</span>
+                </button>
+              );
+            })()}
+          </div>
 
           <div className="flex items-center gap-1.5 pointer-events-none">
           {/* Compact Own Fortress Health & Troop Count Pill (click to center on base) */}

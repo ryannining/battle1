@@ -35,7 +35,7 @@ import {
   type ContinuousLandscape,
   type LandscapeTree,
 } from './landscapeGenerator';
-import type { PixelSpriteAtlas } from './spriteAtlas';
+import type { AtlasSpriteRect, PixelSpriteAtlas } from './spriteAtlas';
 import type { VoxelThemeTextConfig } from '../lib/voxelThemes';
 import { battleThemeIdForVoxelTheme } from '../lib/voxelThemes';
 import { rotateTemplateStructures } from '../lib/fortressTemplates';
@@ -590,12 +590,22 @@ export interface Soldier {
   /** Continuous world heading (radians) used to enforce the turn radius. */
   heading?: number;
   animState: UnitAnimState;
+  /** Waktu mulai animasi attack (detik sim) — animasi hanya berjalan sekali per serangan. */
+  attackAnimStart?: number;
+  /** Durasi animasi attack (detik), disesuaikan dengan reload supaya tidak lag. */
+  attackAnimDur?: number;
+  /** Proyektil yang menunggu animasi attack selesai sebelum dilepas. */
+  pendingShot?: PendingShot;
+  /** Stagger tembakan pertama ranged saat baru masuk jangkauan (sekali saja). */
+  attackStaggerDone?: boolean;
   alive: boolean;
   deathTime: number;
   deathVx?: number;
   deathVy?: number;
   deathVz?: number;
   deathZ?: number;
+  /** Cache sprite mayat statis (sudut saat mati + rect atlas) — dihitung sekali saat animasi mati selesai, dipakai ulang tiap frame. */
+  corpseSprite?: { angle: FacingAngle8; r: AtlasSpriteRect };
   animSeed: number;
   isScout?: boolean;
   scoutIndex?: number;
@@ -807,6 +817,129 @@ export interface Projectile {
   trail?: boolean;
   size?: number;
   launchAngleDeg?: number;
+}
+
+/** Klip attack bawaan: 4 frame pada 12 fps = 0,333 dtk. */
+export const ATTACK_ANIM_FRAMES = 4;
+export const ATTACK_ANIM_FPS = 12;
+export const ATTACK_ANIM_BASE_SEC = ATTACK_ANIM_FRAMES / ATTACK_ANIM_FPS;
+
+/** Sinkronkan jumlah frame klip attack asli dari atlas ke sim — dipakai
+ *  startAttackAnim agar durasi klip = frameCount/12fps (klip utuh, kecepatan
+ *  menyesuaikan rate of fire). Panggil sekali setelah atlas siap (dari view). */
+export function syncAttackClipFrames(sim: SiegeSimulation, atlas: PixelSpriteAtlas): void {
+  const out: Record<string, number> = {};
+  for (const type of Object.keys(UNIT_DEFINITIONS) as UnitTypeId[]) {
+    for (const side of ['attacker', 'defender'] as FactionSide[]) {
+      out[`${type}|${side}`] = atlas.getUnitClipFrames(type, side, 0, 'attack');
+    }
+  }
+  sim.attackClipFrames = out;
+}
+export type PendingShotFallbackSfx =
+  | 'none'
+  | 'volley'
+  | 'laser'
+  | 'plasma'
+  | 'heavy_siege'
+  | 'direct'
+  | 'structure_artillery';
+
+/** Tembakan yang menunggu animasi attack selesai sebelum proyektil dilepas. */
+export interface PendingShot {
+  releaseAt: number;
+  projectile: Omit<Projectile, 'wx' | 'wy' | 'startX' | 'startY' | 'progress'>;
+  sfx: UnitAttackSfxId;
+  sfxChance: number;
+  sfxIntensity?: number;
+  fallbackSfx: PendingShotFallbackSfx;
+  laserMuzzle?: boolean;
+}
+
+function attackAnimActive(sim: SiegeSimulation, s: Soldier): boolean {
+  return (
+    s.attackAnimStart !== undefined &&
+    sim.timeAccumulator - s.attackAnimStart < (s.attackAnimDur ?? ATTACK_ANIM_BASE_SEC)
+  );
+}
+
+/** Mulai satu siklus animasi attack; durasi mengikuti reload supaya animasi
+ *  selesai sebelum serangan berikutnya (tidak lag). */
+function startAttackAnim(sim: SiegeSimulation, s: Soldier, reloadSec: number): number {
+  // Klip utuh = jumlah frame asli klip attack aset (disinkronkan atlas via
+  // syncAttackClipFrames). Kecepatan klip menyesuaikan rate of fire:
+  // durasi natural = frameCount / 12fps; kalau itu melebihi jatah waktu reload,
+  // klip dipercepat (durasi dipendekkan, semua frame tetap diputar sekali).
+  const clipN = Math.max(1, sim.attackClipFrames?.[`${s.unitType}|${s.side}`] ?? ATTACK_ANIM_FRAMES);
+  const naturalDur = clipN / ATTACK_ANIM_FPS;
+  const dur = Math.max(0.05, Math.min(naturalDur, Math.max(0, reloadSec) * 0.85));
+  s.attackAnimStart = sim.timeAccumulator;
+  s.attackAnimDur = dur;
+  s.animState = 'attack';
+  return dur;
+}
+
+/** Lepas proyektil yang tertunda + putar suara/muzzle-nya. */
+function firePendingShot(sim: SiegeSimulation, s: Soldier): void {
+  const ps = s.pendingShot;
+  if (!ps) return;
+  s.pendingShot = undefined;
+  sim.projectiles.push({
+    ...ps.projectile,
+    wx: s.wx,
+    wy: s.wy,
+    startX: s.wx,
+    startY: s.wy,
+    progress: 0,
+  });
+  if (ps.sfx !== 'auto') {
+    if (ps.sfx !== 'none' && Math.random() < ps.sfxChance) {
+      playUnitAttackSfx(ps.sfx, ps.sfxIntensity ?? 0.9);
+    }
+  } else {
+    switch (ps.fallbackSfx) {
+      case 'laser':
+        if (Math.random() < 0.14) soundFX.playLaserRifle(0.85);
+        break;
+      case 'plasma':
+        if (ps.projectile.unitType === 'heavy_artillery') soundFX.playSiegeImpact(0.75);
+        else soundFX.playPlasmaBlast();
+        break;
+      case 'heavy_siege':
+        soundFX.playSiegeImpact(0.75);
+        break;
+      case 'direct':
+        soundFX.playDirectArtillery();
+        break;
+      case 'volley':
+        if (Math.random() < 0.04) soundFX.playVolley();
+        break;
+      case 'structure_artillery':
+        if (ps.projectile.kind === 'plasma' || ps.projectile.kind === 'laser') soundFX.playPlasmaBlast();
+        else if (ps.projectile.unitType === 'direct_artillery') soundFX.playDirectArtillery();
+        else soundFX.playSiegeImpact();
+        break;
+      default:
+        break;
+    }
+  }
+  if (ps.laserMuzzle && sim.particles.length < 600 && Math.random() < 0.45) {
+    sim.particles.push({
+      wx: s.wx,
+      wy: s.wy,
+      wz: 6,
+      vx: 0,
+      vy: 0,
+      vz: 2,
+      life: 0.08,
+      maxLife: 0.08,
+      r: s.side === 'attacker' ? 0.2 : getFaction(sim, s.side).soldTint[0],
+      g: s.side === 'attacker' ? 0.95 : getFaction(sim, s.side).soldTint[1],
+      b: s.side === 'attacker' ? 1.0 : getFaction(sim, s.side).soldTint[2],
+      a: 0.92,
+      size: 0.9,
+    });
+  }
 }
 
 export const WORLD_UNIT_METERS = 0.30; // 100 world units = 30m; 175 world units = 52.5m
@@ -1368,6 +1501,12 @@ export interface SiegeSimulation {
   fogSize: number;
   fogBytes: Uint8Array;
   fogDirty: boolean;
+  /** Ryan 26 Des: false = fog of war mati (seluruh peta terlihat). undefined = nyala. */
+  fogOfWar?: boolean;
+  /** Ryan 26 Des: true = mayat tidak hilang karena umur dan tidak pudar. undefined = perilaku lama. */
+  keepCorpses?: boolean;
+  /** Jumlah frame klip attack asli per unit|side (disinkronkan atlas via syncAttackClipFrames). */
+  attackClipFrames?: Record<string, number>;
   tempVisionZones: { wx: number; wy: number; radius: number; ttl: number }[];
   scoutRespawnTimers: number[];
   autoRepairPlayer: boolean;
@@ -3193,12 +3332,24 @@ function snapFacing8WithHysteresis(current: FacingAngle8, heading: number): Faci
 }
 
 function applySoldierTurn(s: Soldier, desired: number, dt: number): number {
-  const rate = soldierTurnRate(s.unitType);
+  let rate = soldierTurnRate(s.unitType);
   if (!Number.isFinite(rate)) {
     s.heading = desired;
     s.angle = snapFacing8WithHysteresis(s.angle, desired);
     return desired;
   }
+  // Anti-stuck pivot: unit dengan radius belok minimum (kavaleri, chariot, dsb)
+  // bisa menabrak unit lain (mis. artileri yang berhenti) dan mengorbit tanpa
+  // bisa berbelok cukup tajam (lingkaran beloknya lebih lebar dari jarak
+  // manuver). Saat terdeteksi macet (stuckFrames naik ATAU sedang corner-escape),
+  // izinkan memutar heading di tempat dengan rate berlipat agar dia lepas.
+  // Aritileri berat/direct TIDAK ikut pivot ini — mereka sudah punya mekanik
+  // mundur (reversing) sendiri untuk menciptakan ruang belok.
+  const isSiegeArtillery = s.unitType === 'heavy_artillery' || s.unitType === 'direct_artillery';
+  const stuckPivoting =
+    !isSiegeArtillery &&
+    ((s.stuckFrames ?? 0) >= 2 || s.cornerEscapeAngle !== undefined || s.reversing === true);
+  if (stuckPivoting) rate *= 6;
   const cur = s.heading ?? desired;
   let diff = desired - cur;
   diff = Math.atan2(Math.sin(diff), Math.cos(diff));
@@ -3386,6 +3537,9 @@ function killSoldierWithImpact(
   if (!victim.alive) return;
   victim.alive = false;
   victim.animState = 'death';
+  victim.attackAnimStart = undefined;
+  victim.attackAnimDur = undefined;
+  victim.pendingShot = undefined;
   victim.deathTime = sim.timeAccumulator;
   if (victim.isScout) {
     sim.scoutRespawnTimers[victim.scoutIndex ?? 0] = 6.5;
@@ -4280,6 +4434,7 @@ export function createInitialSiegeSimulation(
     fogSize: 128,
     fogBytes: new Uint8Array(128 * 128),
     fogDirty: true,
+    fogOfWar: true,
     tempVisionZones: [],
     scoutRespawnTimers: [0, 0, 0],
     autoRepairPlayer: true,
@@ -4405,7 +4560,9 @@ const _fogRevealedScratch = new Set<number>();
 function updateFogOfWar(sim: SiegeSimulation): void {
   const fs = sim.fogSize;
   const fog = sim.fogBytes;
-  if (sim.sandboxMode) {
+  // Ryan 26 Des: fog of war mati (config) = seluruh peta terlihat, sama
+  // seperti sandboxMode. undefined = nyala (perilaku lama).
+  if (sim.sandboxMode || sim.fogOfWar === false) {
     fog.fill(255);
     sim.fogDirty = true;
     return;
@@ -5859,6 +6016,63 @@ function autonomousStandoffFor(sim: SiegeSimulation, sq: Squad): number {
   return 6;
 }
 
+/** Ryan 25 Des: dorong sebuah titik keluar dari sebuah persegi (batas kota
+ * musuh) sepanjang sinar dari pusat target melewati titik itu. Dipakai HA
+ * supaya titik approach tidak pernah jatuh di dalam ring tembok saat skuad
+ * masih di luar. Mengembalikan titik keluar + 4u, atau null kalau sinarnya
+ * tidak keluar dari persegi dalam jarak dekat (titik terlalu dalam — jangan
+ * teleport skuad ke seberang kota). */
+function pushPointOutsideRect(
+  px: number,
+  py: number,
+  cx: number,
+  cy: number,
+  minX: number,
+  minY: number,
+  maxX: number,
+  maxY: number,
+): { x: number; y: number } | null {
+  const dx = px - cx;
+  const dy = py - cy;
+  const len = Math.hypot(dx, dy) || 1;
+  const ux = dx / len;
+  const uy = dy / len;
+  let tMin = -Infinity;
+  let tMax = Infinity;
+  if (Math.abs(ux) < 1e-9) {
+    if (cx < minX || cx > maxX) return null;
+  } else {
+    let t1 = (minX - cx) / ux;
+    let t2 = (maxX - cx) / ux;
+    if (t1 > t2) {
+      const tmp = t1;
+      t1 = t2;
+      t2 = tmp;
+    }
+    tMin = Math.max(tMin, t1);
+    tMax = Math.min(tMax, t2);
+  }
+  if (Math.abs(uy) < 1e-9) {
+    if (cy < minY || cy > maxY) return null;
+  } else {
+    let t1 = (minY - cy) / uy;
+    let t2 = (maxY - cy) / uy;
+    if (t1 > t2) {
+      const tmp = t1;
+      t1 = t2;
+      t2 = tmp;
+    }
+    tMin = Math.max(tMin, t1);
+    tMax = Math.min(tMax, t2);
+  }
+  if (tMax < 0 || tMin > tMax) return null;
+  // Titik approach ada di t=len dari pusat target; keluar persegi harus dekat
+  // (maks 60u di depannya) — kalau jauh, titiknya terlalu dalam.
+  if (tMax - len > 60) return null;
+  const t = tMax + 4;
+  return { x: cx + ux * t, y: cy + uy * t };
+}
+
 function pickAutonomousAttackTarget(
   sim: SiegeSimulation,
   sq: Squad,
@@ -5904,7 +6118,28 @@ function pickAutonomousAttackTarget(
 
   // Siege units focus on nearest intact enemy structure (gates, towers, barracks, forge, walls, palace)
   if (def.category === 'siege') {
-    const structTarget = findNearestEnemyStructureTarget(sim.structures, sq.centerX, sq.centerY, sq.side, (a, b) => isHostile(sim, a, b));
+    let structTarget = findNearestEnemyStructureTarget(sim.structures, sq.centerX, sq.centerY, sq.side, (a, b) => isHostile(sim, a, b));
+    if (sq.unitType === 'heavy_artillery' && structTarget) {
+      // Ryan 25 Des: HA menyerang bangunan TERDEKAT dan TIDAK PERNAH masuk
+      // benteng musuh. Kalau bangunan terdekat itu bangunan dalam (istana,
+      // barak, rumah) padahal tembok/gerbang musuh masih utuh, HA harus
+      // menghantam tembok/gerbang terdekat dulu — titik approach 110u dari
+      // bangunan dalam bisa jatuh DI DALAM ring tembok, sehingga skuad
+      // memathfind lewat gerbang/bobolan masuk ke benteng ("asal maju terus").
+      const isOuterStructure = (t: StructureType): boolean =>
+        t === 'wall_h' || t === 'wall_v' || t === 'wall_corner' || t === 'gatehouse' || t === 'palisade';
+      if (!isOuterStructure(structTarget.st.type)) {
+        const outerTarget = findNearestEnemyStructureTarget(
+          sim.structures,
+          sq.centerX,
+          sq.centerY,
+          sq.side,
+          (a, b) => isHostile(sim, a, b),
+          isOuterStructure,
+        );
+        if (outerTarget) structTarget = outerTarget;
+      }
+    }
     if (structTarget) {
       const st = structTarget.st;
       const ext = getStructureHalfExtents(st);
@@ -5928,8 +6163,30 @@ function pickAutonomousAttackTarget(
           sq.targetX = sq.centerX;
           sq.targetY = sq.centerY;
         } else {
-          sq.targetX = Math.max(65, Math.min(maxCoord, sx + (dirX / dist) * standoff));
-          sq.targetY = Math.max(65, Math.min(maxCoord, sy + (dirY / dist) * standoff));
+          let approachX = sx + (dirX / dist) * standoff;
+          let approachY = sy + (dirY / dist) * standoff;
+          // Ryan 25 Des: pengaman kedua — titik approach HA tidak boleh jatuh
+          // di dalam batas kota musuh saat skuad masih di luar: dorong keluar
+          // sepanjang garis tembak sampai di luar batas (+12u), supaya HA
+          // selalu menembak dari luar ring tembok, bukan merangsek masuk.
+          const boundMargin = 12;
+          const bMinX = enemyTown.minX - boundMargin;
+          const bMinY = enemyTown.minY - boundMargin;
+          const bMaxX = enemyTown.maxX + boundMargin;
+          const bMaxY = enemyTown.maxY + boundMargin;
+          const squadOutside =
+            sq.centerX < bMinX || sq.centerX > bMaxX || sq.centerY < bMinY || sq.centerY > bMaxY;
+          const pointInside =
+            approachX > bMinX && approachX < bMaxX && approachY > bMinY && approachY < bMaxY;
+          if (squadOutside && pointInside) {
+            const pushed = pushPointOutsideRect(approachX, approachY, sx, sy, bMinX, bMinY, bMaxX, bMaxY);
+            if (pushed) {
+              approachX = pushed.x;
+              approachY = pushed.y;
+            }
+          }
+          sq.targetX = Math.max(65, Math.min(maxCoord, approachX));
+          sq.targetY = Math.max(65, Math.min(maxCoord, approachY));
         }
       } else {
         sq.targetX = Math.max(65, Math.min(maxCoord, sx + (dirX / dist) * 28));
@@ -5960,13 +6217,14 @@ function pickAutonomousAttackTarget(
   let bestStruct: PlacedStructure | null = null;
   let bestStructDist = Infinity;
   for (const st of sim.structures) {
-    if (!st.ownerSide || !isHostile(sim, st.ownerSide, sq.side) || st.breached || st.hp <= 0) continue;
+    if (!st.ownerSide || !isHostile(sim, st.ownerSide, sq.side) || st.breached || st.hp <= 0 || st.isRepairing) continue;
     if (
       st.type !== 'barracks' &&
       st.type !== 'forge' &&
       st.type !== 'camp' &&
       st.type !== 'palace' &&
-      st.type !== 'gatehouse'
+      st.type !== 'gatehouse' &&
+      st.type !== 'watchtower'
     ) {
       continue;
     }
@@ -9095,6 +9353,32 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
           // Destroyed assigned enemy structure -> pick next target!
           sq.attackTargetStructId = undefined;
           needNewTarget = true;
+        } else if (def.category !== 'siege' && !sq.waveStaging && targetSt.type !== 'watchtower') {
+          // Ryan 25 Des: menara musuh menembaki skuad yang lewat (jangkauan
+          // 128u) — jangan asal maju ke gerbang sambil ditembaki; hancurkan
+          // menara yang sedang mengancam dulu, baru lanjut ke target semula.
+          const towerThreat = findNearestEnemyStructureTarget(
+            sim.structures,
+            sq.centerX,
+            sq.centerY,
+            sq.side,
+            (a, b) => isHostile(sim, a, b),
+            (t) => t === 'watchtower',
+          );
+          if (towerThreat && towerThreat.distSq <= 140 * 140) {
+            const tst = towerThreat.st;
+            const tExt = getStructureHalfExtents(tst);
+            const tsx = tst.x + (tExt?.ox ?? 0);
+            const tsy = tst.y + (tExt?.oy ?? 0);
+            const tDirX = sq.centerX - tsx;
+            const tDirY = sq.centerY - tsy;
+            const tDist = Math.hypot(tDirX, tDirY) || 1;
+            const tStandoff = Math.max((tExt?.hx ?? 16) + 10, 26);
+            sq.attackTargetSquadId = undefined;
+            sq.attackTargetStructId = tst.id;
+            sq.targetX = Math.max(65, Math.min(maxCoord, tsx + (tDirX / tDist) * tStandoff));
+            sq.targetY = Math.max(65, Math.min(maxCoord, tsy + (tDirY / tDist) * tStandoff));
+          }
         }
       } else if (goalDist < 24) {
         // Reached manual attack-move waypoint -> begin autonomous hunting
@@ -9126,8 +9410,13 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
           const standoff = autonomousStandoffFor(sim, sq);
           sq.targetX = Math.max(65, Math.min(maxCoord, closerEnemy.centerX + (dirX / dist) * standoff));
           sq.targetY = Math.max(65, Math.min(maxCoord, closerEnemy.centerY + (dirY / dist) * standoff));
-        } else if ((sim.tick + squadSalt) % 120 === 0 && curTargetDist > 90) {
-          // Periodic full re-evaluation while marching long distances
+        } else if ((sim.tick + squadSalt) % 120 === 0) {
+          // Ryan 25 Des: recheck prioritas target tiap ~2 detik (120 tick,
+          // 1 tick = 1 frame). Dulu hanya saat masih jauh dari target
+          // (>90u), jadi skuad yang sudah menempel bangunan tidak pernah
+          // beralih ke pasukan musuh yang datang menyerang. Sekarang
+          // re-scoring penuh (skuad musuh terdekat vs bangunan terdekat)
+          // jalan terus, dekat maupun jauh.
           needNewTarget = true;
         }
       }
@@ -9619,6 +9908,22 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
     s.cooldown = Math.max(0, s.cooldown - dt);
     if (s.hitShake && s.hitShake > 0) s.hitShake = Math.max(0, s.hitShake - dt);
 
+    // Animasi attack hanya berjalan sekali per serangan; setelah selesai kembali idle.
+    if (s.attackAnimStart !== undefined && !attackAnimActive(sim, s)) {
+      s.attackAnimStart = undefined;
+      s.attackAnimDur = undefined;
+      if (s.animState === 'attack') s.animState = 'idle';
+    }
+    // Proyektil baru dilepas setelah animasi attack selesai. Failsafe: buang
+    // tembakan tertunda yang sudah kedaluwarsa.
+    if (s.pendingShot) {
+      if (sim.timeAccumulator >= s.pendingShot.releaseAt) {
+        firePendingShot(sim, s);
+      } else if (sim.timeAccumulator >= s.pendingShot.releaseAt + 2) {
+        s.pendingShot = undefined;
+      }
+    }
+
     // Ryan 24 Des: prajurit produksi masih DI DALAM bangunan — berjalan
     // ter-script ke pintu (mengabaikan obstacle) sampai keluar, baru AI
     // tempur/formasi mengambil alih. Visual: tentara "keluar dari gedung".
@@ -9779,7 +10084,7 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
         s.wx = nextScout.x;
         s.wy = nextScout.y;
 
-        s.animState = 'idle';
+        s.animState = attackAnimActive(sim, s) ? 'attack' : 'idle';
         if (s.cooldown <= 0 && (s.arrowsLeft ?? 0) > 0 && nearestD2 <= Math.pow(effectiveRangeFor(sim, s.unitType) * mods.rangeMult, 2)) {
           s.cooldown = 1.35;
           s.arrowsLeft = (s.arrowsLeft ?? 0) - 1;
@@ -9788,31 +10093,33 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
             Math.hypot(nearestEnemy.wx - s.wx, nearestEnemy.wy - s.wy),
             scoutSpec,
           );
-          sim.projectiles.push({
-            wx: s.wx,
-            wy: s.wy,
-            startX: s.wx,
-            startY: s.wy,
-            targetX: nearestEnemy.wx,
-            targetY: nearestEnemy.wy,
-            progress: 0,
-            speed: motion.speed,
-            arcHeight: motion.arcHeight,
-            kind: scoutSpec.blendMode === 'additive' ? 'laser' : 'arrow',
-            side: s.side,
-            unitType: s.unitType,
-            damage: def.stats.attack * 0.85,
-            siegeDamage: 0,
-            shape: scoutSpec.shape,
-            length: scoutSpec.length,
-            weight: scoutSpec.weight,
-            areaRadius: scoutSpec.areaRadius,
-            color: scoutSpec.color,
-            blendMode: scoutSpec.blendMode,
-            trail: scoutSpec.trail,
-            size: scoutSpec.size,
-            launchAngleDeg: motion.launchAngleDeg,
-          });
+          const animDur = startAttackAnim(sim, s, s.cooldown);
+          s.pendingShot = {
+            releaseAt: sim.timeAccumulator + animDur,
+            projectile: {
+              targetX: nearestEnemy.wx,
+              targetY: nearestEnemy.wy,
+              speed: motion.speed,
+              arcHeight: motion.arcHeight,
+              kind: scoutSpec.blendMode === 'additive' ? 'laser' : 'arrow',
+              side: s.side,
+              unitType: s.unitType,
+              damage: def.stats.attack * 0.85,
+              siegeDamage: 0,
+              shape: scoutSpec.shape,
+              length: scoutSpec.length,
+              weight: scoutSpec.weight,
+              areaRadius: scoutSpec.areaRadius,
+              color: scoutSpec.color,
+              blendMode: scoutSpec.blendMode,
+              trail: scoutSpec.trail,
+              size: scoutSpec.size,
+              launchAngleDeg: motion.launchAngleDeg,
+            },
+            sfx: 'auto',
+            sfxChance: 0,
+            fallbackSfx: 'none',
+          };
         }
       } else {
         if (
@@ -9983,9 +10290,10 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
         s.personalWps = undefined;
         s.stuckFrames = 0;
         faceSoldierToward(s, woundedAlly.wx - s.wx, woundedAlly.wy - s.wy, dt);
-        s.animState = 'attack';
+        s.animState = attackAnimActive(sim, s) ? 'attack' : 'idle';
         if (s.cooldown <= 0) {
           s.cooldown = 1.45;
+          startAttackAnim(sim, s, s.cooldown);
           s.arrowsLeft = Math.max(0, (s.arrowsLeft ?? 0) - 1);
           const healAmt = 20;
           recordBalanceHeal(sim, s.side, s.unitType, Math.min(healAmt, woundedAlly.maxHp - woundedAlly.hp));
@@ -10074,7 +10382,18 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
       // Hanya saat tujuan skuad memang di area bangunan musuh (dekat target),
       // supaya skuad yang masih mars jauh tidak membakar desa pinggir jalan.
       Math.hypot(sq.targetX - s.wx, sq.targetY - s.wy) < 190;
-    if (sq.stance !== 'retreat' && (def.category !== 'ranged' || rangedStructureSnipe) && s.cooldown <= 0) {
+    // Ryan 25 Des: prajurit yang damage bangunannya kecil tidak fokus ke
+    // bangunan kalau ada pasukan musuh dalam jangkauan serangnya — lawan
+    // dulu. Yang damage bangunannya tinggi (artileri 78/110, fire_archer 44)
+    // tetap fokus ke bangunan; sisanya 0–7 (infanteri/pemanah/kavaleri).
+    // Melewatkan serangan bangunan di sini membuat cooldown tetap 0 sehingga
+    // blok serang-prajurit setelahnya langsung melawan musuh itu.
+    const lowSiegeDamage = (def.stats.siegeDamage ?? 0) < 20;
+    const enemySoldierInRange =
+      lowSiegeDamage &&
+      nearestEnemy !== null &&
+      nearestD2 <= (effectiveRangeFor(sim, s.unitType) * mods.rangeMult + 6) ** 2;
+    if (sq.stance !== 'retreat' && (def.category !== 'ranged' || rangedStructureSnipe) && s.cooldown <= 0 && !enemySoldierInRange) {
       const isBallisticEngine = s.unitType === 'heavy_artillery' || s.unitType === 'direct_artillery';
       // Ryan 22 Des: untuk serangan BANGUNAN, mesin ballistic pakai range penuh tema
       // (HA 200, direct 125) — BUKAN effectiveRangeFor yang di-cap 88u (cap itu untuk
@@ -10102,6 +10421,22 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
           maxHitDist * maxHitDist,
           (a, b) => isHostile(sim, a, b),
         );
+        if (s.unitType === 'heavy_artillery' && sq.attackTargetStructId) {
+          // Ryan 25 Des: HA menembak bangunan TERDEKAT yang sudah ditugaskan
+          // ke skuadnya (target otonom = bangunan utuh terdekat) kalau masih
+          // dalam jendela tembak — jangan menyebar ke bangunan lain cuma
+          // karena posisinya sedikit lebih dekat dari prajurit ini.
+          const assigned = sim.structures.find((st) => st.id === sq.attackTargetStructId);
+          if (assigned && !assigned.breached && assigned.hp > 0 && !assigned.isRepairing) {
+            const aExt = getStructureHalfExtents(assigned);
+            const adx = assigned.x + (aExt?.ox ?? 0) - s.wx;
+            const ady = assigned.y + (aExt?.oy ?? 0) - s.wy;
+            const ad2 = adx * adx + ady * ady;
+            if (ad2 >= minRangeEngine * minRangeEngine && ad2 <= maxHitDist * maxHitDist) {
+              structTarget = { st: assigned, distSq: ad2 };
+            }
+          }
+        }
       } else if (def.category === 'ranged') {
         // Ryan 23 Des: ranged hanya mengincar struktur yang memang bisa dipukulnya
         // (gerbang, istana, barak, menara, dsb) — BUKAN tembok terdekat.
@@ -10133,17 +10468,12 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
 
         if (canHit) {
           faceSoldierToward(s, st.x - s.wx, st.y - s.wy, dt);
-          s.animState = 'attack';
 
           if (s.unitType === 'heavy_artillery' || s.unitType === 'direct_artillery') {
             const minRange = s.unitType === 'heavy_artillery' ? 95 : 28;
             if (structTarget.distSq >= minRange * minRange) {
-              const isMars = sim.battleTheme === 'wars_on_mars';
               const isDirectArtillery = s.unitType === 'direct_artillery';
-              const projKind: Projectile['kind'] = isDirectArtillery
-                ? (isMars ? 'laser' : 'arrow')
-                : (isMars ? 'plasma' : 'boulder');
-              s.cooldown = isDirectArtillery ? 2.5 : (isMars ? 5.8 : 6.2);
+              s.cooldown = isDirectArtillery ? 2.5 : 6.2;
               const tx = st.x + (Math.random() - 0.5) * (isDirectArtillery ? 8 : 14);
               const ty = st.y + (Math.random() - 0.5) * (isDirectArtillery ? 8 : 14);
               const spec = resolveUnitProjectileSpec(sim, s.unitType, {
@@ -10151,45 +10481,47 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
                 isFireBuff:
                   isPlayerTeam(sim, s.side) && sim.timeAccumulator < sim.activeBuffs.attackerFireBoostUntil,
               });
+              const projKind: Projectile['kind'] = isDirectArtillery
+                ? (spec.blendMode === 'additive' && spec.length >= 6 ? 'laser' : 'arrow')
+                : (spec.blendMode === 'additive' ? 'plasma' : 'boulder');
               const motion = calcBallisticProjectile(
                 Math.hypot(tx - s.wx, ty - s.wy),
                 spec,
                 isDirectArtillery ? 1.05 : 1,
               );
-              sim.projectiles.push({
-                wx: s.wx,
-                wy: s.wy,
-                startX: s.wx,
-                startY: s.wy,
-                targetX: tx,
-                targetY: ty,
-                progress: 0,
-                speed: motion.speed,
-                arcHeight: motion.arcHeight,
-                kind: projKind,
-                side: s.side,
-                unitType: s.unitType,
-                damage: def.stats.attack,
-                siegeDamage:
-                  def.stats.siegeDamage *
-                  (isPlayerTeam(sim, s.side) && sim.timeAccumulator < sim.activeBuffs.attackerFireBoostUntil
-                    ? 1.45
-                    : 1),
-                shape: spec.shape,
-                length: spec.length,
-                weight: spec.weight,
-                areaRadius: spec.areaRadius,
-                color: spec.color,
-                blendMode: spec.blendMode,
-                trail: spec.trail,
-                size: spec.size,
-                launchAngleDeg: motion.launchAngleDeg,
-              });
-              const structureAttackSfx = resolveUnitAttackSfx(sim, s.unitType);
-              if (structureAttackSfx !== 'auto') playUnitAttackSfx(structureAttackSfx, 1);
-              else if (isMars) soundFX.playPlasmaBlast();
-              else if (isDirectArtillery) soundFX.playDirectArtillery();
-              else soundFX.playSiegeImpact();
+              const animDur = startAttackAnim(sim, s, s.cooldown);
+              s.pendingShot = {
+                releaseAt: sim.timeAccumulator + animDur,
+                projectile: {
+                  targetX: tx,
+                  targetY: ty,
+                  speed: motion.speed,
+                  arcHeight: motion.arcHeight,
+                  kind: projKind,
+                  side: s.side,
+                  unitType: s.unitType,
+                  damage: def.stats.attack,
+                  siegeDamage:
+                    def.stats.siegeDamage *
+                    (isPlayerTeam(sim, s.side) && sim.timeAccumulator < sim.activeBuffs.attackerFireBoostUntil
+                      ? 1.45
+                      : 1),
+                  shape: spec.shape,
+                  length: spec.length,
+                  weight: spec.weight,
+                  areaRadius: spec.areaRadius,
+                  color: spec.color,
+                  blendMode: spec.blendMode,
+                  trail: spec.trail,
+                  size: spec.size,
+                  launchAngleDeg: motion.launchAngleDeg,
+                },
+                sfx: resolveUnitAttackSfx(sim, s.unitType),
+                sfxChance: 1,
+                sfxIntensity: 1,
+                fallbackSfx: 'structure_artillery',
+                laserMuzzle: projKind === 'laser',
+              };
             } else {
               // Ryan 22 Des: pengaman anti-freeze — mesin tidak seharusnya sampai sini
               // (target sudah difilter [minRange..maxRange]), tapi jangan pernah lock
@@ -10201,6 +10533,7 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
             // apa adanya (archer 2 chip; fire_archer 44 anti-struktur), cooldown
             // lebih lambat dari swing melee, dan tetap memakan 1 amunisi.
             s.cooldown = s.unitType === 'fire_archer' ? 2.2 : 2.8;
+            startAttackAnim(sim, s, s.cooldown);
             s.arrowsLeft = Math.max(0, (s.arrowsLeft ?? 0) - 1);
             applyStructureDamage(sim, st, def.stats.siegeDamage, def.name.en);
             if (Math.random() < 0.4 && sim.particles.length < 620) {
@@ -10224,6 +10557,7 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
             if (rangedStructSfx !== 'auto') playUnitAttackSfx(rangedStructSfx, 1);
           } else {
             s.cooldown = def.category === 'siege' ? 1.25 : 1.05;
+            startAttackAnim(sim, s, s.cooldown);
             // Ryan 22 Des: HP benteng naik × structureHpMult (tema). Damage unit
             // kategori SIEGE ikut diskalakan ×mult agar pace artileri tidak berubah
             // (dulu: 3 kavaleri membongkar gatehouse 1500 HP dalam hitungan detik).
@@ -10339,13 +10673,12 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
       !wantsCloserStep &&
       !kiteRetreat
     ) {
-      const wasAttacking = s.animState === 'attack';
       faceSoldierToward(s, nearestEnemy.wx - s.wx, nearestEnemy.wy - s.wy, dt);
-      s.animState = 'attack';
 
       // Stagger initial bow draw when a ranged squad first enters range so arrows don't clump into 1 simultaneous blob
-      if (!wasAttacking && def.category === 'ranged' && s.cooldown <= 0) {
+      if (!s.attackStaggerDone && def.category === 'ranged' && s.cooldown <= 0) {
         s.cooldown = 0.06 + Math.random() * 1.15;
+        s.attackStaggerDone = true;
       }
 
       // FOV ±45° (Ryan 21 Des): pemanah hanya bisa menembak target di depan
@@ -10375,9 +10708,10 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
             // Randomize per-shot cadence around base reload so volleys ripple continuously instead of syncing up
             s.cooldown = baseReload * (0.74 + Math.random() * 0.54);
           }
+          // Animasi attack mulai sekarang; proyektil dilepas setelah animasi selesai.
+          const animDur = startAttackAnim(sim, s, s.cooldown);
+          const releaseAt = sim.timeAccumulator + animDur;
           if (Math.random() > mods.accuracyPenalty) {
-            const isMars = sim.battleTheme === 'wars_on_mars';
-            const isLaser = s.unitType === 'special_unit';
             const isFire =
               s.unitType === 'fire_archer' ||
               (isPlayerTeam(sim, s.side) && sim.timeAccumulator < sim.activeBuffs.attackerFireBoostUntil);
@@ -10408,70 +10742,48 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
               spec,
               spec.weight >= 10 ? 1 : 0.92 + Math.random() * 0.16,
             );
-            sim.projectiles.push({
-              wx: s.wx,
-              wy: s.wy,
-              startX: s.wx,
-              startY: s.wy,
-              targetX: tx,
-              targetY: ty,
-              progress: 0,
-              speed: motion.speed,
-              arcHeight: motion.arcHeight,
-              kind,
-              side: s.side,
-              unitType: s.unitType,
-              damage:
-                def.stats.attack *
-                sq.atkMult *
-                attackerMoraleMods.atkMult *
-                (isFire ? mods.fireMult : 1),
-              siegeDamage: def.stats.siegeDamage * sq.atkMult,
-              shape: spec.shape,
-              length: spec.length,
-              weight: spec.weight,
-              areaRadius: spec.areaRadius,
-              color: spec.color,
-              blendMode: spec.blendMode,
-              trail: spec.trail,
-              size: spec.size,
-              launchAngleDeg: motion.launchAngleDeg,
-            });
-            const chosenVolleySfx = resolveUnitAttackSfx(sim, s.unitType);
-            if (chosenVolleySfx !== 'auto') {
-              if (Math.random() < 0.2) playUnitAttackSfx(chosenVolleySfx, 0.9);
-            } else if (kind === 'laser') {
-              if (Math.random() < 0.14) soundFX.playLaserRifle(0.85);
-            } else if (kind === 'plasma') {
-              if (s.unitType === 'heavy_artillery') soundFX.playSiegeImpact(0.75);
-              else soundFX.playPlasmaBlast();
-            } else if (s.unitType === 'heavy_artillery') {
-              soundFX.playSiegeImpact(0.75);
-            } else if (s.unitType === 'direct_artillery') {
-              soundFX.playDirectArtillery();
-            } else if (Math.random() < 0.04) {
-              soundFX.playVolley();
-            }
-            if (kind === 'laser') {
-              // Muzzle flash particle (kept small to match soldier scale; explosions stay large)
-              if (sim.particles.length < 600 && Math.random() < 0.45) {
-                sim.particles.push({
-                  wx: s.wx,
-                  wy: s.wy,
-                  wz: 6,
-                  vx: 0,
-                  vy: 0,
-                  vz: 2,
-                  life: 0.08,
-                  maxLife: 0.08,
-                  r: s.side === 'attacker' ? 0.2 : getFaction(sim, s.side).soldTint[0],
-                  g: s.side === 'attacker' ? 0.95 : getFaction(sim, s.side).soldTint[1],
-                  b: s.side === 'attacker' ? 1.0 : getFaction(sim, s.side).soldTint[2],
-                  a: 0.92,
-                  size: 0.9,
-                });
-              }
-            }
+            const fallbackSfx: PendingShotFallbackSfx =
+              kind === 'laser'
+                ? 'laser'
+                : kind === 'plasma'
+                  ? 'plasma'
+                  : s.unitType === 'heavy_artillery'
+                    ? 'heavy_siege'
+                    : s.unitType === 'direct_artillery'
+                      ? 'direct'
+                      : 'volley';
+            s.pendingShot = {
+              releaseAt,
+              projectile: {
+                targetX: tx,
+                targetY: ty,
+                speed: motion.speed,
+                arcHeight: motion.arcHeight,
+                kind,
+                side: s.side,
+                unitType: s.unitType,
+                damage:
+                  def.stats.attack *
+                  sq.atkMult *
+                  attackerMoraleMods.atkMult *
+                  (isFire ? mods.fireMult : 1),
+                siegeDamage: def.stats.siegeDamage * sq.atkMult,
+                shape: spec.shape,
+                length: spec.length,
+                weight: spec.weight,
+                areaRadius: spec.areaRadius,
+                color: spec.color,
+                blendMode: spec.blendMode,
+                trail: spec.trail,
+                size: spec.size,
+                launchAngleDeg: motion.launchAngleDeg,
+              },
+              sfx: resolveUnitAttackSfx(sim, s.unitType),
+              sfxChance: 0.2,
+              sfxIntensity: 0.9,
+              fallbackSfx,
+              laserMuzzle: kind === 'laser',
+            };
           }
         } else if (
           def.category === 'ranged' &&
@@ -10479,6 +10791,7 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
         ) {
           // Out of arrows -> fights hand-to-hand.
           s.cooldown = unitReloadSecondsFor(sim, s.side, s.unitType, 0.95);
+          startAttackAnim(sim, s, s.cooldown);
           const attackerMoraleMods = isPlayerTeam(sim, s.side) ? playerMoraleMods : enemyMoraleMods;
           const defenderMoraleMods = isPlayerTeam(sim, nearestEnemy.side) ? playerMoraleMods : enemyMoraleMods;
           const victimSq = squadMap.get(nearestEnemy.squadId);
@@ -10523,6 +10836,7 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
           }
         } else {
           s.cooldown = unitReloadSecondsFor(sim, s.side, s.unitType, 0.85);
+          startAttackAnim(sim, s, s.cooldown);
           const attackerMoraleMods = isPlayerTeam(sim, s.side) ? playerMoraleMods : enemyMoraleMods;
           const defenderMoraleMods = isPlayerTeam(sim, nearestEnemy.side) ? playerMoraleMods : enemyMoraleMods;
           const victimSq = squadMap.get(nearestEnemy.squadId);
@@ -11121,13 +11435,15 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
           s.stuckFrames = 0;
         }
 
-        s.animState = 'idle';
+        s.animState = attackAnimActive(sim, s) ? 'attack' : 'idle';
+        s.attackStaggerDone = false;
       } else {
         s.vx = 0;
         s.vy = 0;
         s.stuckFrames = 0;
         s.reversing = false;
-        s.animState = nearestEnemy ? 'idle' : 'rest';
+        s.attackStaggerDone = false;
+        s.animState = attackAnimActive(sim, s) ? 'attack' : nearestEnemy ? 'idle' : 'rest';
       }
     }
   }
@@ -12597,12 +12913,22 @@ export function buildWebGLFrameData(
     const footIso = s.alive || !s.deathZ ? iso : worldToIso25D(s.wx, s.wy, terrainH);
 
     const deadAgeSec = sim.timeAccumulator - s.deathTime;
-    const unitFrame = s.alive
-      ? animTick + s.animSeed
-      : deadAgeSec < 0.25
-        ? 0
-        : Math.min(3, 1 + Math.floor((deadAgeSec - 0.25) * 6));
     const { a: sAtlas, idx: sAtlasIdx } = resolveSideAtlas(s.side);
+    let unitFrame: number;
+    if (!s.alive) {
+      unitFrame = deadAgeSec < 0.25 ? 0 : Math.min(3, 1 + Math.floor((deadAgeSec - 0.25) * 6));
+    } else if (s.animState === 'attack' && s.attackAnimStart !== undefined) {
+      // Animasi attack diputar SEKALI per serangan, sinkron dengan durasi animasi
+      // (attackAnimDur) — bukan loop tick global — supaya tembakan tidak lag.
+      // Klip UTUH: pakai jumlah frame asli klip dari atlas (bukan angka hardcoded)
+      // supaya aset 2/4/6 frame semuanya main penuh tepat satu kali.
+      const clipN = Math.max(1, sAtlas.getUnitClipFrames(s.unitType, s.side, s.angle, 'attack'));
+      const dur = Math.max(0.001, s.attackAnimDur ?? ATTACK_ANIM_BASE_SEC);
+      const prog = Math.max(0, Math.min(0.999, (sim.timeAccumulator - s.attackAnimStart) / dur));
+      unitFrame = Math.floor(prog * clipN);
+    } else {
+      unitFrame = animTick + s.animSeed;
+    }
     // Artileri beroda memutar klip `walk` saat benar-benar bergerak (vx/vy);
     // saat berhenti kembali ke `idle`. Ambang kecil supaya getaran posisi
     // tidak membuat sprite flicker antara walk dan idle.
@@ -12621,7 +12947,10 @@ export function buildWebGLFrameData(
     const isSiegeWreck = !s.alive && (s.unitType === 'heavy_artillery' || s.unitType === 'direct_artillery');
     const deadMul = s.alive ? 1 : isSiegeWreck ? 0.56 : 0.76;
     const drawH = r.h;
-    const jAmp = s.alive && s.hitShake && s.hitShake > 0 ? Math.min(0.9, (s.hitShakeMag ?? 0.4) * Math.min(1, s.hitShake / 0.12)) : 0;
+    // Fix: jitter hit-shake tidak boleh jalan saat pause — decay hitShake ada di
+    // stepSim (yang di-skip saat paused), sehingga unit yang ke-hit tepat sebelum
+    // pause akan bergetar selamanya via Math.random() tiap frame render.
+    const jAmp = !sim.paused && s.alive && s.hitShake && s.hitShake > 0 ? Math.min(0.9, (s.hitShakeMag ?? 0.4) * Math.min(1, s.hitShake / 0.12)) : 0;
     const jx = jAmp > 0 ? (Math.random() - 0.5) * 2 * jAmp : 0;
     const jy = jAmp > 0 ? (Math.random() - 0.5) * 2 * jAmp : 0;
     // Ryan 24 Des: prajurit produksi yang masih berjalan keluar dari gedung —

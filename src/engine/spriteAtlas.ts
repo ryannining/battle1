@@ -28,7 +28,7 @@ import {
   buildVoxelBanner,
   collapseVoxelCharacter,
   getCollapseKindForRegistryId,
-  getOrVoxelizeV4,
+  getOrVoxelizeV4ForCollapse,
   getSharedPTRenderer,
   mapFramesToGameKeys,
   mapShadowFramesToGameKeys,
@@ -109,6 +109,13 @@ export interface PixelSpriteAtlas {
     anim: UnitAnimState,
     frame: number,
   ) => AtlasSpriteRect;
+  /** Jumlah frame asli klip anim unit (mengikuti resolusi prefix yang sama dengan getUnitSprite). */
+  getUnitClipFrames: (
+    unitType: UnitTypeId,
+    side: FactionSide,
+    angle: FacingAngle8,
+    anim: UnitAnimState,
+  ) => number;
   getStructureSprite: (
     type: StructureType,
     angle: FacingAngle,
@@ -422,6 +429,46 @@ export function buildPixelSpriteAtlas(): PixelSpriteAtlas {
       const res = computeUnitSprite(unitType, side, angle, anim, frame);
       unitSpriteCache.set(cacheKey, res);
       return res;
+    },
+    getUnitClipFrames(unitType, side, angle, anim) {
+      // Resolusi prefix HARUS sama dengan computeUnitSprite supaya jumlah frame
+      // klip yang dilaporkan cocok dengan sprite yang benar-benar dipakai.
+      const canonical = normalizeUnitTypeId(unitType);
+      const legacySlot =
+        canonical === 'heavy_artillery'
+          ? 'trebuchet'
+          : canonical === 'direct_artillery'
+            ? 'battering_ram'
+            : canonical === 'field_medic'
+              ? 'siege_tower'
+              : null;
+      if (legacySlot) {
+        const aKey: UnitAnimState = anim === 'attack' ? 'attack' : anim === 'walk' ? 'walk' : 'idle';
+        for (const prefix of [`${canonical}_${angle}_${aKey}_`, `${legacySlot}_${angle}_${aKey}_`]) {
+          if (rects.has(`${prefix}0`)) return Math.max(1, frameCount(prefix));
+        }
+        return 1;
+      }
+      const mappedType: UnitTypeId =
+        canonical === 'spearman' ||
+        canonical === 'shieldman' ||
+        canonical === 'halberdier' ||
+        canonical === 'archer' ||
+        canonical === 'crossbowman' ||
+        canonical === 'fire_archer' ||
+        canonical === 'special_unit' ||
+        canonical === 'heavy_cavalry' ||
+        canonical === 'horse_archer'
+          ? canonical
+          : 'spearman';
+      const spriteSide = side === 'attacker' ? 'attacker' : 'defender';
+      const fallbackAngles = [angle, [0, 0, 1, 1, 3, 2, 2, 0][angle] ?? 0];
+      for (const a of fallbackAngles) {
+        const prefix = `${mappedType}_${spriteSide}_${a}_${anim}_`;
+        if (!rects.has(`${prefix}0`)) continue;
+        return Math.max(1, frameCount(prefix));
+      }
+      return 1;
     },
     getStructureSprite(type, angle, breached, frame = 0) {
       if (breached) {
@@ -1014,21 +1061,18 @@ export function buildPixelSpriteAtlas(): PixelSpriteAtlas {
           // (dulu buta kualitas — 'Lowest' bisa dilayari sheet halus sisa 'Asli').
           const ptTag = `${ptRenderer ? 'pt' : 'noshad'}|q${ptSettings.ptMeshQuality ?? 'full'}|${paletteCacheTag()}`;
 
-          // Ryan 23 Des (fix UKURAN reruntuhan): V4 TIDAK lagi di-voxelize ulang
-          // pada grid kasar `ruinVoxelPpv` (~33 cm) — itu membuat reruntuhan
-          // ~3.3× lebih kecil secara fisik dari aset hidupnya, karena battle2
-          // menghitung ukuran dunia dari jumlah voxel (world = px × 0.25/ppv)
-          // dan TIDAK membaca voxelCm. Sekarang voxelize pada skala yang sama
-          // dengan aset hidup (10 cm). Slider `ruinVoxelPpv` tetap berfungsi
-          // sebagai resolusi COMPUTE grid runtuh (36..112 sel) di
-          // collapseVoxelCharacter — makin rendah makin chunky & cepat, tanpa
-          // mengubah ukuran dunia (output di-upsample balik ke skala sumber).
-          const resolveRubbleCollapseSrc = (
+          // Fase 1b (26 Des): voxelisasi HANCUR mengikuti `ruinVoxelPpv`
+          // (0.5 -> 20cm, 0.3 -> 30cm) lalu di-upsample balik ke grid 10cm
+          // (getOrVoxelizeV4ForCollapse) — ukuran dunia tetap benar (fix 23 Des
+          // tetap terjaga: dulu grid kasar TANPA upsample membuat reruntuhan
+          // ~3.3× lebih kecil). Slider `ruinVoxelPpv` juga tetap mengatur
+          // resolusi COMPUTE grid runtuh (36..112 sel) di collapseVoxelCharacter.
+          const resolveRubbleCollapseSrc = async (
             character: NonNullable<VoxelLibraryEntry['character']>,
-          ): NonNullable<VoxelLibraryEntry['character']> => {
+          ): Promise<NonNullable<VoxelLibraryEntry['character']>> => {
             const rawV4 = (character as VoxelCharacter & { __v4?: Record<string, unknown> }).__v4;
             if (!rawV4) return character;
-            return getOrVoxelizeV4(rawV4, { floraCropVox: themeBakeSettings.floraCropVox }) ?? character;
+            return (await getOrVoxelizeV4ForCollapse(rawV4, themeBakeSettings)) ?? character;
           };
 
           const buildBreachedMappedFrames = async (
@@ -1044,7 +1088,7 @@ export function buildPixelSpriteAtlas(): PixelSpriteAtlas {
             const cacheId = cacheKeyBase ? `${cacheKeyBase}|breached|${ppv}` : null;
             let baked = cacheId ? voxBakeCache.get(cacheId) : undefined;
             if (!baked) {
-              const collapsed = collapseVoxelCharacter(resolveRubbleCollapseSrc(character), {
+              const collapsed = collapseVoxelCharacter(await resolveRubbleCollapseSrc(character), {
                 kind: getCollapseKindForRegistryId(regId),
                 bakeSettings: themeBakeSettings,
               });
@@ -1112,7 +1156,7 @@ export function buildPixelSpriteAtlas(): PixelSpriteAtlas {
             const cacheId = cacheKeyBase ? `${cacheKeyBase}|${shTag}` : null;
             let shBaked = cacheId ? voxBakeCache.get(cacheId) : undefined;
             if (!shBaked) {
-              const collapsed = collapseVoxelCharacter(resolveRubbleCollapseSrc(character), {
+              const collapsed = collapseVoxelCharacter(await resolveRubbleCollapseSrc(character), {
                 kind: getCollapseKindForRegistryId(regId),
                 bakeSettings: themeBakeSettings,
               });

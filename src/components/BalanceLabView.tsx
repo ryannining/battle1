@@ -33,6 +33,7 @@ import {
   orderBalanceLabAttack,
   spawnBalanceLabSquad,
   stepSiegeSimulation,
+  syncAttackClipFrames,
   unitReloadSecondsFor,
   unitSpacingFromVoxelBbox,
   worldHeadingFromFacing8,
@@ -655,6 +656,8 @@ export const BalanceLabView: React.FC<BalanceLabViewProps> = ({
       let frameSprites = 0;
 
       if (sim && renderer && atlas && canvas && atlasReadyRef.current) {
+        // Sinkronkan jumlah frame klip attack asli (sekali, setelah atlas siap).
+        if (!sim.attackClipFrames) syncAttackClipFrames(sim, atlas);
         // The battle ends automatically as soon as one army is wiped out;
         // sandboxStopped is set by the simulation step. Pause ("Spasi") still
         // works while the run is live.

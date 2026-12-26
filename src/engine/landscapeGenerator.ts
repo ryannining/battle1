@@ -804,9 +804,15 @@ export function buildContinuousLandscape(
           const baseH = deepFloor + (Math.min(gen.waterLevel - 0.4, topH) - deepFloor) * shelfS;
           h = baseH + (topH - baseH) * landS;
         }
-        // PLAN-AIR-DALAM: danau prosedural — blob metaball: jumlahkan kontribusi
-        // semua lobe lalu saturasi halus (1 - exp(-k*sum)) supaya pantai organik
-        // tanpa sambungan tajam antar-lobe.
+      }
+
+      // PLAN-AIR-DALAM: danau prosedural — blob metaball: jumlahkan kontribusi
+      // semua lobe lalu saturasi halus (1 - exp(-k*sum)) supaya pantai organik
+      // tanpa sambungan tajam antar-lobe.
+      // Skirmish generator sudah membuat heightmap prosedural sendiri, jadi danau
+      // tetap harus digali di atasnya. Peta impor (tanpa skirmishSeed) tidak diubah.
+      const carveLakes = !hasCustomHeight || Boolean(map.skirmishSeed);
+      if (carveLakes) {
         let lakeSum = 0;
         for (let li = 0; li < lakes.length; li++) {
           const lobes = lakes[li].lobes;

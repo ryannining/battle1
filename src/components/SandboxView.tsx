@@ -38,6 +38,7 @@ import {
   refreshSimObstacleGrids,
   spawnSandboxSquadAt,
   stepSiegeSimulation,
+  syncAttackClipFrames,
   unitSpacingFromVoxelBbox,
   type SiegeSimulation,
 } from '../engine/siegeEngine';
@@ -51,6 +52,7 @@ import {
   worldToIso25D,
 } from '../engine/webgl25d';
 import { soundFX } from '../lib/audio';
+import { loadSavedRenderSettings } from '../lib/renderSettings';
 import { listFortressTemplates, rotateTemplateStructures } from '../lib/fortressTemplates';
 import {
   bakeAndCacheThemeAtlas,
@@ -613,6 +615,8 @@ export const SandboxView: React.FC<{ onBack?: () => void }> = ({ onBack }) => {
     sim.townBlendRadius = terrainBlendRadius;
     sim.winOnPalaceDestroyed = winOnPalaceDestroyed;
     sim.showUnitArrows = showUnitArrows;
+    // Ryan 26 Des: Biarkan Mayat — baca dari store pengaturan render game utama.
+    sim.keepCorpses = loadSavedRenderSettings().keepCorpses ?? false;
     sim.paused = true;
     sim.speedMultiplier = speed;
     applyThemeDataToSim(sim, themeId);
@@ -829,6 +833,7 @@ export const SandboxView: React.FC<{ onBack?: () => void }> = ({ onBack }) => {
       const canvas = canvasRef.current;
       const renderer = rendererRef.current;
       const atlas = mainAtlasRef.current;
+      if (atlas && sim && !sim.attackClipFrames) syncAttackClipFrames(sim, atlas);
 
       if (canvas) {
         const dpr = resScale < 1 ? 1 : Math.min(2, window.devicePixelRatio || 1);

@@ -307,6 +307,16 @@ export function atlasPpvForCategory(bs: Pick<VoxelBakeSettings, 'ppvBuilding' | 
   return bs.ppvBuilding;
 }
 
+/** voxelCm voxelisasi HANCUR mengikuti `ruinVoxelPpv` (PLAN-VOXELIZER-CEPAT Fase 1b):
+ *  0.5 -> 20cm (contoh Ryan), 0.3 -> 30cm, 1 -> 10cm (penuh). Selalu kelipatan
+ *  10cm supaya hasil collapse bisa di-upsample balik ke grid 10cm dengan faktor
+ *  bulat (ukuran dunia tetap benar — renderer menghitung ukuran dari jumlah
+ *  voxel x 0,1 m dan TIDAK membaca voxelCm). */
+export function ruinVoxelCm(bs: Pick<VoxelBakeSettings, 'ruinVoxelPpv'>): number {
+  const mult = Math.max(0.1, Math.min(1, bs.ruinVoxelPpv));
+  return 10 * Math.max(1, Math.round(1 / mult));
+}
+
 /** ppv satu slot game dari bake settings tema. */
 export function atlasPpvForSlot(bs: Pick<VoxelBakeSettings, 'ppvBuilding' | 'ppvFlora' | 'ppvCharacter' | 'ppvShadow'>, slot?: VoxelGameSlot | null, defKind?: string): number {
   return atlasPpvForCategory(bs, atlasPpvCategoryForSlot(slot, defKind));
