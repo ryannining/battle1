@@ -338,7 +338,7 @@ export function QueueUnitPortrait({
     if (!canvas || !atlas) return;
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
-    const rect = atlas.getUnitSprite(unitType, side, 0, 'idle', 0);
+    const rect = atlas.getUnitSprite(unitType, side, 0, 'rest', 0);
     const sw = Math.max(1, (rect.u1 - rect.u0) * atlas.width);
     const sh = Math.max(1, (rect.v1 - rect.v0) * atlas.height);
     // 2x2 transparent fallback rect = sprite not in atlas; leave blank.

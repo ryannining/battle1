@@ -35,7 +35,7 @@ export type LanguageMode = 'bilingual' | 'id' | 'en';
 export type FacingAngle = 0 | 1 | 2 | 3; // 0: SE (↘), 1: SW (↙), 2: NE (↗), 3: NW (↖)
 /** 8-direction ring: even = FacingAngle centers, odd = interpolated S/W/N/E. */
 export type FacingAngle8 = 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7;
-export type UnitAnimState = 'idle' | 'walk' | 'rest' | 'attack' | 'death';
+export type UnitAnimState = 'move' | 'rest' | 'attack' | 'death';
 
 export type TerrainType =
   | 'plains'

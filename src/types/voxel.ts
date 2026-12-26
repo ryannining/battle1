@@ -49,7 +49,7 @@ export interface VoxelCharacter {
 
 export const REQUIRED_PARTS = ['pelvis', 'torso', 'head', 'armL', 'armR', 'legL', 'legR'] as const;
 export const OPTIONAL_PARTS = ['weaponR', 'shieldL', 'backpack', 'tail'] as const;
-export const REQUIRED_ANIMS = ['idle', 'walk', 'attack', 'death'] as const;
+export const REQUIRED_ANIMS = ['rest', 'move', 'attack', 'death'] as const;
 
 export interface VoxelValidation {
   errors: string[];
@@ -148,7 +148,7 @@ export interface VoxelBakeSettings {
   ppvCharacter: number;
   ppvShadow: number;
   /** Jumlah frame bake per klip animasi (Ryan 22 Des 2026 — slider di panel bake
-   *  tema, 1..8): Unit default 4 (idle/walk/attack), Bangunan default 2 (kedip
+   *  tema, 1..8): Unit default 4 (rest/move/attack), Bangunan default 2 (kedip
    *  lampu), Flora default 4 (sway pohon — di-resample ke 8 key game). */
   framesUnit: number;
   framesStructure: number;

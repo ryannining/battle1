@@ -127,7 +127,7 @@ function TuningUnitIcon({
 }) {
   let hasSprite = false;
   if (atlas) {
-    const r = atlas.getUnitSprite(unitType, side, 0, 'idle', 0);
+    const r = atlas.getUnitSprite(unitType, side, 0, 'rest', 0);
     hasSprite = (r.u1 - r.u0) * atlas.width > 2 && (r.v1 - r.v0) * atlas.height > 2;
   }
   if (!hasSprite) {

@@ -1111,7 +1111,7 @@ export const SandboxView: React.FC<{ onBack?: () => void }> = ({ onBack }) => {
             rects.push({ x: sxp - radius, y: syp - radius * 0.5, w: radius * 2, h: radius, r: cr, g: cg, b: cb, a: 0.35, circle: true });
             const uAtlas = atlasByThemeRef.current.get(spawnThemeId) ?? atlas;
             const uIdx = spawnThemeId !== mainThemeId ? extraAtlasesRef.current.indexOf(uAtlas) + 1 : 0;
-            const ur = uAtlas.getUnitSprite(selectedUnit, selectedSide, 0, 'idle', 0);
+            const ur = uAtlas.getUnitSprite(selectedUnit, selectedSide, 0, 'rest', 0);
             sprites.push({
               sortY: hiso.y + 40,
               depth: hiso.y + hh * 1.7 + 4,

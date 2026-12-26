@@ -109,37 +109,50 @@ Gunakan nama `part` standar agar stok animasi engine bekerja otomatis:
   - `pelvis` → `legL` (`leftThigh`) → `shinL` (`leftShin`, `leftFoot`)
   - `pelvis` → `legR` (`rightThigh`) → `shinR` (`rightShin`, `rightFoot`)
 - **Rig non-humanoid**: `quadruped`, `bird_flying`, `bird_ground`, `reptile`, `serpent`, `insect_hexapod`, `vehicle_wheeled`, `vehicle_hover`, `vegetation`, `prop_static`. Nama part standar yang dikenali antara lain `body`/`horseBody`, `horseNeck`, `horseHead`, `legFL/FR/BL/BR`, `wingL`/`wingR`, `tail`.
-- **`partParents` opsional** (`Record<part, parent | null>`, tanpa siklus): hierarki FK V4 disusun otomatis dari nama part kanonik dan `rigKind`; tulis `partParents` hanya bila memakai nama part kustom. `audit-v4.ts` tidak menolak aset tanpa `partParents`.
-- Senjata tetap part sendiri (`weaponR`/`shieldL`), tidak pernah menyatu dengan part tangan.
+- **`partParents`** (`Record<part, parent | null>`, tanpa siklus): hierarki FK V4 disusun otomatis dari nama part kanonik dan `rigKind`. **WAJIB mendeklarasikan SELURUH rantai di `partParents` bila memakai nama part non-kanonik** — bukan satu link saja. Contoh rig dengan nama kustom (gaya `kerajaan_namek`):
+  ```json
+  "partParents": {
+    "head": "torso",
+    "rightUpperArm": "torso", "rightForearm": "rightUpperArm", "rightHand": "rightForearm",
+    "leftUpperArm": "torso",  "leftForearm": "leftUpperArm",  "leftHand": "leftForearm",
+    "rightThigh": "pelvis", "rightShin": "rightThigh", "rightFoot": "rightShin",
+    "leftThigh": "pelvis",  "leftShin": "leftThigh",  "leftFoot": "leftShin",
+    "weaponR": "rightHand"
+  }
+  ```
+  **Senjata yang tidak terhubung ke rantai tangan = aset TIDAK sah** (senjata akan melayang / tidak ikut ayunan tangan saat animasi berjalan & menyerang).
+- Senjata tetap part sendiri (`weaponR`/`shieldL`), tidak pernah menyatu (merge) dengan part tangan — tapi HARUS jadi anak rantai tangan via `partParents` (induk langsung = part tangan yang memegang, mis. `rightHand`; bila tidak ada part tangan, pakai `rightForearm`/`armR`).
 
 ### 2.3 `rigKind` & `combatKind` (Stok Animasi Engine — `animations` Opsional)
 
 | Field | Nilai yang didukung | Keterangan |
 | --- | --- | --- |
-| `rigKind` | `biped`, `mech`, `quadruped`, `bird_flying`, `bird_ground`, `reptile`, `serpent`, `insect_hexapod`, `vehicle_wheeled`, `vehicle_hover`, `vegetation`, `prop_static` | Menentukan stok klip `idle`, `walk`, `attack`, `death`, `fly` (kurva prosedural + sendi siku/lutut/sayap). |
+| `rigKind` | `biped`, `mech`, `quadruped`, `bird_flying`, `bird_ground`, `reptile`, `serpent`, `insect_hexapod`, `vehicle_wheeled`, `vehicle_hover`, `vegetation`, `prop_static` | Menentukan stok klip `rest` (diam), `move` (jalan), `attack`, `death`, `fly` (kurva prosedural + sendi siku/lutut/sayap). |
 | `combatKind` | `sword`, `spear`, `bow`, `pistol`, `rifle`, `unarmed` | Menentukan animasi `attack` bawaan humanoid (`sword` slash, `spear` tusuk `+Z`, `bow` angkat kiri & tarik kanan, `pistol` bidik 1 tangan + muzzle flip, `rifle` bidik 2 tangan + recoil). |
 
 **Klip yang dihasilkan stok per `rigKind`:**
 
 | `rigKind` | Preset | Klip |
 | --- | --- | --- |
-| `biped`, `mech` | humanoid | `idle`, `walk`, `attack` (sesuai `combatKind`), `death` |
-| `quadruped`, `reptile`, `insect_hexapod` | quadruped | `idle` (`body`/`horseBody`), `walk` (`legFL/FR/BL/BR` + `body`) |
-| `bird_flying`, `bird_ground` | bird | `idle`, `fly` (`wingL`/`wingR`; `idle` = kepak kecil) |
+| `biped`, `mech` | humanoid | `rest`, `move`, `attack` (sesuai `combatKind`), `death` |
+| `quadruped`, `reptile`, `insect_hexapod` | quadruped | `rest` (`body`/`horseBody`), `move` (`legFL/FR/BL/BR` + `body`) |
+| `bird_flying`, `bird_ground` | bird | `rest`, `fly` (`wingL`/`wingR`; `rest` = kepak kecil) |
 | `vehicle_wheeled`, `vehicle_hover`, `vegetation`, `prop_static`, `serpent` | prop | hanya `idle` ayun untuk **satu part pertama** yang namanya cocok `/canopy|leaf|leaves|foliage|banner|flag|smoke|flame|cape/i`; tanpa part itu **tidak ada klip** |
 
 Konsekuensi fungsional:
-- **Artileri `siege.*`**: rig `vehicle_*` tidak mendapat `attack` maupun `walk` dari preset. Kontrak tetap mewajibkan `idle` + `walk` + `attack`; tulis `customAnimations`/`animations` sendiri (mis. recoil `gunBarrel` + `turret`/`carriage` untuk `attack`; goyangan roda/body `chassis`/`carriage` untuk `walk`). Tanpa klip `walk`, game memakai `idle` saat artileri bergerak.
+- **Artileri `siege.*`**: rig `vehicle_*` tidak mendapat `attack` maupun `walk` dari preset. Kontrak tetap mewajibkan `rest` + `move` + `attack`; tulis `customAnimations`/`animations` sendiri (mis. recoil `gunBarrel` + `turret`/`carriage` untuk `attack`; goyangan roda/body `chassis`/`carriage` untuk `move`). Tanpa klip `move`, game memakai `rest` saat artileri bergerak.
 - Satu prop hanya bisa menggerakkan **satu** part lewat preset. Bangunan dengan beberapa part bergerak (smoke + flag, dll.) perlu `animations`/`customAnimations` sendiri untuk part lainnya.
-- **Fauna (`fauna.*`) wajib rig bergerak** (`quadruped`, `reptile`, `insect_hexapod`, `bird_flying`, atau `bird_ground`) — jangan `prop_static`/`vegetation`. Slot fauna memutar klip `walk`; pastikan `walk` ada (preset quadruped/bird sudah menghasilkan; bila gait kurang pas, timpa dengan `customAnimations` ber-id `walk`).
+- **Fauna (`fauna.*`) wajib rig bergerak** (`quadruped`, `reptile`, `insect_hexapod`, `bird_flying`, atau `bird_ground`) — jangan `prop_static`/`vegetation`. Slot fauna memutar klip `move`; pastikan `move` ada (preset quadruped/bird sudah menghasilkan; bila gait kurang pas, timpa dengan `customAnimations` ber-id `move`).
 - Part bernama `rotor`, `tuft`, `smoke` pada rig non-prop tidak beranimasi otomatis; tambahkan `customAnimations`/`animations` bila ingin bergerak.
 - Kategori statis (`category: building`/`prop`/`weapon` atau `rigKind: prop_static`) tidak mendapat `idle` napas otomatis; satu-satunya gerakan preset adalah sway prop di atas. Jika game membutuhkan `idle` untuk aset tersebut, tulis `customAnimations`/`animations` eksplisit.
 
 **Target klip yang diharapkan game:**
-- `char.*` & `support.field_medic`: `idle`, `walk`, `attack`, `death` (support `attack` = heal).
-- `siege.*`: `idle`, `walk`, `attack` (medic: `idle`, `walk`, `attack`, `death`).
-- `tree` & `grass`: `idle` (track gerak bagian flora; gunakan nama part yang cocok atau `customAnimations`).
-- `fauna.*`: `idle` + `walk`.
+- `char.*` & `support.field_medic`: `rest`, `move`, `attack`, `death` (support `attack` = heal).
+- `siege.*`: `rest`, `move`, `attack` (medic: `rest`, `move`, `attack`, `death`).
+- `tree` & `grass`: `idle` (track gerak bagian flora; kontrak prop tetap `idle`; gunakan nama part yang cocok atau `customAnimations`).
+- `fauna.*`: `rest` + `move`.
+
+> **Alias nama lama (Des 2026):** pada aset karakter/vehicle/fauna, nama klip lama `idle`(=diam) dan `walk`(=jalan) masih diterima loader/baker dan otomatis dipetakan ke `rest`/`move`. Aset baru wajib memakai `rest`/`move`.
 - `structure.*`: `idle`/statis (boleh tambah gerakan part tertentu); `wall.*`/`rock`: `idle` statis/opsional.
 - `fx.*`: `idle` (mis. `fx.smoke` naik `+Y`, `fx.fire` berkedip; gunakan `customAnimations`/nama part yang cocok atau `emissive`).
 
@@ -152,9 +165,9 @@ Klip custom menimpa preset engine per-klip. Format V4 **bukan** objek FK voxel (
 [{ "name": "attack",
    "tracks": [ { "part": "gunBarrel", "axis": "rotX", "amp": 0.14, "freq": 1.5, "phase": 0, "offset": 0 } ] }]
 ```
-`axis`: `rotX|rotY|rotZ` (radian) atau `posY|posZ` (meter). Nama klip dipetakan ke `idle/walk/attack/death` lewat regex (`run/jog/sprint` → `walk`, `attack/hit/swing/slash` → `attack`, `death/die/dead` → `death`, `idle/rest/breath` → `idle`; nama `walk` dipertahankan apa adanya). Durasi = satu siklus sinus (`2π / max(freq)`).
+`axis`: `rotX|rotY|rotZ` (radian) atau `posY|posZ` (meter). Nama klip dipetakan ke `rest/move/attack/death` lewat regex (`run/jog/sprint/walk/move` → `move`, `attack/hit/swing/slash` → `attack`, `death/die/dead` → `death`, `idle/rest/breath` → `rest`). Durasi = satu siklus sinus (`2π / max(freq)`).
 
-Opsional **`"frames": 1..8`** di tiap objek klip (format `animations` maupun `customAnimations`) menentukan jumlah frame bake khusus klip itu — mengalahkan default unit/artileri dan `bakeSettings.framesUnit` / `framesStructure` / `framesFlora`. **Default per klip di kode**: unit biasa (`char.*`, `support.field_medic`) `idle: 2, walk: 4, attack: 4, death: 3`; artileri (`siege.heavy_artillery`, `siege.direct_artillery`) `idle: 1, walk: 4, attack: 4`. Klip lain mengikuti setting kategori tema. Override tema (tersimpan di `bakeSettings.clipFrames`, kunci `"<registryId>:<anim>"`, mis. `"siege.heavy_artillery:walk": 2`) menang atas `frames` aset dan bisa diatur dari panel **Preview Bake → Override frame per klip** di battle2.
+Opsional **`"frames": 1..8`** di tiap objek klip (format `animations` maupun `customAnimations`) menentukan jumlah frame bake khusus klip itu — mengalahkan default unit/artileri dan `bakeSettings.framesUnit` / `framesStructure` / `framesFlora`. **Default per klip di kode**: unit biasa (`char.*`, `support.field_medic`) `rest: 2, move: 4, attack: 4, death: 3`; artileri (`siege.heavy_artillery`, `siege.direct_artillery`) `rest: 1, move: 4, attack: 4`. Kunci lama `idle`/`walk` di `clipFrames` masih dibaca sebagai alias. Klip lain mengikuti setting kategori tema. Override tema (tersimpan di `bakeSettings.clipFrames`, kunci `"<registryId>:<anim>"`, mis. `"siege.heavy_artillery:move": 2`) menang atas `frames` aset dan bisa diatur dari panel **Preview Bake → Override frame per klip** di battle2.
 
 2. **`customAnimations` — array keyframe**:
 ```json
@@ -162,7 +175,7 @@ Opsional **`"frames": 1..8`** di tiap objek klip (format `animations` maupun `cu
    "keyframes": [ { "t": 0, "rootPos": [0,0,0], "parts": { "gunBarrel": [0,0,0] } },
                   { "t": 0.4, "parts": { "gunBarrel": [-0.24,0,0] } } ] }]
 ```
-Rotasi part dalam **radian**, `rootPos` dalam **meter** (`t` = 0..1). Nama klip memetakan ke `idle/walk/attack/death`.
+Rotasi part dalam **radian**, `rootPos` dalam **meter** (`t` = 0..1). Nama klip memetakan ke `rest/move/attack/death` (alias lama `idle`/`walk` diterima).
 
 ### 2.5 Aturan Teknis & Anti-Bug V4
 
@@ -235,19 +248,19 @@ Gunakan persis nilai ini untuk aset berukuran (skala & grounding lewat `fitAndGr
 
 ### 3.1 Pasukan & Unit Bergerak
 
-`category: character`; `rigKind` `biped`/`mech` (atau rig tepat sesuai prompt; jika rig non-humanoid, pastikan klip `idle/walk/attack/death` tersedia via `customAnimations`). `combatKind` mengikuti era prompt. Nama part humanoid kanonik (§2.2).
+`category: character`; `rigKind` `biped`/`mech` (atau rig tepat sesuai prompt; jika rig non-humanoid, pastikan klip `rest/move/attack/death` tersedia via `customAnimations`). `combatKind` mengikuti era prompt. Nama part humanoid kanonik (§2.2).
 
 | `registryId` | `gameSlot` | Tinggi target | Klip wajib | Peran generik |
 | --- | --- | :---: | --- | --- |
-| `char.melee` | `unit:spearman` | `2.0 m` | `idle, walk, attack, death` | Penyerang jarak dekat |
-| `char.guard` | `unit:shieldman` | `2.0 m` | `idle, walk, attack, death` | Garda depan defensif/perisai |
-| `char.heavy_melee` | `unit:halberdier` | `2.0 m` | `idle, walk, attack, death` | Penyerbu berat anti-zirah |
-| `char.ranged` | `unit:archer` | `2.0 m` | `idle, walk, attack, death` | Penyerang jarak jauh standar |
-| `char.precision_ranged` | `unit:crossbowman` | `2.0 m` | `idle, walk, attack, death` | Penembak jitu penembus zirah |
-| `char.explosive_ranged` | `unit:fire_archer` | `2.0 m` | `idle, walk, attack, death` | Spesialis ledak/api |
-| `char.special_ranged` | `unit:special_unit` | `<= 2.8 m` (normal `2.0 m`) | `idle, walk, attack, death` | Unit spesial/bos/jendral/raja/champion |
-| `char.fast_assault` | `unit:heavy_cavalry` | `<= 2.4 m` | `idle, walk, attack, death` | Unit serbu cepat (tunggangan/kendaraan/mech); pisahkan `mountLegFL/FR/BL/BR` bila berkaki |
-| `char.mobile_skirmisher` | `unit:horse_archer` | `<= 2.4 m` | `idle, walk, attack, death` | Skirmisher cepat; pisahkan `mountLegFL/FR/BL/BR` bila berkaki |
+| `char.melee` | `unit:spearman` | `2.0 m` | `rest, move, attack, death` | Penyerang jarak dekat |
+| `char.guard` | `unit:shieldman` | `2.0 m` | `rest, move, attack, death` | Garda depan defensif/perisai |
+| `char.heavy_melee` | `unit:halberdier` | `2.0 m` | `rest, move, attack, death` | Penyerbu berat anti-zirah |
+| `char.ranged` | `unit:archer` | `2.0 m` | `rest, move, attack, death` | Penyerang jarak jauh standar |
+| `char.precision_ranged` | `unit:crossbowman` | `2.0 m` | `rest, move, attack, death` | Penembak jitu penembus zirah |
+| `char.explosive_ranged` | `unit:fire_archer` | `2.0 m` | `rest, move, attack, death` | Spesialis ledak/api |
+| `char.special_ranged` | `unit:special_unit` | `<= 2.8 m` (normal `2.0 m`) | `rest, move, attack, death` | Unit spesial/bos/jendral/raja/champion |
+| `char.fast_assault` | `unit:heavy_cavalry` | `<= 2.4 m` | `rest, move, attack, death` | Unit serbu cepat (tunggangan/kendaraan/mech); pisahkan `mountLegFL/FR/BL/BR` bila berkaki |
+| `char.mobile_skirmisher` | `unit:horse_archer` | `<= 2.4 m` | `rest, move, attack, death` | Skirmisher cepat; pisahkan `mountLegFL/FR/BL/BR` bila berkaki |
 
 Catatan senjata: `weaponR` mengarah dominan `+Z` (lihat §2.5 no. 1); busur di `shieldL`.
 
@@ -255,9 +268,9 @@ Catatan senjata: `weaponR` mengarah dominan `+Z` (lihat §2.5 no. 1); busur di `
 
 | `registryId` | `gameSlot` | `category` / `rigKind` | Ukuran target | Klip wajib | Syarat fungsional |
 | --- | --- | --- | --- | --- | --- |
-| `siege.heavy_artillery` | `siege:heavy_artillery` | `siege` / `vehicle_wheeled`/`vehicle_hover` (atau sesuai prompt) | `4.0 × 5.2 × 5.6 m` | `idle`, `walk`, `attack` (custom) | Artileri tidak langsung; moncong/lengan ke atas-depan (`+Z`, elevasi tinggi); massa berat di `-Z`; recoil/ayun saat `attack`; `walk` = roda menggelinding / body berguncang. |
-| `siege.direct_artillery` | `siege:direct_artillery` | `siege` / `vehicle_wheeled`/`vehicle_hover` | `4.0 × 2.4 × 5.0 m` | `idle`, `walk`, `attack` (custom) | Tembak lurus; laras/panah `+Z`; massa/amunisi di `-Z`; recoil saat `attack`; `walk` = roda menggelinding / body berguncang. |
-| `support.field_medic` | `siege:field_medic` | `character` / `biped` | humanoid `~2.0 m` (`<= 2.4 m`) | `idle, walk, attack, death` | **Wajib humanoid**, bukan kendaraan/bangunan; `attack` = heal; perlengkapan medis sesuai prompt. |
+| `siege.heavy_artillery` | `siege:heavy_artillery` | `siege` / `vehicle_wheeled`/`vehicle_hover` (atau sesuai prompt) | `4.0 × 5.2 × 5.6 m` | `rest`, `move`, `attack` (custom) | Artileri tidak langsung; moncong/lengan ke atas-depan (`+Z`, elevasi tinggi); massa berat di `-Z`; recoil/ayun saat `attack`; `move` = roda menggelinding / body berguncang. |
+| `siege.direct_artillery` | `siege:direct_artillery` | `siege` / `vehicle_wheeled`/`vehicle_hover` | `4.0 × 2.4 × 5.0 m` | `rest`, `move`, `attack` (custom) | Tembak lurus; laras/panah `+Z`; massa/amunisi di `-Z`; recoil saat `attack`; `move` = roda menggelinding / body berguncang. |
+| `support.field_medic` | `siege:field_medic` | `character` / `biped` | humanoid `~2.0 m` (`<= 2.4 m`) | `rest, move, attack, death` | **Wajib humanoid**, bukan kendaraan/bangunan; `attack` = heal; perlengkapan medis sesuai prompt. |
 
 ### 3.3 Tembok & Gerbang Benteng
 
@@ -310,11 +323,11 @@ Catatan senjata: `weaponR` mengarah dominan `+Z` (lihat §2.5 no. 1); busur di `
 | `prop.rock.small` | `scatter:rock_small` | `prop` / `prop_static` | `~0.8 × 0.6 × 0.8` | `idle` statis | Batu kecil. |
 | `prop.rock.cluster` | `scatter:rock_cluster` | `prop` / `prop_static` | `~1.2 × 1.0 × 1.2` | `idle` statis | Gugusan batu. |
 | `prop.rock.boulder` | `scatter:rock_boulder` | `prop` / `prop_static` | `~1.8 × 1.6 × 1.8` | `idle` statis | Batu besar. |
-| `fauna.ambient_ground` | `scatter:fauna_crawler` | `prop` / `quadruped`/`reptile`/`insect_hexapod` | `~1.0 × 1.0 × 1.4` | `idle`, `walk` | Makhluk darat kecil; rig bergerak wajib. |
-| `fauna.aerial_scout` | `scatter:fauna_drone` | `prop` / `bird_flying` (atau terbang) | `~1.0 × 1.6 × 1.4` | `idle`, `walk` (atau `fly`) | Pengintai udara; `v4IsFloating` true. |
-| `fauna.critter_small` | `scatter:fauna_lizard` | `prop` / `reptile`/`quadruped` | `~1.0 × 0.6 × 1.4` | `idle`, `walk` | Reptil/makhluk kecil; rig bergerak wajib. |
-| `fauna.herbivore_med` | `scatter:fauna_deer` | `prop` / `quadruped` | `~1.0 × 1.6 × 1.4` | `idle`, `walk` | Fauna darat sedang; rig bergerak wajib. |
-| `fauna.bird_small` | `scatter:fauna_junglefowl` | `prop` / `bird_ground`/`bird_flying` | `~1.0 × 1.0 × 1.4` | `idle`, `walk`/`fly` | Burung/unggas; `v4IsFloating` true. |
+| `fauna.ambient_ground` | `scatter:fauna_crawler` | `prop` / `quadruped`/`reptile`/`insect_hexapod` | `~1.0 × 1.0 × 1.4` | `rest`, `move` | Makhluk darat kecil; rig bergerak wajib. |
+| `fauna.aerial_scout` | `scatter:fauna_drone` | `prop` / `bird_flying` (atau terbang) | `~1.0 × 1.6 × 1.4` | `rest`, `move` (atau `fly`) | Pengintai udara; `v4IsFloating` true. |
+| `fauna.critter_small` | `scatter:fauna_lizard` | `prop` / `reptile`/`quadruped` | `~1.0 × 0.6 × 1.4` | `rest`, `move` | Reptil/makhluk kecil; rig bergerak wajib. |
+| `fauna.herbivore_med` | `scatter:fauna_deer` | `prop` / `quadruped` | `~1.0 × 1.6 × 1.4` | `rest`, `move` | Fauna darat sedang; rig bergerak wajib. |
+| `fauna.bird_small` | `scatter:fauna_junglefowl` | `prop` / `bird_ground`/`bird_flying` | `~1.0 × 1.0 × 1.4` | `rest`, `move`/`fly` | Burung/unggas; `v4IsFloating` true. |
 | `fx.fire` | `scatter:fx_fire` | `fx` / `prop_static` | `~0.8 × 1.2 × 0.8` | `idle` | Efek api; dukung `emissive`; berkedip via custom anim bila perlu. |
 | `fx.smoke` | `scatter:fx_smoke` | `fx` / `prop_static` | `~0.8 × 1.0 × 0.8` | `idle` | Efek asap; animasi naik `+Y`. |
 

@@ -68,7 +68,7 @@ export const BATTLE_REPLAY_MAX_LOCALSTORAGE_BYTES = 4_000_000;
 export const BATTLE_REPLAY_LOCALSTORAGE_SAFE_BYTES = 3_000_000;
 
 export const REPLAY_SIDES: FactionSide[] = ['attacker', 'defender', 'faction_2', 'faction_3'];
-export const REPLAY_ANIMS = ['idle', 'rest', 'attack', 'death'] as const;
+export const REPLAY_ANIMS = ['move', 'rest', 'attack', 'death'] as const;
 export const REPLAY_PROJ_KINDS = ['arrow', 'fire_arrow', 'boulder', 'laser', 'plasma'] as const;
 
 /** Label tampilan (hanya untuk teks event/marker, bukan data engine). */
@@ -553,7 +553,7 @@ export class BattleRecorder {
       const y10 = Math.round(s.wy * 10);
       const angle = s.angle;
       // 'walk' hanya dipakai render (artileri bergerak); replay menyimpannya sebagai 'idle'.
-      const anim = REPLAY_ANIMS.indexOf(s.animState === 'walk' ? 'idle' : s.animState);
+      const anim = REPLAY_ANIMS.indexOf(s.animState);
       const hp = Math.round(s.hp);
       const row: ReplaySoldierRow = [s.id, sq, side, unit, x10, y10, angle, anim, hp];
       cur.set(s.id, { sq, side, unit, x10, y10, angle, anim, hp });
@@ -905,7 +905,7 @@ function decodeSoldiersFromStates(
       x: ra[3] / 10,
       y: ra[4] / 10,
       angle: ra[5],
-      anim: replay.header.anims[ra[6]] ?? 'idle',
+      anim: replay.header.anims[ra[6]] ?? 'rest',
       hp: ra[7],
     };
     if (!b) {
@@ -922,7 +922,7 @@ function decodeSoldiersFromStates(
       x: (ra[3] + (rb[3] - ra[3]) * alpha) / 10,
       y: (ra[4] + (rb[4] - ra[4]) * alpha) / 10,
       hp: Math.round(ra[7] + (rb[7] - ra[7]) * alpha),
-      anim: alpha < 0.5 ? base.anim : (replay.header.anims[rb[6]] ?? 'idle'),
+      anim: alpha < 0.5 ? base.anim : (replay.header.anims[rb[6]] ?? 'rest'),
       angle: alpha < 0.5 ? ra[5] : rb[5],
     });
   }
@@ -937,7 +937,7 @@ function decodeSoldiersFromStates(
         x: rb[3] / 10,
         y: rb[4] / 10,
         angle: rb[5],
-        anim: replay.header.anims[rb[6]] ?? 'idle',
+        anim: replay.header.anims[rb[6]] ?? 'rest',
         hp: rb[7],
       });
     }

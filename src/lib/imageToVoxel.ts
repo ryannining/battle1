@@ -3,7 +3,7 @@ import type { VoxelCharacter } from '../types/voxel';
 
 // Ported from voxelgel `reconstruct2x4ImageToBattle1` (2x4 orthographic sheet:
 // row0 = albedo, row1 = segmentation colors Head/Torso/Pelvis/Limb/Boot).
-// Output: battle1 rig in rig:'fk' with idle/walk/attack/death clips.
+// Output: battle1 rig in rig:'fk' with rest/move/attack/death clips.
 // NOTE: assumes the sheet layout 2 rows x 4 views (front, right, back, left).
 const IMG_SEG_COLORS = [
         ["head",      [250, 250,  15]],
@@ -617,11 +617,12 @@ export function reconstruct2x4ImageToVoxelCharacter(imgEl, targetHeight, maxColo
           };
         }
 
-        // Battle1 REQUIRED_ANIMS: idle, walk (extremes at t=0.0 & 0.5), attack, death
+        // REQUIRED_ANIMS: rest (diam), move (jalan, ekstrem t=0.0 & 0.5),
+        // attack, death — kontrak karakter baru (dulu idle/walk).
         // Automatically calibrated for T-Pose (armDownZ=74) or A-Pose (armDownZ=20)!
         const az = armDownZ;
         const animations = {
-          idle: {
+          rest: {
             duration: 1.6,
             loop: true,
             tracks: {
@@ -633,7 +634,7 @@ export function reconstruct2x4ImageToVoxelCharacter(imgEl, targetHeight, maxColo
               armL:    [[0.0, [2, 0, -(az + 2)]], [0.5, [-4, 0, -(az + 6)]], [1.0, [2, 0, -(az + 2)]]],
             },
           },
-          walk: {
+          move: {
             duration: 0.8,
             loop: true,
             tracks: {

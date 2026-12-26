@@ -1582,10 +1582,10 @@ function convertForgeAnimations(
   for (const clip of clips) {
     const rawName = String(clip.name ?? clip.id ?? 'clip');
     const lower = rawName.toLowerCase();
-    const name = /run|jog|sprint/.test(lower) ? 'walk'
+    const name = /run|jog|sprint/.test(lower) ? 'move'
       : /attack|hit|swing|slash/.test(lower) ? 'attack'
       : /death|die|dead/.test(lower) ? 'death'
-      : /idle|rest|breath/.test(lower) ? 'idle'
+      : /idle|rest|breath/.test(lower) ? 'rest'
       : rawName.replace(/\s+/g, '_');
     const tracksRaw = (clip.tracks as Array<Record<string, unknown>>) ?? [];
     if (!tracksRaw.length) continue;
@@ -1762,14 +1762,12 @@ function convertCustomKeyframeAnimations(
     const rawId = String(rawClip.id ?? rawClip.name ?? 'custom');
     const rawLabel = String(rawClip.label ?? '');
     const lower = `${rawId} ${rawLabel}`.toLowerCase();
-    // H5-1 — "move" ikut walk sebagai KATA (snake_case-aware, lihat
-    // battleforge src/lib/animMapping.ts — kedua regex harus sama persis):
-    // \b gagal untuk move_forward karena "_" adalah word char. Kata "walk"
-    // sendiri wajib ada (H5-2: manual_walk harus memetakan ke walk).
-    const name = /run|jog|sprint|lari|(?:^|[^a-z])walk(?:[^a-z]|$)|(?:^|[^a-z])move(?:[^a-z]|$)/.test(lower) ? 'walk'
+    // Nama klip game baru: 'move' (jalan) & 'rest' (diam). Regex SAMA dengan
+    // battleforge src/lib/animMapping.ts.
+    const name = /run|jog|sprint|lari|(?:^|[^a-z])walk(?:[^a-z]|$)|(?:^|[^a-z])move(?:[^a-z]|$)/.test(lower) ? 'move'
       : /attack|slash|swing|thrust|stab|tusuk|tebas|serang|hit|melee|battle_slash/.test(lower) ? 'attack'
       : /death|die|dead|mati/.test(lower) ? 'death'
-      : /idle|rest|breath|diam/.test(lower) ? 'idle'
+      : /idle|rest|breath|diam/.test(lower) ? 'rest'
       : rawId.replace(/[^a-zA-Z0-9_-]+/g, '_') || 'custom_clip';
 
     const sorted = kfs
@@ -3383,7 +3381,7 @@ export function detectRigPreset(partNames: string[]): Exclude<RigPreset, 'auto'>
 
 /**
  * Spek animasi standar per jenis karakter (mengikuti pola animPreset battle2:
- * humanoid_melee -> idle/walk/attack/death). Klip sumber TIDAK ditimpa —
+ * humanoid_melee -> rest/move/attack/death (klip lama idle/walk tetap diterima sebagai alias). Klip sumber TIDAK ditimpa —
  * preset hanya mengisi klip yang belum ada.
  */
 function detectCombatKind(src: Record<string, unknown>, opt?: CombatKind): CombatKind {

@@ -74,14 +74,14 @@ Engine **tidak** memiliki clip bernama `"run"`. Nama clip yang dibaca baker/vali
 
 | Kategori (`kind`) | Clip wajib | Pemetaan ke atlas game | Catatan |
 | --- | --- | --- | --- |
-| `character` (9 unit) | `idle`, `walk`, `attack`, `death` | `walk` → game `idle` (berbaris), `idle` → `rest` (diam), `attack` → `attack`, `death` → `death` | `walk` wajib benar-benar menggerakkan kaki/tangan/part gerak; game merender 8 arah. |
+| `character` (9 unit) | `rest`, `move`, `attack`, `death` | `move` → game `move` (berbaris), `rest` → `rest` (diam), `attack` → `attack`, `death` → `death` | `move` wajib benar-benar menggerakkan kaki/tangan/part gerak; game merender 8 arah. Nama lama `idle`(diam)/`walk`(jalan) masih diterima sebagai alias. |
 | `siege` | `idle`, `attack` | `idle` → `idle`, `attack` → `attack` | `siege.heavy_artillery` = artileri tidak langsung; `siege.direct_artillery` = artileri tembak lurus. |
-| `support.field_medic` | `idle`, `walk`, `attack`, `death` | `attack` = aksi heal | **Wajib humanoid** (bukan kendaraan/bangunan); target tinggi ~20 voxel. `walk` wajib ada meski validator prop hanya mengecek `idle`. |
+| `support.field_medic` | `rest`, `move`, `attack`, `death` | `attack` = aksi heal | **Wajib humanoid** (bukan kendaraan/bangunan); target tinggi ~20 voxel. `move` wajib ada meski validator prop hanya mengecek `idle`. |
 | `tree` (6 rumpun) | `idle` | 8 frame dari `idle` → `tree_<v>_0..7` | Track `idle` wajib non-kosong dan menggerakkan bagian flora (ayunan angin). |
 | `grass` (2 rumput) | `idle` | Frame `idle` → `scatter_grass_*` | Track non-kosong; gerakan ringan. |
 | `structure` (11 bangunan) | `idle` | Frame 0 `idle` × 4 arah | Boleh statis; part yang harus bergerak (banner/smoke/waterwheel/fire) diberi track. |
 | `wall` (4), `rock` (3) | `idle` (statis boleh) | Frame 0 `idle` | Sertakan `idle` default agar aman di validator. |
-| `fauna` (5 fauna) | `idle` + `walk` | 6 frame × 8 arah; baker memutar `walk` (fallback `idle`) | `walk` wajib menggerakkan langkah/hop/kepak (bukan ayunan diam). |
+| `fauna` (5 fauna) | `rest` + `move` | 6 frame × 8 arah; baker memutar `move` (fallback `rest`) | `move` wajib menggerakkan langkah/hop/kepak (bukan ayunan diam). Nama lama `idle`/`walk` diterima sebagai alias. |
 | `fx` (2 efek) | `idle` | `scatter_fx_*` | `fx.fire`: kedip/putar ringan + `lights.blink`; `fx.smoke`: naik `+Y`. |
 
 Catatan engine:
@@ -101,7 +101,7 @@ Catatan engine:
   - `pivot` adalah **koordinat dunia (world voxel coords)**, bukan lokal terhadap `offset`. Untuk part yang berayun/berengsel (banner, smoke, canopy, lengan artileri), taruh `pivot` di titik engsel part. Jika `pivot` `[0,0,0]`, rotasi mengayun di origin dunia dan bagian bisa bergeser jauh.
   - `offset` part adalah posisi absolut di ruang root/world meski punya `parent`; `parent` hanya untuk pewarisan animasi FK. Bbox total dihitung dari `min(offset)` dan `max(offset + size)`.
 - **`animPreset` yang dikenali**:
-  - `"humanoid_melee"`, `"humanoid_caster"` (alias `*mage*`) → membangkitkan 4 klip FK wajib (`idle`, `walk` 5-keyframe, `attack`, `death`). Untuk pasukan berkuda/kendaraan dengan part tambahan, pastikan part gerak tambahan punya track pada clip terkait (boleh override `animations`).
+  - `"humanoid_melee"`, `"humanoid_caster"` (alias `*mage*`) → membangkitkan 4 klip FK wajib (`rest`, `move` 5-keyframe, `attack`, `death`). Untuk pasukan berkuda/kendaraan dengan part tambahan, pastikan part gerak tambahan punya track pada clip terkait (boleh override `animations`).
   - `"prop_sway"` / `"sway"` → membangkitkan `idle` ayunan 5-keyframe pada part yang namanya cocok `/canopy|leaf|leaves|foliage|banner|flag|smoke|flame/i`; jika tidak ada yang cocok, memakai part terakhir. Untuk flora/part kustom, tulis `animations.idle` eksplisit atau beri nama part yang cocok.
   - `animations` eksplisit **menimpa** klip preset dengan nama sama; klip preset lain tetap ada.
   - `rig` hanya otomatis `"fk"` bila `animPreset` ada, `animations` tidak ditulis, dan `assetKind === "character"`. Jika menulis `animations` eksplisit, tulis `"rig": "fk"` sendiri.
@@ -148,7 +148,7 @@ Catatan engine:
   - `size` bukan 3 integer positif;
   - `layers.length !== sy` atau panjang string layer `!== sx*sz`;
   - ada karakter layer yang tidak ada di palette dan bukan `"0"`;
-  - `animations.walk/idle/attack/death` hilang untuk `assetKind: "character"`, atau `animations.idle` hilang untuk `assetKind: "prop"`.
+  - `animations.rest/move/attack/death` hilang untuk `assetKind: "character"` (alias lama `walk`→`move`, `idle`→`rest` dihitung), atau `animations.idle` hilang untuk `assetKind: "prop"`.
 - Warning (tidak menggagalkan): klip ada tetapi `tracks` kosong, palet `"0"` ada, `armL`/`armR` beda ukuran.
 - Tinggi total dihitung script builder: `height = max(offset[1] + size[1])` atas semua part. Jika `height > def.maxHeight`, cetak **warning** (bukan gagal; titan/raksasa/mount besar diizinkan).
 - `validateCharacter` mengembalikan `{ errors, warnings, height }`.
@@ -163,7 +163,8 @@ Setiap klip pada `character.animations`:
 
 ```json
 {
-  "idle":   { "duration": 1.8, "loop": true,  "tracks": { "armR": [[0,[0,0,0]],[0.5,[2,0,0]],[1,[0,0,0]]] } },
+  "rest":   { "duration": 1.8, "loop": true,  "tracks": { "armR": [[0,[0,0,0]],[0.5,[2,0,0]],[1,[0,0,0]]] } },
+  "move":   { "duration": 0.8, "loop": true,  "tracks": { "legL": [[0,[24,0,0]],[0.5,[-24,0,0]],[1,[24,0,0]]], "legR": [[0,[-24,0,0]],[0.5,[24,0,0]],[1,[-24,0,0]]] } },
   "attack": { "duration": 0.9, "loop": false, "tracks": { "armR": [[0,[0,0,0]],[0.25,[-20,0,0]],[0.55,[55,0,0]],[1,[0,0,0]]] } }
 }
 ```
@@ -210,7 +211,9 @@ Jika AI menghasilkan banyak aset sekaligus, kembalikan **RAW JSON** tema berikut
 
 > Bentuk, proporsi, detail, perlengkapan, dan gaya visual mengikuti prompt user/tema. Kolom di bawah hanya spesifikasi registry, ukuran/orientasi, dan clip animasi.
 
-### 3.1 Pasukan & Unit Bergerak (`kind: "character"`) — Clip: `idle, walk, attack, death`
+### 3.1 Pasukan & Unit Bergerak (`kind: "character"`) — Clip: `rest, move, attack, death`
+
+> **Kontrak animasi (Des 2026):** nama klip karakter adalah `rest` (berdiri diam), `move` (jalan/berbaris), `attack`, `death`. Nama lama `idle`(=diam) dan `walk`(=jalan) MASIH DITERIMA loader/baker sebagai alias, tapi penulis aset baru wajib memakai `rest`/`move`. (Prop, tree, grass, structure, wall, rock tetap memakai klip `idle` — kontrak prop tidak berubah.)
 
 Part humanoid kanonik wajib: `pelvis, torso, head, armL, armR, legL, legR` (tambahan `weaponR`/`shieldL`/`backpack`/`cape`/`flag` sesuai desain). Peralatan mengikuti era dari prompt. Rig bersenjata: senjata adalah part sendiri (`weaponR`/`shieldL`) agar animasi dapat bergerak.
 
@@ -226,7 +229,9 @@ Part humanoid kanonik wajib: `pelvis, torso, head, armL, armR, legL, legR` (tamb
 | `char.fast_assault` | `unit:heavy_cavalry` | 24 | Unit serbu cepat (hewan tunggangan/kendaraan/mech) |
 | `char.mobile_skirmisher` | `unit:horse_archer` | 24 | Skirmisher bergerak cepat (tunggangan/kendaraan) |
 
-Catatan mounted/vehicle: jika memakai hewan tunggangan, gunakan nama part kanonik `horseBody`, `horseNeck`, `horseHead`, `horseTail`/`tail`, `horseLegFL/FR/BL/BR` (atau `legFL/FR/BL/BR`) dan pastikan kaki hewan bergerak di `walk`/`death`. Jika memakai kendaraan/mech, nama part bebas untuk prop/siege; pastikan semua part gerak punya track.
+Catatan hirarki senjata: `weaponR` wajib menjadi anak rantai tangan (`weaponR` → part tangan → lengan → torso) via `partParents`. Bila memakai nama part non-kanonik (mis. `rightForearm`, `rightHand`), deklarasikan SELURUH rantai — senjata yang tidak terhubung tidak akan ikut ayunan tangan.
+
+Catatan mounted/vehicle: jika memakai hewan tunggangan, gunakan nama part kanonik `horseBody`, `horseNeck`, `horseHead`, `horseTail`/`tail`, `horseLegFL/FR/BL/BR` (atau `legFL/FR/BL/BR`) dan pastikan kaki hewan bergerak di `move`/`death`. Jika memakai kendaraan/mech, nama part bebas untuk prop/siege; pastikan semua part gerak punya track.
 
 ### 3.2 Artileri & Unit Medis (`kind: "siege"`)
 
@@ -234,7 +239,7 @@ Catatan mounted/vehicle: jika memakai hewan tunggangan, gunakan nama part kanoni
 | --- | --- | --- | :---: | --- | --- |
 | `siege.heavy_artillery` | `siege:heavy_artillery` | `~[40, 40..65, 56]` | 96 | `idle`, `attack` | Artileri tidak langsung; moncong/lengan berorientasi ke atas-depan (`+Z`, elevasi tinggi) karena lintasan parabolik; massa/pemberat berat di `-Z`; animasi `attack` mengayun melepas ke `+Z`. |
 | `siege.direct_artillery` | `siege:direct_artillery` | `~[40, 24, 50]` | 40 | `idle`, `attack` | Artileri tembak lurus; laras/panah mengarah lurus `+Z`; massa/bak amunisi di `-Z`; animasi `attack` recoil/tembak. |
-| `support.field_medic` | `siege:field_medic` | `~[10, 20, 10]` | 24 | `idle`, `walk`, `attack`, `death` | **Wajib humanoid** (bukan kendaraan/bangunan), tinggi ~20 voxel; `attack` = aksi heal; perlengkapan medis sesuai prompt (boleh memakai `lights`). |
+| `support.field_medic` | `siege:field_medic` | `~[10, 20, 10]` | 24 | `rest`, `move`, `attack`, `death` | **Wajib humanoid** (bukan kendaraan/bangunan), tinggi ~20 voxel; `attack` = aksi heal; perlengkapan medis sesuai prompt (boleh memakai `lights`). |
 
 ### 3.3 Tembok & Gerbang Benteng (ukuran & orientasi wajib)
 
@@ -284,11 +289,11 @@ Catatan mounted/vehicle: jika memakai hewan tunggangan, gunakan nama part kanoni
 | `prop.rock.small` | `rock` | `scatter:rock_small` | `~[8, 6, 8]` | 8 | `idle` | Batu kecil |
 | `prop.rock.cluster` | `rock` | `scatter:rock_cluster` | `~[12, 10, 12]` | 12 | `idle` | Gugusan batu |
 | `prop.rock.boulder` | `rock` | `scatter:rock_boulder` | `~[18, 16, 18]` | 18 | `idle` | Batu besar |
-| `fauna.ambient_ground` | `rock` | `scatter:fauna_crawler` | `~[10, 10, 14]` | 12 | `idle`, `walk` | Makhluk darat kecil sesuai era |
-| `fauna.aerial_scout` | `rock` | `scatter:fauna_drone` | `~[10, 16, 14]` | 16 | `idle`, `walk` | Pengintai udara/terbang sesuai era |
-| `fauna.critter_small` | `rock` | `scatter:fauna_lizard` | `~[10, 6, 14]` | 8 | `idle`, `walk` | Reptil/makhluk kecil |
-| `fauna.herbivore_med` | `rock` | `scatter:fauna_deer` | `~[10, 16, 14]` | 16 | `idle`, `walk` | Fauna darat sedang sesuai era |
-| `fauna.bird_small` | `rock` | `scatter:fauna_junglefowl` | `~[10, 10, 14]` | 10 | `idle`, `walk` | Burung/unggas sesuai era |
+| `fauna.ambient_ground` | `rock` | `scatter:fauna_crawler` | `~[10, 10, 14]` | 12 | `rest`, `move` | Makhluk darat kecil sesuai era |
+| `fauna.aerial_scout` | `rock` | `scatter:fauna_drone` | `~[10, 16, 14]` | 16 | `rest`, `move` | Pengintai udara/terbang sesuai era |
+| `fauna.critter_small` | `rock` | `scatter:fauna_lizard` | `~[10, 6, 14]` | 8 | `rest`, `move` | Reptil/makhluk kecil |
+| `fauna.herbivore_med` | `rock` | `scatter:fauna_deer` | `~[10, 16, 14]` | 16 | `rest`, `move` | Fauna darat sedang sesuai era |
+| `fauna.bird_small` | `rock` | `scatter:fauna_junglefowl` | `~[10, 10, 14]` | 10 | `rest`, `move` | Burung/unggas sesuai era |
 | `fx.fire` | `rock` | `scatter:fx_fire` | `~[8, 12, 8]` | 12 | `idle` | Efek api; dukung `lights` glow/blink |
 | `fx.smoke` | `rock` | `scatter:fx_smoke` | `~[8, 10, 8]` | 10 | `idle` | Efek asap; animasi naik `+Y` |
 
@@ -541,7 +546,7 @@ Alur:
 - [ ] `wall.perimeter_h` `[164,74,32]` (X), `wall.perimeter_v` `[32,74,164]` (Z), `wall.corner_bastion` `[104,78,104]` (L +X/+Z), `wall.barricade` `[128,54,22]` (X).
 - [ ] `structure.main_gate` bentang X `276`, bbox `[276,168,70]`, dipecah multi-part (tiap part `<=200`), bukan satu part 276; bukaan jalan bersih `>=100` hingga ±`y=50`; pintu terbuka/direses; lantai jalur kosong; rapat ke tembok 164.
 - [ ] `structure.bridge` panjang `200` di X; `structure.resource_field` luas `~172×172` profil rendah/datar; `structure.defense_tower` `~100×160×100`.
-- [ ] Clip wajib: semua character + `support.field_medic` punya `idle, walk, attack, death` (`walk` menggerakkan part); semua siege punya `idle, attack`; semua tree/grass/structure punya `idle` non-kosong; fauna punya `idle` + `walk`; semua prop termasuk wall/rock punya `animations.idle` minimal 1 track.
+- [ ] Clip wajib: semua character + `support.field_medic` punya `rest, move, attack, death` (`move` menggerakkan part; alias lama `idle`/`walk` diterima); semua siege punya `rest, move, attack`; semua tree/grass/structure punya `idle` non-kosong; fauna punya `rest` + `move`; semua prop termasuk wall/rock punya `animations.idle` minimal 1 track.
 - [ ] Aset beranimasi menulis `"rig": "fk"` dan `"parent"` eksplisit pada tiap part; nama part humanoid kanonik; `pivot` world coords untuk part berengsel.
 - [ ] Setelah `repairCharacter`, `character.lights = raw.lights` ditempel ulang.
 - [ ] Ukuran part `<=200` (prop) / `<=28` (character); `offset/pivot` dalam rentang clamp; palette valid `#RRGGBB`, tanpa key `"0"`.

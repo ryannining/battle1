@@ -3888,7 +3888,7 @@ function spawnSquadInternal(
       scatterJitterY: (((i * 53) % 21) - 10) * 1.3,
       angle: initAngle,
       heading: worldHeadingFromFacing8(initAngle),
-      animState: 'idle',
+      animState: 'rest',
       alive: true,
       deathTime: 0,
       animSeed: (i * 13) % 10,
@@ -3946,7 +3946,7 @@ function addSquadSoldier(
     scatterJitterY: (((formationIndex * 53) % 21) - 10) * 1.3,
     angle,
     heading: worldHeadingFromFacing8(angle),
-    animState: 'idle',
+    animState: 'rest',
     alive: true,
     deathTime: 0,
     animSeed: (formationIndex * 13) % 10,
@@ -4708,7 +4708,7 @@ function spawnScoutSoldier(sim: SiegeSimulation, scoutIndex: number): void {
     scatterJitterX: 0,
     scatterJitterY: 0,
     angle: 0,
-    animState: 'idle',
+    animState: 'rest',
     alive: true,
     deathTime: 0,
     animSeed: scoutIndex * 31,
@@ -9806,7 +9806,12 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
     } else {
       s.stuckFrames = 0;
     }
-    s.animState = 'idle';
+    // Bergerak bila progresnya signifikan (>=70% langkah); kalau tidak, berdiri.
+    s.animState = attackAnimActive(sim, s)
+      ? 'attack'
+      : moved > step * 0.7
+        ? 'move'
+        : 'rest';
   };
 
   // Squads that have already gathered at the rally point: most living
@@ -9931,7 +9936,7 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
     if (s.attackAnimStart !== undefined && !attackAnimActive(sim, s)) {
       s.attackAnimStart = undefined;
       s.attackAnimDur = undefined;
-      if (s.animState === 'attack') s.animState = 'idle';
+      if (s.animState === 'attack') s.animState = 'rest';
     }
     // Proyektil baru dilepas setelah animasi attack selesai. Failsafe: buang
     // tembakan tertunda yang sudah kedaluwarsa.
@@ -9987,7 +9992,7 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
         s.vy = ny * exitSpd;
         s.heading = Math.atan2(ny, nx);
         s.angle = facing8FromVector(nx, ny);
-        s.animState = 'idle';
+        s.animState = 'move';
       }
       continue;
     }
@@ -10112,7 +10117,7 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
         s.wx = nextScout.x;
         s.wy = nextScout.y;
 
-        s.animState = attackAnimActive(sim, s) ? 'attack' : 'idle';
+        s.animState = attackAnimActive(sim, s) ? 'attack' : 'move';
         if (s.cooldown <= 0 && (s.arrowsLeft ?? 0) > 0 && nearestD2 <= Math.pow(effectiveRangeFor(sim, s.unitType) * mods.rangeMult, 2)) {
           s.cooldown = 1.35;
           s.arrowsLeft = (s.arrowsLeft ?? 0) - 1;
@@ -10236,7 +10241,12 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
           s.scoutCheckAt = sim.timeAccumulator;
           s.scoutCheckDist = scDistNow;
         }
-        s.animState = 'idle';
+        const scMoved = Math.hypot(s.wx - prevScX, s.wy - prevScY);
+        s.animState = attackAnimActive(sim, s)
+          ? 'attack'
+          : scMoved > Math.max(0.02, Math.hypot(s.vx, s.vy) * dt * 0.7)
+            ? 'move'
+            : 'rest';
       }
       continue;
     }
@@ -10273,7 +10283,7 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
           s.vy = 0;
           s.personalWps = undefined;
           s.stuckFrames = 0;
-          s.animState = 'idle';
+          s.animState = 'rest';
           if (sim.particles.length < 700) {
             sim.particles.push({
               wx: s.wx,
@@ -10318,7 +10328,7 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
         s.personalWps = undefined;
         s.stuckFrames = 0;
         faceSoldierToward(s, woundedAlly.wx - s.wx, woundedAlly.wy - s.wy, dt);
-        s.animState = attackAnimActive(sim, s) ? 'attack' : 'idle';
+        s.animState = attackAnimActive(sim, s) ? 'attack' : 'rest';
         if (s.cooldown <= 0) {
           s.cooldown = 1.45;
           startAttackAnim(sim, s, s.cooldown);
@@ -10388,7 +10398,7 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
           s.vx = 0;
           s.vy = 0;
           s.stuckFrames = 0;
-          s.animState = 'idle';
+          s.animState = 'rest';
         }
       }
       continue;
@@ -10626,7 +10636,9 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
     }
 
     const effectiveStatsRange =
-      def.category === 'ranged' && (s.arrowsLeft ?? 0) <= 0 ? 26 : effectiveRangeFor(sim, s.unitType);
+      (def.category === 'ranged' || s.unitType === 'horse_archer') && (s.arrowsLeft ?? 0) <= 0
+        ? 26
+        : effectiveRangeFor(sim, s.unitType);
     // Ryan 19 Des: melee mengukur jangkauan ke BADAN mesin siege, bukan titik pusatnya.
     // Radius fisik siege (unitSpacing voxel tema × 0.45, min 5.2u) bisa melebihi jarak
     // serang infanteri (mis. 10u), sehingga prajurit terus terdorong fisika keluar dan
@@ -10729,7 +10741,10 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
           archerFovOk &&
           (s.unitType === 'heavy_artillery' ||
             s.unitType === 'direct_artillery' ||
-            (def.category === 'ranged' && (s.arrowsLeft ?? 0) > 0));
+            // horse_archer (Mobile Skirmisher) categorinya 'cavalry' tapi
+            // bertarung ranged — tanpa ini dia melee diam-diam (damage tanpa
+            // proyektil = serangan "invisible").
+            ((def.category === 'ranged' || s.unitType === 'horse_archer') && (s.arrowsLeft ?? 0) > 0));
         if (canVolley) {
           if (s.unitType === 'heavy_artillery') {
             s.cooldown = unitReloadSecondsFor(sim, s.side, s.unitType) * (0.9 + Math.random() * 0.2);
@@ -10819,7 +10834,7 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
             };
           }
         } else if (
-          def.category === 'ranged' &&
+          (def.category === 'ranged' || s.unitType === 'horse_archer') &&
           nearestD2 <= (26 * mods.rangeMult) ** 2
         ) {
           // Out of arrows -> fights hand-to-hand.
@@ -11468,14 +11483,14 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
           s.stuckFrames = 0;
         }
 
-        // Konvensi atlas: game-key 'idle' = klip stride JALAN, 'rest' = berdiri
-        // diam. Jadi 'idle' hanya saat benar-benar berpindah (movedStep cukup);
+        // Konvensi atlas: game-key 'move' = klip stride JALAN, 'rest' = berdiri
+        // diam. Jadi 'move' hanya saat benar-benar berpindah (movedStep cukup);
         // unit yang terhalang/micro-step saja harus 'rest' (berdiri), bukan
         // jalan di tempat. Animasi attack tetap prioritas.
         s.animState = attackAnimActive(sim, s)
           ? 'attack'
-          : movedStep > step * 0.25
-            ? 'idle'
+          : movedStep > step * 0.7
+            ? 'move'
             : 'rest';
         s.attackStaggerDone = false;
       } else {
@@ -11484,8 +11499,8 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
         s.stuckFrames = 0;
         s.reversing = false;
         s.attackStaggerDone = false;
-        // Berdiri diam (sisa cooldown attack / nunggu) = 'rest', BUKAN 'idle'
-        // — 'idle' akan memutar klip jalan sehingga unit jalan di tempat.
+        // Berdiri diam (sisa cooldown attack / nunggu) = 'rest', BUKAN 'move'
+        // — 'move' akan memutar klip jalan sehingga unit jalan di tempat.
         s.animState = attackAnimActive(sim, s) ? 'attack' : 'rest';
       }
     }
@@ -12977,12 +12992,12 @@ export function buildWebGLFrameData(
     // tidak membuat sprite flicker antara walk dan idle.
     const isSiegeEngine = s.unitType === 'heavy_artillery' || s.unitType === 'direct_artillery';
     const siegeMoving =
-      isSiegeEngine && s.animState === 'idle' && Math.hypot(s.vx, s.vy) > 0.6;
+      isSiegeEngine && s.animState === 'move' && Math.hypot(s.vx, s.vy) > 0.6;
     const r = sAtlas.getUnitSprite(
       s.unitType,
       s.side,
       s.angle,
-      s.alive ? (siegeMoving ? 'walk' : s.animState) : 'death',
+      s.alive ? (siegeMoving ? 'move' : s.animState) : 'death',
       unitFrame,
     );
     // [anim-debug] log sisi renderer HANYA saat state/anim ATAU sprite berubah.
@@ -13081,7 +13096,7 @@ export function buildWebGLFrameData(
         ? cAtlas.getScatterSprite(`${c.customScatterId}_${c.angle}_${scatterFrame}`) ??
           cAtlas.getScatterSprite(c.customScatterId)
         : null) ??
-      cAtlas.getUnitSprite(c.visualType, c.side, c.angle, c.isMoving ? 'idle' : 'rest', frame);
+      cAtlas.getUnitSprite(c.visualType, c.side, c.angle, c.isMoving ? 'move' : 'rest', frame);
     const scale = c.customScatterId ? 1.0 : 0.88;
     const cw = r.w * scale;
     const ch = r.h * scale;

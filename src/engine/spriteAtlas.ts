@@ -357,17 +357,12 @@ export function buildPixelSpriteAtlas(): PixelSpriteAtlas {
             rects.get(`siege_tower_${angle}_death_${deadIdx(nTower)}`);
           if (deadMedic) return deadMedic;
         }
+        // Konvensi baru: game-key 'move' = klip stride JALAN, 'rest' = berdiri.
+        // Atlas lama yang masih pakai key 'idle' (klip jalan) tetap didukung.
         const aKey: UnitAnimState =
-          anim === 'attack' ? 'attack' : anim === 'walk' ? 'walk' : 'idle';
-        // Klip walk khusus artileri (mis. roda menggelinding). Atlas lama yang
-        // belum punya klip walk jatuh balik ke klip idle supaya tetap bersprite.
-        if (
-          aKey === 'walk' &&
-          !rects.has(`${canonical}_${angle}_walk_0`) &&
-          !rects.has(`${legacySlot}_${angle}_walk_0`)
-        ) {
-          return computeUnitSprite(unitType, side, angle, 'idle', frame);
-        }
+          anim === 'attack' ? 'attack' : anim === 'rest' ? 'rest' : anim === 'death' ? 'death' : 'move';
+        const keyAliases =
+          aKey === 'move' ? ['move', 'walk', 'idle'] : aKey === 'rest' ? ['rest', 'idle'] : [aKey];
         // Probe how many frames this family actually has (1..8) so N-frame bakes
         // play at full length. Death frame runtime asks up to 3 even when the
         // clip was baked with fewer frames: clamp to the LAST frame so a dead
@@ -380,11 +375,13 @@ export function buildPixelSpriteAtlas(): PixelSpriteAtlas {
             : ((frame % n) + n) % n;
           return rects.get(`${prefix}${idx}`);
         };
-        return (
-          pickLegacy(`${canonical}_${angle}_${aKey}_`) ??
-          pickLegacy(`${legacySlot}_${angle}_${aKey}_`) ??
-          fallback
-        );
+        for (const key of keyAliases) {
+          const hit =
+            pickLegacy(`${canonical}_${angle}_${key}_`) ??
+            pickLegacy(`${legacySlot}_${angle}_${key}_`);
+          if (hit) return hit;
+        }
+        return fallback;
       }
       const mappedType: UnitTypeId =
         canonical === 'spearman' ||
@@ -401,16 +398,20 @@ export function buildPixelSpriteAtlas(): PixelSpriteAtlas {
       const spriteSide = side === 'attacker' ? 'attacker' : 'defender';
       const fallbackAngles = [angle, [0, 0, 1, 1, 3, 2, 2, 0][angle] ?? 0];
       for (const a of fallbackAngles) {
-        const prefix = `${mappedType}_${spriteSide}_${a}_${anim}_`;
-        if (!rects.has(`${prefix}0`)) continue;
-        const unitN = Math.max(1, frameCount(prefix));
-        // Death frame runtime asks up to 3; clamp to the last baked frame so a
-        // 3-frame death clip ends lying down instead of wrapping to standing.
-        const idx = anim === 'death'
-          ? Math.max(0, Math.min(frame, unitN - 1))
-          : ((frame % unitN) + unitN) % unitN;
-        const hit = rects.get(`${prefix}${idx}`);
-        if (hit) return hit;
+        const keyAliases =
+          anim === 'attack' ? ['attack'] : anim === 'rest' ? ['rest', 'idle'] : anim === 'death' ? ['death'] : ['move', 'walk', 'idle'];
+        for (const key of keyAliases) {
+          const prefix = `${mappedType}_${spriteSide}_${a}_${key}_`;
+          if (!rects.has(`${prefix}0`)) continue;
+          const unitN = Math.max(1, frameCount(prefix));
+          // Death frame runtime asks up to 3; clamp to the last baked frame so a
+          // 3-frame death clip ends lying down instead of wrapping to standing.
+          const idx = anim === 'death'
+            ? Math.max(0, Math.min(frame, unitN - 1))
+            : ((frame % unitN) + unitN) % unitN;
+          const hit = rects.get(`${prefix}${idx}`);
+          if (hit) return hit;
+        }
       }
       return fallback;
   };
@@ -443,9 +444,12 @@ export function buildPixelSpriteAtlas(): PixelSpriteAtlas {
               ? 'siege_tower'
               : null;
       if (legacySlot) {
-        const aKey: UnitAnimState = anim === 'attack' ? 'attack' : anim === 'walk' ? 'walk' : 'idle';
-        for (const prefix of [`${canonical}_${angle}_${aKey}_`, `${legacySlot}_${angle}_${aKey}_`]) {
-          if (rects.has(`${prefix}0`)) return Math.max(1, frameCount(prefix));
+        const keyAliases =
+          anim === 'attack' ? ['attack'] : anim === 'rest' ? ['rest', 'idle'] : anim === 'death' ? ['death'] : ['move', 'walk', 'idle'];
+        for (const key of keyAliases) {
+          for (const prefix of [`${canonical}_${angle}_${key}_`, `${legacySlot}_${angle}_${key}_`]) {
+            if (rects.has(`${prefix}0`)) return Math.max(1, frameCount(prefix));
+          }
         }
         return 1;
       }
@@ -464,9 +468,13 @@ export function buildPixelSpriteAtlas(): PixelSpriteAtlas {
       const spriteSide = side === 'attacker' ? 'attacker' : 'defender';
       const fallbackAngles = [angle, [0, 0, 1, 1, 3, 2, 2, 0][angle] ?? 0];
       for (const a of fallbackAngles) {
-        const prefix = `${mappedType}_${spriteSide}_${a}_${anim}_`;
-        if (!rects.has(`${prefix}0`)) continue;
-        return Math.max(1, frameCount(prefix));
+        const keyAliases =
+          anim === 'attack' ? ['attack'] : anim === 'rest' ? ['rest', 'idle'] : anim === 'death' ? ['death'] : ['move', 'walk', 'idle'];
+        for (const key of keyAliases) {
+          const prefix = `${mappedType}_${spriteSide}_${a}_${key}_`;
+          if (!rects.has(`${prefix}0`)) continue;
+          return Math.max(1, frameCount(prefix));
+        }
       }
       return 1;
     },

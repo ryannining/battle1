@@ -55,7 +55,9 @@ export const VOXEL_SYSTEM_PROMPT = `3D Voxel Character Architect (Three.js, Y-up
 Output ONLY raw valid JSON (no markdown, no comments).
 
 SCHEMA:
-{"name":"...","palette":{"1":"#RRGGBB"},"parts":{"legL":{"size":[2,8,2],"pivot":[1,8,0],"offset":[0,0,-1],"ops":[["box",0,0,0,1,1,1,"4"],["box",0,2,0,1,7,1,"1"]]}},"animations":{"idle":{"duration":1.6,"loop":true,"tracks":{"torso":[[0,[0,0,0]],[0.5,[2,0,0]],[1,[0,0,0]]]}}}}
+{"name":"...","palette":{"1":"#RRGGBB"},"parts":{"legL":{"size":[2,8,2],"pivot":[1,8,0],"offset":[0,0,-1],"ops":[["box",0,0,0,1,1,1,"4"],["box",0,2,0,1,7,1,"1"]]}},"animations":{"rest":{"duration":1.6,"loop":true,"tracks":{"torso":[[0,[0,0,0]],[0.5,[2,0,0]],[1,[0,0,0]]]}}}}
+
+CLIP NAMES (character): "rest" (standing idle) + "move" (walk/march) + "attack" + "death" — ALWAYS these 4 names, never "idle"/"walk".
 
 LOCAL VOXEL OPS (ALWAYS "ops", NEVER "layers", max 6 ops/part):
 Writes to local [0..sx-1, 0..sy-1, 0..sz-1] (later ops overwrite; k="0" carves):
@@ -76,7 +78,7 @@ STANDARD HUMANOID RIG (y=0 ground; STRICTLY enforce offset[1]+size[1]<=20 on ALL
 - armR: size[2,6,2], pivot[-3,15,0], offset[-5,10,-1]
 - Optional: weaponR (parent:"armR", near [-4,10,1]), shieldL (parent:"armL", near [5,12,1]), backpack (parent:"torso"), tail.
 - Hierarchy (FK): parts automatically follow parent ("pelvis"->"torso"->"head"/"armL"/"armR"/"backpack", "armR"->"weaponR", "armL"->"shieldL", or custom "parent":"<name>"; ""="none" for root). Child tracks are LOCAL offsets relative to parent!
-- Animation: set "animPreset":"humanoid_melee" or "humanoid_caster" to auto-generate smooth FK idle/walk/attack/death (saves ~250 tokens!). Add "animations":{...} only to override specific clips. "0"=empty (never in palette).`;
+- Animation: set "animPreset":"humanoid_melee" or "humanoid_caster" to auto-generate smooth FK rest/move/attack/death (saves ~250 tokens!). Add "animations":{...} only to override specific clips. "0"=empty (never in palette).`;
 
 export const VOXEL_PROP_SYSTEM_PROMPT = `3D Voxel Prop Architect (Three.js isometric, Y-up, +X=left, +Z=front, y=0 ground, 1 voxel=0.1m).
 Output ONLY raw valid JSON (no markdown, no comments).
@@ -411,7 +413,7 @@ function buildAnimPreset(preset: string, parts: Record<string, VoxelPart>): Reco
   const hasHorse = 'horseBody' in parts;
   // Pure Forward Kinematics (local to parent) + 2-frame bake extremes at t=0.0 & t=0.5!
   // Children (weaponR -> armR, shieldL -> armL, head/arms -> torso -> pelvis) automatically follow parents.
-  const idle: VoxelAnimClip = {
+  const rest: VoxelAnimClip = {
     duration: 1.6,
     loop: true,
     tracks: {
@@ -428,7 +430,7 @@ function buildAnimPreset(preset: string, parts: Record<string, VoxelPart>): Reco
       } : {}),
     },
   };
-  const walk: VoxelAnimClip = {
+  const move: VoxelAnimClip = {
     duration: 0.8,
     loop: true,
     tracks: {
@@ -499,7 +501,7 @@ function buildAnimPreset(preset: string, parts: Record<string, VoxelPart>): Reco
           legR: [[0, [0, 0, 0]], [1, [10, 0, 6]]],
         },
       };
-  return { idle, walk, attack, death };
+  return { rest, move, attack, death };
 }
 
 /** Best-effort repair so imperfect LLM output still renders. Returns null if unrecoverable. */
@@ -604,6 +606,10 @@ export function repairCharacter(input: unknown, kind: VoxelAssetKind = 'characte
     : {};
   for (const [name, clip] of Object.entries(presetClips)) animations[name] = clip;
   for (const [name, clip] of Object.entries(raw.animations ?? {})) animations[name] = sanitizeClip(name, clip);
+  // Alias klip authored lama → baru (tema lama: idle=berdiri, walk=jalan):
+  // rest/move dipakai game, nama lama tetap diterima.
+  if (!animations.move && animations.walk) animations.move = animations.walk;
+  if (!animations.rest && animations.idle) animations.rest = animations.idle;
   for (const req of kind === 'prop' ? (['idle'] as const) : REQUIRED_ANIMS) {
     if (!animations[req]) { animations[req] = sanitizeClip(req, null); fixes.push(`animasi ${req} dibuat kosong`); }
   }
@@ -5937,6 +5943,14 @@ function frameTimeRatio(
   return f / (cols - 1);
 }
 
+/** Kunci override frame klip: nama baru + alias lama (walk/idle) supaya tema lama tetap terbaca. */
+function clipFrameOverride(
+  map: Record<string, number> | undefined,
+  anim: string,
+): number | undefined {
+  return map?.[anim] ?? map?.[anim === 'move' ? 'walk' : anim === 'rest' ? 'idle' : anim];
+}
+
 export function bakeSpritesheet(
   char: VoxelCharacter,
   opts: {
@@ -5955,7 +5969,7 @@ export function bakeSpritesheet(
   const size = opts.spriteSize;
   const defaultCols = Math.max(1, opts.framesPerClip);
   const clipCols = (anim: string): number =>
-    resolveClipFrameCount(char.animations?.[anim], defaultCols, opts.clipFrames?.[anim]);
+    resolveClipFrameCount(char.animations?.[anim], defaultCols, clipFrameOverride(opts.clipFrames, anim));
   const maxCols = opts.anims.reduce((m, a) => Math.max(m, clipCols(a)), 1);
   const rows = opts.angles.length * opts.anims.length;
   const sheet = document.createElement('canvas');
@@ -6020,7 +6034,7 @@ export function bakeSpritesheetNative(
   const ppv = Math.max(0.25, opts.pxPerVoxel ?? 1);
   const defaultCols = Math.max(1, opts.framesPerClip);
   const clipCols = (anim: string): number =>
-    resolveClipFrameCount(char.animations?.[anim], defaultCols, opts.clipFrames?.[anim]);
+    resolveClipFrameCount(char.animations?.[anim], defaultCols, clipFrameOverride(opts.clipFrames, anim));
   const maxCols = opts.anims.reduce((m, a) => Math.max(m, clipCols(a)), 1);
   const rows = opts.angles.length * opts.anims.length;
   interface Job { angleId: number; gameAngle: VoxelAngleId; yawDeg: number; anim: string; f: number; timeSec: number; row: number }
@@ -6667,7 +6681,7 @@ export async function bakeSpritesheetNativePT(
   const ppv = Math.max(0.25, opts.pxPerVoxel ?? 1);
   const defaultCols = Math.max(1, opts.framesPerClip);
   const clipCols = (anim: string): number =>
-    resolveClipFrameCount(char.animations?.[anim], defaultCols, opts.clipFrames?.[anim]);
+    resolveClipFrameCount(char.animations?.[anim], defaultCols, clipFrameOverride(opts.clipFrames, anim));
   const maxCols = opts.anims.reduce((m, a) => Math.max(m, clipCols(a)), 1);
   const rows = opts.angles.length * opts.anims.length;
   const gMode: 'combined' | 'none' | 'shadowOnly' =
@@ -8212,11 +8226,11 @@ export async function bakeDefaultThemeAtlas(
       : null;
     const clipFrames: Record<string, number> = {};
     for (const a of anims) {
-      const ov = bs.clipFrames?.[`${def.id}:${a}`];
+      const ov = clipFrameOverride(bs.clipFrames, `${def.id}:${a}`) ?? clipFrameOverride(bs.clipFrames, `${def.id}:${a === 'move' ? 'walk' : a === 'rest' ? 'idle' : a}`);
       if (typeof ov === 'number' && Number.isFinite(ov)) {
         clipFrames[a] = Math.max(1, Math.min(8, Math.round(ov)));
       } else if (typeof char.animations?.[a]?.frames !== 'number') {
-        // Default unit biasa / artileri (idle/walk/attack/death) bila aset
+        // Default unit biasa / artileri (rest/move/attack/death) bila aset
         // tidak menulis clip.frames eksplisit.
         const defN = defaultClipFrameFor(def.kind, def.id, a);
         if (defN !== undefined) clipFrames[a] = defN;
@@ -8308,7 +8322,7 @@ export async function bakeDefaultThemeAtlas(
       for (const anim of anims) {
         const clip = char.animations?.[anim];
         const dur = clip?.duration ?? 1;
-        const cols = resolveClipFrameCount(clip, defaultCols, clipFrames?.[anim]);
+        const cols = resolveClipFrameCount(clip, defaultCols, clipFrameOverride(clipFrames, anim));
         for (let f = 0; f < cols; f++) {
           const t = frameTimeRatio(anim, f, cols, clip, bs.phaseOffset) * dur;
           const b = measureFastBakeBounds(char, a.yawDeg, anim, t, shadowOn, bs);
@@ -9249,7 +9263,7 @@ export function mapFramesToGameKeys(
     for (const f of frames) if (f.anim === anim) m = Math.max(m, f.frame + 1);
     return Math.min(8, m);
   };
-  const idleN = animN('idle') || bakedN;
+  const idleN = animN('idle') || animN('rest') || bakedN;
 
   if (slot.kind === 'tree') {
     // The battle renderer only draws tree variants 0..3 (landscapeGenerator
@@ -9291,7 +9305,7 @@ export function mapFramesToGameKeys(
         // Fauna memutar klip `walk` di slot geraknya — bergerak MAUPUN diam sama-
         // sama jalan (fauna jarang diam benar-benar). Tanpa klip walk di aset,
         // tetap jatuh ke `idle` seperti sebelumnya.
-        const walkOf = (f: number) => find(a8, 'walk', f) ?? findGame(a, 'walk', f);
+        const walkOf = (f: number) => find(a8, 'walk', f) ?? findGame(a, 'walk', f) ?? find(a8, 'move', f) ?? findGame(a, 'move', f);
         let walkN = 0;
         while (walkN < 8 && walkOf(walkN)) walkN++;
         for (let f = 0; f < bakedN; f++) {
@@ -9304,33 +9318,39 @@ export function mapFramesToGameKeys(
     const isMedicSlot = slot.id === 'field_medic' || slot.id === 'siege_tower';
     for (let a8 = 0; a8 < 8; a8++) {
       const a = (VOXEL_8_ANGLES[a8]?.gameAngle ?? 0) as VoxelAngleId;
-      for (const anim of ['idle', 'attack'] as const) {
-        // Per-klip: jumlah key game mengikuti jumlah frame bake klip ini
-        // (mis. idle 4f, attack 4f; medic idle memakai walk bila ada).
-        const clipN = (isMedicSlot && anim === 'idle'
-          ? (animN('walk') || animN('idle'))
-          : animN(anim)) || bakedN;
+      for (const anim of ['move', 'attack'] as const) {
+        // Per-klip: jumlah key game mengikuti jumlah frame bake klip ini.
+        // Medic 'move' memakai klip jalan (walk/move) bila ada; fallback idle.
+        // Alias klip authored lama → baru: 'move' juga mencoba 'walk'/'idle'
+        // supaya aset artileri/medic lama tetap beranimasi.
+        const srcAnims = anim === 'move' ? ['move', 'walk', 'idle'] : [anim];
+        const clipN = (isMedicSlot && anim === 'move'
+          ? (animN('walk') || animN('move') || animN('idle'))
+          : srcAnims.reduce((m, s) => Math.max(m, animN(s)), 0)) || bakedN;
         for (let fIdx = 0; fIdx < clipN; fIdx++) {
-          // field_medic slot prefers 'walk' clip for its moving 'idle' frames if authored.
-          const frame = (isMedicSlot && anim === 'idle' ? find(a8, 'walk', fIdx) : undefined)
-            ?? find(a8, anim, fIdx)
+          // field_medic slot prefers the walking clip for its moving frames if authored.
+          const medicFrame = isMedicSlot && anim === 'move'
+            ? (find(a8, 'walk', fIdx) ?? find(a8, 'move', fIdx))
+            : undefined;
+          const aliasFrame = srcAnims.reduce<ReturnType<typeof find>>((hit, s) => hit ?? find(a8, s, fIdx), undefined);
+          const frame = medicFrame
+            ?? aliasFrame
+            ?? find(a8, 'rest', 0)
             ?? find(a8, 'idle', 0)
             ?? findGame(a, anim, fIdx)
-            ?? findGame(a, 'idle', 0)
+            ?? findGame(a, 'rest', 0)
             ?? frames.find((x) => x.angle === a)
             ?? frames[0];
           push(`${slot.id}_${a8}_${anim}_${fIdx}`, frame);
         }
       }
-      // Artileri (slot siege non-medic) boleh punya klip `walk` sendiri
-      // (roda menggelinding / body berguncang). Hanya dipetakan bila aset
-      // benar-benar membake klip walk; aset lama tanpa walk tetap memakai
-      // klip idle saat bergerak (spriteAtlas fallback ke idle).
+      // Artileri (slot siege non-medic) boleh punya klip jalan sendiri (roda
+      // menggelinding). Dipetakan ke game-key 'move' (kompatibel walk/idle lama).
       if (!isMedicSlot) {
-        const walkN = animN('walk');
+        const walkN = animN('walk') || animN('move');
         for (let fIdx = 0; fIdx < walkN; fIdx++) {
-          const wFrame = find(a8, 'walk', fIdx) ?? findGame(a, 'walk', fIdx);
-          if (wFrame) push(`${slot.id}_${a8}_walk_${fIdx}`, wFrame);
+          const wFrame = find(a8, 'walk', fIdx) ?? findGame(a, 'walk', fIdx) ?? find(a8, 'move', fIdx) ?? findGame(a, 'move', fIdx);
+          if (wFrame) push(`${slot.id}_${a8}_move_${fIdx}`, wFrame);
         }
       }
       if (isMedicSlot) {
@@ -9388,18 +9408,25 @@ export function mapFramesToGameKeys(
     for (const side of ['attacker', 'defender'] as const) {
       for (let a8 = 0; a8 < 8; a8++) {
         const a = (VOXEL_8_ANGLES[a8]?.gameAngle ?? 0) as VoxelAngleId;
-        for (const anim of ['idle', 'rest', 'attack', 'death'] as const) {
-          // Game convention: anim 'idle' = marching/combat stride, 'rest' = standing still!
-          const srcAnim = anim === 'idle' ? 'walk' : anim === 'rest' ? 'idle' : anim;
-          // Per-klip: tiap anim game mewarisi jumlah frame klip sumbernya
-          // (walk 2f → game idle 2f; idle 6f → game rest 6f).
-          const clipN = animN(srcAnim) || idleN;
+        for (const anim of ['move', 'rest', 'attack', 'death'] as const) {
+          // Game convention: anim 'move' = marching/combat stride, 'rest' = standing still!
+          // Klip authored lama: 'walk' (jalan) / 'idle' (diam); baru: 'move'/'rest'.
+          const srcAnims = anim === 'move' ? ['move', 'walk'] : anim === 'rest' ? ['rest', 'idle'] : [anim];
+          // Per-klip: tiap anim game mewarisi jumlah frame klip sumbernya.
+          const clipN = srcAnims.reduce((m, s) => Math.max(m, animN(s)), 0) || idleN;
           for (let fIdx = 0; fIdx < clipN; fIdx++) {
-            const frame = find(a8, srcAnim, fIdx) ?? find(a8, 'idle', 0) ?? findGame(a, srcAnim, fIdx) ?? findGame(a, 'idle', 0) ?? frames.find((x) => x.angle === a) ?? frames[0];
+            const srcFrame = srcAnims.reduce<ReturnType<typeof find>>((hit, s) => hit ?? find(a8, s, fIdx), undefined);
+            const frame = srcFrame
+              ?? find(a8, 'rest', 0)
+              ?? find(a8, 'idle', 0)
+              ?? findGame(a, srcAnims[0], fIdx)
+              ?? findGame(a, 'rest', 0)
+              ?? frames.find((x) => x.angle === a)
+              ?? frames[0];
             push(`${slot.id}_${side}_${a8}_${anim}_${fIdx}`, frame);
           }
         }
-      }
+       }
     }
   }
   return out;
