@@ -246,6 +246,34 @@ Gunakan persis nilai ini untuk aset berukuran (skala & grounding lewat `fitAndGr
 
 > Bentuk, proporsi, detail, perlengkapan, dan gaya visual mengikuti prompt user/tema. Kolom di bawah hanya registry, target ukuran, rig/animation, dan syarat fungsional.
 
+## 2.4 Animasi & Hierarki Pivot Eksplisit (WAJIB)
+
+> [!CAUTION]
+> **DILARANG mengosongkan `customAnimations` atau hanya mengandalkan preset `rigKind`.** Setiap aset yang dapat bergerak (`character`, `fauna`, `vehicle`, `siege`) **WAJIB** menyertakan klip animasi eksplisit di `customAnimations` (rest/move/attack/death untuk character & vehicle; rest/move untuk fauna — nama part di track HARUS ada di `parts[]` model) dan rantai `partParents` lengkap untuk semua part non-kanonik. Validator battleforge **menolak keras** aset yang melanggar; bake battle2 menandainya error.
+
+### `bones` — pivot eksplisit (opsional, meng-override auto-rigger)
+Engine battleforge/battle2 sudah menyusun pivot sendi otomatis (bahu & pinggul di **ujung atas**, siku & lutut di **titik tekuk**, `weaponR` parent `forearmR` dengan pivot di genggaman). Bila ingin mengoverride, deklarasikan `bones` — dipakai apa adanya oleh engine:
+
+```json
+"bones": {
+  "pelvis":   { "parent": null,       "pivot": [0, 0.90, 0] },
+  "torso":    { "parent": "pelvis",   "pivot": [0, 0.98, 0] },
+  "head":     { "parent": "torso",    "pivot": [0, 1.44, 0.08] },
+  "armL":     { "parent": "torso",    "pivot": [0.23, 1.38, 0.06] },
+  "forearmL": { "parent": "armL",     "pivot": [0.27, 1.24, 0.26] },
+  "shieldL":  { "parent": "forearmL", "pivot": [0.26, 1.15, 0.50] },
+  "armR":     { "parent": "torso",    "pivot": [-0.23, 1.38, 0.06] },
+  "forearmR": { "parent": "armR",     "pivot": [-0.27, 1.24, 0.26] },
+  "weaponR":  { "parent": "forearmR", "pivot": [-0.25, 1.06, 0.46] },
+  "legL":     { "parent": "pelvis",   "pivot": [0.10, 0.86, 0] },
+  "shinL":    { "parent": "legL",     "pivot": [0.12, 0.46, 0.05] },
+  "legR":     { "parent": "pelvis",   "pivot": [-0.10, 0.86, 0] },
+  "shinR":    { "parent": "legR",     "pivot": [-0.11, 0.46, -0.02] }
+}
+```
+
+Aturan pivot: bahu (`armL/R`) & pinggul (`legL/R`) = **ujung atas**; siku (`forearm*`) & lutut (`shin*`) = **titik tekuk**; `weaponR`/`shieldL` = **posisi genggaman tangan**. Satuan meter, koordinat dunia aset pada rest pose. `parent` wajib membentuk pohon tanpa siklus, dan nama part di `bones`/`partParents`/track animasi harus ada di `parts[]`.
+
 ### 3.1 Pasukan & Unit Bergerak
 
 `category: character`; `rigKind` `biped`/`mech` (atau rig tepat sesuai prompt; jika rig non-humanoid, pastikan klip `rest/move/attack/death` tersedia via `customAnimations`). `combatKind` mengikuti era prompt. Nama part humanoid kanonik (§2.2).

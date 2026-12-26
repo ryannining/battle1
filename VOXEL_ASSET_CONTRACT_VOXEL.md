@@ -229,6 +229,8 @@ Part humanoid kanonik wajib: `pelvis, torso, head, armL, armR, legL, legR` (tamb
 | `char.fast_assault` | `unit:heavy_cavalry` | 24 | Unit serbu cepat (hewan tunggangan/kendaraan/mech) |
 | `char.mobile_skirmisher` | `unit:horse_archer` | 24 | Skirmisher bergerak cepat (tunggangan/kendaraan) |
 
+Catatan animasi wajib (§2.4): aset bergerak (`character`, `fauna`, `siege`, `vehicle`) WAJIB punya `customAnimations`/`animations` eksplisit — nama part di track HARUS ada di `parts[]` model. Validator battleforge menolak keras aset tanpa klip lengkap; dilarang mengandalkan preset `rigKind`.
+
 Catatan hirarki senjata: `weaponR` wajib menjadi anak rantai tangan (`weaponR` → part tangan → lengan → torso) via `partParents`. Bila memakai nama part non-kanonik (mis. `rightForearm`, `rightHand`), deklarasikan SELURUH rantai — senjata yang tidak terhubung tidak akan ikut ayunan tangan.
 
 Catatan mounted/vehicle: jika memakai hewan tunggangan, gunakan nama part kanonik `horseBody`, `horseNeck`, `horseHead`, `horseTail`/`tail`, `horseLegFL/FR/BL/BR` (atau `legFL/FR/BL/BR`) dan pastikan kaki hewan bergerak di `move`/`death`. Jika memakai kendaraan/mech, nama part bebas untuk prop/siege; pastikan semua part gerak punya track.
