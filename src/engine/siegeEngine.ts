@@ -12945,13 +12945,20 @@ export function buildWebGLFrameData(
     const isSiegeUnit = UNIT_DEFINITIONS[s.unitType].category === 'siege';
     let corpseAlpha = 1;
     if (!s.alive) {
-      const deadAge = sim.timeAccumulator - s.deathTime;
-      const maxCorpseAge = isSiegeUnit ? 24 : 28;
-      const fadeStart = maxCorpseAge - 6;
-      if (corpseCount > 700 || deadAge > maxCorpseAge) continue;
-      corpseCount++;
-      if (deadAge > fadeStart) {
-        corpseAlpha = Math.max(0, 1 - (deadAge - fadeStart) / 6);
+      // Ryan 26 Des: keepCorpses = mayat abadi (tanpa umur maks & tanpa pudar).
+      // Cap 700 tetap aktif demi performa.
+      if (sim.keepCorpses) {
+        if (corpseCount > 700) continue;
+        corpseCount++;
+      } else {
+        const deadAge = sim.timeAccumulator - s.deathTime;
+        const maxCorpseAge = isSiegeUnit ? 24 : 28;
+        const fadeStart = maxCorpseAge - 6;
+        if (corpseCount > 700 || deadAge > maxCorpseAge) continue;
+        corpseCount++;
+        if (deadAge > fadeStart) {
+          corpseAlpha = Math.max(0, 1 - (deadAge - fadeStart) / 6);
+        }
       }
     }
     const terrainH = sampleHeightAt(sim.landscape, s.wx, s.wy);

@@ -6200,9 +6200,14 @@ export function bakeGroundShadowSheet(
   let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
   const shAnim = opts.anim ?? 'rest';
   const shFrame = opts.frame ?? 0;
+  // Untuk klip death: frame 0 harus sampling pose AKHIR (frameTimeRatio('death',0,1)=1.0),
+  // bukan detik 0 (pose awal death = masih berdiri).
+  const shClip = resolveCharClip(char, shAnim);
+  const shDur = shClip?.duration ?? 1;
+  const shTime = frameTimeRatio(shAnim, shFrame, 1, shClip, bs.phaseOffset) * shDur;
   for (const dir8 of opts.angles) {
     const angle = VOXEL_8_ANGLES.find((a) => a.id === dir8) ?? VOXEL_8_ANGLES[0];
-    const b = measureGroundShadowBounds(char, angle.yawDeg, shAnim, shFrame, bs);
+    const b = measureGroundShadowBounds(char, angle.yawDeg, shAnim, shTime, bs);
     if (!Number.isFinite(b.minX)) continue;
     minX = Math.min(minX, b.minX); maxX = Math.max(maxX, b.maxX);
     minY = Math.min(minY, b.minY); maxY = Math.max(maxY, b.maxY);
@@ -6235,7 +6240,7 @@ export function bakeGroundShadowSheet(
   for (let r = 0; r < opts.angles.length; r++) {
     const angle = VOXEL_8_ANGLES.find((a) => a.id === opts.angles[r]) ?? VOXEL_8_ANGLES[0];
     cctx.clearRect(0, 0, cellW, cellH);
-    const prepared = resolveWorldPartTransforms(char, shAnim, shFrame, angle.yawDeg);
+    const prepared = resolveWorldPartTransforms(char, shAnim, shTime, angle.yawDeg);
     if (prepared.length) {
       const grid = buildLightingGrid(prepared, (ch) => ch !== '' && palValid[ch] === true);
       if (Number.isFinite(grid.wMinX)) {
@@ -8800,7 +8805,7 @@ export async function bakeDefaultThemeAtlas(
             groundShadow: true,
             ppv: shPpv,
             cacheScope: opts?.cacheScope,
-            tag: (usePT ? `pt|gshadow2|death|q${pt.ptMeshQuality}|${paletteTag}` : `gshadow2|death|q${pt.ptMeshQuality}`) + v4CacheTag(p),
+            tag: (usePT ? `pt|gshadow3|death|q${pt.ptMeshQuality}|${paletteTag}` : `gshadow3|death|q${pt.ptMeshQuality}`) + v4CacheTag(p),
           }),
           async () => {
             const renderChar = await p.resolveRenderChar();
@@ -8826,7 +8831,31 @@ export async function bakeDefaultThemeAtlas(
                 });
           },
         );
-        collectSheet(deathShBaked.canvas, mapShadowFramesToGameKeys(deathShBaked.frames, p.def.gameSlot, true), shPpv);
+        // Ryan: buang frame bayangan death yang (hampir) kosong — beberapa pose
+        // mayat (infanteri) menghasilkan shadow nyaris nol di render PT. Kalau
+        // key gshadow_unit_*_breached terdaftar tapi isinya 1px hasil trim,
+        // renderer memakainya dan mayat jadi TANPA bayangan terlihat. Tidak ada
+        // frame valid -> key tidak terdaftar -> renderer fallback ke bayangan
+        // berdiri (perilaku lama yang masih terlihat).
+        const deathMapped = mapShadowFramesToGameKeys(deathShBaked.frames, p.def.gameSlot, true).filter((m) => {
+          const f = m.frame;
+          if (f.w <= 2 || f.h <= 2) return false;
+          try {
+            const src = deathShBaked.canvas;
+            const cnv = src instanceof HTMLCanvasElement ? src : null;
+            const ctx2 = cnv?.getContext('2d');
+            if (!ctx2) return true;
+            const d2 = ctx2.getImageData(f.x, f.y, f.w, f.h).data;
+            let n = 0;
+            for (let i = 3; i < d2.length; i += 4) if (d2[i] > 12) n++;
+            return n >= 12;
+          } catch {
+            return true;
+          }
+        });
+        if (deathMapped.length > 0) {
+          collectSheet(deathShBaked.canvas, deathMapped, shPpv);
+        }
       }
     }
 
