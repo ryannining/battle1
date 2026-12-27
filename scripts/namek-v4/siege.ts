@@ -119,9 +119,9 @@ export function buildHeavyArtillery(): P {
         id: 'move', duration: 1.1, loop: true, frames: 4,
         keyframes: [
           kf(0.0, [0, 0, 0], { chassis: [0.03, 0, 0.03], trackL: [0, 0, 0], trackR: [0, 0, 0], turret: [0.03, 0, 0], barrel: [-0.02, 0, 0] }),
-          kf(0.33, [0, 0.05, 0], { chassis: [-0.02, 0, 0], trackL: [0.6, 0, 0], trackR: [0.6, 0, 0], turret: [-0.02, 0, 0], barrel: [0.03, 0, 0] }),
-          kf(0.67, [0, 0, 0], { chassis: [0.03, 0, -0.03], trackL: [1.2, 0, 0], trackR: [1.2, 0, 0], turret: [0.03, 0, 0], barrel: [-0.02, 0, 0] }),
-          kf(1.0, [0, 0.05, 0], { chassis: [-0.02, 0, 0], trackL: [1.8, 0, 0], trackR: [1.8, 0, 0], turret: [-0.02, 0, 0], barrel: [0.03, 0, 0] }),
+          kf(0.33, [0, 0.05, 0], { chassis: [-0.02, 0, 0], trackL: [0, 0, 0], trackR: [0, 0, 0], turret: [-0.02, 0, 0], barrel: [0.03, 0, 0] }),
+          kf(0.67, [0, 0, 0], { chassis: [0.03, 0, -0.03], trackL: [0, 0, 0], trackR: [0, 0, 0], turret: [0.03, 0, 0], barrel: [-0.02, 0, 0] }),
+          kf(1.0, [0, 0.05, 0], { chassis: [-0.02, 0, 0], trackL: [0, 0, 0], trackR: [0, 0, 0], turret: [-0.02, 0, 0], barrel: [0.03, 0, 0] }),
         ],
       },
       {
