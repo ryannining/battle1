@@ -90,7 +90,7 @@ export function renderVoxelPortraitDataUrl(
   const reqSize = opts?.size ?? 64;
   const px = Math.max(48, Math.min(128, Math.round(reqSize * 2)));
   const yawDeg = opts?.yawDeg ?? -35;
-  const anim = opts?.anim ?? (character.animations?.idle ? 'idle' : Object.keys(character.animations ?? {})[0] ?? 'idle');
+  const anim = opts?.anim ?? (character.animations?.rest ? 'rest' : Object.keys(character.animations ?? {})[0] ?? 'rest');
   const timeSec = opts?.timeSec ?? 0.2;
   const bs = normalizeVoxelBakeSettings(opts?.bakeSettings);
   const portraitBs: VoxelBakeSettings = { ...bs, aoRays: Math.min(4, bs.aoRays) };

@@ -57,7 +57,7 @@ Output ONLY raw valid JSON (no markdown, no comments).
 SCHEMA:
 {"name":"...","palette":{"1":"#RRGGBB"},"parts":{"legL":{"size":[2,8,2],"pivot":[1,8,0],"offset":[0,0,-1],"ops":[["box",0,0,0,1,1,1,"4"],["box",0,2,0,1,7,1,"1"]]}},"animations":{"rest":{"duration":1.6,"loop":true,"tracks":{"torso":[[0,[0,0,0]],[0.5,[2,0,0]],[1,[0,0,0]]]}}}}
 
-CLIP NAMES (character): "rest" (standing idle) + "move" (walk/march) + "attack" + "death" — ALWAYS these 4 names, never "idle"/"walk".
+CLIP NAMES (character): "rest" (standing) + "move" (marching) + "attack" + "death" — ALWAYS these 4 names.
 
 LOCAL VOXEL OPS (ALWAYS "ops", NEVER "layers", max 6 ops/part):
 Writes to local [0..sx-1, 0..sy-1, 0..sz-1] (later ops overwrite; k="0" carves):
@@ -84,7 +84,7 @@ export const VOXEL_PROP_SYSTEM_PROMPT = `3D Voxel Prop Architect (Three.js isome
 Output ONLY raw valid JSON (no markdown, no comments).
 
 SCHEMA:
-{"name":"...","palette":{"1":"#6B4423","2":"#3A7D32"},"parts":{"trunk":{"size":[16,22,16],"pivot":[0,0,0],"offset":[-8,0,-8],"ops":[["cyl",8,0,8,3,2,18,"1"],["line",8,14,8,14,20,10,"1",1]]},"canopy":{"size":[18,10,18],"pivot":[0,18,0],"offset":[-9,18,-9],"ops":[["ellip",9,4,9,8,4,8,"2"]]}},"animations":{"idle":{"duration":2.4,"loop":true,"tracks":{"canopy":[[0,[0,0,0]],[0.5,[0,0,3]],[1,[0,0,0]]]}}}}
+{"name":"...","palette":{"1":"#6B4423","2":"#3A7D32"},"parts":{"trunk":{"size":[16,22,16],"pivot":[0,0,0],"offset":[-8,0,-8],"ops":[["cyl",8,0,8,3,2,18,"1"],["line",8,14,8,14,20,10,"1",1]]},"canopy":{"size":[18,10,18],"pivot":[0,18,0],"offset":[-9,18,-9],"ops":[["ellip",9,4,9,8,4,8,"2"]]}},"animations":{"rest":{"duration":2.4,"loop":true,"tracks":{"canopy":[[0,[0,0,0]],[0.5,[0,0,3]],[1,[0,0,0]]]}}}}
 
 LOCAL VOXEL OPS (ALWAYS "ops" for EVERY part, NEVER "layers", max 8 ops/part):
 Writes to local [0..sx-1, 0..sy-1, 0..sz-1] (later ops overwrite; k="0" carves):
@@ -103,7 +103,7 @@ RULES:
   * buildings: house ~92x76x84; camp ~112x94x94; market ~104x74x82; granary ~96x102x96; forge ~108x112x90; barracks ~126x96x88; watchtower ~100x160x100 (taller & wider than walls); palace ~184x178x144; bridge X-axis [200,30,96] offset[-100,0,-48].
   * walls/gates (EXACT tile span & axis): wall_h (SE-NW) X-axis [164,74,32] offset[-82,0,-16]; wall_v (SW-NE) Z-axis [32,74,164] offset[-16,0,-82]; wall_corner L-junction [104,78,104] offset[-24,0,-24]; palisade X-axis [128,54,22] offset[-64,0,-11]; gatehouse X-axis [276,168,70] offset[-138,0,-35] locking flush with 74-tall walls.
 - "parts" MUST be an object of named rigid parts (never 1 merged mesh, never array). Optional "parent":"partName" attaches articulated sub-parts (e.g. turret->barrel) so they inherit parent transforms.
-- Animation: set "animPreset":"prop_sway" (or provide "animations":{"idle":...}). Use multi-tone shading (dark underside, mid body, bright top).`;
+- Animation: set "animPreset":"prop_sway" (or provide "animations":{"rest":...}). Use multi-tone shading (dark underside, mid body, bright top).`;
 
 export const VOXEL_EDIT_PATCH_PREFIX = `EDIT MODE (PATCH ONLY - DO NOT RETURN UNCHANGED PARTS):
 Return ONLY a compact JSON patch with changed fields:
@@ -178,7 +178,7 @@ export function validateCharacter(c: VoxelCharacter, kind: VoxelAssetKind = 'cha
     height = Math.max(height, (part.offset?.[1] ?? 0) + sy);
   }
   // ponytail: no height cap (large monsters are allowed); add a size limit only if bake perf becomes an issue.
-  const requiredAnims = kind === 'prop' ? (['idle'] as const) : REQUIRED_ANIMS;
+  const requiredAnims: readonly string[] = kind === 'prop' ? [] : REQUIRED_ANIMS;
   for (const anim of requiredAnims) {
     if (!c.animations?.[anim]) errors.push(`animasi wajib hilang: ${anim}`);
     else if (!c.animations[anim].tracks || Object.keys(c.animations[anim].tracks).length === 0) {
@@ -405,7 +405,7 @@ function buildAnimPreset(preset: string, parts: Record<string, VoxelPart>): Reco
       const sign = idx % 2 === 0 ? 1 : -1;
       tracks[k] = [[0, [0, 0, 0]], [0.25, [2 * sign, 0, 3 * sign]], [0.5, [0, 0, 0]], [0.75, [-2 * sign, 0, -3 * sign]], [1, [0, 0, 0]]];
     });
-    return { idle: { duration: 2.4, loop: true, tracks } };
+    return { rest: { duration: 2.4, loop: true, tracks } };
   }
   const isCaster = p.includes('caster') || p.includes('mage');
   const hasWeapon = 'weaponR' in parts;
@@ -605,12 +605,12 @@ export function repairCharacter(input: unknown, kind: VoxelAssetKind = 'characte
     ? buildAnimPreset(presetStr, parts)
     : {};
   for (const [name, clip] of Object.entries(presetClips)) animations[name] = clip;
-  for (const [name, clip] of Object.entries(raw.animations ?? {})) animations[name] = sanitizeClip(name, clip);
-  // Alias klip authored lama → baru (tema lama: idle=berdiri, walk=jalan):
-  // rest/move dipakai game, nama lama tetap diterima.
-  if (!animations.move && animations.walk) animations.move = animations.walk;
-  if (!animations.rest && animations.idle) animations.rest = animations.idle;
-  for (const req of kind === 'prop' ? (['idle'] as const) : REQUIRED_ANIMS) {
+  for (const [name, clip] of Object.entries(raw.animations ?? {})) {
+    animations[name] = sanitizeClip(name, clip);
+  }
+  // Pohon/bangunan/prop tidak wajib punya klip animasi.
+  const requiredAnimsRepair: readonly string[] = kind === 'prop' ? [] : REQUIRED_ANIMS;
+  for (const req of requiredAnimsRepair) {
     if (!animations[req]) { animations[req] = sanitizeClip(req, null); fixes.push(`animasi ${req} dibuat kosong`); }
   }
   const rig: VoxelCharacter['rig'] =
@@ -866,7 +866,7 @@ export function buildCavalrySample(variant: CavalryVariant): VoxelCharacter {
     kf([[0, [0, 0, 0], [0, 0, 0]], [0.25, [0, 0, 0], [0, amp, 0]], [0.5, [0, 0, 0], [0, 0, 0]], [0.75, [0, 0, 0], [0, amp, 0]], [1, [0, 0, 0], [0, 0, 0]]]);
 
   const animations: Record<string, VoxelAnimClip> = {
-    idle: {
+    rest: {
       duration: 1.8, loop: true,
       tracks: {
         horseBody: kf([[0, [0, 0, 0], [0, 0, 0]], [0.5, [0, 0, 0], [0, 0.18, 0]], [1, [0, 0, 0], [0, 0, 0]]]),
@@ -880,7 +880,7 @@ export function buildCavalrySample(variant: CavalryVariant): VoxelCharacter {
         weaponR: kf([[0, [0, 0, 0]], [0.5, [-8, 0, 0]], [1, [0, 0, 0]]]),
       },
     },
-    walk: {
+    move: {
       duration: 0.7, loop: true,
       tracks: {
         legFL: trot(false), legBR: trot(false), legFR: trot(true), legBL: trot(true),
@@ -1066,7 +1066,7 @@ export function buildSampleCharacter(variant: SampleVariant = 'spearman'): Voxel
 
   const kf = (rows: [number, VoxelVec3, VoxelVec3?][]): VoxelKeyframe[] => rows as VoxelKeyframe[];
   const animations: Record<string, VoxelAnimClip> = {
-    idle: {
+    rest: {
       duration: 1.6, loop: true,
       tracks: {
         torso: kf([[0, [1, 0, 0], [0, 0, 0]], [0.5, [5, 0, 0], [0, 0.35, 0]], [1, [1, 0, 0], [0, 0, 0]]]),
@@ -1076,7 +1076,7 @@ export function buildSampleCharacter(variant: SampleVariant = 'spearman'): Voxel
         weaponR: kf([[0, [0, 0, 0]], [0.5, [-8, 0, 0]], [1, [0, 0, 0]]]),
       },
     },
-    walk: {
+    move: {
       duration: 0.8, loop: true,
       tracks: {
         pelvis: kf([[0, [0, 4, 0], [0, 0, 0]], [0.25, [0, 0, 0], [0, 0.35, 0]], [0.5, [0, -4, 0], [0, 0, 0]], [0.75, [0, 0, 0], [0, 0.35, 0]], [1, [0, 4, 0], [0, 0, 0]]]),
@@ -1372,7 +1372,7 @@ export function buildPropSample(variant: PropSampleVariant): VoxelCharacter {
       [1, rotAt(0)[0], rotAt(0)[1]],
     ]);
   };
-  const staticIdle = (parts: string[]): Record<string, VoxelKeyframe[]> =>
+  const staticRest = (parts: string[]): Record<string, VoxelKeyframe[]> =>
     Object.fromEntries(parts.map((p) => [p, kf([[0, [0, 0, 0]], [1, [0, 0, 0]]])]));
 
   // ---- Trees: Tall, lush multi-tree woodland groves at native 1:1 10cm voxel scale ----
@@ -1452,7 +1452,7 @@ export function buildPropSample(variant: PropSampleVariant): VoxelCharacter {
       name: 'Pine Grove (10cm)',
       palette: pal,
       parts,
-      animations: { idle: { duration: 2.4, loop: true, tracks } },
+      animations: { rest: { duration: 2.4, loop: true, tracks } },
     };
   }
 
@@ -1546,7 +1546,7 @@ export function buildPropSample(variant: PropSampleVariant): VoxelCharacter {
       name: 'Sakura Grove (10cm)',
       palette: pal,
       parts,
-      animations: { idle: { duration: 2.6, loop: true, tracks } },
+      animations: { rest: { duration: 2.6, loop: true, tracks } },
     };
   }
 
@@ -1627,7 +1627,7 @@ export function buildPropSample(variant: PropSampleVariant): VoxelCharacter {
       name: 'Broadleaf Forest (10cm)',
       palette: pal,
       parts,
-      animations: { idle: { duration: 2.5, loop: true, tracks } },
+      animations: { rest: { duration: 2.5, loop: true, tracks } },
     };
   }
 
@@ -1691,7 +1691,7 @@ export function buildPropSample(variant: PropSampleVariant): VoxelCharacter {
       name: 'Deadwood Grove (10cm)',
       palette: pal,
       parts,
-      animations: { idle: { duration: 2.8, loop: true, tracks } },
+      animations: { rest: { duration: 2.8, loop: true, tracks } },
     };
   }
 
@@ -1723,7 +1723,7 @@ export function buildPropSample(variant: PropSampleVariant): VoxelCharacter {
           }),
         },
       },
-      animations: { idle: { duration: 1.7, loop: true, tracks: { blades: windSway(tall ? 4 : 3) } } },
+      animations: { rest: { duration: 1.7, loop: true, tracks: { blades: windSway(tall ? 4 : 3) } } },
     };
   }
 
@@ -1735,7 +1735,7 @@ export function buildPropSample(variant: PropSampleVariant): VoxelCharacter {
         name: 'Small Rock (10cm)',
         palette: rockPalette,
         parts: { rock: { size: [5, 3, 4], pivot: [0, 0, 0], offset: [-2, 0, -2], layers: blob(5, 3, 4, rockFill(2)) } },
-        animations: { idle: { duration: 1, loop: true, tracks: staticIdle(['rock']) } },
+        animations: { rest: { duration: 1, loop: true, tracks: staticRest(['rock']) } },
       };
     }
     if (variant === 'rockCluster') {
@@ -1747,7 +1747,7 @@ export function buildPropSample(variant: PropSampleVariant): VoxelCharacter {
           rockB: { size: [5, 4, 4], pivot: [4, 0, 0], offset: [2, 0, -2], layers: blob(5, 4, 4, rockFill(3)) },
           pebble: { size: [4, 3, 4], pivot: [0, 0, 3], offset: [-2, 0, 1], layers: blob(4, 3, 4, rockFill(2)) },
         },
-        animations: { idle: { duration: 1, loop: true, tracks: staticIdle(['rockA', 'rockB', 'pebble']) } },
+        animations: { rest: { duration: 1, loop: true, tracks: staticRest(['rockA', 'rockB', 'pebble']) } },
       };
     }
     return {
@@ -1765,7 +1765,7 @@ export function buildPropSample(variant: PropSampleVariant): VoxelCharacter {
           }),
         },
       },
-      animations: { idle: { duration: 1, loop: true, tracks: staticIdle(['rock']) } },
+      animations: { rest: { duration: 1, loop: true, tracks: staticRest(['rock']) } },
     };
   }
 
@@ -1815,11 +1815,11 @@ export function buildPropSample(variant: PropSampleVariant): VoxelCharacter {
         smoke: smoke.toPart([28, 78, -14]),
       },
       animations: {
-        idle: {
+        rest: {
           duration: 2.2, loop: true,
           tracks: {
             smoke: kf([[0, [0, 0, 0], [0, 0, 0]], [0.5, [0, 0, 6], [0.5, 4, 0]], [1, [0, 0, 0], [1, 8, 0]]]),
-            ...staticIdle(['base', 'roof', 'chimney']),
+            ...staticRest(['base', 'roof', 'chimney']),
           },
         },
       },
@@ -1868,7 +1868,7 @@ export function buildPropSample(variant: PropSampleVariant): VoxelCharacter {
       name: horiz ? 'Stone Wall SE-NW (10cm)' : 'Stone Wall SW-NE (10cm)',
       palette: wallPal,
       parts: { wall: g.toPart([0, 0, 0]) },
-      animations: { idle: { duration: 1, loop: true, tracks: staticIdle(['wall']) } },
+      animations: { rest: { duration: 1, loop: true, tracks: staticRest(['wall']) } },
     };
   }
 
@@ -1915,7 +1915,7 @@ export function buildPropSample(variant: PropSampleVariant): VoxelCharacter {
       name: 'Stone Wall Corner (10cm)',
       palette: wallPal,
       parts: { corner: g.toPart([0, 0, 0]) },
-      animations: { idle: { duration: 1, loop: true, tracks: staticIdle(['corner']) } },
+      animations: { rest: { duration: 1, loop: true, tracks: staticRest(['corner']) } },
     };
   }
 
@@ -1951,7 +1951,7 @@ export function buildPropSample(variant: PropSampleVariant): VoxelCharacter {
       name: 'Timber Palisade (10cm)',
       palette: pal,
       parts: { logs: g.toPart([0, 0, 0]) },
-      animations: { idle: { duration: 1, loop: true, tracks: staticIdle(['logs']) } },
+      animations: { rest: { duration: 1, loop: true, tracks: staticRest(['logs']) } },
     };
   }
 
@@ -2030,11 +2030,11 @@ export function buildPropSample(variant: PropSampleVariant): VoxelCharacter {
       banner: banner.toPart([22, 140, 0]),
     },
     animations: {
-      idle: {
+      rest: {
         duration: 1.8, loop: true,
         tracks: {
           banner: kf([[0, [0, 0, 0]], [0.25, [0, 14, 3]], [0.5, [0, 0, 0]], [0.75, [0, -10, -3]], [1, [0, 0, 0]]]),
-          ...staticIdle(['bastion', 'cabin', 'roof']),
+          ...staticRest(['bastion', 'cabin', 'roof']),
         },
       },
     },
@@ -2046,7 +2046,7 @@ export type StructureSampleVariant = 'gate' | 'barracks' | 'granary' | 'forge' |
 /** Built-in structure & siege specimens — ALL authored strictly at 1:1 10cm voxel resolution! */
 export function buildStructureSample(variant: StructureSampleVariant): VoxelCharacter {
   const kf = (rows: [number, VoxelVec3, VoxelVec3?][]): VoxelKeyframe[] => rows as VoxelKeyframe[];
-  const staticIdle = (parts: string[]): Record<string, VoxelKeyframe[]> =>
+  const staticRest = (parts: string[]): Record<string, VoxelKeyframe[]> =>
     Object.fromEntries(parts.map((p) => [p, kf([[0, [0, 0, 0]], [1, [0, 0, 0]]])]));
 
   // ---- Stone Gatehouse (27.6m wide, 16.8m tall, locking flush with 7.4m walls +64 & +160!) ----
@@ -2158,11 +2158,11 @@ export function buildStructureSample(variant: StructureSampleVariant): VoxelChar
         banner: banner.toPart([58, 152, 0]),
       },
       animations: {
-        idle: {
+        rest: {
           duration: 1.7, loop: true,
           tracks: {
             banner: kf([[0, [0, 0, 0]], [0.5, [0, 14, 3]], [1, [0, 0, 0]]]),
-            ...staticIdle(['wingL', 'wingR', 'bastionL', 'bastionR', 'archBridge', 'doors', 'pavilion', 'roof']),
+            ...staticRest(['wingL', 'wingR', 'bastionL', 'bastionR', 'archBridge', 'doors', 'pavilion', 'roof']),
           },
         },
       },
@@ -2207,9 +2207,9 @@ export function buildStructureSample(variant: StructureSampleVariant): VoxelChar
       palette: pal,
       parts: { base: base.toPart([0, 22, 0]), roof: roof.toPart([0, 52, 0]), flag: flag.toPart([44, 78, 0]) },
       animations: {
-        idle: {
+        rest: {
           duration: 1.8, loop: true,
-          tracks: { flag: kf([[0, [0, 0, 0]], [0.5, [0, 15, 3]], [1, [0, 0, 0]]]), ...staticIdle(['base', 'roof']) },
+          tracks: { flag: kf([[0, [0, 0, 0]], [0.5, [0, 15, 3]], [1, [0, 0, 0]]]), ...staticRest(['base', 'roof']) },
         },
       },
     };
@@ -2260,7 +2260,7 @@ export function buildStructureSample(variant: StructureSampleVariant): VoxelChar
         ladder: ladder.toPart([0, 0, 44]),
         roof: roof.toPart([0, 68, 0]),
       },
-      animations: { idle: { duration: 1, loop: true, tracks: staticIdle(['stilts', 'silo', 'ladder', 'roof']) } },
+      animations: { rest: { duration: 1, loop: true, tracks: staticRest(['stilts', 'silo', 'ladder', 'roof']) } },
     };
   }
 
@@ -2318,12 +2318,12 @@ export function buildStructureSample(variant: StructureSampleVariant): VoxelChar
         smoke: smoke.toPart([27, 100, -17]),
       },
       animations: {
-        idle: {
+        rest: {
           duration: 2.0, loop: true,
           tracks: {
             smoke: kf([[0, [0, 0, 0], [0, 0, 0]], [0.5, [0, 0, 5], [0.5, 4, 0]], [1, [0, 0, 0], [1, 8, 0]]]),
             forgeFire: kf([[0, [0, 0, 0]], [0.25, [0, 0, 4]], [0.5, [0, 0, -3]], [0.75, [0, 0, 4]], [1, [0, 0, 0]]]),
-            ...staticIdle(['base', 'roof', 'chimney']),
+            ...staticRest(['base', 'roof', 'chimney']),
           },
         },
       },
@@ -2381,9 +2381,9 @@ export function buildStructureSample(variant: StructureSampleVariant): VoxelChar
         pennant: pennant.toPart([-32, 60, 36]),
       },
       animations: {
-        idle: {
+        rest: {
           duration: 1.7, loop: true,
-          tracks: { pennant: kf([[0, [0, 0, 0]], [0.5, [0, 16, 4]], [1, [0, 0, 0]]]), ...staticIdle(['frame', 'counter', 'canopy']) },
+          tracks: { pennant: kf([[0, [0, 0, 0]], [0.5, [0, 16, 4]], [1, [0, 0, 0]]]), ...staticRest(['frame', 'counter', 'canopy']) },
         },
       },
     };
@@ -2462,12 +2462,12 @@ export function buildStructureSample(variant: StructureSampleVariant): VoxelChar
         lanternR: makeLantern(48),
       },
       animations: {
-        idle: {
+        rest: {
           duration: 2.2, loop: true,
           tracks: {
             lanternL: kf([[0, [0, 0, -5]], [0.5, [0, 0, 5]], [1, [0, 0, -5]]]),
             lanternR: kf([[0, [0, 0, 5]], [0.5, [0, 0, -5]], [1, [0, 0, 5]]]),
-            ...staticIdle(['platform', 'hall', 'roof1', 'tier2', 'roof2']),
+            ...staticRest(['platform', 'hall', 'roof1', 'tier2', 'roof2']),
           },
         },
       },
@@ -2519,9 +2519,9 @@ export function buildStructureSample(variant: StructureSampleVariant): VoxelChar
         flag: flag.toPart([43, 80, 25]),
       },
       animations: {
-        idle: {
+        rest: {
           duration: 1.6, loop: true,
-          tracks: { flag: kf([[0, [0, 0, 0]], [0.5, [0, 16, 3]], [1, [0, 0, 0]]]), ...staticIdle(['tent', 'flagPole', 'crate']) },
+          tracks: { flag: kf([[0, [0, 0, 0]], [0.5, [0, 16, 3]], [1, [0, 0, 0]]]), ...staticRest(['tent', 'flagPole', 'crate']) },
         },
       },
     };
@@ -2568,7 +2568,7 @@ export function buildStructureSample(variant: StructureSampleVariant): VoxelChar
       name: 'Flat Wide Stone Bridge (10cm)',
       palette: pal,
       parts: { bridge: g.toPart([0, 0, 0]) },
-      animations: { idle: { duration: 1, loop: true, tracks: staticIdle(['bridge']) } },
+      animations: { rest: { duration: 1, loop: true, tracks: staticRest(['bridge']) } },
     };
   }
 
@@ -2653,7 +2653,7 @@ export function buildStructureSample(variant: StructureSampleVariant): VoxelChar
       palette: pal,
       parts: { field: g.toPart([0, 0, 0]) },
       animations: {
-        idle: { duration: 2.2, loop: true, tracks: { field: kf([[0, [0, 0, 0]], [0.5, [0.4, 0, 0.4]], [1, [0, 0, 0]]]) } },
+        rest: { duration: 2.2, loop: true, tracks: { field: kf([[0, [0, 0, 0]], [0.5, [0.4, 0, 0.4]], [1, [0, 0, 0]]]) } },
       },
     };
   }
@@ -2737,7 +2737,7 @@ export function buildStructureSample(variant: StructureSampleVariant): VoxelChar
         sling: sling.toPart([0, 53, 43]),
       },
       animations: {
-        idle: {
+        rest: {
           duration: 2.6, loop: true,
           tracks: {
             base: kf([[0, [0, 0, 0]], [1, [0, 0, 0]]]),
@@ -2814,8 +2814,8 @@ export function buildStructureSample(variant: StructureSampleVariant): VoxelChar
       lights: { L: { glow: 1.5 } },
       parts,
       animations: {
-        idle: { duration: 1.2, loop: true, tracks: { torso: kf([[0, [0, 0, 0]], [0.5, [0, 0, 0], [0, 0.3, 0]], [1, [0, 0, 0]]]) } },
-        walk: {
+        rest: { duration: 1.2, loop: true, tracks: { torso: kf([[0, [0, 0, 0]], [0.5, [0, 0, 0], [0, 0.3, 0]], [1, [0, 0, 0]]]) } },
+        move: {
           duration: 0.65,
           loop: true,
           tracks: {
@@ -2869,7 +2869,7 @@ export function buildStructureSample(variant: StructureSampleVariant): VoxelChar
       palette: pal,
       parts: { base: base.toPart([0, 0, 0]), bow: bow.toPart([0, 18, 12]) },
       animations: {
-        idle: { duration: 1.0, loop: true, tracks: { bow: kf([[0, [0, 0, 0]], [0.5, [-2, 0, 0]], [1, [0, 0, 0]]]) } },
+        rest: { duration: 1.0, loop: true, tracks: { bow: kf([[0, [0, 0, 0]], [0.5, [-2, 0, 0]], [1, [0, 0, 0]]]) } },
         attack: { duration: 0.7, loop: false, tracks: { bow: kf([[0, [0, 0, 0], [0, 0, -2]], [0.4, [0, 0, 0], [0, 0, 3]], [1, [0, 0, 0], [0, 0, 0]]]) } },
       },
     };
@@ -2967,7 +2967,7 @@ export function buildAssetById(registryId: string): VoxelCharacter | null {
         name: 'Mars Sand-Crawler',
         palette: { '1': '#7D4D3A', '2': '#543225', '3': '#A36D52', '4': '#382018' },
         parts: { crawler: g.toPart([0, 0, 0]) },
-        animations: { idle: { duration: 1, loop: true, tracks: { crawler: [[0, [0, 0, 0]]] } } },
+        animations: { rest: { duration: 1, loop: true, tracks: { crawler: [[0, [0, 0, 0]]] } } },
       };
     }
     case 'fauna.aerial_scout': {
@@ -2981,7 +2981,7 @@ export function buildAssetById(registryId: string): VoxelCharacter | null {
         name: 'Colony Recon Drone',
         palette: { '1': '#C8C5BE', '2': '#5C6470', '5': '#969CA6', '6': '#6997AD' },
         parts: { drone: g.toPart([0, 0, 0]) },
-        animations: { idle: { duration: 1, loop: true, tracks: { drone: [[0, [0, 0, 0]]] } } },
+        animations: { rest: { duration: 1, loop: true, tracks: { drone: [[0, [0, 0, 0]]] } } },
       };
     }
     case 'fauna.critter_small': {
@@ -3005,7 +3005,7 @@ export function buildAssetById(registryId: string): VoxelCharacter | null {
         palette: { '1': '#5C8A47', '2': '#7BA85D', '3': '#3E5E30', '4': '#1E2418' },
         parts: { lizard: g.toPart([0, 0, 0]) },
         animations: {
-          idle: {
+          rest: {
             duration: 0.6,
             loop: true,
             tracks: {
@@ -3016,7 +3016,7 @@ export function buildAssetById(registryId: string): VoxelCharacter | null {
       };
     }
     case 'fauna.herbivore_med': {
-      // Graceful chestnut deer (Kijang) with articulated legs & head for 4-dir walking animation
+      // Graceful chestnut deer (Kijang) with articulated legs & head for 4-dir moving animation
       const bodyG = createVoxelGrid(8, 10, 14, -4, 0, -7);
       bodyG.box(2, 5, 2, 5, 8, 9, '1');
       bodyG.box(3, 5, 3, 4, 5, 8, '4');
@@ -3046,7 +3046,7 @@ export function buildAssetById(registryId: string): VoxelCharacter | null {
           leg_br: legBR.toPart([1.5, 4.5, -4]),
         },
         animations: {
-          idle: {
+          rest: {
             duration: 0.7,
             loop: true,
             tracks: {
@@ -3077,7 +3077,7 @@ export function buildAssetById(registryId: string): VoxelCharacter | null {
         palette: { '1': '#B84A27', '2': '#263342', '3': '#E6B85C', '4': '#D93426', '5': '#C49A45' },
         parts: { fowl: g.toPart([0, 0, 0]) },
         animations: {
-          idle: {
+          rest: {
             duration: 0.55,
             loop: true,
             tracks: {
@@ -3103,7 +3103,7 @@ export function buildAssetById(registryId: string): VoxelCharacter | null {
         palette: { '1': '#FFF2A6', '2': '#FF8C24', '3': '#D93D1A' },
         lights: { '1': { glow: 1.5 }, '2': { glow: 1.45 }, '3': { glow: 1.32 } },
         parts: { fire: g.toPart([0, 0, 0]) },
-        animations: { idle: { duration: 1, loop: true, tracks: { fire: [[0, [0, 0, 0]]] } } },
+        animations: { rest: { duration: 1, loop: true, tracks: { fire: [[0, [0, 0, 0]]] } } },
       };
     }
     case 'fx.smoke': {
@@ -3124,7 +3124,7 @@ export function buildAssetById(registryId: string): VoxelCharacter | null {
         name: 'Voxel Smoke',
         palette: { '1': '#635E59', '2': '#45413D', '3': '#7D7770' },
         parts: { smoke: g.toPart([0, 0, 0]) },
-        animations: { idle: { duration: 1, loop: true, tracks: { smoke: [[0, [0, 0, 0]]] } } },
+        animations: { rest: { duration: 1, loop: true, tracks: { smoke: [[0, [0, 0, 0]]] } } },
       };
     }
     default: return null;
@@ -3220,8 +3220,8 @@ export function buildMarsAssetById(rawRegistryId: string): VoxelCharacter | null
           weaponR: riderWeapon.toPart([-5, 10, 1]),
         },
         animations: {
-          idle: { duration: 1.2, loop: true, tracks: { ev: [[0, [0, 0, 0]]], torso: [[0, [0, 0, 0]]], head: [[0, [0, 0, 0]]], weaponR: [[0, [0, 0, 0]]] } },
-          walk: { duration: 0.5, loop: true, tracks: { ev: [[0, [0, 0, 0], [0, 0, 0]], [0.5, [0, 0, 0], [0, 0.5, 0]], [1, [0, 0, 0], [0, 0, 0]]], torso: [[0, [0, 0, 0]]], head: [[0, [0, 0, 0]]], weaponR: [[0, [0, 0, 0]]] } },
+          rest: { duration: 1.2, loop: true, tracks: { ev: [[0, [0, 0, 0]]], torso: [[0, [0, 0, 0]]], head: [[0, [0, 0, 0]]], weaponR: [[0, [0, 0, 0]]] } },
+          move: { duration: 0.5, loop: true, tracks: { ev: [[0, [0, 0, 0], [0, 0, 0]], [0.5, [0, 0, 0], [0, 0.5, 0]], [1, [0, 0, 0], [0, 0, 0]]], torso: [[0, [0, 0, 0]]], head: [[0, [0, 0, 0]]], weaponR: [[0, [0, 0, 0]]] } },
           attack: { duration: 0.5, loop: false, tracks: { ev: [[0, [0, 0, 0]]], torso: [[0, [0, 0, 0]]], head: [[0, [0, 0, 0]]], weaponR: [[0, [0, 0, 0]], [0.5, [-25, 0, 0]], [1, [0, 0, 0]]] } },
           death: { duration: 0.6, loop: false, tracks: { ev: [[0, [0, 0, 0]], [1, [0, 0, 12], [0, -2, 0]]], torso: [[0, [0, 0, 0]], [1, [20, 0, 20]]], head: [[0, [0, 0, 0]]], weaponR: [[0, [0, 0, 0]]] } },
         },
@@ -3299,7 +3299,7 @@ export function buildMarsAssetById(rawRegistryId: string): VoxelCharacter | null
       palette: { '1': '#5C6470', '2': '#6C7582', '3': '#414854', '4': '#232830', '5': '#B8B5AD', '6': '#6997AD' },
       parts: { tank: g.toPart([0, 0, 0]) },
       animations: {
-        idle: { duration: 1, loop: true, tracks: { tank: [[0, [0, 0, 0]]] } },
+        rest: { duration: 1, loop: true, tracks: { tank: [[0, [0, 0, 0]]] } },
         attack: { duration: 0.7, loop: false, tracks: { tank: [[0, [0, 0, 0]], [0.25, [-4, 0, 0], [0, 0, -2]], [1, [0, 0, 0]]] } },
       },
     };
@@ -3322,7 +3322,7 @@ export function buildMarsAssetById(rawRegistryId: string): VoxelCharacter | null
       lights: { '6': { glow: 1.4 } },
       parts: { cannon: g.toPart([0, 0, 0]) },
       animations: {
-        idle: { duration: 1, loop: true, tracks: { cannon: [[0, [0, 0, 0]]] } },
+        rest: { duration: 1, loop: true, tracks: { cannon: [[0, [0, 0, 0]]] } },
         attack: { duration: 0.6, loop: false, tracks: { cannon: [[0, [0, 0, 0]], [0.3, [0, 0, 0], [0, 0, -3]], [1, [0, 0, 0]]] } },
       },
     };
@@ -3387,7 +3387,7 @@ export function buildMarsAssetById(rawRegistryId: string): VoxelCharacter | null
       palette: { '1': '#5C6470', '2': '#414854', '3': '#2B313B', '5': '#B8B5AD', '6': '#69B8CF', '7': '#E89B3C' },
       lights: { '6': { glow: 1.42 }, '7': { glow: 1.55, blink: [2, 2] } },
       parts: { wall: g.toPart([0, 0, 0]) },
-      animations: { idle: { duration: 1, loop: true, tracks: { wall: [[0, [0, 0, 0]]] } } },
+      animations: { rest: { duration: 1, loop: true, tracks: { wall: [[0, [0, 0, 0]]] } } },
     };
   }
 
@@ -3406,7 +3406,7 @@ export function buildMarsAssetById(rawRegistryId: string): VoxelCharacter | null
       palette: { '1': '#5C6470', '2': '#414854', '5': '#B8B5AD', '6': '#69B8CF', '7': '#E89B3C' },
       lights: { '6': { glow: 1.42 }, '7': { glow: 1.55, blink: [2, 2] } },
       parts: { corner: g.toPart([0, 0, 0]) },
-      animations: { idle: { duration: 1, loop: true, tracks: { corner: [[0, [0, 0, 0]]] } } },
+      animations: { rest: { duration: 1, loop: true, tracks: { corner: [[0, [0, 0, 0]]] } } },
     };
   }
 
@@ -3445,7 +3445,7 @@ export function buildMarsAssetById(rawRegistryId: string): VoxelCharacter | null
       palette: { '1': '#C8C5BE', '2': '#5C6470', '3': '#414854', '4': '#232830', '5': '#969CA6', '6': '#69B8CF', '7': '#E89B3C' },
       lights: { '6': { glow: 1.45 }, '7': { glow: 1.55, blink: [2, 2] } },
       parts: { dome: g.toPart([0, 0, 0]) },
-      animations: { idle: { duration: 1, loop: true, tracks: { dome: [[0, [0, 0, 0]]] } } },
+      animations: { rest: { duration: 1, loop: true, tracks: { dome: [[0, [0, 0, 0]]] } } },
     };
   }
 
@@ -3465,7 +3465,7 @@ export function buildMarsAssetById(rawRegistryId: string): VoxelCharacter | null
       palette: { '1': '#C8C5BE', '2': '#5C6470', '3': '#2B313B', '5': '#969CA6', '6': '#69B8CF', '7': '#E89B3C' },
       lights: { '6': { glow: 1.5 }, '7': { glow: 1.55, blink: [2, 2] } },
       parts: { turret: g.toPart([0, 0, 0]) },
-      animations: { idle: { duration: 1, loop: true, tracks: { turret: [[0, [0, 0, 0]]] } } },
+      animations: { rest: { duration: 1, loop: true, tracks: { turret: [[0, [0, 0, 0]]] } } },
     };
   }
 
@@ -3488,7 +3488,7 @@ export function buildMarsAssetById(rawRegistryId: string): VoxelCharacter | null
       name: 'Solar Array Grid',
       palette: { '1': '#324B6E', '2': '#3E5C82', '4': '#6C7582', '5': '#B8B5AD', '6': '#414854' },
       parts: { solar: g.toPart([0, 0, 0]) },
-      animations: { idle: { duration: 1, loop: true, tracks: { solar: [[0, [0, 0, 0]]] } } },
+      animations: { rest: { duration: 1, loop: true, tracks: { solar: [[0, [0, 0, 0]]] } } },
     };
   }
 
@@ -3506,7 +3506,7 @@ export function buildMarsAssetById(rawRegistryId: string): VoxelCharacter | null
       palette: { '1': '#5C6470', '2': '#414854', '4': '#232830', '6': '#69B8CF', '7': '#E89B3C' },
       lights: { '6': { glow: 1.45 }, '7': { glow: 1.55, blink: [2, 2] } },
       parts: { gate: g.toPart([0, 0, 0]) },
-      animations: { idle: { duration: 1, loop: true, tracks: { gate: [[0, [0, 0, 0]]] } } },
+      animations: { rest: { duration: 1, loop: true, tracks: { gate: [[0, [0, 0, 0]]] } } },
     };
   }
 
@@ -3527,7 +3527,7 @@ export function buildMarsAssetById(rawRegistryId: string): VoxelCharacter | null
       palette: { '1': '#C8C5BE', '2': '#5C6470', '3': '#2B313B', '5': '#969CA6', '6': '#69B8CF' },
       lights: { '6': { glow: 1.42 }, ...(!isPod ? { '5': { glow: 1.45, blink: [2, 2] } } : {}) },
       parts: { hab: g.toPart([0, 0, 0]) },
-      animations: { idle: { duration: 1, loop: true, tracks: { hab: [[0, [0, 0, 0]]] } } },
+      animations: { rest: { duration: 1, loop: true, tracks: { hab: [[0, [0, 0, 0]]] } } },
     };
   }
 
@@ -3544,7 +3544,7 @@ export function buildMarsAssetById(rawRegistryId: string): VoxelCharacter | null
       palette: { '1': '#6C7582', '2': '#414854', '3': '#2B313B', '7': '#E89B3C' },
       lights: { '7': { glow: 1.5, blink: [2, 2] } },
       parts: { forge: g.toPart([0, 0, 0]) },
-      animations: { idle: { duration: 1, loop: true, tracks: { forge: [[0, [0, 0, 0]]] } } },
+      animations: { rest: { duration: 1, loop: true, tracks: { forge: [[0, [0, 0, 0]]] } } },
     };
   }
 
@@ -3566,7 +3566,7 @@ export function buildMarsAssetById(rawRegistryId: string): VoxelCharacter | null
       name: 'Hydroponics Bio-Dome',
       palette: { '1': '#C8C5BE', '2': '#5C6470', '6': '#6997AD', '8': '#557A5E' },
       parts: { bio: g.toPart([0, 0, 0]) },
-      animations: { idle: { duration: 1, loop: true, tracks: { bio: [[0, [0, 0, 0]]] } } },
+      animations: { rest: { duration: 1, loop: true, tracks: { bio: [[0, [0, 0, 0]]] } } },
     };
   }
 
@@ -3582,7 +3582,7 @@ export function buildMarsAssetById(rawRegistryId: string): VoxelCharacter | null
       palette: { '1': '#C8C5BE', '3': '#414854', '6': '#69B8CF', '7': '#E89B3C' },
       lights: { '6': { glow: 1.38 }, '7': { glow: 1.5, blink: [2, 2] } },
       parts: { pad: g.toPart([0, 0, 0]) },
-      animations: { idle: { duration: 1, loop: true, tracks: { pad: [[0, [0, 0, 0]]] } } },
+      animations: { rest: { duration: 1, loop: true, tracks: { pad: [[0, [0, 0, 0]]] } } },
     };
   }
 
@@ -3623,7 +3623,7 @@ export function buildMarsAssetById(rawRegistryId: string): VoxelCharacter | null
       palette: { '1': '#414854', '2': '#5C6470', '3': '#2B313B', '5': '#B8B5AD', '6': '#69B8CF', '7': '#E89B3C' },
       lights: { '6': { glow: 1.4 }, '7': { glow: 1.5, blink: [2, 2] } },
       parts: { bridge: g.toPart([0, 0, 0]) },
-      animations: { idle: { duration: 1, loop: true, tracks: { bridge: [[0, [0, 0, 0]]] } } },
+      animations: { rest: { duration: 1, loop: true, tracks: { bridge: [[0, [0, 0, 0]]] } } },
     };
   }
 
@@ -3658,7 +3658,7 @@ export function buildMarsAssetById(rawRegistryId: string): VoxelCharacter | null
         name: 'Mars Layered Mesa',
         palette: pal,
         parts: { rock: g.toPart([0, 0, 0]) },
-        animations: { idle: { duration: 1, loop: true, tracks: { rock: [[0, [0, 0, 0]]] } } },
+        animations: { rest: { duration: 1, loop: true, tracks: { rock: [[0, [0, 0, 0]]] } } },
       };
     }
 
@@ -3687,7 +3687,7 @@ export function buildMarsAssetById(rawRegistryId: string): VoxelCharacter | null
         name: 'Mars Canyon Butte',
         palette: pal,
         parts: { rock: g.toPart([0, 0, 0]) },
-        animations: { idle: { duration: 1, loop: true, tracks: { rock: [[0, [0, 0, 0]]] } } },
+        animations: { rest: { duration: 1, loop: true, tracks: { rock: [[0, [0, 0, 0]]] } } },
       };
     }
 
@@ -3716,7 +3716,7 @@ export function buildMarsAssetById(rawRegistryId: string): VoxelCharacter | null
         name: 'Mars Basalt Monoliths',
         palette: pal,
         parts: { rock: g.toPart([0, 0, 0]) },
-        animations: { idle: { duration: 1, loop: true, tracks: { rock: [[0, [0, 0, 0]]] } } },
+        animations: { rest: { duration: 1, loop: true, tracks: { rock: [[0, [0, 0, 0]]] } } },
       };
     }
 
@@ -3737,7 +3737,7 @@ export function buildMarsAssetById(rawRegistryId: string): VoxelCharacter | null
       name: 'Mars Crater Outcrop',
       palette: pal,
       parts: { rock: g.toPart([0, 0, 0]) },
-      animations: { idle: { duration: 1, loop: true, tracks: { rock: [[0, [0, 0, 0]]] } } },
+      animations: { rest: { duration: 1, loop: true, tracks: { rock: [[0, [0, 0, 0]]] } } },
     };
   }
 
@@ -3764,7 +3764,7 @@ export function buildMarsAssetById(rawRegistryId: string): VoxelCharacter | null
         '4': '#6B4837', // rust base
       },
       parts: { flora: g.toPart([0, 0, 0]) },
-      animations: { idle: { duration: 1, loop: true, tracks: { flora: [[0, [0, 0, 0]]] } } },
+      animations: { rest: { duration: 1, loop: true, tracks: { flora: [[0, [0, 0, 0]]] } } },
     };
   }
 
@@ -3813,7 +3813,7 @@ export function buildVoxelBanner(isMars = false): VoxelCharacter {
       flag: flag.toPart([0, 22, 0]),
     },
     animations: {
-      idle: {
+      rest: {
         duration: 1.0,
         loop: true,
         tracks: {
@@ -3854,9 +3854,14 @@ function rotVec(v: V3, deg: V3): V3 {
 
 interface Pose { rot: V3; pos: V3 }
 
+/** Ambil klip animasi char berdasarkan nama (rest/move/attack/death). */
+export function resolveCharClip(char: VoxelCharacter, animName: string): VoxelAnimClip | undefined {
+  return char.animations?.[animName];
+}
+
 export function samplePose(char: VoxelCharacter, clipName: string, timeSec: number): Map<string, Pose> {
   const pose = new Map<string, Pose>();
-  const clip = char.animations?.[clipName];
+  const clip = resolveCharClip(char, clipName);
   if (!clip) return pose;
   const dur = Math.max(0.01, clip.duration || 1);
   let t = timeSec / dur;
@@ -3983,7 +3988,7 @@ export function resolveWorldPartTransforms(
 ): WorldPartTransform[] {
   const parts = char.parts ?? {};
   const pose = samplePose(char, anim, timeSec);
-  const clipTracks = char.animations?.[anim]?.tracks ?? {};
+  const clipTracks = resolveCharClip(char, anim)?.tracks ?? {};
   const yawMat = rotMatXYZ([0, char.flipFacing180 ? yawDeg + 180 : yawDeg, 0]);
   const hasExplicitFK =
     char.rig === 'fk' || Object.values(parts).some((p) => p.parent !== undefined);
@@ -5862,28 +5867,6 @@ export interface BakeResult {
   manifest: { spriteSize: number; cellWidth?: number; cellHeight?: number; pxPerVoxel?: number; cols: number; rows: number; frames: BakeManifestFrame[] };
 }
 
-function sampleClipPoseAt(clip: VoxelAnimClip, t: number): number[] {
-  const out: number[] = [];
-  for (const part of Object.keys(clip.tracks ?? {}).sort()) {
-    const keys = clip.tracks[part];
-    if (!keys?.length) continue;
-    const sorted = [...keys].sort((a, b) => a[0] - b[0]);
-    let a = sorted[0], b = sorted[sorted.length - 1];
-    for (let i = 0; i < sorted.length - 1; i++) {
-      if (t >= sorted[i][0] && t <= sorted[i + 1][0]) { a = sorted[i]; b = sorted[i + 1]; break; }
-    }
-    const span = b[0] - a[0];
-    const alpha = span > 1e-6 ? Math.max(0, Math.min(1, (t - a[0]) / span)) : 0;
-    for (let k = 0; k < 3; k++) out.push(a[1][k] + (b[1][k] - a[1][k]) * alpha);
-    // Posisi (kalau ada) ikut dibandingkan — fauna yang animasinya cuma naik-
-    // turun badan tetap memilih pasangan frame yang paling berbeda.
-    const ap = a[2] ?? [0, 0, 0];
-    const bp = b[2] ?? [0, 0, 0];
-    for (let k = 0; k < 3; k++) out.push(ap[k] + (bp[k] - ap[k]) * alpha);
-  }
-  return out;
-}
-
 function frameTimeRatio(
   anim: string,
   f: number,
@@ -5897,10 +5880,15 @@ function frameTimeRatio(
     return 0;
   }
   // Sampling KEYFRAME PERSIS (sinkron dengan editor/preview battleforge):
-  // bila jumlah keyframe klip == jumlah frame bake, frame i menampilkan
-  // keyframe i apa adanya — tanpa grid interpolasi dan tanpa offset fase.
-  // Dulu grid i/N tidak pernah menyentuh keyframe terakhir (t=1), sehingga
-  // pose terakhir hasil edit battleforge hilang dari bake.
+  // sumber kebenaran = daftar waktu keyframe klip (`clip.tracks`). Dipakai
+  // SAMA oleh Preview Bake dan Full Bake (keduanya lewat fungsi ini).
+  // - jumlah keyframe == jumlah frame bake → frame i = keyframe i apa adanya
+  //   (tanpa grid interpolasi, tanpa offset fase).
+  // - beda jumlah → INTERPOLASI (cara yang sama dengan generateInterpolatedClip
+  //   Battleforge): frame 1 = keyframe pertama asli, frame terakhir = keyframe
+  //   terakhir asli, frame tengah = interpolasi lurus di antaranya.
+  // - KECUALI klip loop (mis. move) dengan 2 frame: pakai frame 1 & 3 asli
+  //   (pose berlawanan) supaya jalan tetap terlihat saat loop 2 frame.
   if (clip?.tracks) {
     const kfTs = new Set<number>();
     for (const keys of Object.values(clip.tracks)) {
@@ -5909,27 +5897,23 @@ function frameTimeRatio(
         if (typeof t === 'number' && Number.isFinite(t)) kfTs.add(t);
       }
     }
-    if (kfTs.size === cols) {
-      const sorted = [...kfTs].sort((a, b) => a - b);
+    const sorted = [...kfTs].sort((a, b) => a - b);
+    const m = sorted.length;
+    if (m === cols) {
       return sorted[Math.max(0, Math.min(cols - 1, f))];
+    }
+    if (m >= 2) {
+      if (clip.loop && cols === 2) {
+        const idx = Math.min(m - 1, Math.round((f * m) / cols) % m);
+        const t = sorted[idx];
+        return ((t + phaseOffset) % 1 + 1) % 1;
+      }
+      const t0 = sorted[0];
+      const t1 = sorted[m - 1];
+      return t0 + (t1 - t0) * (cols > 1 ? f / (cols - 1) : 0);
     }
   }
   if (clip?.loop) {
-    // Loop 2 frame (walk fauna): siklus jalan punya 4 fase — fase 1 & 3 kaki
-    // merapat (netral), fase 2 & 4 langkah kaki berlawanan. Ambil pasangan
-    // (0.25, 0.75) = frame 2 & 4 kalau kontrasnya lebih kuat dari (0, 0.5),
-    // supaya 2 frame yang dibake adalah dua pose langkah, bukan pose diam.
-    // phaseOffset (bakeSettings tema) menggeser pasangan fase ini — diatur
-    // dari slider "Offset fase" Battleforge bila pasangan default terasa salah.
-    if (cols === 2 && clip.tracks) {
-      const p0a = sampleClipPoseAt(clip, 0), p0b = sampleClipPoseAt(clip, 0.5);
-      const p1a = sampleClipPoseAt(clip, 0.25), p1b = sampleClipPoseAt(clip, 0.75);
-      const diff = (x: number[], y: number[]) => x.reduce((s, v, i) => s + Math.abs(v - (y[i] ?? 0)), 0);
-      const base = diff(p1a, p1b) > diff(p0a, p0b) + 1e-3
-        ? (f === 0 ? 0.25 : 0.75)
-        : (f === 0 ? 0 : 0.5);
-      return ((base + phaseOffset) % 1 + 1) % 1;
-    }
     return f / cols;
   }
   if (anim === 'attack') {
@@ -5943,12 +5927,12 @@ function frameTimeRatio(
   return f / (cols - 1);
 }
 
-/** Kunci override frame klip: nama baru + alias lama (walk/idle) supaya tema lama tetap terbaca. */
+/** Kunci override frame klip (rest/move/attack/death). */
 function clipFrameOverride(
   map: Record<string, number> | undefined,
   anim: string,
 ): number | undefined {
-  return map?.[anim] ?? map?.[anim === 'move' ? 'walk' : anim === 'rest' ? 'idle' : anim];
+  return map?.[anim];
 }
 
 export function bakeSpritesheet(
@@ -5969,7 +5953,7 @@ export function bakeSpritesheet(
   const size = opts.spriteSize;
   const defaultCols = Math.max(1, opts.framesPerClip);
   const clipCols = (anim: string): number =>
-    resolveClipFrameCount(char.animations?.[anim], defaultCols, clipFrameOverride(opts.clipFrames, anim));
+    resolveClipFrameCount(resolveCharClip(char, anim), defaultCols, clipFrameOverride(opts.clipFrames, anim));
   const maxCols = opts.anims.reduce((m, a) => Math.max(m, clipCols(a)), 1);
   const rows = opts.angles.length * opts.anims.length;
   const sheet = document.createElement('canvas');
@@ -5984,7 +5968,7 @@ export function bakeSpritesheet(
   for (const dir8 of opts.angles) {
     const angle = VOXEL_8_ANGLES.find((a) => a.id === dir8) ?? VOXEL_8_ANGLES[0];
     for (const anim of opts.anims) {
-      const clip = char.animations?.[anim];
+      const clip = resolveCharClip(char, anim);
       const dur = clip?.duration ?? 1;
       const cols = clipCols(anim);
       for (let f = 0; f < cols; f++) {
@@ -6034,7 +6018,7 @@ export function bakeSpritesheetNative(
   const ppv = Math.max(0.25, opts.pxPerVoxel ?? 1);
   const defaultCols = Math.max(1, opts.framesPerClip);
   const clipCols = (anim: string): number =>
-    resolveClipFrameCount(char.animations?.[anim], defaultCols, clipFrameOverride(opts.clipFrames, anim));
+    resolveClipFrameCount(resolveCharClip(char, anim), defaultCols, clipFrameOverride(opts.clipFrames, anim));
   const maxCols = opts.anims.reduce((m, a) => Math.max(m, clipCols(a)), 1);
   const rows = opts.angles.length * opts.anims.length;
   interface Job { angleId: number; gameAngle: VoxelAngleId; yawDeg: number; anim: string; f: number; timeSec: number; row: number }
@@ -6043,7 +6027,7 @@ export function bakeSpritesheetNative(
   for (const dir8 of opts.angles) {
     const angle = VOXEL_8_ANGLES.find((a) => a.id === dir8) ?? VOXEL_8_ANGLES[0];
     for (const anim of opts.anims) {
-      const clip = char.animations?.[anim];
+      const clip = resolveCharClip(char, anim);
       const dur = clip?.duration ?? 1;
       const cols = clipCols(anim);
       for (let f = 0; f < cols; f++) {
@@ -6198,6 +6182,10 @@ export function bakeGroundShadowSheet(
      * Default true = perilaku lama (mis. bake preview).
      */
     encodeShadowHeight?: boolean;
+    /** Pose sumber bayangan: default 'rest' (berdiri). 'death' + frame terakhir
+     *  = bayangan mayat (dipakai renderer via key gshadow_unit_*_breached). */
+    anim?: string;
+    frame?: number;
   },
 ): BakeResult {
   const bs = normalizeVoxelBakeSettings(opts.bakeSettings);
@@ -6210,9 +6198,11 @@ export function bakeGroundShadowSheet(
   }
 
   let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+  const shAnim = opts.anim ?? 'rest';
+  const shFrame = opts.frame ?? 0;
   for (const dir8 of opts.angles) {
     const angle = VOXEL_8_ANGLES.find((a) => a.id === dir8) ?? VOXEL_8_ANGLES[0];
-    const b = measureGroundShadowBounds(char, angle.yawDeg, 'idle', 0, bs);
+    const b = measureGroundShadowBounds(char, angle.yawDeg, shAnim, shFrame, bs);
     if (!Number.isFinite(b.minX)) continue;
     minX = Math.min(minX, b.minX); maxX = Math.max(maxX, b.maxX);
     minY = Math.min(minY, b.minY); maxY = Math.max(maxY, b.maxY);
@@ -6245,7 +6235,7 @@ export function bakeGroundShadowSheet(
   for (let r = 0; r < opts.angles.length; r++) {
     const angle = VOXEL_8_ANGLES.find((a) => a.id === opts.angles[r]) ?? VOXEL_8_ANGLES[0];
     cctx.clearRect(0, 0, cellW, cellH);
-    const prepared = resolveWorldPartTransforms(char, 'idle', 0, angle.yawDeg);
+    const prepared = resolveWorldPartTransforms(char, shAnim, shFrame, angle.yawDeg);
     if (prepared.length) {
       const grid = buildLightingGrid(prepared, (ch) => ch !== '' && palValid[ch] === true);
       if (Number.isFinite(grid.wMinX)) {
@@ -6260,11 +6250,11 @@ export function bakeGroundShadowSheet(
     const dy = r * cellH;
     sctx.drawImage(cell, 0, dy);
     frames.push({
-      key: `${angle.id}_idle_0`,
+      key: `${angle.id}_${shAnim}_${shFrame}`,
       angle: angle.gameAngle,
       angle8: angle.id,
-      anim: 'idle',
-      frame: 0,
+      anim: shAnim,
+      frame: shFrame,
       x: 0,
       y: dy,
       w: cellW,
@@ -6681,7 +6671,7 @@ export async function bakeSpritesheetNativePT(
   const ppv = Math.max(0.25, opts.pxPerVoxel ?? 1);
   const defaultCols = Math.max(1, opts.framesPerClip);
   const clipCols = (anim: string): number =>
-    resolveClipFrameCount(char.animations?.[anim], defaultCols, clipFrameOverride(opts.clipFrames, anim));
+    resolveClipFrameCount(resolveCharClip(char, anim), defaultCols, clipFrameOverride(opts.clipFrames, anim));
   const maxCols = opts.anims.reduce((m, a) => Math.max(m, clipCols(a)), 1);
   const rows = opts.angles.length * opts.anims.length;
   const gMode: 'combined' | 'none' | 'shadowOnly' =
@@ -6693,7 +6683,7 @@ export async function bakeSpritesheetNativePT(
   for (const dir8 of opts.angles) {
     const angle = VOXEL_8_ANGLES.find((a) => a.id === dir8) ?? VOXEL_8_ANGLES[0];
     for (const anim of opts.anims) {
-      const clip = char.animations?.[anim];
+      const clip = resolveCharClip(char, anim);
       const dur = clip?.duration ?? 1;
       const cols = clipCols(anim);
       for (let f = 0; f < cols; f++) {
@@ -7250,7 +7240,7 @@ export function collapseVoxelCharacter(
         },
       },
       animations: {
-        idle: { duration: 1, loop: true, tracks: {} },
+        rest: { duration: 1, loop: true, tracks: {} },
       },
     };
     if (!perCharCache) {
@@ -8172,14 +8162,14 @@ export async function bakeDefaultThemeAtlas(
       rawV4 && v4Mode === 'v4_voxel' ? (greedyVoxelMode ? rawChar : await resolveV4Voxel()) : rawChar;
     const wantGroundShadow = !def.id.startsWith('fx.');
     const anims = Object.keys(char.animations ?? {});
-    if (anims.length === 0) anims.push('idle');
+    if (anims.length === 0) anims.push('rest');
     // 8-dir ring. Frame budget dari bakeSettings tema (slider panel bake):
     // unit framesUnit (default 4), pohon framesFlora (di-resample ke 8 key game),
     // struktur beranimasi (kedip lampu) framesStructure, sisanya statis 1 frame.
     // Klip "beranimasi" = punya gerakan NYATA (rot/pos ≠ 0 di keyframe manapun).
-    // Stub idle (semua keyframe nol) tidak dihitung — default statis, atlas hemat.
+    // Stub rest (semua keyframe nol) tidak dihitung — default statis, atlas hemat.
     const hasAnimatedClip = anims.some((a) => {
-      const clip = char.animations?.[a];
+      const clip = resolveCharClip(char, a);
       if (!clip || (clip.duration ?? 0) <= 0.01) return false;
       return Object.values(clip.tracks ?? {}).some((keys) =>
         keys.some((k) => k[1]?.some((v) => Math.abs(v) > 0.01) || k[2]?.some((v) => Math.abs(v) > 0.01)),
@@ -8226,10 +8216,10 @@ export async function bakeDefaultThemeAtlas(
       : null;
     const clipFrames: Record<string, number> = {};
     for (const a of anims) {
-      const ov = clipFrameOverride(bs.clipFrames, `${def.id}:${a}`) ?? clipFrameOverride(bs.clipFrames, `${def.id}:${a === 'move' ? 'walk' : a === 'rest' ? 'idle' : a}`);
+      const ov = clipFrameOverride(bs.clipFrames, `${def.id}:${a}`);
       if (typeof ov === 'number' && Number.isFinite(ov)) {
         clipFrames[a] = Math.max(1, Math.min(8, Math.round(ov)));
-      } else if (typeof char.animations?.[a]?.frames !== 'number') {
+      } else if (typeof resolveCharClip(char, a)?.frames !== 'number') {
         // Default unit biasa / artileri (rest/move/attack/death) bila aset
         // tidak menulis clip.frames eksplisit.
         const defN = defaultClipFrameFor(def.kind, def.id, a);
@@ -8279,6 +8269,17 @@ export async function bakeDefaultThemeAtlas(
     });
   }
 
+  // Struktur flat satu-muka (pasar/lumbung/perapian/barak/sawah): bake HANYA 1
+  // sudut (dir8 pertama) — mapFramesToGameKeys otomatis meng-alias frame itu ke
+  // keempat key sudut via fallback frames[0], jadi 4 key = 1 gambar (hemat area
+  // atlas ~4x untuk aset yang tampaknya sama dari segala arah). Gatehouse,
+  // watchtower, palace, dsb. tetap bake 4 sudut karena tiap sisi beda.
+  const FLAT_1_ANGLE_STRUCTURE_SLOTS = new Set(['market', 'granary', 'forge', 'barracks', 'rice_paddy']);
+  const bakeDir8 = (p: AssetPrep): number[] =>
+    p.def.gameSlot.kind === 'structure' && FLAT_1_ANGLE_STRUCTURE_SLOTS.has(p.def.gameSlot.id)
+      ? [p.def.defaultDir8[0]]
+      : p.def.defaultDir8;
+
   // Fast bounds pre-pass (~60ms) + Best-Fit Decreasing Height Shelf simulation to auto-fit ppv inside 4096×4024
   interface MeasuredSheet {
     rawW: number;
@@ -8320,7 +8321,7 @@ export async function bakeDefaultThemeAtlas(
     for (const d of angles) {
       const a = VOXEL_8_ANGLES.find((x) => x.id === d) ?? VOXEL_8_ANGLES[0];
       for (const anim of anims) {
-        const clip = char.animations?.[anim];
+        const clip = resolveCharClip(char, anim);
         const dur = clip?.duration ?? 1;
         const cols = resolveClipFrameCount(clip, defaultCols, clipFrameOverride(clipFrames, anim));
         for (let f = 0; f < cols; f++) {
@@ -8389,7 +8390,7 @@ export async function bakeDefaultThemeAtlas(
     // Greedy meshing mengubah sumber render sheet (mesh quad vs voxel) — tag
     // terpisah supaya sheet cache mode lama tidak dipakai ulang.
     const greedyTag = p.v4Mode === 'v4_voxel' && pt.v4GreedyMesh !== false ? '|gm' : '';
-    // Offset fase memengaruhi sampling 2 frame loop (fauna walk) — masukkan ke
+    // Offset fase memengaruhi sampling 2 frame loop (fauna move) — masukkan ke
     // kunci cache supaya ubahan offset memaksa sheet 2-frame di-bake ulang.
     const phaseTag = p.framesPerClip === 2 && bs.phaseOffset ? `|po${bs.phaseOffset}` : '';
     // Override frame per klip dari bakeSettings.clipFrames → cache-miss hanya
@@ -8404,7 +8405,7 @@ export async function bakeDefaultThemeAtlas(
       registryId: p.def.id,
       character: p.char,
       sourceHash: p.sourceHash,
-      angles: p.def.defaultDir8,
+      angles: bakeDir8(p),
       anims: p.anims,
       framesPerClip: p.framesPerClip,
       groundShadow: false,
@@ -8437,8 +8438,8 @@ export async function bakeDefaultThemeAtlas(
         registryId: p.def.id,
         character: p.sourceHash ? p.char : (p.measureRubbleChar ?? p.char),
         sourceHash: p.sourceHash,
-        angles: p.def.defaultDir8,
-        anims: ['idle'],
+        angles: bakeDir8(p),
+        anims: ['rest'],
         framesPerClip: 1,
         groundShadow: false,
         ppv: p.categoryPpv,
@@ -8456,8 +8457,8 @@ export async function bakeDefaultThemeAtlas(
           registryId: p.def.id,
           character: p.char,
           sourceHash: p.sourceHash,
-          angles: p.def.defaultDir8,
-          anims: ['idle'],
+          angles: bakeDir8(p),
+          anims: ['rest'],
           framesPerClip: 1,
           groundShadow: true,
           ppv: shadowPpv,
@@ -8479,7 +8480,7 @@ export async function bakeDefaultThemeAtlas(
   for (const p of preps) {
     checkAborted();
     // Separate ground shadow from main sprites: main cells stay tightly cropped to voxel geometry!
-    const m = measureModel(p.char, p.def.defaultDir8, p.anims, p.framesPerClip, false, p.clipFrames);
+    const m = measureModel(p.char, bakeDir8(p), p.anims, p.framesPerClip, false, p.clipFrames);
     const seen = new Map<string, { scale: number; w: number; h: number }>();
     for (const mg of mapFramesToGameKeys(m.frames, p.def.gameSlot)) {
       const vk = `${mg.srcKey}|${mg.flipX ? 'f' : 'n'}|${mg.scale ?? 1}`;
@@ -8493,11 +8494,11 @@ export async function bakeDefaultThemeAtlas(
     measured.push({ rawW: m.rawW, rawH: m.rawH, variants, ppv: p.categoryPpv });
 
     if (p.wantGroundShadow && !p.def.id.startsWith('fx.')) {
-      const shFrames = p.def.defaultDir8.map((d) => ({
-        key: `${d}_idle_0`,
+      const shFrames = bakeDir8(p).map((d) => ({
+        key: `${d}_rest_0`,
         angle: (VOXEL_8_ANGLES.find((x) => x.id === d)?.gameAngle ?? 0) as VoxelAngleId,
         angle8: d,
-        anim: 'idle',
+        anim: 'rest',
         frame: 0,
         x: 0,
         y: 0,
@@ -8507,9 +8508,9 @@ export async function bakeDefaultThemeAtlas(
         anchorY: 0.5,
       }));
       let shMinX = Infinity, shMaxX = -Infinity, shMinY = Infinity, shMaxY = -Infinity;
-      for (const d of p.def.defaultDir8) {
+      for (const d of bakeDir8(p)) {
         const a = VOXEL_8_ANGLES.find((x) => x.id === d) ?? VOXEL_8_ANGLES[0];
-        const sb = measureGroundShadowBounds(p.char, a.yawDeg, 'idle', 0, bs);
+        const sb = measureGroundShadowBounds(p.char, a.yawDeg, 'rest', 0, bs);
         if (Number.isFinite(sb.minX)) {
           shMinX = Math.min(shMinX, sb.minX); shMaxX = Math.max(shMaxX, sb.maxX);
           shMinY = Math.min(shMinY, sb.minY); shMaxY = Math.max(shMaxY, sb.maxY);
@@ -8531,7 +8532,7 @@ export async function bakeDefaultThemeAtlas(
     }
 
     if (p.measureRubbleChar) {
-      const rm = measureModel(p.measureRubbleChar, p.def.defaultDir8, ['idle'], 1, false);
+      const rm = measureModel(p.measureRubbleChar, bakeDir8(p), ['rest'], 1, false);
       const rSeen = new Set<string>();
       for (const mg of mapFramesToGameKeys(rm.frames, p.def.gameSlot)) {
         rSeen.add(`${mg.srcKey}|${mg.flipX ? 'f' : 'n'}|${mg.scale ?? 1}`);
@@ -8539,11 +8540,11 @@ export async function bakeDefaultThemeAtlas(
       measured.push({ rawW: rm.rawW, rawH: rm.rawH, variants: Array.from(rSeen).map((vk) => { const fb = rm.perFrame.get(vk.split('|')[0]); return { scale: 1, count: 1, w: fb?.w ?? rm.rawW, h: fb?.h ?? rm.rawH }; }), ppv: p.categoryPpv });
 
       if (p.wantGroundShadow && !p.def.id.startsWith('fx.')) {
-        const shFrames = p.def.defaultDir8.map((d) => ({
-          key: `${d}_idle_0`,
+        const shFrames = bakeDir8(p).map((d) => ({
+          key: `${d}_rest_0`,
           angle: (VOXEL_8_ANGLES.find((x) => x.id === d)?.gameAngle ?? 0) as VoxelAngleId,
           angle8: d,
-          anim: 'idle',
+          anim: 'rest',
           frame: 0,
           x: 0,
           y: 0,
@@ -8553,9 +8554,9 @@ export async function bakeDefaultThemeAtlas(
           anchorY: 0.5,
         }));
         let shMinX = Infinity, shMaxX = -Infinity, shMinY = Infinity, shMaxY = -Infinity;
-        for (const d of p.def.defaultDir8) {
+        for (const d of bakeDir8(p)) {
           const a = VOXEL_8_ANGLES.find((x) => x.id === d) ?? VOXEL_8_ANGLES[0];
-          const sb = measureGroundShadowBounds(p.measureRubbleChar, a.yawDeg, 'idle', 0, bs);
+          const sb = measureGroundShadowBounds(p.measureRubbleChar, a.yawDeg, 'rest', 0, bs);
           if (Number.isFinite(sb.minX)) {
             shMinX = Math.min(shMinX, sb.minX); shMaxX = Math.max(shMaxX, sb.maxX);
             shMinY = Math.min(shMinY, sb.minY); shMaxY = Math.max(shMaxY, sb.maxY);
@@ -8714,7 +8715,7 @@ export async function bakeDefaultThemeAtlas(
         const renderChar = await p.resolveRenderChar();
         return usePT
                       ? bakeSpritesheetNativePT(renderChar, {
-              angles: p.def.defaultDir8,
+              angles: bakeDir8(p),
               anims: p.anims,
               framesPerClip: p.framesPerClip,
               ...(p.clipFrames ? { clipFrames: p.clipFrames } : {}),
@@ -8726,7 +8727,7 @@ export async function bakeDefaultThemeAtlas(
               terrainPalette: opts?.terrainPalette,
             }, getPTRenderer()!)
           : bakeSpritesheetNative(renderChar, {
-              angles: p.def.defaultDir8,
+              angles: bakeDir8(p),
               anims: p.anims,
               framesPerClip: p.framesPerClip,
               ...(p.clipFrames ? { clipFrames: p.clipFrames } : {}),
@@ -8740,7 +8741,7 @@ export async function bakeDefaultThemeAtlas(
     checkAborted();
     collectSheet(baked.canvas, mapFramesToGameKeys(baked.frames, p.def.gameSlot), assetPpv);
 
-    // Compact separated ground shadow sheet (1 idle frame per angle, lower ppv, no depth needed)
+    // Compact separated ground shadow sheet (1 rest frame per angle, lower ppv, no depth needed)
     // Use WebGL2 Path Tracer when enabled so ground shadows get soft penumbra & ambient occlusion!
     if (p.wantGroundShadow && !p.def.id.startsWith('fx.')) {
       const shPpv = shadowPpv /* SATU nilai slider ppvShadow untuk semua bayangan */;
@@ -8749,8 +8750,8 @@ export async function bakeDefaultThemeAtlas(
           registryId: p.def.id,
           character: p.char,
           sourceHash: p.sourceHash,
-          angles: p.def.defaultDir8,
-          anims: ['idle'],
+          angles: bakeDir8(p),
+          anims: ['rest'],
           framesPerClip: 1,
           groundShadow: true,
           ppv: shPpv,
@@ -8761,10 +8762,10 @@ export async function bakeDefaultThemeAtlas(
           const renderChar = await p.resolveRenderChar();
           return usePT
             ? bakeSpritesheetNativePT(renderChar, {
-                angles: p.def.defaultDir8,
-                anims: ['idle'],
+                angles: bakeDir8(p),
+                anims: ['rest'],
                 framesPerClip: 1,
-                clipFrames: { idle: 1 },
+                clipFrames: { rest: 1 },
                 pxPerVoxel: shPpv,
                 groundShadow: true,
                 groundShadowMode: 'shadowOnly',
@@ -8773,13 +8774,60 @@ export async function bakeDefaultThemeAtlas(
                 terrainPalette: opts?.terrainPalette,
               }, getPTRenderer()!)
             : bakeGroundShadowSheet(renderChar, {
-                angles: p.def.defaultDir8,
+                angles: bakeDir8(p),
                 pxPerVoxel: shPpv,
                 bakeSettings: bs,
               });
         },
       );
       collectSheet(shBaked.canvas, mapShadowFramesToGameKeys(shBaked.frames, p.def.gameSlot), shPpv);
+
+      // Bayangan MAYAT (pose akhir klip death) -> gshadow_unit_<id>_<a8>_breached.
+      // Renderer mayat mencoba key ini dulu (siegeEngine pushShadow), fallback ke
+      // bayangan berdiri — tanpa bake ini mayat_unit memakai bayangan pose berdiri
+      // (lebih besar & tinggi caster salah). Struktur/artileri tidak perlu:
+      // mereka sudah punya sheet reruntuhan sendiri di blok resolveRubble.
+      const isUnitLike = p.def.gameSlot.kind === 'unit' || p.def.gameSlot.kind === 'siege';
+      if (isUnitLike && resolveCharClip(p.char, 'death')) {
+        const deathShBaked = await loadOrBake(
+          trackedKey({
+            registryId: p.def.id,
+            character: p.char,
+            sourceHash: p.sourceHash,
+            angles: bakeDir8(p),
+            anims: ['death'],
+            framesPerClip: 1,
+            groundShadow: true,
+            ppv: shPpv,
+            cacheScope: opts?.cacheScope,
+            tag: (usePT ? `pt|gshadow2|death|q${pt.ptMeshQuality}|${paletteTag}` : `gshadow2|death|q${pt.ptMeshQuality}`) + v4CacheTag(p),
+          }),
+          async () => {
+            const renderChar = await p.resolveRenderChar();
+            return usePT
+              ? bakeSpritesheetNativePT(renderChar, {
+                  angles: bakeDir8(p),
+                  anims: ['death'],
+                  framesPerClip: 1,
+                  clipFrames: { death: 1 }, // frameTimeRatio('death',0,1)=1.0 -> pose mayat akhir
+                  pxPerVoxel: shPpv,
+                  groundShadow: true,
+                  groundShadowMode: 'shadowOnly',
+                  bakeSettings: bs,
+                  ptSettings: pt,
+                  terrainPalette: opts?.terrainPalette,
+                }, getPTRenderer()!)
+              : bakeGroundShadowSheet(renderChar, {
+                  angles: bakeDir8(p),
+                  pxPerVoxel: shPpv,
+                  bakeSettings: bs,
+                  anim: 'death',
+                  frame: 0,
+                });
+          },
+        );
+        collectSheet(deathShBaked.canvas, mapShadowFramesToGameKeys(deathShBaked.frames, p.def.gameSlot, true), shPpv);
+      }
     }
 
     if (p.resolveRubble) {
@@ -8792,8 +8840,8 @@ export async function bakeDefaultThemeAtlas(
           // character); V4 assets use the source hash so no voxelization is needed.
           character: p.sourceHash ? p.char : (p.measureRubbleChar ?? p.char),
           sourceHash: p.sourceHash,
-          angles: p.def.defaultDir8,
-          anims: ['idle'],
+          angles: bakeDir8(p),
+          anims: ['rest'],
           framesPerClip: 1,
           groundShadow: false,
           ppv: assetPpv,
@@ -8804,10 +8852,10 @@ export async function bakeDefaultThemeAtlas(
           const rubbleChar = (await p.resolveRubble!())!;
           return usePT
             ? bakeSpritesheetNativePT(rubbleChar, {
-                angles: p.def.defaultDir8,
-                anims: ['idle'],
+                angles: bakeDir8(p),
+                anims: ['rest'],
                 framesPerClip: 1,
-                clipFrames: { idle: 1 },
+                clipFrames: { rest: 1 },
                 pxPerVoxel: assetPpv,
                 groundShadow: false,
                 groundShadowMode: 'none',
@@ -8816,10 +8864,10 @@ export async function bakeDefaultThemeAtlas(
                 terrainPalette: opts?.terrainPalette,
               }, getPTRenderer()!)
             : bakeSpritesheetNative(rubbleChar, {
-                angles: p.def.defaultDir8,
-                anims: ['idle'],
+                angles: bakeDir8(p),
+                anims: ['rest'],
                 framesPerClip: 1,
-                clipFrames: { idle: 1 },
+                clipFrames: { rest: 1 },
                 pxPerVoxel: assetPpv,
                 groundShadow: false,
                 bakeSettings: bs,
@@ -8834,15 +8882,15 @@ export async function bakeDefaultThemeAtlas(
             ? m.destKey.replace(/_0$/, '_breached')
             : p.def.gameSlot.kind === 'tree'
               ? m.destKey.replace(/_\d+$/, '_breached')
-              : m.destKey.replace(/_(idle|attack)_\d+$/, '_breached'),
+              : m.destKey.replace(/_(rest|move|attack)_\d+$/, '_breached'),
       }));
       // Ryan 23 Des: slot pohon varian 4..5 dilewati mapFramesToGameKeys (grid
       // 0..15) — buat manual 1 rect statis `tree_<v>_breached` (1:1 dengan jalur
       // backfill battle di spriteAtlas).
       const treeSlot = p.def.gameSlot.kind === 'tree' ? p.def.gameSlot : null;
       if (treeSlot && rubbleMapped.length === 0 && rubbleBaked.frames.length) {
-        const idle = rubbleBaked.frames.filter((f) => f.anim === 'idle');
-        const pick = idle[0] ?? rubbleBaked.frames[0];
+        const restFrames = rubbleBaked.frames.filter((f) => f.anim === 'rest');
+        const pick = restFrames[0] ?? rubbleBaked.frames[0];
         rubbleMapped.push({ srcKey: pick.key, destKey: `tree_${treeSlot.variant}_breached`, frame: pick, flipX: false, scale: 0.85 });
       }
       collectSheet(rubbleBaked.canvas, rubbleMapped, assetPpv);
@@ -8854,8 +8902,8 @@ export async function bakeDefaultThemeAtlas(
             registryId: p.def.id,
             character: p.sourceHash ? p.char : (p.measureRubbleChar ?? p.char),
             sourceHash: p.sourceHash,
-            angles: p.def.defaultDir8,
-            anims: ['idle'],
+            angles: bakeDir8(p),
+            anims: ['rest'],
             framesPerClip: 1,
             groundShadow: true,
             ppv: shPpv,
@@ -8866,10 +8914,10 @@ export async function bakeDefaultThemeAtlas(
             const rubbleChar = (await p.resolveRubble!())!;
             return usePT
               ? bakeSpritesheetNativePT(rubbleChar, {
-                  angles: p.def.defaultDir8,
-                  anims: ['idle'],
+                  angles: bakeDir8(p),
+                  anims: ['rest'],
                   framesPerClip: 1,
-                  clipFrames: { idle: 1 },
+                  clipFrames: { rest: 1 },
                   pxPerVoxel: shPpv,
                   groundShadow: true,
                   groundShadowMode: 'shadowOnly',
@@ -8878,7 +8926,7 @@ export async function bakeDefaultThemeAtlas(
                   terrainPalette: opts?.terrainPalette,
                 }, getPTRenderer()!)
               : bakeGroundShadowSheet(rubbleChar, {
-                  angles: p.def.defaultDir8,
+                  angles: bakeDir8(p),
                   pxPerVoxel: shPpv,
                   bakeSettings: bs,
                 });
@@ -9248,7 +9296,8 @@ export function mapFramesToGameKeys(
   const find = (dir8: number, anim: string, fIdx: number): BakeManifestFrame | undefined =>
     frames.find((f) => dir8Of(f) === dir8 && f.anim === anim && f.frame === fIdx);
   const findGame = (gameAngle: number, anim: string, fIdx: number): BakeManifestFrame | undefined =>
-    find(GAME_TO_DIR8[gameAngle as VoxelAngleId] ?? gameAngle, anim, fIdx) ?? frames.find((f) => f.angle === gameAngle && f.anim === anim && f.frame === fIdx);
+    find(GAME_TO_DIR8[gameAngle as VoxelAngleId] ?? gameAngle, anim, fIdx)
+    ?? frames.find((f) => f.angle === gameAngle && f.anim === anim && f.frame === fIdx);
   const out: MappedGameFrame[] = [];
   const push = (destKey: string, frame?: BakeManifestFrame, flipX?: boolean, scale?: number) => {
     if (frame) out.push({ srcKey: frame.key, destKey, frame, flipX, scale });
@@ -9263,7 +9312,7 @@ export function mapFramesToGameKeys(
     for (const f of frames) if (f.anim === anim) m = Math.max(m, f.frame + 1);
     return Math.min(8, m);
   };
-  const idleN = animN('idle') || animN('rest') || bakedN;
+  const restN = animN('rest') || bakedN;
 
   if (slot.kind === 'tree') {
     // The battle renderer only draws tree variants 0..3 (landscapeGenerator
@@ -9273,10 +9322,11 @@ export function mapFramesToGameKeys(
     // variants 0..3 and corrupt which tree each animation frame shows, so
     // they must not be mapped into the atlas.
     if (slot.variant > 3) return out;
-    const dir0 = frames.filter((f) => dir8Of(f) === 0 && f.anim === 'idle');
-    const dir2 = frames.filter((f) => dir8Of(f) === 2 && f.anim === 'idle');
-    const idleA = dir0.length ? dir0 : frames.filter((f) => f.anim === 'idle');
-    const idleB = dir2.length ? dir2 : idleA;
+    const isRest = (f: BakeManifestFrame) => f.anim === 'rest';
+    const dir0 = frames.filter((f) => dir8Of(f) === 0 && isRest(f));
+    const dir2 = frames.filter((f) => dir8Of(f) === 2 && isRest(f));
+    const restA = dir0.length ? dir0 : frames.filter(isRest);
+    const restB = dir2.length ? dir2 : restA;
     // Time-accurate resample to the 8 game keys: sources with fewer frames hold
     // each baked frame for an equal slice of the sway cycle (a 2-frame sway holds
     // each pose for 4 keys instead of fast-flipping on every key).
@@ -9284,8 +9334,8 @@ export function mapFramesToGameKeys(
       [0, 1, 2, 3, 4, 5, 6, 7].map((idx) =>
         arr.length ? (arr[Math.min(arr.length - 1, Math.floor((idx * arr.length) / 8))] ?? arr[0]) : frames[0],
       );
-    const framesA = pick8(idleA);
-    const framesB = pick8(idleB);
+    const framesA = pick8(restA);
+    const framesB = pick8(restB);
     // Rotate 3D tree (dir8=0 vs dir8=2) without flipX so sun lighting & ground shadow stay consistent!
     push(`tree_${slot.variant}`, framesA[0], false, 0.85);
     push(`tree_${slot.variant + 4}`, framesB[0], false, 0.85);
@@ -9298,19 +9348,19 @@ export function mapFramesToGameKeys(
       push(`tree_${slot.variant + 12}_${f}`, framesB[f], false, 1.15);
     }
   } else if (slot.kind === 'scatter') {
-    push(`scatter_${slot.id}`, find(0, 'idle', 0) ?? frames[0]);
+    push(`scatter_${slot.id}`, find(0, 'rest', 0) ?? frames[0]);
     if (slot.id.startsWith('fauna_')) {
       for (let a8 = 0; a8 < 8; a8++) {
         const a = (VOXEL_8_ANGLES[a8]?.gameAngle ?? 0) as VoxelAngleId;
-        // Fauna memutar klip `walk` di slot geraknya — bergerak MAUPUN diam sama-
-        // sama jalan (fauna jarang diam benar-benar). Tanpa klip walk di aset,
-        // tetap jatuh ke `idle` seperti sebelumnya.
-        const walkOf = (f: number) => find(a8, 'walk', f) ?? findGame(a, 'walk', f) ?? find(a8, 'move', f) ?? findGame(a, 'move', f);
-        let walkN = 0;
-        while (walkN < 8 && walkOf(walkN)) walkN++;
+        // Fauna memutar klip `move` di slot geraknya — bergerak MAUPUN diam sama-
+        // sama jalan (fauna jarang diam benar-benar). Tanpa klip move di aset,
+        // tetap jatuh ke `rest` seperti sebelumnya.
+        const moveOf = (f: number) => find(a8, 'move', f) ?? findGame(a, 'move', f);
+        let moveN = 0;
+        while (moveN < 8 && moveOf(moveN)) moveN++;
         for (let f = 0; f < bakedN; f++) {
-          const idleF = find(a8, 'idle', f) ?? findGame(a, 'idle', f) ?? frames[0];
-          push(`scatter_${slot.id}_${a8}_${f}`, walkN > 0 ? (walkOf(f % walkN) ?? idleF) : idleF);
+          const restF = find(a8, 'rest', f) ?? findGame(a, 'rest', f) ?? frames[0];
+          push(`scatter_${slot.id}_${a8}_${f}`, moveN > 0 ? (moveOf(f % moveN) ?? restF) : restF);
         }
       }
     }
@@ -9318,25 +9368,14 @@ export function mapFramesToGameKeys(
     const isMedicSlot = slot.id === 'field_medic' || slot.id === 'siege_tower';
     for (let a8 = 0; a8 < 8; a8++) {
       const a = (VOXEL_8_ANGLES[a8]?.gameAngle ?? 0) as VoxelAngleId;
-      for (const anim of ['move', 'attack'] as const) {
+      for (const anim of ['rest', 'move', 'attack'] as const) {
         // Per-klip: jumlah key game mengikuti jumlah frame bake klip ini.
-        // Medic 'move' memakai klip jalan (walk/move) bila ada; fallback idle.
-        // Alias klip authored lama → baru: 'move' juga mencoba 'walk'/'idle'
-        // supaya aset artileri/medic lama tetap beranimasi.
-        const srcAnims = anim === 'move' ? ['move', 'walk', 'idle'] : [anim];
-        const clipN = (isMedicSlot && anim === 'move'
-          ? (animN('walk') || animN('move') || animN('idle'))
-          : srcAnims.reduce((m, s) => Math.max(m, animN(s)), 0)) || bakedN;
+        // Medic 'move' memakai klip jalan (move) bila ada; fallback rest.
+        const clipN = animN(anim) || bakedN;
         for (let fIdx = 0; fIdx < clipN; fIdx++) {
-          // field_medic slot prefers the walking clip for its moving frames if authored.
-          const medicFrame = isMedicSlot && anim === 'move'
-            ? (find(a8, 'walk', fIdx) ?? find(a8, 'move', fIdx))
-            : undefined;
-          const aliasFrame = srcAnims.reduce<ReturnType<typeof find>>((hit, s) => hit ?? find(a8, s, fIdx), undefined);
-          const frame = medicFrame
-            ?? aliasFrame
+          // field_medic slot prefers the move clip for its moving frames if authored.
+          const frame = find(a8, anim, fIdx)
             ?? find(a8, 'rest', 0)
-            ?? find(a8, 'idle', 0)
             ?? findGame(a, anim, fIdx)
             ?? findGame(a, 'rest', 0)
             ?? frames.find((x) => x.angle === a)
@@ -9345,11 +9384,11 @@ export function mapFramesToGameKeys(
         }
       }
       // Artileri (slot siege non-medic) boleh punya klip jalan sendiri (roda
-      // menggelinding). Dipetakan ke game-key 'move' (kompatibel walk/idle lama).
+      // menggelinding). Dipetakan ke game-key 'move'.
       if (!isMedicSlot) {
-        const walkN = animN('walk') || animN('move');
-        for (let fIdx = 0; fIdx < walkN; fIdx++) {
-          const wFrame = find(a8, 'walk', fIdx) ?? findGame(a, 'walk', fIdx) ?? find(a8, 'move', fIdx) ?? findGame(a, 'move', fIdx);
+        const moveN = animN('move');
+        for (let fIdx = 0; fIdx < moveN; fIdx++) {
+          const wFrame = find(a8, 'move', fIdx) ?? findGame(a, 'move', fIdx);
           if (wFrame) push(`${slot.id}_${a8}_move_${fIdx}`, wFrame);
         }
       }
@@ -9366,11 +9405,11 @@ export function mapFramesToGameKeys(
       // Bridge span is authored along local X: dir8=2 (0deg)->SE-NW, dir8=0 (90deg)->SW-NE, dir8=1 (45deg)->Horizontal, dir8=3 (-45deg)->Vertical
       const bridgeDir8: Record<VoxelAngleId, number> = { 0: 2, 1: 0, 2: 1, 3: 3 };
       for (const a of [0, 1, 2, 3] as VoxelAngleId[]) {
-        push(`struct_bridge_${a}_0`, find(bridgeDir8[a], 'idle', 0) ?? findGame(a, 'idle', 0) ?? frames[0]);
-        // Sway/blink frames: extra baked idle frames per angle so axis-aligned
+        push(`struct_bridge_${a}_0`, find(bridgeDir8[a], 'rest', 0) ?? findGame(a, 'rest', 0) ?? frames[0]);
+        // Sway/blink frames: extra baked rest frames per angle so axis-aligned
         // buildings wobble too (getStructureSprite probes the family count).
-        for (let fIdx = 1; fIdx < idleN; fIdx++) {
-          const fi = find(bridgeDir8[a], 'idle', fIdx);
+        for (let fIdx = 1; fIdx < restN; fIdx++) {
+          const fi = find(bridgeDir8[a], 'rest', fIdx);
           if (fi) push(`struct_bridge_${a}_${fIdx}`, fi);
         }
       }
@@ -9378,16 +9417,16 @@ export function mapFramesToGameKeys(
       // Width/run authored along local X: yaw=0 (dir8=2) aligns SE-NW (\, angle 0/2), yaw=90 (dir8=0) aligns SW-NE (/, angle 1/3).
       const axisDir8: Record<VoxelAngleId, number> = { 0: 2, 1: 0, 2: 6, 3: 4 };
       for (const a of [0, 1, 2, 3] as VoxelAngleId[]) {
-        push(`struct_${slot.id}_${a}_0`, find(axisDir8[a], 'idle', 0) ?? findGame(a, 'idle', 0) ?? frames[0]);
-        for (let fIdx = 1; fIdx < idleN; fIdx++) {
-          const fi = find(axisDir8[a], 'idle', fIdx);
+        push(`struct_${slot.id}_${a}_0`, find(axisDir8[a], 'rest', 0) ?? findGame(a, 'rest', 0) ?? frames[0]);
+        for (let fIdx = 1; fIdx < restN; fIdx++) {
+          const fi = find(axisDir8[a], 'rest', fIdx);
           if (fi) push(`struct_${slot.id}_${a}_${fIdx}`, fi);
         }
       }
     } else if (slot.id === 'wall_v') {
       // wall_v ALWAYS runs along SW-NE (/), matching local Z at dir8=2 (yaw=0deg).
-      for (let fIdx = 0; fIdx < idleN; fIdx++) {
-        const swFrame = find(2, 'idle', fIdx) ?? findGame(1, 'idle', fIdx) ?? (fIdx === 0 ? frames[0] : undefined);
+      for (let fIdx = 0; fIdx < restN; fIdx++) {
+        const swFrame = find(2, 'rest', fIdx) ?? findGame(1, 'rest', fIdx) ?? (fIdx === 0 ? frames[0] : undefined);
         if (!swFrame) break;
         for (const a of [0, 1, 2, 3] as VoxelAngleId[]) {
           push(`struct_wall_v_${a}_${fIdx}`, swFrame);
@@ -9395,11 +9434,11 @@ export function mapFramesToGameKeys(
       }
     } else {
       for (const a of [0, 1, 2, 3] as VoxelAngleId[]) {
-        push(`struct_${slot.id}_${a}_0`, findGame(a, 'idle', 0) ?? frames.find((f) => f.angle === a) ?? frames[0]);
+        push(`struct_${slot.id}_${a}_0`, findGame(a, 'rest', 0) ?? frames.find((f) => f.angle === a) ?? frames[0]);
         // Animated structures (blink lights): extra baked frames feed the
         // getStructureSprite frame-count lookup so the light actually blinks.
-        for (let fIdx = 1; fIdx < idleN; fIdx++) {
-          const fi = findGame(a, 'idle', fIdx);
+        for (let fIdx = 1; fIdx < restN; fIdx++) {
+          const fi = findGame(a, 'rest', fIdx);
           if (fi) push(`struct_${slot.id}_${a}_${fIdx}`, fi);
         }
       }
@@ -9410,15 +9449,15 @@ export function mapFramesToGameKeys(
         const a = (VOXEL_8_ANGLES[a8]?.gameAngle ?? 0) as VoxelAngleId;
         for (const anim of ['move', 'rest', 'attack', 'death'] as const) {
           // Game convention: anim 'move' = marching/combat stride, 'rest' = standing still!
-          // Klip authored lama: 'walk' (jalan) / 'idle' (diam); baru: 'move'/'rest'.
-          const srcAnims = anim === 'move' ? ['move', 'walk'] : anim === 'rest' ? ['rest', 'idle'] : [anim];
+          // Klip: 'move' (jalan) / 'rest' (diam).
+          const srcAnims = [anim];
           // Per-klip: tiap anim game mewarisi jumlah frame klip sumbernya.
-          const clipN = srcAnims.reduce((m, s) => Math.max(m, animN(s)), 0) || idleN;
+          const clipN = srcAnims.reduce((m, s) => Math.max(m, animN(s)), 0) || restN;
           for (let fIdx = 0; fIdx < clipN; fIdx++) {
             const srcFrame = srcAnims.reduce<ReturnType<typeof find>>((hit, s) => hit ?? find(a8, s, fIdx), undefined);
             const frame = srcFrame
               ?? find(a8, 'rest', 0)
-              ?? find(a8, 'idle', 0)
+              ?? find(a8, 'rest', 0)
               ?? findGame(a, srcAnims[0], fIdx)
               ?? findGame(a, 'rest', 0)
               ?? frames.find((x) => x.angle === a)

@@ -113,7 +113,7 @@ function loadLastTuningPage(themeId: string): TuningLastPage | null {
   }
 }
 
-/** Ikon pasukan dari sprite atlas (idle, angle 0); fallback ikon lucide bila atlas/sprite belum ada. */
+/** Ikon pasukan dari sprite atlas (rest, angle 0); fallback ikon lucide bila atlas/sprite belum ada. */
 function TuningUnitIcon({
   atlas,
   unitType,

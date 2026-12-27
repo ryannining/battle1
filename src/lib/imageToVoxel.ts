@@ -496,7 +496,7 @@ export function reconstruct2x4ImageToVoxelCharacter(imgEl, targetHeight, maxColo
           const parts = {
             body: { size: [sx, sy, sz], pivot: [0, 0, 0], offset: [ox, oy, oz], parent: "", layers: layersArr.map((a) => a.join("")) },
           };
-          const animations = { idle: { duration: 1.6, loop: true, tracks: { body: [[0.0, [0, 0, 0]], [0.25, [0, 0, 2]], [0.5, [0, 0, 0]], [0.75, [0, 0, -2]], [1.0, [0, 0, 0]]] } } };
+          const animations = { rest: { duration: 1.6, loop: true, tracks: { body: [[0.0, [0, 0, 0]], [0.25, [0, 0, 2]], [0.5, [0, 0, 0]], [0.75, [0, 0, -2]], [1.0, [0, 0, 0]]] } } };
           return { name: charName || "voxel_unit", rig: "fk", palette, parts, animations };
         }
 
@@ -618,7 +618,7 @@ export function reconstruct2x4ImageToVoxelCharacter(imgEl, targetHeight, maxColo
         }
 
         // REQUIRED_ANIMS: rest (diam), move (jalan, ekstrem t=0.0 & 0.5),
-        // attack, death — kontrak karakter baru (dulu idle/walk).
+        // attack, death — kontrak karakter.
         // Automatically calibrated for T-Pose (armDownZ=74) or A-Pose (armDownZ=20)!
         const az = armDownZ;
         const animations = {
@@ -730,8 +730,8 @@ export function applyImageWeaponGrip(
     atk0 = [0, spinY, 0]; atkWind = [-15, spinY, 0]; atkHit = [45, spinY, 0];
   }
   const enc = (r: number[]) => eulerXyzToBattle1Order(r);
-  if (anim.idle?.tracks) anim.idle.tracks.weaponR = [[0.0, enc(idleR)], [0.5, enc([idleR[0] + 4, idleR[1], idleR[2]])], [1.0, enc(idleR)]];
-  if (anim.walk?.tracks) anim.walk.tracks.weaponR = [[0.0, enc(walk0)], [0.5, enc(walk1)], [1.0, enc(walk0)]];
+  if (anim.rest?.tracks) anim.rest.tracks.weaponR = [[0.0, enc(idleR)], [0.5, enc([idleR[0] + 4, idleR[1], idleR[2]])], [1.0, enc(idleR)]];
+  if (anim.move?.tracks) anim.move.tracks.weaponR = [[0.0, enc(walk0)], [0.5, enc(walk1)], [1.0, enc(walk0)]];
   if (anim.attack?.tracks) anim.attack.tracks.weaponR = [[0.0, enc(atk0)], [0.3, enc(atkWind)], [0.52, enc(atkHit)], [1.0, enc(atk0)]];
   return character;
 }

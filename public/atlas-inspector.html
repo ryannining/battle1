@@ -246,9 +246,9 @@ const state = {
   rafLast: 0,
 };
 
-const ANIM_ORDER = ['idle', 'walk', 'attack', 'death', 'rest', 'breached', 'static'];
+const ANIM_ORDER = ['rest', 'move', 'attack', 'death', 'breached', 'static'];
 const DIR_LABEL = { 0:'SE↘',1:'S↓',2:'SW↙',3:'W←',4:'NW↖',5:'N↑',6:'NE↗',7:'E→' };
-const ANIM_FPS_HINT = { walk: 10, idle: 6, rest: 4, attack: 14, death: 10 };
+const ANIM_FPS_HINT = { move: 10, rest: 6, attack: 14, death: 10 };
 
 /* ============================ parsing atlas ============================ */
 
@@ -303,9 +303,9 @@ function parseAtlas(doc) {
     if ((m = key.match(/^(.+)_(\d+)_(\d+)$/))) {
       const base = m[1], idx = +m[2], frame = +m[3];
       if (base === 'tree') put(ensureAsset('tree'), 'var ' + idx, 0, frame, rect);
-      // Slot fauna_* di atlas berisi frame klip `walk` (lihat mapFramesToGameKeys);
-      // key-nya hanya menyimpan arah+frame, jadi inspector yang memberi label walk.
-      else put(ensureAsset(base), base.startsWith('scatter_fauna_') ? 'walk' : 'idle', idx, frame, rect);
+      // Slot fauna_* di atlas berisi frame klip `move` (lihat mapFramesToGameKeys);
+      // key-nya hanya menyimpan arah+frame, jadi inspector yang memberi label move.
+      else put(ensureAsset(base), base.startsWith('scatter_fauna_') ? 'move' : 'rest', idx, frame, rect);
       continue;
     }
     // 4) <base>_<idx>  (tree_8 statis, gshadow_struct_barracks_0..3, banner_…)
@@ -319,17 +319,6 @@ function parseAtlas(doc) {
 
   const out = [];
   for (const a of assets.values()) {
-    // Konvensi game untuk unit: rect key `idle` berisi klip march/walk (dan `rest`
-    // berisi idle diam); field_medic memakai klip walk di key `idle`. Tampilkan
-    // sebagai `walk` supaya inspector tidak menyesatkan. Artileri (siege tanpa
-    // `rest`/`death`) memakai baris eksplisit: `idle` (diam), `walk` (bergerak —
-    // hanya ada bila aset membake klip walk), `attack`. Tanpa klip walk, artileri
-    // hanya `idle` + `attack` dan game memakai `idle` saat bergerak.
-    if (a.rows.has('idle') && (a.rows.has('rest') || a.rows.has('death'))) {
-      const idleRow = a.rows.get('idle');
-      a.rows.delete('idle');
-      a.rows.set('walk', idleRow);
-    }
     const anims = [...a.rows.keys()].sort((x, y) => {
       const ix = ANIM_ORDER.indexOf(x), iy = ANIM_ORDER.indexOf(y);
       return (ix < 0 ? 99 : ix) - (iy < 0 ? 99 : iy) || x.localeCompare(y, undefined, { numeric: true });

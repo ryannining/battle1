@@ -158,7 +158,7 @@ export interface VoxelBakeSettings {
    *  Battleforge (preview) dan tersimpan di bakeSettings tema. */
   phaseOffset: number;
   /** Override jumlah frame per klip (1..8), kunci `${registryId}:${anim}`,
-   *  mis. `siege.heavy_artillery:walk: 2`. Mengalahkan `clip.frames` dan
+   *  mis. `siege.heavy_artillery:move: 2`. Mengalahkan `clip.frames` dan
    *  setting kategori. Hanya ada bila diisi (tidak mengotori tema lama). */
   clipFrames?: Record<string, number>;
 }
@@ -238,18 +238,18 @@ export function normalizeClipFramesMap(
   return Object.keys(out).length ? out : undefined;
 }
 
-/** Default frame bake per klip (Ryan 24 Des 2026): unit biasa idle 2, walk 4,
- *  attack 4, death 3; artileri idle 1, walk 4, attack 4. Dipakai bila aset
+/** Default frame bake per klip (Ryan 24 Des 2026): unit biasa rest 2, move 4,
+ *  attack 4, death 3; artileri rest 1, move 4, attack 4. Dipakai bila aset
  *  tidak punya clip.frames dan tema tidak override `clipFrames`. */
 export const DEFAULT_UNIT_CLIP_FRAMES: Readonly<Record<string, number>> = {
-  idle: 2,
-  walk: 4,
+  rest: 2,
+  move: 4,
   attack: 4,
   death: 3,
 };
 export const DEFAULT_ARTILLERY_CLIP_FRAMES: Readonly<Record<string, number>> = {
-  idle: 1,
-  walk: 4,
+  rest: 1,
+  move: 4,
   attack: 4,
 };
 const ARTILLERY_REGISTRY_IDS = new Set(['siege.heavy_artillery', 'siege.direct_artillery']);

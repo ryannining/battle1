@@ -46,7 +46,7 @@ const FRAME_COUNT = 4;
 const state = {
   dirId: 0, // SE
   frame: 0,
-  activeAnim: 'idle',
+  activeAnim: 'rest',
   v4Cam: { zoom: 1, panX: 0, panY: 0 },
   voxCam: { zoom: 1, panX: 0, panY: 0 },
   bg: 'light' as BgMode,
@@ -124,7 +124,7 @@ function getAssetAnimInfo(asset: VoxelAsset) {
   }
   const animNames = c.animNames;
   const hasAnimations = animNames.length > 0 || hasBlink;
-  const currentAnim = animNames.includes(state.activeAnim) ? state.activeAnim : animNames[0] || 'idle';
+  const currentAnim = animNames.includes(state.activeAnim) ? state.activeAnim : animNames[0] || 'rest';
   return { c, animNames, hasAnimations, currentAnim };
 }
 
@@ -313,7 +313,7 @@ function refreshAssetControls() {
   const clipSel = document.getElementById('clipSel') as HTMLSelectElement | null;
   if (clipSel) {
     clipSel.innerHTML = '';
-    const list = info.animNames.length > 0 ? info.animNames : ['idle'];
+    const list = info.animNames.length > 0 ? info.animNames : ['rest'];
     for (const a of list) {
       const opt = document.createElement('option');
       opt.value = a;
@@ -912,7 +912,7 @@ function rebuildWithWeapons(): void {
     }
   }
 
-  // Override attack/idle pose when a ranged weapon (rifle/sniper/pistol/bow) is equipped
+  // Override attack/rest pose when a ranged weapon (rifle/sniper/pistol/bow) is equipped
   if (attachedWeapons.weaponR?.style === 'ranged' && merged.parts.armR) {
     const baseRot = ((merged as unknown as { sourceInfo?: { limbBaseRot?: Record<string, [number, number, number]> } }).sourceInfo?.limbBaseRot?.armR) || [0, 0, 0];
     const addBase = (r: [number, number, number]): [number, number, number] => [
@@ -942,9 +942,9 @@ function rebuildWithWeapons(): void {
         } : {}),
       },
     };
-    if (anims.idle) {
-      anims.idle.tracks = {
-        ...anims.idle.tracks,
+    if (anims.rest) {
+      anims.rest.tracks = {
+        ...anims.rest.tracks,
         armR: [
           [0, addBase([-55, 0, -6])],
           [0.5, addBase([-58, 0, -6])],
@@ -1919,7 +1919,7 @@ async function init() {
     const bs = readSettings();
     const animObj = (window.ASSET.animations || {}) as Record<string, { duration?: number }>;
     const animNames = Object.keys(animObj);
-    if (!animNames.length) animNames.push('idle');
+    if (!animNames.length) animNames.push('rest');
     const isV4 = state.bakeSource === 'v4' && !!v4Renderer?.isReady;
     const totalFrames = VOXEL_8_ANGLES.length * animNames.length * FRAME_COUNT;
     const modeLabel = isV4

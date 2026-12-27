@@ -41,6 +41,12 @@ function parseArgs(argv) {
     help: false,
     angle: 'gl',
     noServer: false,
+    asset: null,
+    out: null,
+    anim: 'rest',
+    ppv: 1,
+    pt: false,
+    atlas: false,
   };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
@@ -55,6 +61,12 @@ function parseArgs(argv) {
     else if (a === '--list' || a === '-l') opts.list = true;
     else if (a === '--probe' || a === '--dry-run') opts.probe = true;
     else if (a === '--no-server') opts.noServer = true;
+    else if (a === '--asset') opts.asset = next();
+    else if (a === '--out' || a === '-o') opts.out = next();
+    else if (a === '--anim') opts.anim = next();
+    else if (a === '--ppv') opts.ppv = Number(next());
+    else if (a === '--pt') opts.pt = true;
+    else if (a === '--atlas') opts.atlas = true;
     else if (a === '--help' || a === '-h') opts.help = true;
     else throw new Error(`Argumen tidak dikenal: ${a}`);
   }
@@ -69,6 +81,10 @@ Battle2 Atlas Baker — Full Bake via browser (WebGL GPU)
   node scripts/bake-atlas-cli.mjs --list             Daftar tema & status atlas
   node scripts/bake-atlas-cli.mjs --theme <id>       Langsung Full Bake tema tertentu
   node scripts/bake-atlas-cli.mjs --probe [--theme]  Cek GPU + info tema (tanpa bake)
+  node scripts/bake-atlas-cli.mjs --asset <registryId> [--anim rest|death] [--ppv 1] [--out file.png]
+                                     Bake bayangan tanah 1 aset saja -> PNG lokal (test visual,
+                                     tidak menyentuh atlas/tema). Contoh registryId:
+                                     structure.quarters, wall.perimeter_h, structure.resource_field
 
 Opsi:
   --url <url>      URL server (default http://127.0.0.1:3000)
@@ -578,6 +594,81 @@ async function probeWebGL(cdp) {
   );
 }
 
+// ---------------------------------------------------------------- bake 1 aset (test)
+function buildAssetShadowExpression(registryId, anim, ppv, usePT) {
+  return `(async () => {
+    const voxel = await import('/src/engine/voxel.ts');
+    const ch = voxel.buildAssetById(${JSON.stringify(registryId)});
+    if (!ch) throw new Error('Aset tidak dikenal: ' + ${JSON.stringify(registryId)});
+    let canvas;
+    if (${usePT ? 'true' : 'false'}) {
+      const pt = voxel.getSharedPTRenderer();
+      if (!pt) throw new Error('PT renderer tidak tersedia');
+      const baked = await voxel.bakeSpritesheetNativePT(ch, {
+        angles: [2],
+        anims: [${JSON.stringify(anim)}],
+        framesPerClip: 1,
+        clipFrames: { [${JSON.stringify(anim)}]: 1 },
+        pxPerVoxel: ${ppv},
+        groundShadow: true,
+        groundShadowMode: 'shadowOnly',
+      }, pt);
+      canvas = baked.canvas;
+    } else {
+      const sheet = voxel.bakeGroundShadowSheet(ch, {
+        angles: [2],
+        pxPerVoxel: ${ppv},
+        anim: ${JSON.stringify(anim)},
+        frame: 0,
+      });
+      canvas = sheet.canvas;
+    }
+    const pad = 12;
+    const bg = document.createElement('canvas');
+    bg.width = canvas.width + pad * 2;
+    bg.height = canvas.height + pad * 2;
+    const ctx = bg.getContext('2d');
+    ctx.fillStyle = '#7aa25c'; // rumput, biar ring kontak kelihatan
+    ctx.fillRect(0, 0, bg.width, bg.height);
+    ctx.drawImage(canvas, pad, pad);
+    return { dataUrl: bg.toDataURL('image/png'), w: bg.width, h: bg.height, frames: 1 };
+  })()`;
+}
+
+function buildAssetAtlasExpression(registryId) {
+  return `(async () => {
+    const voxel = await import('/src/engine/voxel.ts');
+    const vt = await import('/src/lib/voxelThemes.ts');
+    const out = await voxel.bakeDefaultThemeAtlas(
+      1.0,
+      [],
+      () => {},
+      undefined,
+      undefined,
+      { fullBake: true, onlyRegistryIds: [${JSON.stringify(registryId)}], confirmIncremental: () => true },
+    );
+    return { dataUrl: out.canvas.toDataURL('image/png'), w: out.canvas.width, h: out.canvas.height, rects: Object.keys(out.manifest.rects).length };
+  })()`;
+}
+
+async function runOneAsset(browser, opts) {
+  if (opts.atlas) {
+    console.log(`\n▶ Bake atlas 1 aset: ${bold(opts.asset)} (pipeline full bake, dengan kontak band)`);
+    const res = await evaluateCdp(browser.cdp, buildAssetAtlasExpression(opts.asset));
+    const out = opts.out || `/tmp/bake-atlas-${opts.asset.replace(/[^a-z0-9_.-]/gi, '_')}.png`;
+    const b64 = String(res.dataUrl).split(',')[1] || '';
+    fs.writeFileSync(out, Buffer.from(b64, 'base64'));
+    console.log(`✔ ${res.w}×${res.h} px, ${res.rects} rect -> ${bold(out)} (crop manual area aset untuk inspeksi)`);
+    return;
+  }
+  console.log(`\n▶ Bake bayangan 1 aset: ${bold(opts.asset)} ${dim(`(anim=${opts.anim}, ppv=${opts.ppv}${opts.pt ? ', PT' : ''})`)}`);
+  const res = await evaluateCdp(browser.cdp, buildAssetShadowExpression(opts.asset, opts.anim, opts.ppv, !!opts.pt));
+  const out = opts.out || `/tmp/bake-shadow-${opts.asset.replace(/[^a-z0-9_.-]/gi, '_')}-${opts.anim}.png`;
+  const b64 = String(res.dataUrl).split(',')[1] || '';
+  fs.writeFileSync(out, Buffer.from(b64, 'base64'));
+  console.log(`✔ ${res.w}×${res.h} px, ${res.frames} frame -> ${bold(out)}`);
+}
+
 // ---------------------------------------------------------------- bake
 function buildBakeExpression(themeId) {
   return `(async () => {
@@ -868,6 +959,11 @@ async function main() {
           '⚠ Renderer software/SwiftShader terdeteksi — Full Bake akan sangat lambat. Disarankan GPU hardware (--angle gl).',
         ),
       );
+    }
+
+    if (opts.asset) {
+      await runOneAsset(browser, opts);
+      return 0;
     }
 
     if (opts.probe) {

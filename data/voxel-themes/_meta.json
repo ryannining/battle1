@@ -1,15 +1,15 @@
 {
-  "activeThemeId": "kerajaan_namek",
+  "activeThemeId": "kerajaan_nobunaga",
   "defaultBakeSettings": {
-    "sunIntensity": 1.6,
-    "ambientIntensity": 0.45,
+    "sunIntensity": 1.75,
+    "ambientIntensity": 0.8,
     "aoRays": 3,
     "shareSkyVis": true,
-    "maxSupersample": 2,
-    "sharpen": true,
-    "gamma": 1.05,
+    "maxSupersample": 1,
+    "sharpen": false,
+    "gamma": 1.2,
     "sunAzimuth": 330,
-    "sunElevation": 42,
+    "sunElevation": 38,
     "ruinHeightRatio": 0.38,
     "wallRuinHeightRatio": 0.5,
     "ruinSpread": 0.07,
@@ -18,9 +18,9 @@
     "ruinVoxelPpv": 0.5,
     "ppvBuilding": 1,
     "ppvFlora": 1,
-    "ppvCharacter": 1.5,
+    "ppvCharacter": 2,
     "ppvShadow": 0.5,
-    "framesUnit": 6,
+    "framesUnit": 4,
     "framesStructure": 1,
     "framesFlora": 2,
     "phaseOffset": 0
@@ -28,11 +28,11 @@
   "defaultPtBakeSettings": {
     "aoMode": "ray",
     "shadowMode": "dome",
-    "maxDomeDist": 19,
+    "maxDomeDist": 40,
     "softShadows": true,
-    "sunSoftness": 0.02,
-    "giBounces": 1,
-    "giStrength": 1.65,
+    "sunSoftness": 0.04,
+    "giBounces": 2,
+    "giStrength": 1.4,
     "emissiveGI": true,
     "specularStrength": 0.35,
     "groundBounceStrength": 100,
@@ -67,19 +67,6 @@
     "text": "#f5eedb",
     "textDim": "#bfb291"
   },
-  "defaultTerrainPalette": {
-    "soilDry": "#55442b",
-    "soilRich": "#708d44",
-    "grassPrimary": "#5e7024",
-    "grassSecondary": "#8ca423",
-    "roadDirt": "#9c7b52",
-    "stonePaver": "#8c7a5e",
-    "cliffStone": "#6e5a40",
-    "waterShallow": "#55827c",
-    "waterDeep": "#2f5a5a",
-    "hazeDay": "#d8c08a",
-    "detailContrast": 0.45
-  },
-  "defaultUpdatedAt": 1798277398977,
-  "defaultAssetsUpdatedAt": 1798109169492
+  "defaultUpdatedAt": 1798342696524,
+  "defaultAssetsUpdatedAt": 1798342696524
 }

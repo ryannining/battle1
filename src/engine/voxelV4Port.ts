@@ -257,7 +257,7 @@ export function voxelizeV4AssetFast(
     name: String(src.name || src.id || 'V4 Asset'),
     palette: pal,
     parts: partsOut,
-    animations: { idle: { duration: 1, loop: true, tracks: {} } },
+    animations: { rest: { duration: 1, loop: true, tracks: {} } },
     voxelCm: Number((step * 100).toFixed(2)),
     voxelCount: occ,
     dims: Number.isFinite(gx0) ? [gx1 - gx0 + 1, gy1 - gy0 + 1, gz1 - gz0 + 1] : [0, 0, 0],

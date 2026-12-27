@@ -289,10 +289,9 @@ function* rasterizeMars(
  * Resolusi konvensi cermin X untuk sumber V4. Urutan prioritas:
  * 1. `opts.mirrorX` — niat eksplisit pemanggil (mis. checkbox "Cermin X" standalone).
  * 2. Field `mirrorX` di JSON sumber (disematkan oleh export standalone).
- * 3. Default per-format: aset authoring Mars (`schemaVersion: mars-poly-v4`,
- *    atau `primitives[]` tanpa `parts[]`) dirender TANPA cermin agar sama
- *    dengan preview tool desain Mars; `forge-mesh-v4` murni tetap mengikuti
- *    konvensi cermin battle2 (true) demi kompatibilitas aset lama.
+ * 3. Default: TANPA cermin (false) untuk semua format — file aset sudah
+ *    benar kiri/kanannya (Ryan 26 Des). Cermin hanya dipakai bila field
+ *    `mirrorX: true` atau opts pemanggil memintanya.
  */
 export function resolveV4MirrorX(
   src: Record<string, unknown> | null | undefined,
@@ -305,7 +304,7 @@ export function resolveV4MirrorX(
     if (sv.includes('mars-poly-v4')) return false;
     if (!Array.isArray(src.parts) && Array.isArray(src.primitives) && (src.primitives as unknown[]).length > 0) return false;
   }
-  return true;
+  return false;
 }
 
 export interface MarsV4Options {
@@ -668,7 +667,7 @@ export interface ForgeMeshV4Options {
    *  A⁻¹ = base rotation FK di track). Untuk model dengan part diagonal panjang
    *  (pedang, tombak, panel miring) supaya voxelize tanpa stair-stepping. */
   straightenParts?: boolean;
-  /** Gaya senjata bawaan untuk stok animasi attack/idle humanoid. */
+  /** Gaya senjata bawaan untuk stok animasi attack/rest humanoid. */
   combatKind?: CombatKind;
   mirrorX?: boolean;
   keepCustomParts?: boolean;
@@ -1476,9 +1475,23 @@ export function groundV4Source(src: Record<string, unknown>): Record<string, unk
     if (Number.isFinite(minY)) {
       const dy = -minY - policy.sinkM;
       if (Math.abs(dy) > 0.005) {
+        // Pivot eksplisit bones ikut bergeser Y bersama geometri (v4MeshRenderer
+        // memakai bones.pivot apa adanya setelah grounding).
+        const rawBones = (src as { bones?: Record<string, unknown> }).bones;
+        let bonesShifted: Record<string, unknown> | undefined;
+        if (rawBones && typeof rawBones === 'object') {
+          bonesShifted = {};
+          for (const [name, spec] of Object.entries(rawBones)) {
+            const s = spec && typeof spec === 'object' ? (spec as Record<string, unknown>) : null;
+            const piv = s?.pivot;
+            bonesShifted[name] = s && Array.isArray(piv) && piv.length === 3 && typeof piv[1] === 'number'
+              ? { ...s, pivot: [piv[0], piv[1] + dy, piv[2]] }
+              : spec;
+          }
+        }
         out = parts.length
-          ? { ...src, parts: parts.map((p) => translateV4PartY(p, dy)) }
-          : { ...src, primitives: prims.map((p) => translateMarsPrimY(p, dy)) };
+          ? { ...src, parts: parts.map((p) => translateV4PartY(p, dy)), ...(bonesShifted ? { bones: bonesShifted } : {}) }
+          : { ...src, primitives: prims.map((p) => translateMarsPrimY(p, dy)), ...(bonesShifted ? { bones: bonesShifted } : {}) };
       }
     }
   }
@@ -1569,7 +1582,7 @@ function postProcessV4VoxelGrids(
  * - rotX/Y/Z: amp radians -> derajat
  * - posY/posZ: amp meter -> voxel (10 cm default)
  * - scaleY: tidak didukung battle2, dilewati dengan warning
- * Nama klip dinormalisasi: run->walk; lainnya pakai nama asli; durasi = 1 siklus sinus.
+ * Nama klip dinormalisasi: run/jog/sprint -> move, rest/breath -> rest; durasi = 1 siklus sinus.
  */
 function convertForgeAnimations(
   clips: Array<Record<string, unknown>> | undefined,
@@ -1582,10 +1595,10 @@ function convertForgeAnimations(
   for (const clip of clips) {
     const rawName = String(clip.name ?? clip.id ?? 'clip');
     const lower = rawName.toLowerCase();
-    const name = /run|jog|sprint/.test(lower) ? 'move'
+    const name = /run|jog|sprint|move|fly|swim|glide/.test(lower) ? 'move'
       : /attack|hit|swing|slash/.test(lower) ? 'attack'
       : /death|die|dead/.test(lower) ? 'death'
-      : /idle|rest|breath/.test(lower) ? 'rest'
+      : /rest|breath/.test(lower) ? 'rest'
       : rawName.replace(/\s+/g, '_');
     const tracksRaw = (clip.tracks as Array<Record<string, unknown>>) ?? [];
     if (!tracksRaw.length) continue;
@@ -1605,7 +1618,7 @@ function convertForgeAnimations(
       const offset = typeof tr.offset === 'number' ? tr.offset : 0;
       // Jumlah siklus penuh per klip (dibulatkan supaya keyframe t=1 = t=0).
       // Dulu ada faktor duration*freq*2π ekstra → ~6,28 siklus ter-alias jadi
-      // 5 keyframe acak, sehingga walk fauna praktis diam (bdk. 4 fase langkah).
+      // 5 keyframe acak, sehingga move fauna praktis diam (bdk. 4 fase langkah).
       const cycles = maxFreq > 0 ? Math.max(1, Math.round(freq / maxFreq)) : 1;
       const partRaw = String(tr.part ?? '');
       const part = MARS_PART_MAP[partRaw] ?? partNameMap[partRaw] ?? partRaw;
@@ -1764,10 +1777,10 @@ function convertCustomKeyframeAnimations(
     const lower = `${rawId} ${rawLabel}`.toLowerCase();
     // Nama klip game baru: 'move' (jalan) & 'rest' (diam). Regex SAMA dengan
     // battleforge src/lib/animMapping.ts.
-    const name = /run|jog|sprint|lari|(?:^|[^a-z])walk(?:[^a-z]|$)|(?:^|[^a-z])move(?:[^a-z]|$)/.test(lower) ? 'move'
+    const name = /run|jog|sprint|lari|move/.test(lower) ? 'move'
       : /attack|slash|swing|thrust|stab|tusuk|tebas|serang|hit|melee|battle_slash/.test(lower) ? 'attack'
       : /death|die|dead|mati/.test(lower) ? 'death'
-      : /idle|rest|breath|diam/.test(lower) ? 'rest'
+      : /rest|breath|diam/.test(lower) ? 'rest'
       : rawId.replace(/[^a-zA-Z0-9_-]+/g, '_') || 'custom_clip';
 
     const sorted = kfs
@@ -2544,7 +2557,7 @@ function* forgeMeshV4ToVoxelAssetGen(
   // Hirarki part eksplisit dari Battleforge (partParents, nama part V4 ->
   // induk V4). Sebelumnya hanya diterapkan di jalur mars; aset V4 primitif
   // (fauna dsb.) kehilangan relasi ikut-badan (legFL/tail -> body), jadi
-  // kaki tidak ikut naik-turun badan saat walk beranimasi.
+  // kaki tidak ikut naik-turun badan saat move beranimasi.
   const partParentsRaw = src.partParents as Record<string, unknown> | undefined;
   if (partParentsRaw && typeof partParentsRaw === 'object') {
     const voxelNameOf = (rawPart: string): string | undefined =>
@@ -2599,7 +2612,7 @@ function* forgeMeshV4ToVoxelAssetGen(
   const fileClips = { ...forgeClips, ...customClips };
   const animations = { ...preset, ...fileClips };
   const isStaticCategory = src.category === 'building' || src.category === 'prop' || src.category === 'weapon' || src.rigKind === 'prop_static';
-  if (!animations.idle && !isStaticCategory) animations.idle = idleBreathingTracks(partsOut).idle;
+  if (!animations.rest && !isStaticCategory) animations.rest = restBreathingTracks(partsOut).rest;
 
   // Apply aligned limb pivot & restore original tilt angle as FK base rotation in every clip
   const alignEntries: Array<[string, AlignTransform]> = [...limbAlign, ...partAlign];
@@ -2920,7 +2933,7 @@ export function buildV4BoundsProxy(
   const preset = buildRigPresetAnims(rigKindToPreset(src.rigKind), partsOut, { voxelCm, combatKind });
   const animations = { ...preset, ...forgeClips, ...customClips };
   const isStaticCategory = src.category === 'building' || src.category === 'prop' || src.category === 'weapon' || src.rigKind === 'prop_static';
-  if (!animations.idle && !isStaticCategory) animations.idle = idleBreathingTracks(partsOut).idle;
+  if (!animations.rest && !isStaticCategory) animations.rest = restBreathingTracks(partsOut).rest;
 
   const regId = String(src.registryId || '');
   const isChar = regId.startsWith('char.') || regId.startsWith('support.') || src.category === 'character';
@@ -3095,8 +3108,10 @@ function buildPartsFromVoxelGrids(
     const maxX = pt.offset[0] + pt.size[0] - 1;
     const maxY = pt.offset[1] + pt.size[1] - 1;
     const maxZ = pt.offset[2] + pt.size[2] - 1;
-    if (/^(?:mountLeg|horseLeg|leg)(?:FL|FR|BL|BR|L|R)$/i.test(n) || /^wheel(?:FL|FR|BL|BR)$/i.test(n)) {
+    if (/^(?:mountLeg|horseLeg|leg)(?:FL|FR|BL|BR|L|R)$/i.test(n)) {
       pt.pivot = [cx, maxY, cz]; // sendi atas (hip/lengan)
+    } else if (/^wheel(?:FL|FR|BL|BR)$/i.test(n)) {
+      pt.pivot = [cx, cy, cz]; // poros roda = pusat roda (jangan lepas saat berputar)
     } else if (/wing/i.test(n)) {
       pt.pivot = [Math.abs(minX) <= Math.abs(maxX) ? minX : maxX, cy, cz]; // pangkal sayap (sisi dalam X)
     } else if (/tail$/i.test(n)) {
@@ -3343,7 +3358,7 @@ export function greedyMeshFromVoxelAsset(
   };
 }
 
-function idleBreathingTracks(parts: Record<string, VoxelPart>): Record<string, unknown> {
+function restBreathingTracks(parts: Record<string, VoxelPart>): Record<string, unknown> {
   const tracks: Record<string, unknown> = {};
   if (parts.torso) tracks.torso = [[0, [1, 0, 0], [0, 0, 0]], [0.5, [4, 0, 0], [0, 0.4, 0]], [1, [1, 0, 0], [0, 0, 0]]];
   if (parts.head) tracks.head = [[0, [-1, 0, 0]], [0.5, [-4, 3, 0]], [1, [-1, 0, 0]]];
@@ -3353,7 +3368,7 @@ function idleBreathingTracks(parts: Record<string, VoxelPart>): Record<string, u
     const first = Object.keys(parts)[0];
     if (first) tracks[first] = [[0, [0, 0, 0]], [0.5, [0, 1.5, 0]], [1, [0, 0, 0]]];
   }
-  return { idle: { duration: 1.6, loop: true, tracks } };
+  return { rest: { duration: 1.6, loop: true, tracks } };
 }
 
 // ------------------------------------------ Preset animasi standar ---
@@ -3381,7 +3396,7 @@ export function detectRigPreset(partNames: string[]): Exclude<RigPreset, 'auto'>
 
 /**
  * Spek animasi standar per jenis karakter (mengikuti pola animPreset battle2:
- * humanoid_melee -> rest/move/attack/death (klip lama idle/walk tetap diterima sebagai alias). Klip sumber TIDAK ditimpa —
+ * humanoid_melee -> rest/move/attack/death . Klip sumber TIDAK ditimpa —
  * preset hanya mengisi klip yang belum ada.
  */
 function detectCombatKind(src: Record<string, unknown>, opt?: CombatKind): CombatKind {
@@ -3422,61 +3437,61 @@ export function buildRigPresetAnims(
     const N = 9;
     const ts = Array.from({ length: N }, (_, i) => Math.round((i / (N - 1)) * 1000) / 1000);
 
-    // idle: natural breathing + gentle head look + arm flare
-    const idleT: Record<string, unknown> = {};
-    if (torso) idleT[torso] = ts.map((p) => [p, [deg(s(p) * 0.04 * rad2deg), deg(s(p * 0.5) * 0.05 * rad2deg), 0]]);
-    if (head) idleT[head] = ts.map((p) => [p, [deg(-s(p, 0.1) * 0.04 * rad2deg), deg(s(p * 0.5) * 0.12 * rad2deg), 0]]);
-    if (armL) idleT[armL] = ts.map((p) => [p, [deg(s(p) * 0.05 * rad2deg), 0, deg(0.08 * rad2deg)]]);
-    if (parts.forearmL) idleT.forearmL = ts.map((p) => [p, [deg(-0.22 * rad2deg), 0, 0]]);
-    if (armR) idleT[armR] = ts.map((p) => [p, [deg(-s(p) * 0.05 * rad2deg), 0, deg(-0.08 * rad2deg)]]);
-    if (parts.forearmR) idleT.forearmR = ts.map((p) => [p, [deg(-0.22 * rad2deg), 0, 0]]);
-    if (parts.wingL) idleT.wingL = ts.map((p) => [p, [0, deg(s(p) * 8), deg(s(p) * 2)]]);
-    if (parts.wingR) idleT.wingR = ts.map((p) => [p, [0, deg(-s(p) * 8), deg(-s(p) * 2)]]);
-    if (Object.keys(idleT).length) out.idle = { duration: 1.6, loop: true, tracks: idleT };
+    // rest: natural breathing + gentle head look + arm flare
+    const restT: Record<string, unknown> = {};
+    if (torso) restT[torso] = ts.map((p) => [p, [deg(s(p) * 0.04 * rad2deg), deg(s(p * 0.5) * 0.05 * rad2deg), 0]]);
+    if (head) restT[head] = ts.map((p) => [p, [deg(-s(p, 0.1) * 0.04 * rad2deg), deg(s(p * 0.5) * 0.12 * rad2deg), 0]]);
+    if (armL) restT[armL] = ts.map((p) => [p, [deg(s(p) * 0.05 * rad2deg), 0, deg(0.08 * rad2deg)]]);
+    if (parts.forearmL) restT.forearmL = ts.map((p) => [p, [deg(-0.22 * rad2deg), 0, 0]]);
+    if (armR) restT[armR] = ts.map((p) => [p, [deg(-s(p) * 0.05 * rad2deg), 0, deg(-0.08 * rad2deg)]]);
+    if (parts.forearmR) restT.forearmR = ts.map((p) => [p, [deg(-0.22 * rad2deg), 0, 0]]);
+    if (parts.wingL) restT.wingL = ts.map((p) => [p, [0, deg(s(p) * 8), deg(s(p) * 2)]]);
+    if (parts.wingR) restT.wingR = ts.map((p) => [p, [0, deg(-s(p) * 8), deg(-s(p) * 2)]]);
+    if (Object.keys(restT).length) out.rest = { duration: 1.6, loop: true, tracks: restT };
 
-    // walk: dustforge biped stride (counter-twist torso, head counter-turn, bent elbows & knees, vertical bob)
+    // move: dustforge biped stride (counter-twist torso, head counter-turn, bent elbows & knees, vertical bob)
     // If mounted (has mountLegFL/FR/BL/BR), animate the mount's 4 legs in diagonal trot and keep rider legs planted!
     const hasMount = !!(parts.mountLegFL || parts.mountLegFR || parts.mountLegBL || parts.mountLegBR);
-    const walkT: Record<string, unknown> = {};
+    const moveT: Record<string, unknown> = {};
     if (hasMount) {
-      walkT.pelvis = ts.map((p) => [
+      moveT.pelvis = ts.map((p) => [
         p,
         [deg(s(p * 2) * 3.5), 0, 0],
         [0, deg(Math.abs(s(p * 2)) * 0.42 - 0.12), 0],
       ]);
-      if (torso) walkT[torso] = ts.map((p) => [
+      if (torso) moveT[torso] = ts.map((p) => [
         p,
         [deg(0.06 * rad2deg - s(p * 2) * 2.5), deg(-s(p, 0) * 0.06 * rad2deg), deg(s(p, 0) * 0.03 * rad2deg)],
       ]);
-      if (head) walkT[head] = ts.map((p) => [p, [deg(-0.08 * rad2deg), deg(s(p, 0) * 0.06 * rad2deg), 0]]);
-      if (armL) walkT[armL] = ts.map((p) => [p, [deg(-18 + s(p, 0) * 6), 0, deg(8)]]);
-      if (parts.forearmL) walkT.forearmL = ts.map((p) => [p, [deg(-28 - Math.max(0, s(p * 2)) * 6), 0, 0]]);
-      if (armR) walkT[armR] = ts.map((p) => [p, [deg(-12 - s(p, 0) * 5), 0, deg(-8)]]);
-      if (parts.forearmR) walkT.forearmR = ts.map((p) => [p, [deg(-24 - Math.max(0, s(p * 2)) * 6), 0, 0]]);
-      if (parts.mountLegFL) walkT.mountLegFL = ts.map((p) => [p, [deg(-s(p, 0) * 28), 0, 0]]);
-      if (parts.mountLegBR) walkT.mountLegBR = ts.map((p) => [p, [deg(-s(p, 0) * 28), 0, 0]]);
-      if (parts.mountLegFR) walkT.mountLegFR = ts.map((p) => [p, [deg(-s(p, 0.5) * 28), 0, 0]]);
-      if (parts.mountLegBL) walkT.mountLegBL = ts.map((p) => [p, [deg(-s(p, 0.5) * 28), 0, 0]]);
+      if (head) moveT[head] = ts.map((p) => [p, [deg(-0.08 * rad2deg), deg(s(p, 0) * 0.06 * rad2deg), 0]]);
+      if (armL) moveT[armL] = ts.map((p) => [p, [deg(-18 + s(p, 0) * 6), 0, deg(8)]]);
+      if (parts.forearmL) moveT.forearmL = ts.map((p) => [p, [deg(-28 - Math.max(0, s(p * 2)) * 6), 0, 0]]);
+      if (armR) moveT[armR] = ts.map((p) => [p, [deg(-12 - s(p, 0) * 5), 0, deg(-8)]]);
+      if (parts.forearmR) moveT.forearmR = ts.map((p) => [p, [deg(-24 - Math.max(0, s(p * 2)) * 6), 0, 0]]);
+      if (parts.mountLegFL) moveT.mountLegFL = ts.map((p) => [p, [deg(-s(p, 0) * 28), 0, 0]]);
+      if (parts.mountLegBR) moveT.mountLegBR = ts.map((p) => [p, [deg(-s(p, 0) * 28), 0, 0]]);
+      if (parts.mountLegFR) moveT.mountLegFR = ts.map((p) => [p, [deg(-s(p, 0.5) * 28), 0, 0]]);
+      if (parts.mountLegBL) moveT.mountLegBL = ts.map((p) => [p, [deg(-s(p, 0.5) * 28), 0, 0]]);
     } else {
-      if (torso) walkT[torso] = ts.map((p) => [
+      if (torso) moveT[torso] = ts.map((p) => [
         p,
         [deg(0.04 * rad2deg), deg(-s(p, 0) * 0.12 * rad2deg), deg(s(p, 0) * 0.04 * rad2deg)],
         [0, deg(Math.abs(s(p * 2)) * 0.35 - 0.12), 0],
       ]);
-      if (head) walkT[head] = ts.map((p) => [p, [deg(-0.08 * rad2deg), deg(s(p, 0) * 0.08 * rad2deg), 0]]);
-      if (armL) walkT[armL] = ts.map((p) => [p, [deg(s(p, 0) * 0.58 * rad2deg), 0, deg(0.1 * rad2deg)]]);
-      if (parts.forearmL) walkT.forearmL = ts.map((p) => [p, [deg((-0.28 - Math.max(0, -s(p, 0)) * 0.38) * rad2deg), 0, 0]]);
-      if (armR) walkT[armR] = ts.map((p) => [p, [deg(s(p, 0.5) * 0.58 * rad2deg), 0, deg(-0.1 * rad2deg)]]);
-      if (parts.forearmR) walkT.forearmR = ts.map((p) => [p, [deg((-0.28 - Math.max(0, -s(p, 0.5)) * 0.38) * rad2deg), 0, 0]]);
-      if (legL) walkT[legL] = ts.map((p) => [p, [deg(-s(p, 0) * 0.56 * rad2deg), 0, 0]]);
-      if (parts.shinL) walkT.shinL = ts.map((p) => [p, [deg(Math.max(0, c(p, 0)) * 0.65 * rad2deg), 0, 0]]);
-      if (legR) walkT[legR] = ts.map((p) => [p, [deg(-s(p, 0.5) * 0.56 * rad2deg), 0, 0]]);
-      if (parts.shinR) walkT.shinR = ts.map((p) => [p, [deg(Math.max(0, c(p, 0.5)) * 0.65 * rad2deg), 0, 0]]);
+      if (head) moveT[head] = ts.map((p) => [p, [deg(-0.08 * rad2deg), deg(s(p, 0) * 0.08 * rad2deg), 0]]);
+      if (armL) moveT[armL] = ts.map((p) => [p, [deg(s(p, 0) * 0.58 * rad2deg), 0, deg(0.1 * rad2deg)]]);
+      if (parts.forearmL) moveT.forearmL = ts.map((p) => [p, [deg((-0.28 - Math.max(0, -s(p, 0)) * 0.38) * rad2deg), 0, 0]]);
+      if (armR) moveT[armR] = ts.map((p) => [p, [deg(s(p, 0.5) * 0.58 * rad2deg), 0, deg(-0.1 * rad2deg)]]);
+      if (parts.forearmR) moveT.forearmR = ts.map((p) => [p, [deg((-0.28 - Math.max(0, -s(p, 0.5)) * 0.38) * rad2deg), 0, 0]]);
+      if (legL) moveT[legL] = ts.map((p) => [p, [deg(-s(p, 0) * 0.56 * rad2deg), 0, 0]]);
+      if (parts.shinL) moveT.shinL = ts.map((p) => [p, [deg(Math.max(0, c(p, 0)) * 0.65 * rad2deg), 0, 0]]);
+      if (legR) moveT[legR] = ts.map((p) => [p, [deg(-s(p, 0.5) * 0.56 * rad2deg), 0, 0]]);
+      if (parts.shinR) moveT.shinR = ts.map((p) => [p, [deg(Math.max(0, c(p, 0.5)) * 0.65 * rad2deg), 0, 0]]);
     }
-    if (parts.wingL) walkT.wingL = ts.map((p) => [p, [0, deg(s(p, 0) * 16), deg(s(p, -0.15) * 6)]]);
-    if (parts.wingR) walkT.wingR = ts.map((p) => [p, [0, deg(-s(p, 0) * 16), deg(-s(p, -0.15) * 6)]]);
-    if (parts.backpack) walkT.backpack = ts.map((p) => [p, [deg(s(p * 2) * 3), 0, deg(c(p, 0) * 2.5)]]);
-    if (Object.keys(walkT).length) out.walk = { duration: 1.0, loop: true, tracks: walkT };
+    if (parts.wingL) moveT.wingL = ts.map((p) => [p, [0, deg(s(p, 0) * 16), deg(s(p, -0.15) * 6)]]);
+    if (parts.wingR) moveT.wingR = ts.map((p) => [p, [0, deg(-s(p, 0) * 16), deg(-s(p, -0.15) * 6)]]);
+    if (parts.backpack) moveT.backpack = ts.map((p) => [p, [deg(s(p * 2) * 3), 0, deg(c(p, 0) * 2.5)]]);
+    if (Object.keys(moveT).length) out.move = { duration: 1.0, loop: true, tracks: moveT };
 
     // attack: stok animasi sesuai combatKind (sword/spear/bow/pistol/rifle/unarmed) dengan sendi siku & lutut
     const combat: CombatKind = opts.combatKind || 'sword';
@@ -3572,31 +3587,31 @@ export function buildRigPresetAnims(
       const t = i / (W - 1);
       return [Math.round(t * 100) / 100, [deg(sign * 18 * Math.sin(t * Math.PI * 2)), 0, 0]];
     });
-    const idleT: Record<string, unknown> = {};
+    const restT: Record<string, unknown> = {};
     const body = has('horseBody', 'body')[0];
-    if (body) idleT[body] = [[0, [1, 0, 0]], [0.5, [3, 0, 0]], [1, [1, 0, 0]]];
-    if (Object.keys(idleT).length) out.idle = { duration: 1.8, loop: true, tracks: idleT };
-    const walkT: Record<string, unknown> = {};
-    if (legFL) walkT[legFL] = swing(1);
-    if (legBR) walkT[legBR] = swing(1);
-    if (legFR) walkT[legFR] = swing(-1);
-    if (legBL) walkT[legBL] = swing(-1);
-    if (body) walkT[body] = [[0, [2, 0, 0]], [0.25, [2, 0, 2]], [0.5, [2, 0, 0]], [0.75, [2, 0, -2]], [1, [2, 0, 0]]];
-    if (Object.keys(walkT).length) out.walk = { duration: 0.9, loop: true, tracks: walkT };
+    if (body) restT[body] = [[0, [1, 0, 0]], [0.5, [3, 0, 0]], [1, [1, 0, 0]]];
+    if (Object.keys(restT).length) out.rest = { duration: 1.8, loop: true, tracks: restT };
+    const moveT: Record<string, unknown> = {};
+    if (legFL) moveT[legFL] = swing(1);
+    if (legBR) moveT[legBR] = swing(1);
+    if (legFR) moveT[legFR] = swing(-1);
+    if (legBL) moveT[legBL] = swing(-1);
+    if (body) moveT[body] = [[0, [2, 0, 0]], [0.25, [2, 0, 2]], [0.5, [2, 0, 0]], [0.75, [2, 0, -2]], [1, [2, 0, 0]]];
+    if (Object.keys(moveT).length) out.move = { duration: 0.9, loop: true, tracks: moveT };
     return out;
   }
 
   if (kind === 'bird') {
     const [wingL, wingR] = [has('wingL')[0], has('wingR')[0]];
     const flap = (sign: number): Array<[number, number[]]> => [[0, [0, 0, sign * 25]], [0.5, [0, 0, sign * -25]], [1, [0, 0, sign * 25]]];
-    const idleT: Record<string, unknown> = {};
-    if (wingL) idleT[wingL] = flap(1).map((k) => [k[0], [k[1][0], k[1][1], k[1][2] / 4]]);
-    if (wingR) idleT[wingR] = flap(-1).map((k) => [k[0], [k[1][0], k[1][1], k[1][2] / 4]]);
-    if (Object.keys(idleT).length) out.idle = { duration: 2.2, loop: true, tracks: idleT };
+    const restT: Record<string, unknown> = {};
+    if (wingL) restT[wingL] = flap(1).map((k) => [k[0], [k[1][0], k[1][1], k[1][2] / 4]]);
+    if (wingR) restT[wingR] = flap(-1).map((k) => [k[0], [k[1][0], k[1][1], k[1][2] / 4]]);
+    if (Object.keys(restT).length) out.rest = { duration: 2.2, loop: true, tracks: restT };
     const flyT: Record<string, unknown> = {};
     if (wingL) flyT[wingL] = flap(1);
     if (wingR) flyT[wingR] = flap(-1);
-    if (Object.keys(flyT).length) out.fly = { duration: 0.6, loop: true, tracks: flyT };
+    if (Object.keys(flyT).length) out.move = { duration: 0.6, loop: true, tracks: flyT };
     return out;
   }
 
@@ -3604,7 +3619,7 @@ export function buildRigPresetAnims(
   const names = Object.keys(parts);
   const swayPart = names.find((n) => /canopy|leaf|leaves|foliage|banner|flag|smoke|flame|cape/i.test(n));
   if (swayPart) {
-    out.idle = {
+    out.rest = {
       duration: 2.4,
       loop: true,
       tracks: { [swayPart]: [[0, [0, 0, 0]], [0.5, [1.5, 2, 0]], [1, [0, 0, 0]]] },

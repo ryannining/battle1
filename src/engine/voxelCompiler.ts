@@ -399,13 +399,15 @@ export function getCompiledAsset(asset: VoxelAsset): CompiledAsset {
   return compiled;
 }
 
+
 export function samplePose(
   asset: VoxelAsset,
   clipName: string,
   timeSec: number
 ): Map<string, { rot: [number, number, number]; pos: [number, number, number] }> {
   const pose = new Map<string, { rot: [number, number, number]; pos: [number, number, number] }>();
-  const clip = asset.animations && asset.animations[clipName];
+
+  const clip = asset.animations?.[clipName];
   if (!clip) return pose;
   const dur = Math.max(0.01, clip.duration || 1);
   let t = timeSec / dur;
@@ -485,13 +487,7 @@ export function resolvePartTransforms(
       const tl = sub3(add3(part.pivot, p.pos), applyMat(Rl, part.pivot));
       res = { R: matMul(wp.R, Rl), t: add3(applyMat(wp.R, tl), wp.t) };
     } else {
-      const hasTrack = Boolean(
-        asset.animations &&
-          asset.animations[anim] &&
-          asset.animations[anim].tracks &&
-          asset.animations[anim].tracks[name] &&
-          asset.animations[anim].tracks[name].length
-      );
+      const hasTrack = Boolean(asset.animations?.[anim]?.tracks?.[name]?.length);
       if (!hasTrack) {
         res = wp;
       } else {

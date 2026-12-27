@@ -358,11 +358,10 @@ export function buildPixelSpriteAtlas(): PixelSpriteAtlas {
           if (deadMedic) return deadMedic;
         }
         // Konvensi baru: game-key 'move' = klip stride JALAN, 'rest' = berdiri.
-        // Atlas lama yang masih pakai key 'idle' (klip jalan) tetap didukung.
+        // Key atlas memakai nama klip rest/move.
         const aKey: UnitAnimState =
           anim === 'attack' ? 'attack' : anim === 'rest' ? 'rest' : anim === 'death' ? 'death' : 'move';
-        const keyAliases =
-          aKey === 'move' ? ['move', 'walk', 'idle'] : aKey === 'rest' ? ['rest', 'idle'] : [aKey];
+        const keyAliases = [aKey];
         // Probe how many frames this family actually has (1..8) so N-frame bakes
         // play at full length. Death frame runtime asks up to 3 even when the
         // clip was baked with fewer frames: clamp to the LAST frame so a dead
@@ -398,8 +397,7 @@ export function buildPixelSpriteAtlas(): PixelSpriteAtlas {
       const spriteSide = side === 'attacker' ? 'attacker' : 'defender';
       const fallbackAngles = [angle, [0, 0, 1, 1, 3, 2, 2, 0][angle] ?? 0];
       for (const a of fallbackAngles) {
-        const keyAliases =
-          anim === 'attack' ? ['attack'] : anim === 'rest' ? ['rest', 'idle'] : anim === 'death' ? ['death'] : ['move', 'walk', 'idle'];
+                const keyAliases = [anim];
         for (const key of keyAliases) {
           const prefix = `${mappedType}_${spriteSide}_${a}_${key}_`;
           if (!rects.has(`${prefix}0`)) continue;
@@ -444,8 +442,7 @@ export function buildPixelSpriteAtlas(): PixelSpriteAtlas {
               ? 'siege_tower'
               : null;
       if (legacySlot) {
-        const keyAliases =
-          anim === 'attack' ? ['attack'] : anim === 'rest' ? ['rest', 'idle'] : anim === 'death' ? ['death'] : ['move', 'walk', 'idle'];
+                const keyAliases = [anim];
         for (const key of keyAliases) {
           for (const prefix of [`${canonical}_${angle}_${key}_`, `${legacySlot}_${angle}_${key}_`]) {
             if (rects.has(`${prefix}0`)) return Math.max(1, frameCount(prefix));
@@ -468,8 +465,7 @@ export function buildPixelSpriteAtlas(): PixelSpriteAtlas {
       const spriteSide = side === 'attacker' ? 'attacker' : 'defender';
       const fallbackAngles = [angle, [0, 0, 1, 1, 3, 2, 2, 0][angle] ?? 0];
       for (const a of fallbackAngles) {
-        const keyAliases =
-          anim === 'attack' ? ['attack'] : anim === 'rest' ? ['rest', 'idle'] : anim === 'death' ? ['death'] : ['move', 'walk', 'idle'];
+                const keyAliases = [anim];
         for (const key of keyAliases) {
           const prefix = `${mappedType}_${spriteSide}_${a}_${key}_`;
           if (!rects.has(`${prefix}0`)) continue;
@@ -1034,7 +1030,7 @@ export function buildPixelSpriteAtlas(): PixelSpriteAtlas {
             const bannerCh = buildVoxelBanner(isMarsBattle);
             const baked = bakeSpritesheetNative(bannerCh, {
               angles: [0],
-              anims: ['idle'],
+              anims: ['rest'],
               framesPerClip: 4,
               pxPerVoxel: BAKE_PPV_DEFAULT,
               groundShadow: false,
@@ -1102,10 +1098,10 @@ export function buildPixelSpriteAtlas(): PixelSpriteAtlas {
               });
               const bakeOpts = {
                 angles: angles.length ? angles : [0, 2, 4, 6],
-                anims: ['idle'],
+                anims: ['rest'],
                 framesPerClip: 1,
                 // Reruntuhan selalu 1 frame, abaikan clip.frames aset hidup.
-                clipFrames: { idle: 1 },
+                clipFrames: { rest: 1 },
                 pxPerVoxel: ppv,
                 groundShadow: false,
                 groundShadowMode: 'none' as const,
@@ -1128,7 +1124,7 @@ export function buildPixelSpriteAtlas(): PixelSpriteAtlas {
                   ? m.destKey.replace(/_0$/, '_breached')
                   : slot.kind === 'tree'
                     ? m.destKey.replace(/_\d+$/, '_breached')
-                    : m.destKey.replace(/_(idle|walk|attack)_\d+$/, '_breached'),
+                    : m.destKey.replace(/_(rest|move|attack)_\d+$/, '_breached'),
                 frame: { ...m.frame, key: uniqueKey },
                 src: baked!.canvas,
               } as MappedGameFrame;
@@ -1137,8 +1133,8 @@ export function buildPixelSpriteAtlas(): PixelSpriteAtlas {
             // (grid 0..15 khusus varian 0..3) — buat manual 1 rect statis
             // `tree_<v>_breached` supaya pohon runtuh tersedia untuk SEMUA varian flora.
             if (slot.kind === 'tree' && frames.length === 0 && baked.manifest.frames.length) {
-              const idle = baked.manifest.frames.filter((f) => f.anim === 'idle');
-              const pick = idle[0] ?? baked.manifest.frames[0];
+              const restFrames = baked.manifest.frames.filter((f) => f.anim === 'rest');
+              const pick = restFrames[0] ?? baked.manifest.frames[0];
               frames.push({
                 srcKey: pick.key,
                 destKey: `tree_${slot.variant}_breached`,
@@ -1174,9 +1170,9 @@ export function buildPixelSpriteAtlas(): PixelSpriteAtlas {
                     collapsed,
                     {
                       angles: targetAngles,
-                      anims: ['idle'],
+                      anims: ['rest'],
                       framesPerClip: 1,
-                      clipFrames: { idle: 1 },
+                      clipFrames: { rest: 1 },
                       pxPerVoxel: shPpv,
                       groundShadow: true,
                       groundShadowMode: 'shadowOnly',
@@ -1398,7 +1394,7 @@ export function buildPixelSpriteAtlas(): PixelSpriteAtlas {
                 const targetPpv = canonicalSlot ? atlasPpvForSlot(themeBakeSettings, canonicalSlot, def?.kind) : VOXEL_ATLAS_PPV;
                 const bakePpv = BAKE_PPV_DEFAULT * targetPpv;
                 const anims = Object.keys(entry.character.animations ?? {});
-                if (anims.length === 0) anims.push('idle');
+                if (anims.length === 0) anims.push('rest');
                 // Override frame per klip dari bakeSettings.clipFrames (`regId:anim`).
                 // Hanya override aset ini yang masuk cache tag supaya aset lain
                 // tetap cache-hit saat satu klip diubah.
@@ -1422,7 +1418,7 @@ export function buildPixelSpriteAtlas(): PixelSpriteAtlas {
                 if (!baked) {
                   // Same frame budget as the theme atlas (voxel.ts AssetPrep), from
                   // the theme's bakeSettings frames* sliders. Only clips with real
-                  // motion count — zero-motion stub idles stay static (1 frame).
+                  // motion count — zero-motion stub rest stay static (1 frame).
                   const hasAnimatedClip = anims.some((a) => {
                     const clip = entry.character.animations?.[a];
                     if (!clip || (clip.duration ?? 0) <= 0.01) return false;
@@ -1491,7 +1487,7 @@ export function buildPixelSpriteAtlas(): PixelSpriteAtlas {
                 }
                 applyVoxelEntry({ ...entryResolved, manifest: baked.manifest }, baked.canvas, extra, targetPpv);
 
-                // Bake separated compact ground shadow sheet (1 idle frame per angle, lower ppv, no depth)
+                // Bake separated compact ground shadow sheet (1 rest frame per angle, lower ppv, no depth)
                 // Use WebGL2 Path Tracer when enabled for soft penumbra & ambient occlusion shadows!
                 if (canonicalSlot && !(canonicalRegId ?? '').startsWith('fx.')) {
                   const shPpv = themeBakeSettings.ppvShadow; // SATU nilai slider Bayangan
@@ -1504,9 +1500,9 @@ export function buildPixelSpriteAtlas(): PixelSpriteAtlas {
                           entry.character,
                           {
                             angles,
-                            anims: ['idle'],
+                            anims: ['rest'],
                             framesPerClip: 1,
-                            clipFrames: { idle: 1 },
+                            clipFrames: { rest: 1 },
                             pxPerVoxel: shPpv,
                             groundShadow: true,
                             groundShadowMode: 'shadowOnly',

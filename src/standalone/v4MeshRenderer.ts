@@ -1197,10 +1197,29 @@ export class V4MeshRenderer {
       }
     }
 
+    // §2.4 — pivot eksplisit dari asset.bones (sama dengan Battleforge
+    // autoRigger): menang atas pivot hasil bounds, mis. poros roda di pusat
+    // roda sehingga roda berputar di tempat, bukan berayun lepas.
+    const extraPivots: Record<string, Vec3> = {};
+    const rawBones = src.bones;
+    if (rawBones && typeof rawBones === 'object') {
+      for (const [rawPart, spec] of Object.entries(rawBones as Record<string, unknown>)) {
+        if (!spec || typeof spec !== 'object') continue;
+        const piv = (spec as { pivot?: unknown }).pivot;
+        if (
+          !Array.isArray(piv) || piv.length !== 3 ||
+          !piv.every((v) => typeof v === 'number' && Number.isFinite(v))
+        ) continue;
+        const name = PART_MAP[rawPart] || rawPart;
+        extraPivots[name] = [piv[0] as number, piv[1] as number, piv[2] as number];
+      }
+    }
+
     this.finalizeParts(
       [...builders].map(([name, b]) => ({ name, pos: b.pos, norm: b.norm, col: b.col, mat: b.mat })),
       voxelAnims,
       extraParents,
+      extraPivots,
     );
     this.isReady = this.parts.length > 0;
   }
@@ -1235,6 +1254,7 @@ export class V4MeshRenderer {
     list: Array<{ name: string; pos: ArrayLike<number>; norm: ArrayLike<number>; col: ArrayLike<number>; mat: ArrayLike<number> }>,
     voxelAnims?: Record<string, unknown>,
     extraParents?: Record<string, string>,
+    extraPivots?: Record<string, Vec3>,
   ): void {
     let gMinX = Infinity, gMinY = Infinity, gMinZ = Infinity;
     let gMaxX = -Infinity, gMaxY = -Infinity, gMaxZ = -Infinity;
@@ -1289,6 +1309,9 @@ export class V4MeshRenderer {
       ) {
         // Kaki (manusia/kuadrupeda): sendi di ATAS part (hip/bahu), bukan di tanah.
         geo.pivot = [cxP, mxY, czP];
+      } else if (/^wheel(?:FL|FR|BL|BR)$/i.test(name)) {
+        // Roda: poros di pusat roda (bukan bawah) supaya berputar di tempat.
+        geo.pivot = [cxP, cyP, czP];
       } else if (/^wing/i.test(name)) {
         // Sayap: engsel di sisi dalam X.
         geo.pivot = [Math.abs(mnX) <= Math.abs(mxX) ? mnX : mxX, cyP, czP];
@@ -1390,6 +1413,13 @@ export class V4MeshRenderer {
     const forearmL = this.partMap.get('forearmL');
     if (shieldL && forearmL) {
       shieldL.pivot = [(forearmL.min[0] + forearmL.max[0]) * 0.5, forearmL.min[1], (forearmL.min[2] + forearmL.max[2]) * 0.5];
+    }
+    // §2.4 — pivot eksplisit asset.bones menang atas pivot bounds (Battleforge).
+    if (extraPivots) {
+      for (const part of this.parts) {
+        const pv = extraPivots[part.name];
+        if (pv) part.pivot = [pv[0], pv[1], pv[2]];
+      }
     }
 
     // Bone virtual ala rig Battleforge: pelvis -> spine (overall center) -> torso

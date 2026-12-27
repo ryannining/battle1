@@ -637,6 +637,8 @@ export function preparePTAsset(char: VoxelCharacter): PreparedPTAsset {
 
 type AnimSample = { rot: PTVec3; pos: PTVec3 };
 
+
+
 /** Sample all tracks of one clip at timeSec -> per-part {rot, pos} (degrees/voxels). */
 export function samplePTAnimTracks(
   char: VoxelCharacter,
@@ -644,7 +646,7 @@ export function samplePTAnimTracks(
   timeSec: number,
 ): Map<string, AnimSample> {
   const out = new Map<string, AnimSample>();
-  const clip = char.animations && char.animations[animName];
+  const clip = char.animations?.[animName];
   if (!clip) return out;
   const duration = Math.max(0.01, clip.duration || 1);
   let ratio = timeSec / duration;
@@ -720,13 +722,7 @@ export function computePTPose(
         const r = vecSub(vecAdd(pivot, sample.pos), mat3Vec(w, pivot));
         result = { R: mat3Mul(parent.R, w), t: vecAdd(mat3Vec(parent.R, r), parent.t) };
       } else if (
-        !(
-          asset.animations &&
-          asset.animations[animName] &&
-          asset.animations[animName].tracks &&
-          asset.animations[animName].tracks[partName] &&
-          asset.animations[animName].tracks[partName].length
-        )
+        !asset.animations?.[animName]?.tracks?.[partName]?.length
       ) {
         result = parent;
       } else {

@@ -132,7 +132,7 @@
         <div id="voxPanel" class="box" style="display:none; margin-bottom:8px">
           <div class="ctl" id="voxResWrap" style="margin-bottom:2px">
             <div class="ctl-top"><span>Ukuran Voxel</span><span class="mono val" id="voxResVal">10,0 cm</span></div>
-            <input type="range" id="voxResRange" min="5" max="40" step="1" value="10">
+            <input type="range" id="voxResRange" min="1" max="30" step="1" value="10">
           </div>
           <label class="chk" style="margin-bottom:2px"><span>Greedy Meshing</span><input type="checkbox" id="chkGreedy" checked></label>
           <div id="voxSaveLbl" class="mono" style="font-size:10.5px; color:#81b29a; display:none"></div>
@@ -699,7 +699,7 @@
     // tidak menggantung halaman — kalau pengaman ini aktif, ukuran efektif
     // (yang tampil di label) lebih besar dari posisi slider.
     const maxSpan=Math.max(0.1, mesh.bounds.max[0]-mesh.bounds.min[0], mesh.bounds.max[1]-mesh.bounds.min[1], mesh.bounds.max[2]-mesh.bounds.min[2]);
-    const rawStep=Math.max(0.05,Math.min(0.40,(voxCm||10)/100));
+    const rawStep=Math.max(0.01,Math.min(0.40,(voxCm||10)/100));
     const step=Math.max(rawStep,maxSpan/1024), inv=1/step;
     const pal={ '0':'' }, ents=[], cache=new Map(), emSet=new Set(), glSet=new Set();
     const keyFor=(r,g,b,em,gl)=>{
@@ -1664,7 +1664,7 @@
     activeVoxel: null,
     loadedVoxel: false,
     bakeSource: P.bakeSource==='voxel'?'voxel':'v4',
-    voxResCm: typeof P.voxResCm==='number'?Math.max(5,Math.min(40,P.voxResCm)):10,
+    voxResCm: typeof P.voxResCm==='number'?Math.max(1,Math.min(40,P.voxResCm)):10,
     greedyVoxel: typeof P.greedyVoxel==='boolean'?P.greedyVoxel:true,
     ruin: Object.assign({ enabled: false, style: 'collapsed', heightRatio: 0.38, spread: 0.22, scorch: 0.42, seed: 1337 }, P.ruin || {}, { style: 'collapsed' }),
     projectAssets: [],

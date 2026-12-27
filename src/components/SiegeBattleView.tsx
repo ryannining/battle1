@@ -316,7 +316,7 @@ export const RECRUIT_ICONS: Record<UnitTypeId, LucideIcon> = {
 };
 
 /**
- * Circular crop of a unit's already-baked atlas sprite (idle frame, angle 0).
+ * Circular crop of a unit's already-baked atlas sprite (rest frame, angle 0).
  * Draws from the live PixelSpriteAtlas canvas — no voxel re-bake. If the atlas
  * is not ready yet (or the sprite lookup falls back to the 2x2 transparent
  * rect), the canvas stays blank and the caller shows the icon instead.
@@ -4180,8 +4180,8 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
                 if (assetFilter === 'nature') return r.key.startsWith('tree_') || r.key.startsWith('scatter_');
                 if (assetFilter === 'unit') {
                   return (
-                    r.key.includes('_attacker_0_idle_0') ||
-                    ((r.key.startsWith('heavy_artillery_') || r.key.startsWith('direct_artillery_') || r.key.startsWith('field_medic_')) && r.key.endsWith('_0_idle_0')) ||
+                    r.key.includes('_attacker_0_rest_0') ||
+                    ((r.key.startsWith('heavy_artillery_') || r.key.startsWith('direct_artillery_') || r.key.startsWith('field_medic_')) && r.key.endsWith('_0_rest_0')) ||
                     r.key.startsWith('banner_')
                   );
                 }
@@ -4189,8 +4189,8 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
                   (r.key.startsWith('struct_') && (r.key.endsWith('_0_0') || r.key.endsWith('_0_breached') || r.key.endsWith('_breached'))) ||
                   r.key.startsWith('tree_') && r.key.endsWith('_0') ||
                   r.key.startsWith('scatter_') ||
-                  r.key.includes('_attacker_0_idle_0') ||
-                  ((r.key.startsWith('heavy_artillery_') || r.key.startsWith('direct_artillery_') || r.key.startsWith('field_medic_')) && r.key.endsWith('_0_idle_0'))
+                  r.key.includes('_attacker_0_rest_0') ||
+                  ((r.key.startsWith('heavy_artillery_') || r.key.startsWith('direct_artillery_') || r.key.startsWith('field_medic_')) && r.key.endsWith('_0_rest_0'))
                 );
               });
               return (

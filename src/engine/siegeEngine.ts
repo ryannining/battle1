@@ -9932,7 +9932,7 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
     s.cooldown = Math.max(0, s.cooldown - dt);
     if (s.hitShake && s.hitShake > 0) s.hitShake = Math.max(0, s.hitShake - dt);
 
-    // Animasi attack hanya berjalan sekali per serangan; setelah selesai kembali idle.
+    // Animasi attack hanya berjalan sekali per serangan; setelah selesai kembali rest.
     if (s.attackAnimStart !== undefined && !attackAnimActive(sim, s)) {
       s.attackAnimStart = undefined;
       s.attackAnimDur = undefined;
@@ -10508,7 +10508,7 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
           faceSoldierToward(s, st.x - s.wx, st.y - s.wy, dt);
           // Unit stasioner menembak: nolkan velocity — vx/vy basi dari mars
           // terakhir membuat override siegeMoving di renderer memutar klip
-          // walk terus di sisa cooldown (harusnya idle/berhenti).
+          // move terus di sisa cooldown (harusnya rest/berhenti).
           s.vx = 0;
           s.vy = 0;
 
@@ -12987,9 +12987,9 @@ export function buildWebGLFrameData(
     } else {
       unitFrame = animTick + s.animSeed;
     }
-    // Artileri beroda memutar klip `walk` saat benar-benar bergerak (vx/vy);
-    // saat berhenti kembali ke `idle`. Ambang kecil supaya getaran posisi
-    // tidak membuat sprite flicker antara walk dan idle.
+    // Artileri beroda memutar klip `move` saat benar-benar bergerak (vx/vy);
+    // saat berhenti kembali ke `rest`. Ambang kecil supaya getaran posisi
+    // tidak membuat sprite flicker antara move dan rest.
     const isSiegeEngine = s.unitType === 'heavy_artillery' || s.unitType === 'direct_artillery';
     const siegeMoving =
       isSiegeEngine && s.animState === 'move' && Math.hypot(s.vx, s.vy) > 0.6;
@@ -13002,7 +13002,7 @@ export function buildWebGLFrameData(
     );
     // [anim-debug] log sisi renderer HANYA saat state/anim ATAU sprite berubah.
     if (ANIM_DEBUG && s.id === animDebugId) {
-      const animUsed = siegeMoving ? 'walk(OVERRIDE siege)' : s.animState;
+      const animUsed = siegeMoving ? 'move(OVERRIDE siege)' : s.animState;
       const spriteSig = `${r.u0.toFixed(4)},${r.v0.toFixed(4)},${r.w}x${r.h}`;
       const prevRender = animDebugLastState.get(-s.id);
       const prevKey = animDebugLastState.get(-s.id - 100000) ?? '';
@@ -13088,7 +13088,7 @@ export function buildWebGLFrameData(
     }
     const { a: cAtlas, idx: cAtlasIdx } = resolveSideAtlas(c.side);
     const frame = c.isMoving ? animTick + c.animSeed : 0;
-    // Fauna (customScatterId) selalu memutar klip walk (bergerak maupun diam),
+    // Fauna (customScatterId) selalu memutar klip move (bergerak maupun diam),
     // dan 2 frame stride-nya bergantian di tick 4fps.
     const scatterFrame = scatterTick + c.animSeed;
     const r =

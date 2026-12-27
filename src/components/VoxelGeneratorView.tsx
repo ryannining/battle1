@@ -221,7 +221,7 @@ Aturan prompt yang kamu hasilkan:
 1. Selalu wajibkan agen eksternal membaca dan mengikuti penuh dokumen kontrak \`VOXEL_ASSET_CONTRACT.md\`, termasuk aturan CLEAN-ROOM (dilarang membaca/menyontek file tema lain di \`data/voxel-themes/*.json\` atau menyalin preset di \`src/engine/voxel.ts\`; hanya boleh mengimpor \`VOXEL_ASSET_REGISTRY\`, \`themeKindToGeneratorKind\`, \`repairCharacter\`, \`validateCharacter\`).
 2. Jabarkan secara konkret ide visual dari permintaan tema user (palet warna utama, gaya 10 unit pasukan + 2 artileri, 11 bangunan + 4 tembok sesuai orientasi X/Z di kontrak, 6 pohon organik bercabang/` + "`polyline`" + ` bukan bola polos, rumput, batu, 5 fauna, 2 fx).
 3. Minta agen menyertakan:
-   - Animasi FK (\`"rig": "fk"\` / \`"parent"\` / \`animPreset\`) + klip wajib \`idle\`, \`walk\`, \`attack\`, \`death\`.
+   - Animasi FK (\`"rig": "fk"\` / \`"parent"\` / \`animPreset\`) + klip wajib \`rest\`, \`move\`, \`attack\`, \`death\`.
    - Konfigurasi \`textConfig\` lengkap (nama unit, \`count\` per rekrutmen, label markas/ekonomi/buff), \`factions\` (minimal 3 faksi & komandan/aktor unik sesuai era tema + \`voxelSlot\` atau \`voxelCharacter\` untuk potret voxel 3D di menu & HUD), \`terrainPalette\` (warna tanah, rumput, jalan, batu benteng, tebing, air sungai, kabut peta di Menu, Editor Peta & Battle), \`projectiles\` per unit ranged (\`speed\`, \`length\`, \`weight\`, \`areaRadius\`, \`color\` RGBA, \`blendMode\`, \`shape\`: \`"line"|"ball"|"box"\`, \`size\`), \`music\` (musik SNES MIDI 8-channel untuk \`menu\`, \`battle\`, \`victory\`, \`defeat\`), \`sfx\` (efek suara Web Audio per slot \`ranged\`, \`melee\`, \`heavyArtillery\`, \`directArtillery\`, \`horn\`, \`drum\`, \`collapse\`, \`click\`), dan opsional \`bakeSettings\` (\`sunIntensity\`, \`ambientIntensity\`, \`sunAzimuth\`, \`sunElevation\`, \`aoRays\`, \`maxSupersample\`, \`sharpen\`, \`gamma\`, serta \`ruin*\`) sesuai suasana tema.
    - Output disimpan sebagai file tema valid di \`data/voxel-themes/<slug_tema>.json\` (dan mengaktifkan \`activeThemeId\` di \`data/voxel-themes/_meta.json\`) setelah lolos \`repairCharacter\` + \`validateCharacter\`.
 4. Format jawabanmu dalam satu blok Markdown rapi berbahasa Indonesia agar user bisa langsung klik Salin dan menempelkannya ke agen eksternal.`;
@@ -235,7 +235,7 @@ function buildExternalAgentPrompt(themeRequest: string): string {
     `### Aturan Wajib`,
     `1. Baca dan patuhi kontrak resmi \`VOXEL_ASSET_CONTRACT.md\` sepenuhnya.`,
     `2. **ATURAN CLEAN-ROOM**: DILARANG membaca/menyontek isi tema lain di \`data/voxel-themes/*.json\` ataupun menyalin fungsi preset bawaan (\`buildAssetById\`, \`buildSampleCharacter\`, \`buildCavalrySample\`, \`buildPropSample\`) di \`src/engine/voxel.ts\`. Hanya boleh import \`VOXEL_ASSET_REGISTRY\`, \`themeKindToGeneratorKind\` (\`src/data/voxelAssetRegistry.ts\`), serta \`repairCharacter\` & \`validateCharacter\` (\`src/engine/voxel.ts\`).`,
-    `3. Rancang seluruh **${VOXEL_ASSET_REGISTRY.length} aset** memakai primitif \`ops\` (\`box\`, \`ellip\`, \`cyl\`, \`line\`, \`polyline\`, \`pt\`), palet khas tema **"${clean}"**, dan hirarki \`"rig": "fk"\` / \`"parent"\` / \`animPreset\` dengan klip wajib (\`idle\`, \`walk\`, \`attack\`, \`death\`).`,
+    `3. Rancang seluruh **${VOXEL_ASSET_REGISTRY.length} aset** memakai primitif \`ops\` (\`box\`, \`ellip\`, \`cyl\`, \`line\`, \`polyline\`, \`pt\`), palet khas tema **"${clean}"**, dan hirarki \`"rig": "fk"\` / \`"parent"\` / \`animPreset\` dengan klip wajib (\`rest\`, \`move\`, \`attack\`, \`death\`).`,
     `4. Pastikan:`,
     `   - Bangunan tidak kotak polos, menara lebih tinggi/lebar dari tembok, orientasi \`wall_h\`/\`gatehouse\`/\`palisade\`/\`bridge\` di sumbu **X** & \`wall_v\` di sumbu **Z**.`,
     `   - Pohon tampil sebagai rumpun 3–5 pohon organik bercabang (manfaatkan \`polyline\` untuk batang/kerucut meruncing, tanpa alas tanah solid), dan lahan sumber daya datar (\`y=0..2\`).`,
@@ -375,7 +375,7 @@ export function VoxelGeneratorView({ lang, onBack, initialThemeId, initialTab, o
   const [busy, setBusy] = useState(false);
   const abortRef = useRef<AbortController | null>(null);
 
-  const [previewAnim, setPreviewAnim] = useState('idle');
+  const [previewAnim, setPreviewAnim] = useState('rest');
   const [previewDamageState, setPreviewDamageState] = useState<'intact' | 'breached'>('intact');
   const [dir8, setDir8] = useState<number>(0);
   const [playing, setPlaying] = useState(true);
@@ -551,7 +551,7 @@ export function VoxelGeneratorView({ lang, onBack, initialThemeId, initialTab, o
   const currentKind = inferKind(current);
   const validation = useMemo(() => validateCharacter(current, inferKind(current)), [current]);
   const animNames = useMemo(() => Object.keys(current.animations ?? {}), [current]);
-  const activeAnim = animNames.includes(previewAnim) ? previewAnim : (animNames[0] ?? 'idle');
+  const activeAnim = animNames.includes(previewAnim) ? previewAnim : (animNames[0] ?? 'rest');
   const activeClip = current.animations?.[activeAnim];
   const voxelCount = useMemo(() => {
     let n = 0;
@@ -751,7 +751,7 @@ export function VoxelGeneratorView({ lang, onBack, initialThemeId, initialTab, o
       return ptPreview.data;
     }
     // Image tab preview: bake the pending conversion without touching `current`.
-    const targetAnim = showBreachedPreview ? 'idle' : activeAnim;
+    const targetAnim = showBreachedPreview ? 'rest' : activeAnim;
     const previewSource = previewCharacter; // pending image result only enters preview on Use This
     const clip = previewSource.animations?.[targetAnim];
     const clipDur = showBreachedPreview ? 0 : (clip?.duration ?? 0);
@@ -818,7 +818,7 @@ export function VoxelGeneratorView({ lang, onBack, initialThemeId, initialTab, o
   }, [current, previewCharacter, showBreachedPreview, collapseKind, activeAnim, dir8, shadow, bakeSettings, ptSettings, ptPreview, selectedSlotDef, previewClipFrames]);
 
   const ptPreviewMeta = useMemo(() => {
-    const targetAnim = showBreachedPreview ? 'idle' : activeAnim;
+    const targetAnim = showBreachedPreview ? 'rest' : activeAnim;
     const clip = previewCharacter.animations?.[targetAnim];
     const clipDur = showBreachedPreview ? 0 : (clip?.duration ?? 0);
     const isFauna = !!selectedSlotDef?.id.startsWith('fauna.');
@@ -1173,7 +1173,7 @@ export function VoxelGeneratorView({ lang, onBack, initialThemeId, initialTab, o
         imgKind,
       );
       if (!built) return null;
-      const armZ = (built as any)?.animations?.idle?.tracks?.armR?.[0]?.[1]?.[2];
+      const armZ = (built as any)?.animations?.rest?.tracks?.armR?.[0]?.[1]?.[2];
       const gripped = applyImageWeaponGrip(built as unknown as VoxelCharacter, imgGrip, typeof armZ === 'number' ? armZ : 74, imgSpin90);
       const wp = (gripped as any).parts?.weaponR;
       if (wp && (imgGripX || imgGripY || imgGripZ)) {
@@ -1286,7 +1286,7 @@ export function VoxelGeneratorView({ lang, onBack, initialThemeId, initialTab, o
         const regId = resolveRegistryId(match.registryId) ?? targetId;
         if (regId) setSlotChoice(regId);
         applyCharacter(match.character);
-        setPreviewAnim('idle');
+        setPreviewAnim('rest');
         return;
       }
       const builtin = buildAssetById(targetId);
@@ -1294,7 +1294,7 @@ export function VoxelGeneratorView({ lang, onBack, initialThemeId, initialTab, o
       if (builtin && def) {
         setSlotChoice(def.id);
         applyCharacter(builtin);
-        setPreviewAnim('idle');
+        setPreviewAnim('rest');
       }
     },
     [applyCharacter],
@@ -1310,7 +1310,7 @@ export function VoxelGeneratorView({ lang, onBack, initialThemeId, initialTab, o
     setSlotChoice(def.id);
     setAssetNameDraft(saved?.name ?? char.name ?? '');
     applyCharacter(char);
-    setPreviewAnim('idle');
+    setPreviewAnim('rest');
   };
 
   const hasLlmConfig = Boolean(

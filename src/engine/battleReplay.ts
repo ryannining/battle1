@@ -552,7 +552,7 @@ export class BattleRecorder {
       const x10 = Math.round(s.wx * 10);
       const y10 = Math.round(s.wy * 10);
       const angle = s.angle;
-      // 'walk' hanya dipakai render (artileri bergerak); replay menyimpannya sebagai 'idle'.
+      // Animasi gerak artileri dirender dari state move/rest.
       const anim = REPLAY_ANIMS.indexOf(s.animState);
       const hp = Math.round(s.hp);
       const row: ReplaySoldierRow = [s.id, sq, side, unit, x10, y10, angle, anim, hp];
