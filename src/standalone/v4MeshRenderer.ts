@@ -1627,6 +1627,11 @@ export class V4MeshRenderer {
       ptFlags?: import('./v4PathTracer').V4BvhPTFlags;
       /** Keep internal canvas at bake resolution (skip reallocating back to origW/origH during batch bakes). */
       keepCanvasSize?: boolean;
+      /** GShadow sheet: render ground shadow lewat PT (ground-only), hasil di-encode rgb_z_v1. */
+      groundAlphaOnly?: boolean;
+      /** Sprite utama: trace sekali combined (mesh+ground), kembalikan mesh saja + ground layer
+       *  terpisah (dipakai untuk crop bayangan tanpa ray tracing kedua). */
+      captureGroundLayer?: boolean;
       /** Exact atlas cell framing matching voxel.ts (eliminates fit<1 shrinking & clipping). */
       frameOverride?: {
         wRaw: number;
@@ -1652,11 +1657,17 @@ export class V4MeshRenderer {
     anchorY: number;
     bakeMs: number;
     faces: number;
+    /** Layer bayangan ground-only (alpha = shadowAmt) dari trace yang sama saat captureGroundLayer. */
+    groundCanvas1x?: HTMLCanvasElement;
+    /** Mask coverage ground (putih = ada sampel ground) untuk downscale gshadow. */
+    groundMask1x?: HTMLCanvasElement;
   } | null {
     if (!this.isReady || !this.gl || !this.prog) return null;
     const t0 = performance.now();
     const ss = Math.max(1, Math.min(4, Math.round(opts.ss || 3)));
     const fo = opts.frameOverride;
+    // Split layer (satu trace → sprite + ground) hanya didukung jalur BVH.
+    const splitGroundLayer = !!opts.captureGroundLayer && (opts.ptFlags ? opts.ptFlags.bvhEnabled : true);
     const effVoxScale = opts.voxelScale && opts.voxelScale > 0 ? opts.voxelScale : 1;
     const assetScale = this.assetScale > 0 ? this.assetScale : 1;
     // `voxelScale` from the asset JSON is a physical size multiplier: 2 = 2× sprite.
@@ -1731,7 +1742,8 @@ export class V4MeshRenderer {
     };
 
     // Real GPU Triangle Path Tracing path (multi-bounce GI + soft sun penumbra + emissive bounce + denoise)
-    if (opts.usePT !== false && !fo?.shadowOnly && this.pt?.supported) {
+    // ShadowOnly (gshadow) ikut PT bila groundAlphaOnly diminta — supaya bayangan sama dengan preview.
+    if (opts.usePT !== false && (!fo?.shadowOnly || opts.groundAlphaOnly) && this.pt?.supported) {
       let totalVerts = 0;
       for (const part of this.parts) totalVerts += part.vertCount;
       const posed = new Float32Array(totalVerts * 13);
@@ -1782,7 +1794,9 @@ export class V4MeshRenderer {
           softShadows: opts.softShadows !== false,
           gamma: opts.gamma ?? 1.15,
           toneMap: opts.toneMap ?? 'aces',
-          noGroundShadow: fo?.noGroundShadow,
+          noGroundShadow: opts.captureGroundLayer ? false : fo?.noGroundShadow,
+          groundAlphaOnly: opts.groundAlphaOnly,
+          captureGroundLayer: splitGroundLayer,
           bvhFlags: opts.ptFlags,
           // Ryan 23 Des: sel bolong kanopi = ½ voxel (5 cm @ ppv 10 cm)
           voxelCm: Math.max(0.005, (opts.voxelCm || 10) / 200),
@@ -1790,7 +1804,28 @@ export class V4MeshRenderer {
       );
       const canvasSS = document.createElement('canvas');
       canvasSS.width = wSS; canvasSS.height = hSS;
-      canvasSS.getContext('2d')!.drawImage(this.canvas, 0, 0);
+      const ssCtx = canvasSS.getContext('2d')!;
+      let groundSS: HTMLCanvasElement | null = null;
+      let groundMaskSS: HTMLCanvasElement | null = null;
+      if (splitGroundLayer) {
+        // Satu trace → dua presentasi: mesh saja (sprite) dan ground saja (bayangan).
+        if (this.pt.presentLayer(1)) ssCtx.drawImage(this.canvas, 0, 0);
+        else ssCtx.drawImage(this.canvas, 0, 0);
+        if (this.pt.presentLayer(2)) {
+          groundSS = document.createElement('canvas');
+          groundSS.width = wSS; groundSS.height = hSS;
+          groundSS.getContext('2d')!.drawImage(this.canvas, 0, 0);
+        }
+        // Mask coverage ground: bedakan 'tanah tidak kena bayangan' (alpha 0) dari
+        // 'tidak ada sampel ground' (tertutup mesh / luar bidang).
+        if (this.pt.presentLayer(3)) {
+          groundMaskSS = document.createElement('canvas');
+          groundMaskSS.width = wSS; groundMaskSS.height = hSS;
+          groundMaskSS.getContext('2d')!.drawImage(this.canvas, 0, 0);
+        }
+      } else {
+        ssCtx.drawImage(this.canvas, 0, 0);
+      }
       if (!opts.keepCanvasSize) {
         this.canvas.width = origW;
         this.canvas.height = origH;
@@ -1804,10 +1839,71 @@ export class V4MeshRenderer {
         opts.aaFilter ?? 'lanczos',
         opts.sharpen ?? false
       );
+      let groundCanvas1x: HTMLCanvasElement | undefined;
+      let groundMask1x: HTMLCanvasElement | undefined;
+      if (groundSS) {
+        if (ss <= 1) {
+          groundCanvas1x = resolveV4SpriteSSAA(groundSS, wRaw, hRaw, ss, 'box', false);
+          if (groundMaskSS) groundMask1x = resolveV4SpriteSSAA(groundMaskSS, wRaw, hRaw, ss, 'box', false);
+        } else {
+          // Ground layer: rata-rata alpha HANYA dari sampel ground (mask coverage),
+          // supaya penumbra tetap lembut tapi siluet tidak memudar karena sampel kosong.
+          const gctx = groundSS.getContext('2d', { willReadFrequently: true })!;
+          const src = gctx.getImageData(0, 0, groundSS.width, groundSS.height).data;
+          const gsw = groundSS.width;
+          let mSrc: Uint8ClampedArray | null = null;
+          if (groundMaskSS) {
+            mSrc = groundMaskSS.getContext('2d', { willReadFrequently: true })!.getImageData(0, 0, groundMaskSS.width, groundMaskSS.height).data;
+          }
+          const gc = document.createElement('canvas');
+          gc.width = wRaw; gc.height = hRaw;
+          const g2 = gc.getContext('2d')!;
+          const gimg = g2.createImageData(wRaw, hRaw);
+          const gd = gimg.data;
+          const gm = document.createElement('canvas');
+          gm.width = wRaw; gm.height = hRaw;
+          const gm2 = gm.getContext('2d')!;
+          const gmimg = gm2.createImageData(wRaw, hRaw);
+          const gmd = gmimg.data;
+          for (let y = 0; y < hRaw; y++) {
+            const sy0 = y * ss;
+            for (let x = 0; x < wRaw; x++) {
+              const sx0 = x * ss;
+              let sumA = 0, cnt = 0, covered = false;
+              for (let dy = 0; dy < ss; dy++) {
+                const row = (sy0 + dy) * gsw;
+                for (let dx = 0; dx < ss; dx++) {
+                  const idx = (row + sx0 + dx) * 4 + 3;
+                  const cov = mSrc ? mSrc[idx] > 0 : src[idx] > 8;
+                  if (!cov) continue;
+                  covered = true;
+                  sumA += src[idx];
+                  cnt++;
+                }
+              }
+              const o = (y * wRaw + x) * 4;
+              if (covered) {
+                const a = cnt > 0 ? Math.round(sumA / cnt) : 0;
+                gmd[o] = 255; gmd[o + 1] = 255; gmd[o + 2] = 255; gmd[o + 3] = 255;
+                if (a > 8) { gd[o] = 19; gd[o + 1] = 23; gd[o + 2] = 33; gd[o + 3] = a; }
+              }
+            }
+          }
+          g2.putImageData(gimg, 0, 0);
+          gm2.putImageData(gmimg, 0, 0);
+          groundCanvas1x = gc;
+          groundMask1x = gm;
+        }
+      }
+      // GShadow sheet dari PT: encode rgb_z_v1 (R=shadowAmt, G/B=tinggi caster, A=coverage).
+      // Tinggi caster (G/B) sementara 0 — belum di-merge dari jalur CPU.
+      if (opts.groundAlphaOnly && fo?.shadowOnly) encodeGroundShadowRgbZ(canvas1x);
       return {
         canvas1x, canvasSS, w1x: wRaw, h1x: hRaw, wSS, hSS, ss, fitScale,
         anchorX: wRaw * 0.5, anchorY: hRaw * 0.72,
         bakeMs: performance.now() - t0, faces: this.triCount,
+        ...(groundCanvas1x ? { groundCanvas1x } : {}),
+        ...(groundMask1x ? { groundMask1x } : {}),
       };
     }
 
@@ -1976,6 +2072,24 @@ function sinc(x: number): number {
  * Downsample supersampled RGBA canvas (`wRaw*ss × hRaw*ss`) to `1×` (`wRaw × hRaw`)
  * using exact clamped Lanczos-2, Box SSAA, or Bilinear, plus optional 3×3 unsharp mask.
  */
+/** Encode alpha bayangan PT (straight canvas) ke format rgb_z_v1 yang dibaca SHADOW_FS:
+ *  R = shadowAmt (alpha), G/B = tinggi caster (0 dulu), A = coverage (1 di dalam bayangan). */
+export function encodeGroundShadowRgbZ(canvas: HTMLCanvasElement): void {
+  const ctx = canvas.getContext('2d', { willReadFrequently: true });
+  if (!ctx) return;
+  const img = ctx.getImageData(0, 0, canvas.width, canvas.height);
+  const d = img.data;
+  for (let i = 0; i < d.length; i += 4) {
+    const a = d[i + 3];
+    if (a <= 8) {
+      d[i] = 0; d[i + 1] = 0; d[i + 2] = 0; d[i + 3] = 0;
+      continue;
+    }
+    d[i] = a; d[i + 1] = 0; d[i + 2] = 0; d[i + 3] = 255;
+  }
+  ctx.putImageData(img, 0, 0);
+}
+
 export function resolveV4SpriteSSAA(
   canvasSS: HTMLCanvasElement,
   wRaw: number,

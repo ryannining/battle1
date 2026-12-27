@@ -40,6 +40,12 @@ export interface V4PTParams {
   toneMap?: 'aces' | 'classic';
   /** Skip drawing the y=0 ground shadow catcher (for separate main-sprite vs shadow sheets). */
   noGroundShadow?: boolean;
+  /** GShadow sheet: gambar HANYA ground catcher (mesh tidak di-raster ke G-buffer, tapi
+   *  tetap ada di BVH/triTex sebagai caster bayangan). Dipakai shadowOnly PT. */
+  groundAlphaOnly?: boolean;
+  /** Trace sekali (BVH), tapi JANGAN langsung present. Caller memanggil presentLayer()
+   *  untuk mengambil layer mesh dan layer ground terpisah dari hasil trace yang sama. */
+  captureGroundLayer?: boolean;
   /** Ryan 23 Des: ukuran sel bolong kanopi dalam METER (½ voxel/ppv → 0.05 @ voxel 10 cm). */
   voxelCm?: number;
   /** Optimasi BVH/PT (port voxelgenerator-v4-bvh). Tidak di-set = jalur legacy. */
@@ -424,6 +430,7 @@ void main() {
   vec2 jit = rand2(rng);
 
   float sunVis = 0.0;
+  float contactOcc = 0.0;
   vec3 giAccum = vec3(0.0);
   vec3 openSkyAccum = vec3(0.0);
   int spp = max(1, min(32, uSpp));
@@ -454,6 +461,13 @@ void main() {
         giAccum += hc * (he * 0.45);
       } else {
         giAccum += hc * skyColor(hn) * (0.28 * uGiStrength);
+      }
+      // Extra contact AO path: ray pendek (0.9 m) ke hemisfer — occlusion dekat kaki bangunan.
+      vec2 uAO = fract(vec2(0.754877666 * fn, 0.569840291 * fn) + jit + vec2(0.83, 0.29));
+      vec3 aoDir = sampleCosineHemi(vec3(0.0, 1.0, 0.0), uAO);
+      float aht; vec3 ahn, ahc; float ahe;
+      if (traceScene(pos + vec3(0.0, 0.008, 0.0), aoDir, 0.9, true, aht, ahn, ahc, ahe)) {
+        contactOcc += 1.0;
       }
     } else {
       vec3 throughput = vec3(1.0);
@@ -496,6 +510,8 @@ void main() {
     float sunNdy = max(0.0, normalize(uSunDir).y);
     vec3 openSky = openSkyAccum / float(spp);
     vec3 skyContrib = giAccum / float(spp);
+    // Contact AO: ambient dekat kaki bangunan digelapkan.
+    skyContrib *= 1.0 - 0.75 * (contactOcc / float(spp));
     float litRefLum = max(0.05, dot(sunCol * sunNdy + openSky, vec3(0.299, 0.587, 0.114)));
     vec3 totalGround = sunCol * (sunNdy * sunVis) + skyContrib;
     float lum = dot(totalGround, vec3(0.299, 0.587, 0.114));
@@ -784,6 +800,7 @@ void main() {
   vec3 sunCol = vec3(1.0, 0.96, 0.88) * uSunIntensity;
 
   float sunVis = 0.0;
+  float contactOcc = 0.0;
   vec3 giAccum = vec3(0.0);
   vec3 openSkyAccum = vec3(0.0);
 
@@ -813,6 +830,13 @@ void main() {
         giAccum += hc * (he * 0.45);
       } else {
         giAccum += hc * skyColor(hn) * (0.28 * uGiStrength);
+      }
+      // Extra contact AO path: ray pendek (0.9 m) ke hemisfer — occlusion dekat kaki bangunan.
+      vec2 uAO = (uUseQmc == 1) ? qmcR2(globalS, jit + vec2(0.83, 0.29)) : rand2(rng);
+      vec3 aoDir = sampleCosineHemi(vec3(0.0, 1.0, 0.0), uAO);
+      float aht; vec3 ahn, ahc; float ahe;
+      if (traceScene(pos + vec3(0.0, 0.008, 0.0), aoDir, 0.9, true, aht, ahn, ahc, ahe)) {
+        contactOcc += 1.0;
       }
     } else if (emissive < 0.05) {
       vec3 throughput = vec3(1.0);
@@ -862,6 +886,8 @@ void main() {
     float sunNdy = max(0.0, sunNorm.y);
     vec3 openSky = openSkyAccum / float(spp);
     vec3 skyContrib = giAccum / float(spp);
+    // Contact AO: ambient dekat kaki bangunan digelapkan.
+    skyContrib *= 1.0 - 0.75 * (contactOcc / float(spp));
     float litRefLum = max(0.05, dot(sunCol * sunNdy + openSky, vec3(0.299, 0.587, 0.114)));
     vec3 totalGround = sunCol * (sunNdy * sunVis) + skyContrib;
     float lum = dot(totalGround, vec3(0.299, 0.587, 0.114));
@@ -955,12 +981,19 @@ uniform highp sampler2D uColTex;
 uniform highp sampler2D uPosTex;
 uniform float uGamma;
 uniform int uToneMap;
+uniform int uLayerMode; // 0=semua, 1=mesh saja (ground dikosongkan), 2=ground saja (mesh dikosongkan)
 out vec4 oColor;
 void main() {
   vec4 c = texture(uColTex, vUv);
   vec4 p = texture(uPosTex, vUv);
+  // Mode 3: mask coverage ground (1 = ada sampel ground, 0 = mesh/kosong).
+  if (uLayerMode == 3) { oColor = p.w > 1.5 ? vec4(1.0) : vec4(0.0); return; }
   if (p.w < 0.5) { oColor = vec4(0.0); return; }
-  if (p.w > 1.5) { oColor = c; return; } // ground: pass-through
+  if (p.w > 1.5) {
+    if (uLayerMode == 1) { oColor = vec4(0.0); return; }
+    oColor = c; return; // ground: pass-through
+  }
+  if (uLayerMode == 2) { oColor = vec4(0.0); return; }
   vec3 col = c.rgb;
   if (uToneMap == 0) {
     col = (col * (2.51 * col + 0.03)) / (col * (2.43 * col + 0.59) + 0.14);
@@ -1071,6 +1104,12 @@ export class V4TrianglePathTracer {
   private lastPosedHash = 0;
   private lastPosedVerts = -1;
   private hasPosedUpload = false;
+  /** State hasil trace terakhir untuk presentLayer() (layer mesh/ground terpisah). */
+  private lastPresentPing = 0;
+  private lastPresentW = 0;
+  private lastPresentH = 0;
+  private lastGamma = 1.15;
+  private lastToneMap = 0;
 
   constructor(gl: WebGL2RenderingContext) {
     this.gl = gl;
@@ -1294,15 +1333,17 @@ export class V4TrianglePathTracer {
       gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
     }
 
-    gl.useProgram(this.gbufProg);
-    gl.uniform2f(gl.getUniformLocation(this.gbufProg, 'uViewport'), wSS, hSS);
-    gl.uniform1f(gl.getUniformLocation(this.gbufProg, 'uScale'), params.scaleSS);
-    gl.uniform2f(gl.getUniformLocation(this.gbufProg, 'uCenter'), params.centerSS[0], params.centerSS[1]);
-    gl.uniform1f(gl.getUniformLocation(this.gbufProg, 'uDepthScale'), params.depthScale);
-    gl.uniform1f(gl.getUniformLocation(this.gbufProg, 'uVoxelCm'), voxelCm);
-    gl.bindVertexArray(this.dynVao);
-    gl.drawArrays(gl.TRIANGLES, 0, vertCount);
-    gl.bindVertexArray(null);
+    if (!params.groundAlphaOnly) {
+      gl.useProgram(this.gbufProg);
+      gl.uniform2f(gl.getUniformLocation(this.gbufProg, 'uViewport'), wSS, hSS);
+      gl.uniform1f(gl.getUniformLocation(this.gbufProg, 'uScale'), params.scaleSS);
+      gl.uniform2f(gl.getUniformLocation(this.gbufProg, 'uCenter'), params.centerSS[0], params.centerSS[1]);
+      gl.uniform1f(gl.getUniformLocation(this.gbufProg, 'uDepthScale'), params.depthScale);
+      gl.uniform1f(gl.getUniformLocation(this.gbufProg, 'uVoxelCm'), voxelCm);
+      gl.bindVertexArray(this.dynVao);
+      gl.drawArrays(gl.TRIANGLES, 0, vertCount);
+      gl.bindVertexArray(null);
+    }
 
     if (!useBvh) {
       // ---- LEGACY PATH (brute-force) ----
@@ -1437,6 +1478,17 @@ export class V4TrianglePathTracer {
       }
     }
 
+    // Simpan state untuk presentLayer() (layer mesh/ground dari trace yang sama).
+    this.lastPresentPing = activePing;
+    this.lastPresentW = wSS;
+    this.lastPresentH = hSS;
+    this.lastGamma = params.gamma ?? 1.15;
+    this.lastToneMap = params.toneMap === 'classic' ? 1 : 0;
+    if (params.captureGroundLayer) {
+      // Caller akan memanggil presentLayer(1) & presentLayer(2) dari hasil trace ini.
+      return;
+    }
+
     // Finish pass: tonemap + gamma → target yang dibound caller (canvas/FBO atlas)
     gl.bindFramebuffer(gl.FRAMEBUFFER, params.denoise ? null : this.ptFbo);
     gl.viewport(0, 0, wSS, hSS);
@@ -1449,6 +1501,30 @@ export class V4TrianglePathTracer {
     gl.uniform1i(gl.getUniformLocation(this.postProg, 'uPosTex'), 1);
     gl.uniform1f(gl.getUniformLocation(this.postProg, 'uGamma'), params.gamma ?? 1.15);
     gl.uniform1i(gl.getUniformLocation(this.postProg, 'uToneMap'), params.toneMap === 'classic' ? 1 : 0);
+    gl.uniform1i(gl.getUniformLocation(this.postProg, 'uLayerMode'), 0);
     gl.drawArrays(gl.TRIANGLES, 0, 3);
+  }
+
+  /** Present hasil trace terakhir ke canvas terikat (mode: 0=semua, 1=mesh saja, 2=ground saja).
+   *  Dipakai untuk memisahkan sprite & bayangan dari SATU trace PT. */
+  presentLayer(mode: number): boolean {
+    if (this.lastPresentW <= 0 || this.lastPresentH <= 0) return false;
+    const gl = this.gl;
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    gl.viewport(0, 0, this.lastPresentW, this.lastPresentH);
+    gl.disable(gl.DEPTH_TEST);
+    gl.disable(gl.BLEND);
+    gl.clearColor(0, 0, 0, 0);
+    gl.clear(gl.COLOR_BUFFER_BIT);
+    gl.useProgram(this.postProg);
+    gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, this.pingTex[this.lastPresentPing]);
+    gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, this.posTex);
+    gl.uniform1i(gl.getUniformLocation(this.postProg, 'uColTex'), 0);
+    gl.uniform1i(gl.getUniformLocation(this.postProg, 'uPosTex'), 1);
+    gl.uniform1f(gl.getUniformLocation(this.postProg, 'uGamma'), this.lastGamma);
+    gl.uniform1i(gl.getUniformLocation(this.postProg, 'uToneMap'), this.lastToneMap);
+    gl.uniform1i(gl.getUniformLocation(this.postProg, 'uLayerMode'), mode);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+    return true;
   }
 }

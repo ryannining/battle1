@@ -70,6 +70,7 @@ import type { ThemeAtlasManifest, VoxelProgress } from '../engine/voxel';
 import type {
   VoxelBakeSettings,
   VoxelCharacter,
+  VoxelGameSlot,
   VoxelLibraryEntry,
   VoxelPTBakeSettings,
   LlmSettings,
@@ -315,6 +316,108 @@ const loadAtlasCanvasFromBlob = (blob: Blob, size: number) =>
     img.src = url;
   });
 
+interface PreviewAtlasRect {
+  x: number; y: number; w: number; h: number;
+  anchorX: number; anchorY: number;
+  ppv?: number;
+}
+
+/** Key atlas (sama persis dengan mapFramesToGameKeys) untuk 1 pose preview. */
+function previewMainKeysFor(slot: VoxelGameSlot, dir8: number, anim: string, f: number, breached: boolean): string[] {
+  const id = 'id' in slot ? slot.id : '';
+  const out: string[] = [];
+  if (slot.kind === 'unit') {
+    out.push(
+      `${id}_attacker_${dir8}_${anim}_${f}`,
+      `${id}_defender_${dir8}_${anim}_${f}`,
+      `${id}_attacker_${dir8}_rest_0`,
+      `${id}_defender_${dir8}_rest_0`,
+    );
+  } else if (slot.kind === 'siege') {
+    out.push(
+      breached ? `${id}_${dir8}_breached` : `${id}_${dir8}_${anim}_${f}`,
+      `${id}_${dir8}_rest_0`,
+    );
+  } else if (slot.kind === 'structure') {
+    const a = VOXEL_8_ANGLES[dir8]?.gameAngle ?? 0;
+    out.push(breached ? `struct_${id}_${a}_breached` : `struct_${id}_${a}_${f}`, `struct_${id}_${a}_0`);
+  } else if (slot.kind === 'tree') {
+    const v = slot.variant;
+    if (breached) out.push(`tree_${v}_breached`);
+    else if (v <= 3) out.push(`tree_${v}_${Math.min(7, f)}`, `tree_${v}`, `tree_${v + 4}`, `tree_${v + 8}`, `tree_${v + 12}`);
+  } else if (slot.kind === 'scatter') {
+    if (breached) out.push(`scatter_${id}_breached`);
+    else if (id.startsWith('fauna_')) out.push(`scatter_${id}_${dir8}_${f}`, `scatter_${id}_${dir8}_0`, `scatter_${id}`);
+    else out.push(`scatter_${id}`);
+  }
+  return out;
+}
+
+/** Key atlas gshadow_* (sama persis dengan mapShadowFramesToGameKeys) untuk pose preview. */
+function previewShadowKeysFor(slot: VoxelGameSlot, dir8: number, breached: boolean): string[] {
+  const id = 'id' in slot ? slot.id : '';
+  const suf = breached ? '_breached' : '';
+  if (slot.kind === 'unit' || slot.kind === 'siege') return [`gshadow_unit_${id}_${dir8}${suf}`];
+  if (slot.kind === 'structure') {
+    const a = VOXEL_8_ANGLES[dir8]?.gameAngle ?? 0;
+    return [`gshadow_struct_${id}_${a}${suf}`];
+  }
+  if (slot.kind === 'tree') return [`gshadow_tree_${slot.variant}${suf}`];
+  if (slot.kind === 'scatter') return [`gshadow_scatter_${id}${suf}`];
+  return [];
+}
+
+/** Decode gshadow rgb_z_v1 (R=shadowAmt, A=coverage) seperti SHADOW_FS game → overlay gelap siap gambar. */
+function decodeShadowRect(atlas: HTMLCanvasElement, r: PreviewAtlasRect): HTMLCanvasElement {
+  const c = document.createElement('canvas');
+  c.width = Math.max(1, r.w);
+  c.height = Math.max(1, r.h);
+  const ctx = c.getContext('2d', { willReadFrequently: true })!;
+  ctx.drawImage(atlas, r.x, r.y, r.w, r.h, 0, 0, r.w, r.h);
+  const img = ctx.getImageData(0, 0, c.width, c.height);
+  const d = img.data;
+  // Game: lightMul = mix(1, shadowColor≈(0.46,0.50,0.58), shadowAmt). Overlay hitam
+  // dengan alpha ≈ shadowAmt × (1 − rata-rata shadowColor) ≈ 0.51 × shadowAmt.
+  for (let i = 0; i < d.length; i += 4) {
+    const cov = d[i + 3] / 255;
+    if (cov < 0.02) { d[i] = d[i + 1] = d[i + 2] = d[i + 3] = 0; continue; }
+    const amt = d[i] / 255;
+    d[i] = 0; d[i + 1] = 0; d[i + 2] = 0;
+    d[i + 3] = Math.round(Math.max(0, Math.min(1, amt * 0.51)) * 255);
+  }
+  ctx.putImageData(img, 0, 0);
+  return c;
+}
+
+interface AtlasPreviewData {
+  key: string;
+  regId: string;
+  canvas: HTMLCanvasElement;
+  frames: { sprite: PreviewAtlasRect; shadow?: PreviewAtlasRect; shadowCanvas?: HTMLCanvasElement }[];
+  dur: number;
+  cols: number;
+  baseW: number;
+  baseH: number;
+  maxL: number;
+  maxR: number;
+  maxT: number;
+  maxB: number;
+  spriteW: number;
+  spriteH: number;
+  spritePpv: number;
+  shadowPpv?: number;
+}
+
+let previewDummyCanvas: HTMLCanvasElement | null = null;
+function getPreviewDummyCanvas(): HTMLCanvasElement {
+  if (!previewDummyCanvas) {
+    previewDummyCanvas = document.createElement('canvas');
+    previewDummyCanvas.width = 1;
+    previewDummyCanvas.height = 1;
+  }
+  return previewDummyCanvas;
+}
+
 interface Props {
   lang: LanguageMode;
   onBack: () => void;
@@ -543,6 +646,8 @@ export function VoxelGeneratorView({ lang, onBack, initialThemeId, initialTab, o
   }, []);
 
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const assetCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const shadowCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const timeRef = useRef(0);
   const playingRef = useRef(playing);
   playingRef.current = playing;
@@ -741,12 +846,147 @@ export function VoxelGeneratorView({ lang, onBack, initialThemeId, initialTab, o
     data: { canvas: HTMLCanvasElement; frames: ReturnType<typeof bakeSpritesheetNative>['manifest']['frames']; cw: number; ch: number; dur: number; cols: number };
   } | null>(null);
 
+  // Preview WYSIWYG: bake 1 aset lewat pipeline atlas yang sama dengan Full Bake /
+  // Single Bake (bakeDefaultThemeAtlas onlyRegistryIds) lalu komposisi sprite +
+  // gshadow_* dari rect atlas memakai aturan render game (anchor + ppv masing-masing).
+  const useAtlasPreview = !!selectedSlotDef && !(canonicalSelectedSlot ?? '').startsWith('fx.');
+  const [atlasPreview, setAtlasPreview] = useState<AtlasPreviewData | null>(null);
+  const [atlasPreviewError, setAtlasPreviewError] = useState('');
+  const [atlasPreviewBusy, setAtlasPreviewBusy] = useState<{ stage: string; startedAt: number; elapsedMs: number } | null>(null);
+  const atlasPreviewMeta = useMemo(() => {
+    if (!useAtlasPreview || !canonicalSelectedSlot || !selectedSlotDef) return null;
+    const targetAnim = showBreachedPreview ? 'rest' : activeAnim;
+    const clip = current.animations?.[targetAnim];
+    const clipDur = showBreachedPreview ? 0 : (clip?.duration ?? 0);
+    const isFauna = !!selectedSlotDef.id.startsWith('fauna.');
+    const dur = isFauna && clipDur > 0.01 ? clipDur / 2 : clipDur;
+    const unitSlot = selectedSlotDef.kind === 'character' || selectedSlotDef.kind === 'siege';
+    const cols = showBreachedPreview
+      ? 1
+      : clipDur > 0.01
+        ? previewClipFrames(current, targetAnim, isFauna, unitSlot, selectedSlotDef.kind)
+        : 1;
+    const useShadow = showBreachedPreview ? true : shadow;
+    const key = `${canonicalSelectedSlot}|${dir8}|${targetAnim}|${useShadow ? 1 : 0}|${cols}|${JSON.stringify(bakeSettings)}|${JSON.stringify(ptSettings)}|${JSON.stringify(themeTerrainPalette)}|${selectedThemeId}`;
+    return { regId: canonicalSelectedSlot, targetAnim, dur, cols, useShadow, key };
+  }, [useAtlasPreview, canonicalSelectedSlot, selectedSlotDef, showBreachedPreview, activeAnim, current, dir8, shadow, bakeSettings, ptSettings, themeTerrainPalette, selectedThemeId, previewClipFrames]);
+
+  useEffect(() => {
+    const meta = atlasPreviewMeta;
+    if (!meta || !canonicalSelectedSlot || !selectedSlotDef) return;
+    let cancelled = false;
+    const ctrl = new AbortController();
+    const timer = window.setTimeout(() => {
+      void (async () => {
+        try {
+          setAtlasPreviewError('');
+          const startedAt = performance.now();
+          setAtlasPreviewBusy({ stage: canonicalSelectedSlot, startedAt, elapsedMs: 0 });
+          const single = await bakeDefaultThemeAtlas(
+            1.0,
+            [{ registryId: canonicalSelectedSlot, character: current, name: current.name }],
+            (done, total, id) => {
+              if (cancelled) return;
+              setAtlasPreviewBusy((prev) => ({ stage: `${done}/${total} · ${id}`, startedAt: prev?.startedAt ?? startedAt, elapsedMs: performance.now() - (prev?.startedAt ?? startedAt) }));
+            },
+            bakeSettings,
+            undefined,
+            {
+              fullBake: true,
+              // Scope terpisah: sheet parsial preview tidak boleh menimpa cache tema.
+              cacheScope: `preview:${selectedThemeId}`,
+              ptSettings,
+              terrainPalette: themeTerrainPalette,
+              onlyRegistryIds: [canonicalSelectedSlot],
+              previewOnly: { dir8, anim: meta.targetAnim, cols: meta.cols, breached: showBreachedPreview },
+              signal: ctrl.signal,
+            },
+          );
+          if (cancelled) return;
+          const rects = single.manifest.rects as Record<string, PreviewAtlasRect>;
+          const slot = selectedSlotDef.gameSlot;
+          const shKey = meta.useShadow
+            ? previewShadowKeysFor(slot, dir8, showBreachedPreview).find((k) => rects[k])
+            : undefined;
+          const shadowRect = shKey ? rects[shKey] : undefined;
+          const shadowCanvas = shadowRect ? decodeShadowRect(single.canvas, shadowRect) : undefined;
+          const frames: AtlasPreviewData['frames'] = [];
+          for (let f = 0; f < Math.max(1, meta.cols); f++) {
+            const k = previewMainKeysFor(slot, dir8, meta.targetAnim, f, showBreachedPreview).find((kk) => rects[kk]);
+            if (!k) break;
+            frames.push({ sprite: rects[k], shadow: shadowRect, shadowCanvas });
+          }
+          if (!frames.length) return;
+          let maxL = 0, maxR = 0, maxT = 0, maxB = 0;
+          const grow = (r: PreviewAtlasRect | undefined) => {
+            if (!r) return;
+            const p = r.ppv || 1;
+            const w = r.w / p, h = r.h / p;
+            maxL = Math.max(maxL, r.anchorX * w);
+            maxR = Math.max(maxR, (1 - r.anchorX) * w);
+            maxT = Math.max(maxT, r.anchorY * h);
+            maxB = Math.max(maxB, (1 - r.anchorY) * h);
+          };
+          for (const fr of frames) { grow(fr.sprite); grow(fr.shadow); }
+          const sp = frames[0].sprite;
+          const spritePpv = sp.ppv || 1;
+          setAtlasPreviewBusy(null);
+          setAtlasPreview({
+            key: meta.key,
+            regId: meta.regId,
+            canvas: single.canvas,
+            frames,
+            dur: meta.dur,
+            cols: frames.length,
+            baseW: Math.max(1, Math.ceil(maxL + maxR)),
+            baseH: Math.max(1, Math.ceil(maxT + maxB)),
+            maxL, maxR, maxT, maxB,
+            spriteW: Math.round(sp.w / spritePpv),
+            spriteH: Math.round(sp.h / spritePpv),
+            spritePpv,
+            shadowPpv: shadowRect ? (shadowRect.ppv || 1) : undefined,
+          });
+        } catch (err) {
+          if ((err as DOMException)?.name === 'AbortError') return;
+          const msg = err instanceof Error ? err.message : String(err);
+          setAtlasPreviewBusy(null);
+          setAtlasPreviewError(msg);
+          console.warn('[preview] bake 1 aset gagal:', err);
+        }
+      })();
+    }, 80);
+    return () => {
+      cancelled = true;
+      ctrl.abort();
+      window.clearTimeout(timer);
+    };
+  }, [atlasPreviewMeta, current, canonicalSelectedSlot, selectedSlotDef, selectedThemeId, bakeSettings, ptSettings, themeTerrainPalette, dir8, showBreachedPreview]);
+
+  // Ticker selama bake preview berjalan supaya user lihat waktu berjalan (tidak terkesan freeze).
+  useEffect(() => {
+    if (!atlasPreviewBusy) return;
+    const iv = window.setInterval(() => {
+      setAtlasPreviewBusy((prev) => (prev ? { ...prev, elapsedMs: performance.now() - prev.startedAt } : prev));
+    }, 250);
+    return () => window.clearInterval(iv);
+  }, [atlasPreviewBusy?.startedAt]);
+
   // Bake exact game-resolution sprite frames (pxPerVoxel = 1.0 + global bakeSettings)
   // Memoized separately from zoom so slider/wheel zoom runs at zero CPU cost.
   const bakedPreview = useMemo(() => {
     // WebGL2 PT owns the preview for this character: skip the synchronous CPU
     // bake entirely (wasted work + canvas-quality flash) and reuse the last PT
     // frame's dims until the new PT frame arrives.
+    if (useAtlasPreview) {
+      return {
+        canvas: getPreviewDummyCanvas(),
+        frames: [],
+        cw: atlasPreview ? atlasPreview.spriteW : 1,
+        ch: atlasPreview ? atlasPreview.spriteH : 1,
+        dur: 0,
+        cols: 0,
+      };
+    }
     if (ptSettings.renderer === 'webgl2' && ptPreview?.src === previewCharacter) {
       return ptPreview.data;
     }
@@ -815,7 +1055,7 @@ export function VoxelGeneratorView({ lang, onBack, initialThemeId, initialTab, o
     return res;
     // ptSettings (bukan hanya .renderer): ganti Compile Mesh (ptMeshQuality) harus
     // me-rebake preview CPU juga — dulu hanya renderer yang memicu recompute.
-  }, [current, previewCharacter, showBreachedPreview, collapseKind, activeAnim, dir8, shadow, bakeSettings, ptSettings, ptPreview, selectedSlotDef, previewClipFrames]);
+  }, [current, previewCharacter, showBreachedPreview, collapseKind, activeAnim, dir8, shadow, bakeSettings, ptSettings, ptPreview, selectedSlotDef, previewClipFrames, useAtlasPreview, atlasPreview]);
 
   const ptPreviewMeta = useMemo(() => {
     const targetAnim = showBreachedPreview ? 'rest' : activeAnim;
@@ -840,6 +1080,7 @@ export function VoxelGeneratorView({ lang, onBack, initialThemeId, initialTab, o
   }, [previewCharacter, showBreachedPreview, collapseKind, activeAnim, dir8, shadow, bakeSettings, ptSettings, themeTerrainPalette, selectedSlotDef, previewClipFrames]);
 
   useEffect(() => {
+    if (useAtlasPreview) return;
     if (ptSettings.renderer !== 'webgl2') return;
     const ptRenderer = getSharedPTRenderer();
     if (!ptRenderer) return;
@@ -903,17 +1144,18 @@ export function VoxelGeneratorView({ lang, onBack, initialThemeId, initialTab, o
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [ptSettings, ptPreviewMeta, previewCharacter, dir8, bakeSettings, themeTerrainPalette]);
+  }, [ptSettings, ptPreviewMeta, previewCharacter, dir8, bakeSettings, themeTerrainPalette, useAtlasPreview]);
 
   // Show the LAST PT frame while a new bake is in flight (stale-while-revalidate)
   // instead of flashing the CPU canvas bake; CPU bake only for the very first
   // paint, canvas2d renderer, or PT failure.
   const activePreview =
-    ptSettings.renderer === 'webgl2' && ptPreview ? ptPreview.data : bakedPreview;
+    !useAtlasPreview && ptSettings.renderer === 'webgl2' && ptPreview ? ptPreview.data : bakedPreview;
+  const atlasView = useAtlasPreview && atlasPreview && atlasPreview.regId === canonicalSelectedSlot ? atlasPreview : null;
 
   const zoomScale = (imgPending ? 800 : previewZoomPct) / 400; // pending image: preview zoomed in to judge weapon grip
-  const zoomedDrawW = Math.max(1, Math.round(activePreview.cw * zoomScale));
-  const zoomedDrawH = Math.max(1, Math.round(activePreview.ch * zoomScale));
+  const zoomedDrawW = Math.max(1, Math.round((atlasView ? atlasView.baseW : activePreview.cw) * zoomScale));
+  const zoomedDrawH = Math.max(1, Math.round((atlasView ? atlasView.baseH : activePreview.ch) * zoomScale));
   const previewCanvasW = zoomedDrawW + 24;
   const previewCanvasH = zoomedDrawH + 24;
 
@@ -942,28 +1184,74 @@ export function VoxelGeneratorView({ lang, onBack, initialThemeId, initialTab, o
     let last = performance.now();
     const W = previewCanvasW;
     const H = previewCanvasH;
-    const { frames, dur } = activePreview;
+    const dur = atlasView ? atlasView.dur : activePreview.dur;
 
-    const bakedFrames: HTMLCanvasElement[] = frames.map((fr) => {
-      const fc = document.createElement('canvas');
-      fc.width = W;
-      fc.height = H;
-      const fctx = fc.getContext('2d');
-      if (fctx) {
-        if (zoomScale >= 1) {
-          fctx.imageSmoothingEnabled = false;
-        } else {
-          fctx.imageSmoothingEnabled = true;
-          fctx.imageSmoothingQuality = 'high';
+    const mkCanvas = () => {
+      const c = document.createElement('canvas');
+      c.width = W;
+      c.height = H;
+      return c;
+    };
+    const assetFrames: HTMLCanvasElement[] = [];
+    const shadowFrames: HTMLCanvasElement[] = [];
+    const compFrames: HTMLCanvasElement[] = [];
+    if (atlasView) {
+      const ox = 12 + atlasView.maxL * zoomScale;
+      const oy = 12 + atlasView.maxT * zoomScale;
+      const drawRect = (fctx: CanvasRenderingContext2D, img: CanvasImageSource, r: PreviewAtlasRect) => {
+        const p = r.ppv || 1;
+        const scale = zoomScale / p;
+        const dw = Math.max(1, Math.round(r.w * scale));
+        const dh = Math.max(1, Math.round(r.h * scale));
+        const dx = Math.round(ox - r.anchorX * dw);
+        const dy = Math.round(oy - r.anchorY * dh);
+        const smooth = !(scale >= 1 && Math.abs(scale - Math.round(scale)) < 1e-6);
+        fctx.imageSmoothingEnabled = smooth;
+        if (smooth) fctx.imageSmoothingQuality = 'high';
+        fctx.drawImage(img, r.x, r.y, r.w, r.h, dx, dy, dw, dh);
+      };
+      for (const fr of atlasView.frames) {
+        const ac = mkCanvas();
+        const actx = ac.getContext('2d');
+        if (actx) drawRect(actx, atlasView.canvas, fr.sprite);
+        const sc = mkCanvas();
+        if (fr.shadow && fr.shadowCanvas) {
+          const sctx = sc.getContext('2d');
+          if (sctx) drawRect(sctx, fr.shadowCanvas, { ...fr.shadow, x: 0, y: 0 });
         }
-        const dw = Math.max(1, Math.round(fr.w * zoomScale));
-        const dh = Math.max(1, Math.round(fr.h * zoomScale));
-        const ox = Math.floor((W - dw) / 2);
-        const oy = Math.floor((H - dh) / 2);
-        fctx.drawImage(activePreview.canvas, fr.x, fr.y, fr.w, fr.h, ox, oy, dw, dh);
+        const cc = mkCanvas();
+        const cctx = cc.getContext('2d');
+        if (cctx) {
+          if (fr.shadow && fr.shadowCanvas) drawRect(cctx, fr.shadowCanvas, { ...fr.shadow, x: 0, y: 0 });
+          drawRect(cctx, atlasView.canvas, fr.sprite);
+        }
+        assetFrames.push(ac);
+        shadowFrames.push(sc);
+        compFrames.push(cc);
       }
-      return fc;
-    });
+    } else {
+      const { frames } = activePreview;
+      for (const fr of frames) {
+        const fc = mkCanvas();
+        const fctx = fc.getContext('2d');
+        if (fctx) {
+          if (zoomScale >= 1) {
+            fctx.imageSmoothingEnabled = false;
+          } else {
+            fctx.imageSmoothingEnabled = true;
+            fctx.imageSmoothingQuality = 'high';
+          }
+          const dw = Math.max(1, Math.round(fr.w * zoomScale));
+          const dh = Math.max(1, Math.round(fr.h * zoomScale));
+          const ox = Math.floor((W - dw) / 2);
+          const oy = Math.floor((H - dh) / 2);
+          fctx.drawImage(activePreview.canvas, fr.x, fr.y, fr.w, fr.h, ox, oy, dw, dh);
+        }
+        assetFrames.push(fc);
+        shadowFrames.push(mkCanvas());
+        compFrames.push(fc);
+      }
+    }
 
     let lastDrawnIdx = -1;
     const loop = (now: number) => {
@@ -971,32 +1259,37 @@ export function VoxelGeneratorView({ lang, onBack, initialThemeId, initialTab, o
       last = now;
       if (playingRef.current && dur > 0.01) timeRef.current += dt;
       const idx =
-        bakedFrames.length > 1 && dur > 0.01
+        compFrames.length > 1 && dur > 0.01
           ? Math.min(
-              bakedFrames.length - 1,
-              Math.floor((((timeRef.current % dur) + dur) % dur / dur) * bakedFrames.length),
+              compFrames.length - 1,
+              Math.floor((((timeRef.current % dur) + dur) % dur / dur) * compFrames.length),
             )
           : 0;
-      const canvas = canvasRef.current;
-      if (canvas && idx !== lastDrawnIdx) {
-        if (canvas.width !== W || canvas.height !== H) {
-          canvas.width = W;
-          canvas.height = H;
-        }
-        const ctx = canvas.getContext('2d');
-        if (ctx && bakedFrames[idx]) {
+      if (idx !== lastDrawnIdx) {
+        const paint = (ref: { current: HTMLCanvasElement | null }, frames: HTMLCanvasElement[]) => {
+          const canvas = ref.current;
+          if (!canvas || !frames[idx]) return;
+          if (canvas.width !== W || canvas.height !== H) {
+            canvas.width = W;
+            canvas.height = H;
+          }
+          const ctx = canvas.getContext('2d');
+          if (!ctx) return;
           ctx.imageSmoothingEnabled = false;
           ctx.clearRect(0, 0, canvas.width, canvas.height);
-          ctx.drawImage(bakedFrames[idx], 0, 0);
-          lastDrawnIdx = idx;
-        }
+          ctx.drawImage(frames[idx], 0, 0);
+        };
+        paint(assetCanvasRef, assetFrames);
+        paint(shadowCanvasRef, shadowFrames);
+        paint(canvasRef, compFrames);
+        lastDrawnIdx = idx;
       }
       setDisplayTime((prev) => (Math.abs(prev - timeRef.current) > 0.04 ? timeRef.current % 1000 : prev));
       raf = requestAnimationFrame(loop);
     };
     raf = requestAnimationFrame(loop);
     return () => cancelAnimationFrame(raf);
-  }, [activePreview, zoomScale, previewCanvasW, previewCanvasH]);
+  }, [activePreview, atlasView, zoomScale, previewCanvasW, previewCanvasH]);
 
   const pushSystem = useCallback((text: string, isError = false) => {
     setMessages((prev) => [...prev, { id: uid(), role: 'system', text, at: Date.now(), isError }]);
@@ -3198,7 +3491,7 @@ export function VoxelGeneratorView({ lang, onBack, initialThemeId, initialTab, o
                 <span className="text-[10px] font-mono-num px-1.5 py-0.5 rounded-sm bg-[var(--ui-inset)] border border-[var(--ui-border)] text-[#E6BA64]">
                   {previewBg === 'terrain'
                     ? `${L('Terrain Dummy · tanpa flora/fauna', 'Dummy Terrain · no flora/fauna')} · ${previewZoomPct}%`
-                    : `${slotChoice !== 'none' ? slotChoice : (current.name ?? 'Voxel')} · ${bakedPreview.cw}×${bakedPreview.ch}px (${bakedPreview.cols}f · ${previewZoomPct}%)${currentV4Scale !== 1 ? ` · V4 ×${currentV4Scale}` : ''}`}
+                    : `${slotChoice !== 'none' ? slotChoice : (current.name ?? 'Voxel')} · ${atlasView ? `${atlasView.spriteW}×${atlasView.spriteH}px @ppv ${atlasView.spritePpv}${atlasView.shadowPpv !== undefined ? ` · gs ${atlasView.shadowPpv}` : ''} (${atlasView.cols}f · ${previewZoomPct}%)` : `${bakedPreview.cw}×${bakedPreview.ch}px (${bakedPreview.cols}f · ${previewZoomPct}%)`}${currentV4Scale !== 1 ? ` · V4 ×${currentV4Scale}` : ''}`}
                 </span>
               </h2>
               <div className="flex items-center gap-1.5 flex-1 min-w-[160px] max-w-[260px]">
@@ -3280,19 +3573,43 @@ export function VoxelGeneratorView({ lang, onBack, initialThemeId, initialTab, o
                   />
                 </div>
               )}
-              <canvas
-                ref={canvasRef}
-                width={previewCanvasW}
-                height={previewCanvasH}
-                style={{
-                  width: previewCanvasW,
-                  height: previewCanvasH,
-                  margin: 'auto',
-                  flexShrink: 0,
-                  imageRendering: previewZoomPct >= 400 ? 'pixelated' : 'auto',
-                }}
-                className="block pixel-canvas relative z-10"
-              />
+              {useAtlasPreview && !atlasView && (
+                <div className="absolute inset-0 z-20 flex items-center justify-center text-[11px] text-[#B6A489] pointer-events-none text-center px-4">
+                  {atlasPreviewError
+                    ? `Bake preview gagal: ${atlasPreviewError}`
+                    : atlasPreviewBusy
+                      ? `${L('Bake 1 aset…', 'Baking 1 asset…')} ${atlasPreviewBusy.stage} · ${(atlasPreviewBusy.elapsedMs / 1000).toFixed(1)}s`
+                      : L('Bake 1 aset…', 'Baking 1 asset…')}
+                </div>
+              )}
+              {useAtlasPreview && atlasView && atlasPreviewBusy && (
+                <div className="absolute top-1.5 right-1.5 z-20 px-2 py-1 rounded-sm bg-[#160F09]/90 border border-[#D4A13E]/60 text-[10px] text-[#E6BA64] pointer-events-none">
+                  {L('Bake 1 aset…', 'Baking 1 asset…')} {atlasPreviewBusy.stage} · {(atlasPreviewBusy.elapsedMs / 1000).toFixed(1)}s
+                </div>
+              )}
+              <div className="relative z-10 m-auto flex items-start gap-3">
+                {([
+                  { ref: assetCanvasRef, label: L('Aset', 'Asset') },
+                  { ref: shadowCanvasRef, label: 'GShadow' },
+                  { ref: canvasRef, label: L('Komposit', 'Composite') },
+                ] as const).map((p) => (
+                  <div key={p.label} className="flex flex-col items-center gap-1 shrink-0">
+                    <span className="text-[10px] font-bold text-[#D6C5AA] uppercase tracking-wide">{p.label}</span>
+                    <canvas
+                      ref={p.ref}
+                      width={previewCanvasW}
+                      height={previewCanvasH}
+                      style={{
+                        width: previewCanvasW,
+                        height: previewCanvasH,
+                        flexShrink: 0,
+                        imageRendering: previewZoomPct >= 400 ? 'pixelated' : 'auto',
+                      }}
+                      className="block pixel-canvas"
+                    />
+                  </div>
+                ))}
+              </div>
             </div>
 
             <div className="flex items-center gap-2 flex-wrap text-[11px]">
@@ -3323,7 +3640,7 @@ export function VoxelGeneratorView({ lang, onBack, initialThemeId, initialTab, o
                   onClick={() => {
                     const boxW = (previewBoxRef.current?.clientWidth ?? 440) - 24;
                     const boxH = (previewBoxRef.current?.clientHeight ?? 310) - 24;
-                    const fitScale = Math.max(0.25, Math.min(boxW / bakedPreview.cw, boxH / bakedPreview.ch));
+                    const fitScale = Math.max(0.25, Math.min(boxW / (atlasView ? atlasView.baseW : bakedPreview.cw), boxH / (atlasView ? atlasView.baseH : bakedPreview.ch)));
                     setPreviewZoomPct(Math.max(100, Math.min(1200, Math.round((fitScale * 400) / 25) * 25)));
                   }}
                   className="imperial-btn px-1.5 py-0.5 text-[10px] rounded-sm"

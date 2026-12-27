@@ -394,6 +394,9 @@ export interface VoxelPTBakeSettings {
   ptShadowAnyHit: boolean;
   /** Kualitas kompilasi mesh: 'full' (Asli, 100% segmen), 'balanced' (Ringan, 72%), 'lowest' (Lowest, 45%). */
   ptMeshQuality: 'full' | 'balanced' | 'lowest';
+  /** GShadow (sheet bayangan terpisah) dari Path Tracer, bukan PCF/raymarch.
+   *  true = bayangan tanah dirender PT (sama dengan preview combined). */
+  gshadowPT?: boolean;
 }
 
 export const DEFAULT_VOXEL_PT_BAKE_SETTINGS: VoxelPTBakeSettings = {
@@ -426,6 +429,7 @@ export const DEFAULT_VOXEL_PT_BAKE_SETTINGS: VoxelPTBakeSettings = {
   ptAtrous: true,
   ptShadowAnyHit: true,
   ptMeshQuality: 'full',
+  gshadowPT: true,
 };
 
 export function normalizeVoxelPTBakeSettings(raw?: Partial<VoxelPTBakeSettings> | null): VoxelPTBakeSettings {
@@ -470,6 +474,7 @@ export function normalizeVoxelPTBakeSettings(raw?: Partial<VoxelPTBakeSettings> 
     ptAtrous: typeof raw?.ptAtrous === 'boolean' ? raw.ptAtrous : d.ptAtrous,
     ptShadowAnyHit: typeof raw?.ptShadowAnyHit === 'boolean' ? raw.ptShadowAnyHit : d.ptShadowAnyHit,
     ptMeshQuality: oneOf(raw?.ptMeshQuality, d.ptMeshQuality, ['full', 'balanced', 'lowest'] as const),
+    gshadowPT: typeof raw?.gshadowPT === 'boolean' ? raw.gshadowPT : (d.gshadowPT ?? true),
   };
 }
 

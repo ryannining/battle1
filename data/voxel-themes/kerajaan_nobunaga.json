@@ -1,7 +1,7 @@
 {
   "id": "kerajaan_nobunaga",
   "name": "Kerajaan Nobunaga",
-  "updatedAt": 1798348260889,
+  "updatedAt": 1798354726571,
   "assetsUpdatedAt": 1798342698563,
   "entriesHash": "573de681c8983b7500b61a8cbbabfe9993812eab",
   "entries": [
@@ -806,7 +806,7 @@
     "softShadows": true,
     "sunSoftness": 0.04,
     "giBounces": 2,
-    "giStrength": 1.4,
+    "giStrength": 0.75,
     "emissiveGI": true,
     "specularStrength": 0.35,
     "groundBounceStrength": 100,
@@ -828,7 +828,8 @@
     "ptRussianRoulette": true,
     "ptAtrous": false,
     "ptShadowAnyHit": true,
-    "ptMeshQuality": "full"
+    "ptMeshQuality": "balanced",
+    "gshadowPT": true
   },
   "music": {
     "menu": {

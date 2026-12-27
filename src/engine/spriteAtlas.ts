@@ -1156,7 +1156,7 @@ export function buildPixelSpriteAtlas(): PixelSpriteAtlas {
             cacheKeyBase?: string,
           ): Promise<{ mapped: MappedGameFrame[]; canvas: HTMLCanvasElement } | null> => {
             if (slot.kind === 'structure' && (slot.id === 'bridge' || slot.id === 'rice_paddy')) return null;
-            const shTag = ptRenderer ? `pt|gshadow2|rubble|${paletteCacheTag()}|${shPpv}` : `gshadow2|rubble|${shPpv}`;
+            const shTag = ptRenderer ? `${ptSettings.gshadowPT !== false ? 'pt|gshadow7' : 'pt|gshadow2'}|rubble|${paletteCacheTag()}|${shPpv}` : `gshadow2|rubble|${shPpv}`;
             const cacheId = cacheKeyBase ? `${cacheKeyBase}|${shTag}` : null;
             let shBaked = cacheId ? voxBakeCache.get(cacheId) : undefined;
             if (!shBaked) {
@@ -1491,7 +1491,7 @@ export function buildPixelSpriteAtlas(): PixelSpriteAtlas {
                 // Use WebGL2 Path Tracer when enabled for soft penumbra & ambient occlusion shadows!
                 if (canonicalSlot && !(canonicalRegId ?? '').startsWith('fx.')) {
                   const shPpv = themeBakeSettings.ppvShadow; // SATU nilai slider Bayangan
-                  const shTag = ptRenderer ? `pt|gshadow2|${paletteCacheTag()}|${shPpv}` : `gshadow2|${shPpv}`;
+                  const shTag = ptRenderer ? `${ptSettings.gshadowPT !== false ? 'pt|gshadow7' : 'pt|gshadow2'}|${paletteCacheTag()}|${shPpv}` : `gshadow2|${shPpv}`;
                   const shCacheKey = voxCacheKey(entryResolved, themeBakeSettings, shTag);
                   let shBaked = voxBakeCache.get(shCacheKey);
                   if (!shBaked) {
