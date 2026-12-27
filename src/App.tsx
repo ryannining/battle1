@@ -291,10 +291,10 @@ export default function App() {
   // Launch: bagian Pengaturan di menu utama (collapsed secara default).
   const [launchSettingsOpen, setLaunchSettingsOpen] = useState(false);
   const [voxelThemes, setVoxelThemes] = useState<VoxelThemeSummary[]>([
-    { id: 'default', name: 'Default', updatedAt: 0, entryCount: 36, builtin: true },
+    { id: 'kerajaan_nobunaga', name: 'Kerajaan Nobunaga', updatedAt: 0, entryCount: 45 },
   ]);
   const [themesReady, setThemesReady] = useState(false);
-  const [activeVoxelThemeId, setActiveVoxelThemeId] = useState<string>('default');
+  const [activeVoxelThemeId, setActiveVoxelThemeId] = useState<string>('kerajaan_nobunaga');
   const [activeThemeData, setActiveThemeData] = useState<VoxelThemeData | null>(null);
   const [confirmUnbakedModal, setConfirmUnbakedModal] = useState<boolean>(false);
 
@@ -595,11 +595,11 @@ export default function App() {
         setVoxelThemes(res.themes);
         const validIds = new Set(res.themes.map((t) => t.id));
         const resolvedActiveId =
-          activeVoxelThemeId !== 'default' && validIds.has(activeVoxelThemeId)
+          themesReady && validIds.has(activeVoxelThemeId)
             ? activeVoxelThemeId
             : res.activeThemeId;
         setActiveVoxelThemeId((prev) =>
-          prev !== 'default' && validIds.has(prev) ? prev : res.activeThemeId,
+          themesReady && validIds.has(prev) ? prev : res.activeThemeId,
         );
         setThemesReady(true);
         // Background precache all themes (data + pre-baked atlas) while on main menu
@@ -895,32 +895,14 @@ export default function App() {
                   <h1 className={`font-display font-bold text-[#F5DFAD] leading-tight whitespace-nowrap ${LAUNCH_MODE ? 'text-base' : 'text-lg'}`}>
                     {LAUNCH_MODE
                       ? 'Voxel Siege Battle'
-                      : activeVoxelThemeId !== 'default' && activeThemeWithLocal?.name
-                      ? `${activeThemeWithLocal.name}: Twin-Fortress Skirmish`
-                      : battleTheme === 'wars_on_mars'
-                        ? 'Wars on Mars: Red Frontier Skirmish'
-                        : battleTheme === 'grand_kingdom'
-                          ? 'Grand Dynasty: Imperial Siege'
-                          : 'Three Kingdoms: Twin-Fortress Skirmish'}
+                      : `${activeThemeWithLocal?.name ?? selectedThemeSummary?.name ?? 'Kerajaan Nobunaga'}: Twin-Fortress Skirmish`}
                   </h1>
                   <p className="text-xs text-[#B6A489]">
                     {LAUNCH_MODE
                       ? (lang === 'en' ? 'Twin-Fortress Skirmish · Offline' : 'Skirmish 2 Benteng · Offline')
-                      : activeVoxelThemeId !== 'default' && activeThemeWithLocal?.name
-                      ? lang === 'en'
-                        ? `Active Voxel Theme · ${activeThemeWithLocal.entries.length} Voxel Assets & Voxel Actors`
-                        : `Tema Voxel Aktif · ${activeThemeWithLocal.entries.length} Aset Voxel & Aktor Voxel`
-                      : battleTheme === 'wars_on_mars'
-                        ? lang === 'en'
-                          ? '2189 AD · Martian Regolith · Laser Riflemen & Plasma Mortars'
-                          : '2189 M · Medan Mars · Pasukan Senapan Laser & Mortir Plasma'
-                        : battleTheme === 'grand_kingdom'
-                          ? lang === 'en'
-                            ? '190 AD · Double-Ringed Imperial Citadels, Winding Rivers & Dense Forests'
-                            : '190 M · Benteng Agung Berlapis, Sungai Meliuk & Hutan Lebat'
-                          : lang === 'en'
-                            ? 'Offline 2.5D Isometric Skirmish RTS · Auto-Generated Maps & Towns'
-                            : 'Skirmish 2 Benteng Offline 2.5D · Peta & Kota Otomatis'}
+                      : lang === 'en'
+                        ? `Active Voxel Theme · ${activeThemeWithLocal?.entries.length ?? selectedThemeSummary?.entryCount ?? 45} Voxel Assets & Voxel Actors`
+                        : `Tema Voxel Aktif · ${activeThemeWithLocal?.entries.length ?? selectedThemeSummary?.entryCount ?? 45} Aset Voxel & Aktor Voxel`}
                   </p>
                 </div>
               </div>
@@ -979,13 +961,13 @@ export default function App() {
                     >
                       {voxelThemes.map((t) => (
                         <option key={t.id} value={t.id}>
-                          {LAUNCH_MODE ? t.name : `${t.name} (${t.id === 'default' && t.entryCount === 0 ? 'builtin' : `${t.entryCount} aset`})${t.atlasUpToDate === false ? ' ⚠' : ''}`}
+                          {LAUNCH_MODE ? t.name : `${t.name} (${t.entryCount} aset)${t.atlasUpToDate === false ? ' ⚠' : ''}`}
                         </option>
                       ))}
                     </select>
                     ) : (
                       <span className="text-xs text-[#F5DFAD] flex-1 min-w-0">
-                        {selectedThemeSummary?.name ?? activeThemeWithLocal?.name ?? 'Benteng Majapahit'}
+                        {selectedThemeSummary?.name ?? activeThemeWithLocal?.name ?? 'Kerajaan Nobunaga'}
                       </span>
                     )}
                     {!LAUNCH_MODE && selectedThemeSummary && (

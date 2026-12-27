@@ -162,7 +162,7 @@ function clampZoom(z: number): number {
 }
 
 export const BalanceLabView: React.FC<BalanceLabViewProps> = ({
-  initialThemeId = 'default',
+  initialThemeId = 'kerajaan_nobunaga',
   lang,
   onBack,
 }) => {
@@ -173,7 +173,7 @@ export const BalanceLabView: React.FC<BalanceLabViewProps> = ({
   const [labThemeId, setLabThemeId] = useState<string>(initialThemeId);
   const [reloadNonce, setReloadNonce] = useState<number>(0);
   const [themes, setThemes] = useState<VoxelThemeSummary[]>([
-    { id: 'default', name: 'Default', updatedAt: 0, entryCount: 0, builtin: true },
+    { id: 'kerajaan_nobunaga', name: 'Kerajaan Nobunaga', updatedAt: 0, entryCount: 45 },
   ]);
   const [themeName, setThemeName] = useState<string>(initialThemeId);
   const [labBattleTheme, setLabBattleTheme] = useState<BattleThemeId>('three_kingdoms');

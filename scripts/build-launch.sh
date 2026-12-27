@@ -20,8 +20,8 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-DEFAULT_THEMES=(perang_majapahit romance_3_kingdom moon_cyberwar default)
-ACTIVE_THEME_DEFAULT="${LAUNCH_ACTIVE_THEME:-perang_majapahit}"
+DEFAULT_THEMES=(kerajaan_nobunaga)
+ACTIVE_THEME_DEFAULT="${LAUNCH_ACTIVE_THEME:-kerajaan_nobunaga}"
 INCLUDE_MUSIC="${LAUNCH_INCLUDE_MUSIC:-1}"
 MAKE_ZIP="${LAUNCH_ZIP:-1}"
 ZIP_NAME="${LAUNCH_ZIP_NAME:-battle2-launch.zip}"

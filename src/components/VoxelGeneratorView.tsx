@@ -548,22 +548,22 @@ export function VoxelGeneratorView({ lang, onBack, initialThemeId, initialTab, o
   });
 
   const [bakeSettings, setBakeSettings] = useState<VoxelBakeSettings>(() =>
-    normalizeVoxelBakeSettings(readLocalThemeBakeSettings(initialThemeId ?? 'default')),
+    normalizeVoxelBakeSettings(readLocalThemeBakeSettings(initialThemeId ?? 'kerajaan_nobunaga')),
   );
   // PT-only settings: stored per-theme (localStorage + server JSON), with global fallback.
   const [ptSettings, setPTSettings] = useState<VoxelPTBakeSettings>(() =>
-    normalizeVoxelPTBakeSettings(readLocalThemePTSettings(initialThemeId ?? 'default') ?? readPTBakeSettings()),
+    normalizeVoxelPTBakeSettings(readLocalThemePTSettings(initialThemeId ?? 'kerajaan_nobunaga') ?? readPTBakeSettings()),
   );
   const [bakeSaveBusy, setBakeSaveBusy] = useState(false);
   const [lightingBaseline, setLightingBaseline] = useState<LightingSnapshot | null>(() =>
-    readLightingBaseline(initialThemeId ?? 'default'),
+    readLightingBaseline(initialThemeId ?? 'kerajaan_nobunaga'),
   );
 
   const [settingTab, setSettingTab] = useState<'lighting' | 'ruin' | 'palette'>('lighting');
   const [showChatGuide, setShowChatGuide] = useState(true);
-  const [themes, setThemes] = useState<VoxelThemeSummary[]>([{ id: 'default', name: 'Default', updatedAt: 0, entryCount: VOXEL_ASSET_REGISTRY.length, builtin: true }]);
-  const [activeThemeId, setActiveThemeId] = useState<string>(initialThemeId ?? 'default');
-  const [selectedThemeId, setSelectedThemeId] = useState<string>(initialThemeId ?? 'default');
+  const [themes, setThemes] = useState<VoxelThemeSummary[]>([{ id: 'kerajaan_nobunaga', name: 'Kerajaan Nobunaga', updatedAt: 0, entryCount: VOXEL_ASSET_REGISTRY.length }]);
+  const [activeThemeId, setActiveThemeId] = useState<string>(initialThemeId ?? 'kerajaan_nobunaga');
+  const [selectedThemeId, setSelectedThemeId] = useState<string>(initialThemeId ?? 'kerajaan_nobunaga');
   // Rect atlas tema saat ini (untuk perkiraan luas atlas live di slider ppv).
   const [atlasRects, setAtlasRects] = useState<Record<string, { w: number; h: number; ppv?: number }> | null>(null);
   const [atlasManifestPpv, setAtlasManifestPpv] = useState<number | null>(null);
@@ -599,7 +599,7 @@ export function VoxelGeneratorView({ lang, onBack, initialThemeId, initialTab, o
   const [themeFactions, setThemeFactions] = useState<ThemeFactionActor[] | undefined>(undefined);
   const [themeUiTheme, setThemeUiTheme] = useState<ThemeUiTheme | undefined>(undefined);
   const [themeTerrainPalette, setThemeTerrainPalette] = useState<Required<ThemeTerrainPalette>>(() => {
-    const tid = initialThemeId ?? 'default';
+    const tid = initialThemeId ?? 'kerajaan_nobunaga';
     const base = normalizeThemeTerrainPalette(resolveThemeTerrainPalette({ id: tid, name: tid }));
     const local = readLocalThemeTerrainPalette(tid);
     return local ? normalizeThemeTerrainPalette({ ...base, ...local }) : base;

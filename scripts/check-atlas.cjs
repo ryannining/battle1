@@ -21,7 +21,7 @@
  */
 const fs = require('fs');
 
-const file = process.argv[2] || 'data/voxel-themes/romance_3_kingdom.atlas.json';
+const file = process.argv[2] || 'data/voxel-themes/kerajaan_nobunaga.atlas.json';
 const m = JSON.parse(fs.readFileSync(file, 'utf8'));
 const rects = m.rects || {};
 

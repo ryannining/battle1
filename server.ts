@@ -540,27 +540,6 @@ async function startServer() {
           atlasStatusReason?: 'missing' | 'outdated_schema' | 'theme_modified' | 'bake_settings_changed' | 'incomplete';
         }
       >();
-      const defaultFile = await readThemeFile('default');
-      if (!defaultFile) {
-        const defAtlas = await inspectAtlas(
-          'default',
-          // Stamp aset visual saja — JANGAN fallback ke defaultUpdatedAt (naik
-          // tiap simpan balance/stats) supaya badge Needs Re-bake tidak salah
-          // muncul saat hanya spesifikasi tentara yang berubah. 0 = skip stamp.
-          meta.defaultAssetsUpdatedAt ?? 0,
-          undefined,
-          meta.defaultBakeSettings,
-          meta.defaultPtBakeSettings,
-        );
-        map.set('default', {
-          id: 'default',
-          name: 'Default',
-          updatedAt: meta.defaultUpdatedAt ?? 0,
-          entryCount: 36,
-          builtin: true,
-          ...defAtlas,
-        });
-      }
       for (const f of files) {
         if (!f.endsWith('.json') || f === '_meta.json' || f.endsWith('.atlas.json')) continue;
         const id = sanitizeThemeId(f.slice(0, -5));
@@ -590,7 +569,11 @@ async function startServer() {
           ...atlasInfo,
         });
       }
-      const activeThemeId = map.has(meta.activeThemeId) ? meta.activeThemeId : 'default';
+      const activeThemeId = map.has(meta.activeThemeId)
+        ? meta.activeThemeId
+        : map.has('kerajaan_nobunaga')
+          ? 'kerajaan_nobunaga'
+          : (Array.from(map.keys())[0] ?? 'kerajaan_nobunaga');
       const themes = Array.from(map.values())
         .map((t) => ({
           ...t,
@@ -598,7 +581,7 @@ async function startServer() {
             (slot) => fileSet.has(`${t.id}.music.${slot}.ogg`) || fileSet.has(`${t.id}.music.${slot}.wav`),
           ),
         }))
-        .sort((a, b) => (a.id === 'default' ? -1 : b.id === 'default' ? 1 : b.updatedAt - a.updatedAt));
+        .sort((a, b) => (a.id === 'kerajaan_nobunaga' ? -1 : b.id === 'kerajaan_nobunaga' ? 1 : a.updatedAt - b.updatedAt));
       return res.json({ activeThemeId, themes });
     } catch (err) {
       return res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
@@ -729,58 +712,20 @@ async function startServer() {
   app.get('/api/voxel-themes/active', async (_req, res) => {
     try {
       const meta = await readThemeMeta();
-      const theme = await readThemeFile(meta.activeThemeId);
+      let theme = await readThemeFile(meta.activeThemeId);
+      if (!theme && meta.activeThemeId !== 'kerajaan_nobunaga') {
+        theme = await readThemeFile('kerajaan_nobunaga');
+        if (theme) {
+          await writeThemeMeta({ activeThemeId: theme.id });
+        }
+      }
       if (theme) {
         return res.json({
           activeThemeId: theme.id,
           theme: await withBakedThemeData(theme.id, theme as unknown as Record<string, unknown>),
         });
       }
-      if (meta.activeThemeId === 'default') {
-        const defaultTheme = {
-          id: 'default',
-          name: 'Default',
-          updatedAt: meta.defaultUpdatedAt ?? 0,
-          // Stamp aset visual — dipakai validasi atlas prebaked (bukan updatedAt).
-          ...(typeof meta.defaultAssetsUpdatedAt === 'number'
-            ? { assetsUpdatedAt: meta.defaultAssetsUpdatedAt }
-            : {}),
-          entries: [],
-          ...(meta.defaultBakeSettings ? { bakeSettings: meta.defaultBakeSettings } : {}),
-          ...(meta.defaultPtBakeSettings ? { ptBakeSettings: meta.defaultPtBakeSettings } : {}),
-          ...(meta.defaultUiTheme ? { uiTheme: meta.defaultUiTheme } : {}),
-          ...(meta.defaultTerrainPalette ? { terrainPalette: meta.defaultTerrainPalette } : {}),
-          ...(meta.defaultUnitStats ? { unitStats: meta.defaultUnitStats } : {}),
-          ...(meta.defaultProjectiles ? { projectiles: meta.defaultProjectiles } : {}),
-          ...(meta.defaultImpactFx ? { impactFx: meta.defaultImpactFx } : {}),
-          ...(meta.defaultTextConfig ? { textConfig: meta.defaultTextConfig } : {}),
-          builtinOnly: true,
-        };
-        return res.json({
-          activeThemeId: 'default',
-          theme: await withBakedThemeData('default', defaultTheme as unknown as Record<string, unknown>),
-        });
-      }
-      await writeThemeMeta({ activeThemeId: 'default' });
-      const fallbackDefault = {
-        id: 'default',
-        name: 'Default',
-        updatedAt: meta.defaultUpdatedAt ?? 0,
-        entries: [],
-        ...(meta.defaultBakeSettings ? { bakeSettings: meta.defaultBakeSettings } : {}),
-        ...(meta.defaultPtBakeSettings ? { ptBakeSettings: meta.defaultPtBakeSettings } : {}),
-        ...(meta.defaultUiTheme ? { uiTheme: meta.defaultUiTheme } : {}),
-        ...(meta.defaultTerrainPalette ? { terrainPalette: meta.defaultTerrainPalette } : {}),
-        ...(meta.defaultUnitStats ? { unitStats: meta.defaultUnitStats } : {}),
-        ...(meta.defaultProjectiles ? { projectiles: meta.defaultProjectiles } : {}),
-        ...(meta.defaultImpactFx ? { impactFx: meta.defaultImpactFx } : {}),
-        ...(meta.defaultTextConfig ? { textConfig: meta.defaultTextConfig } : {}),
-        builtinOnly: true,
-      };
-      return res.json({
-        activeThemeId: 'default',
-        theme: await withBakedThemeData('default', fallbackDefault as unknown as Record<string, unknown>),
-      });
+      return res.status(404).json({ error: 'No active voxel theme found' });
     } catch (err) {
       return res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
     }
@@ -789,32 +734,10 @@ async function startServer() {
   app.get('/api/voxel-themes/:id', async (req, res) => {
     const id = sanitizeThemeId(req.params.id);
     if (!id) return res.status(400).json({ error: 'Invalid theme id' });
-    const theme = await readThemeFile(id);
+    const resolvedId = id === 'default' ? 'kerajaan_nobunaga' : id;
+    const theme = (await readThemeFile(id)) ?? (resolvedId !== id ? await readThemeFile(resolvedId) : null);
     if (theme) {
-      return res.json(await withBakedThemeData(id, theme as unknown as Record<string, unknown>));
-    }
-    if (id === 'default') {
-      const meta = await readThemeMeta();
-      const defaultTheme = {
-        id: 'default',
-        name: 'Default',
-        updatedAt: meta.defaultUpdatedAt ?? 0,
-        // Stamp aset visual — dipakai validasi atlas prebaked (bukan updatedAt).
-        ...(typeof meta.defaultAssetsUpdatedAt === 'number'
-          ? { assetsUpdatedAt: meta.defaultAssetsUpdatedAt }
-          : {}),
-        entries: [],
-        ...(meta.defaultBakeSettings ? { bakeSettings: meta.defaultBakeSettings } : {}),
-        ...(meta.defaultPtBakeSettings ? { ptBakeSettings: meta.defaultPtBakeSettings } : {}),
-        ...(meta.defaultUiTheme ? { uiTheme: meta.defaultUiTheme } : {}),
-        ...(meta.defaultTerrainPalette ? { terrainPalette: meta.defaultTerrainPalette } : {}),
-        ...(meta.defaultUnitStats ? { unitStats: meta.defaultUnitStats } : {}),
-        ...(meta.defaultProjectiles ? { projectiles: meta.defaultProjectiles } : {}),
-        ...(meta.defaultImpactFx ? { impactFx: meta.defaultImpactFx } : {}),
-        ...(meta.defaultTextConfig ? { textConfig: meta.defaultTextConfig } : {}),
-        builtinOnly: true,
-      };
-      return res.json(await withBakedThemeData(id, defaultTheme as unknown as Record<string, unknown>));
+      return res.json(await withBakedThemeData(theme.id, theme as unknown as Record<string, unknown>));
     }
     return res.status(404).json({ error: 'Theme not found' });
   });
@@ -1141,12 +1064,15 @@ async function startServer() {
   });
 
   app.post('/api/voxel-themes/:id/activate', async (req, res) => {
-    const id = sanitizeThemeId(req.params.id);
-    if (!id) return res.status(400).json({ error: 'Invalid theme id' });
-    if (id !== 'default') {
-      const existing = await readThemeFile(id);
-      if (!existing) return res.status(404).json({ error: 'Theme not found' });
+    const rawId = sanitizeThemeId(req.params.id);
+    if (!rawId) return res.status(400).json({ error: 'Invalid theme id' });
+    let id = rawId;
+    let existing = await readThemeFile(id);
+    if (!existing && id === 'default') {
+      id = 'kerajaan_nobunaga';
+      existing = await readThemeFile(id);
     }
+    if (!existing) return res.status(404).json({ error: 'Theme not found' });
     await writeThemeMeta({ activeThemeId: id });
     return res.json({ ok: true, activeThemeId: id });
   });
@@ -1408,7 +1334,8 @@ async function startServer() {
     }
     const meta = await readThemeMeta();
     if (meta.activeThemeId === id) {
-      await writeThemeMeta({ activeThemeId: 'default' });
+      const hasNobunaga = id !== 'kerajaan_nobunaga' && Boolean(await readThemeFile('kerajaan_nobunaga'));
+      await writeThemeMeta({ activeThemeId: hasNobunaga ? 'kerajaan_nobunaga' : 'default' });
     }
     return res.json({ ok: true });
   });

@@ -192,7 +192,7 @@ export const SandboxView: React.FC<{ onBack?: () => void }> = ({ onBack }) => {
   const [panelOpen, setPanelOpen] = useState(true);
   const [tab, setTab] = useState<PanelTab>('troops');
   const [themes, setThemes] = useState<VoxelThemeSummary[]>([]);
-  const [mainThemeId, setMainThemeId] = useState<string>('perang_majapahit');
+  const [mainThemeId, setMainThemeId] = useState<string>('kerajaan_nobunaga');
   const [teamThemeIds, setTeamThemeIds] = useState<Partial<Record<FactionSide, string>>>({});
   const [teamNames, setTeamNames] = useState<Partial<Record<FactionSide, string>>>({});
   const teamNamesRef = useRef(teamNames);
@@ -670,9 +670,9 @@ export const SandboxView: React.FC<{ onBack?: () => void }> = ({ onBack }) => {
       .then((res) => {
         if (cancelled) return;
         setThemes(res.themes);
-        const startId = res.themes.some((t) => t.id === 'perang_majapahit')
-          ? 'perang_majapahit'
-          : res.activeThemeId || res.themes[0]?.id || 'default';
+        const startId = res.themes.some((t) => t.id === 'kerajaan_nobunaga')
+          ? 'kerajaan_nobunaga'
+          : res.activeThemeId || res.themes[0]?.id || 'kerajaan_nobunaga';
         setMainThemeId(startId);
         void precacheThemes(res.themes, {
           priorityThemeId: startId,

@@ -16,22 +16,28 @@ const themeDataInflight = new Map<string, Promise<VoxelThemeData>>();
 const atlasCache = new Map<string, CachedAtlasEntry>();
 const atlasInflight = new Map<string, Promise<PixelSpriteAtlas>>();
 
+const DEFAULT_VOXEL_THEME_ID = 'kerajaan_nobunaga';
+
+function resolveThemeCacheId(themeId?: string): string {
+  return !themeId || themeId === 'default' ? DEFAULT_VOXEL_THEME_ID : themeId;
+}
+
 function atlasCacheKey(themeId: string, battleTheme: BattleThemeId): string {
   return `${themeId}:${battleTheme}`;
 }
 
 export function getCachedThemeData(themeId: string): VoxelThemeData | undefined {
   if (!themeId) return undefined;
-  return themeDataCache.get(themeId);
+  return themeDataCache.get(resolveThemeCacheId(themeId));
 }
 
 export function setCachedThemeData(themeId: string, data: VoxelThemeData): void {
   if (!themeId || !data) return;
-  themeDataCache.set(themeId, data);
+  themeDataCache.set(resolveThemeCacheId(themeId), data);
 }
 
 export function fetchCachedThemeData(themeId: string): Promise<VoxelThemeData> {
-  const key = themeId || 'default';
+  const key = resolveThemeCacheId(themeId);
   const hit = themeDataCache.get(key);
   if (hit) return Promise.resolve(hit);
 
@@ -65,7 +71,7 @@ export function getCachedSpriteAtlas(
   themeId: string,
   battleTheme: BattleThemeId = 'three_kingdoms',
 ): PixelSpriteAtlas | undefined {
-  const entry = atlasCache.get(atlasCacheKey(themeId || 'default', battleTheme));
+  const entry = atlasCache.get(atlasCacheKey(resolveThemeCacheId(themeId), battleTheme));
   return entry?.atlas;
 }
 
@@ -79,7 +85,7 @@ export function loadCachedSpriteAtlas(
   battleTheme: BattleThemeId = 'three_kingdoms',
   onProgress?: (progress: number, label?: string) => void,
 ): Promise<PixelSpriteAtlas> {
-  const safeId = themeId || 'default';
+  const safeId = resolveThemeCacheId(themeId);
   const key = atlasCacheKey(safeId, battleTheme);
 
   const cached = atlasCache.get(key);
@@ -125,7 +131,7 @@ export function loadCachedSpriteAtlas(
 }
 
 export function invalidateThemeCache(themeId: string, opts?: { atlas?: boolean }): void {
-  const key = themeId || 'default';
+  const key = resolveThemeCacheId(themeId);
   themeDataCache.delete(key);
   themeDataInflight.delete(key);
   if (opts?.atlas !== false) {
@@ -223,7 +229,7 @@ export function getCachedBakeVariant(
   bakeSettings: Partial<VoxelBakeSettings>,
 ): { atlas: PixelSpriteAtlas; hash: string } | null {
   const hash = bakeSettingsHash(bakeSettings);
-  const atlas = bakedVariantCache.get(`${themeId || 'default'}:${hash}`);
+  const atlas = bakedVariantCache.get(`${resolveThemeCacheId(themeId)}:${hash}`);
   return atlas ? { atlas, hash } : null;
 }
 
@@ -263,7 +269,7 @@ export function bakeAndCacheThemeAtlas(
   battleTheme: BattleThemeId = 'three_kingdoms',
   onProgress?: (progress: number, label?: string) => void,
 ): Promise<{ atlas: PixelSpriteAtlas; hash: string }> {
-  const safeId = themeId || 'default';
+  const safeId = resolveThemeCacheId(themeId);
   const normalized = normalizeVoxelBakeSettings(bakeSettings);
   const hash = bakeSettingsHash(normalized);
   const key = `${safeId}:${hash}`;

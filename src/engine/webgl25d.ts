@@ -4,15 +4,50 @@ import type { ThemeTerrainPalette } from '../lib/voxelThemes';
 import type { ContinuousLandscape } from './landscapeGenerator';
 import type { PixelSpriteAtlas } from './spriteAtlas';
 
-function hexToRgb01(hex: string | undefined, fallback: [number, number, number]): [number, number, number] {
+const _hexRgbCache = new Map<string, Float32Array>();
+const _hexValidRe = /^[0-9a-fA-F]{6}$/;
+
+function hexToRgb01(hex: string | undefined, fallback: Float32Array): Float32Array {
   if (!hex) return fallback;
+  const cached = _hexRgbCache.get(hex);
+  if (cached) return cached;
   const clean = hex.trim().replace(/^#/, '');
-  if (!/^[0-9a-fA-F]{6}$/.test(clean)) return fallback;
-  const r = parseInt(clean.slice(0, 2), 16) / 255;
-  const g = parseInt(clean.slice(2, 4), 16) / 255;
-  const b = parseInt(clean.slice(4, 6), 16) / 255;
-  return [r, g, b];
+  if (!_hexValidRe.test(clean)) return fallback;
+  const rgb = new Float32Array([
+    parseInt(clean.slice(0, 2), 16) / 255,
+    parseInt(clean.slice(2, 4), 16) / 255,
+    parseInt(clean.slice(4, 6), 16) / 255,
+  ]);
+  if (_hexRgbCache.size < 256) _hexRgbCache.set(hex, rgb);
+  return rgb;
 }
+
+const DEF_SOIL_DRY_MARS = new Float32Array([0.56, 0.39, 0.29]);
+const DEF_SOIL_DRY_NORM = new Float32Array([0.61, 0.50, 0.34]);
+const DEF_SOIL_RICH_MARS = new Float32Array([0.46, 0.31, 0.23]);
+const DEF_SOIL_RICH_NORM = new Float32Array([0.49, 0.39, 0.25]);
+const DEF_GRASS1_MARS = new Float32Array([0.49, 0.35, 0.27]);
+const DEF_GRASS1_VOX = new Float32Array([0.43, 0.53, 0.21]);
+const DEF_GRASS1_SMOOTH = new Float32Array([0.36, 0.45, 0.21]);
+const DEF_GRASS2_MARS = new Float32Array([0.42, 0.30, 0.24]);
+const DEF_GRASS2_VOX = new Float32Array([0.58, 0.67, 0.27]);
+const DEF_GRASS2_SMOOTH = new Float32Array([0.46, 0.55, 0.27]);
+const DEF_ROAD_MARS = new Float32Array([0.41, 0.34, 0.31]);
+const DEF_ROAD_NORM = new Float32Array([0.62, 0.50, 0.35]);
+const DEF_STONE_MARS = new Float32Array([0.46, 0.45, 0.43]);
+const DEF_STONE_NORM = new Float32Array([0.65, 0.63, 0.58]);
+const DEF_CLIFF_MARS = new Float32Array([0.43, 0.34, 0.30]);
+const DEF_CLIFF_NORM = new Float32Array([0.51, 0.51, 0.47]);
+const DEF_WATER_S_MARS = new Float32Array([0.28, 0.50, 0.58]);
+const DEF_WATER_S_NORM = new Float32Array([0.26, 0.62, 0.74]);
+const DEF_WATER_D_MARS = new Float32Array([0.14, 0.28, 0.38]);
+const DEF_WATER_D_NORM = new Float32Array([0.11, 0.34, 0.48]);
+const DEF_HAZE_DAY_MARS = new Float32Array([0.82, 0.58, 0.44]);
+const DEF_HAZE_DAY_NORM = new Float32Array([0.76, 0.82, 0.88]);
+const SHADOW_COL_BROWN = new Float32Array([0.50, 0.52, 0.56]);
+const SHADOW_COL_STUDIO = new Float32Array([0.64, 0.67, 0.72]);
+const SHADOW_COL_NIGHT = new Float32Array([0.62, 0.66, 0.74]);
+const SHADOW_COL_DAY = new Float32Array([0.46, 0.50, 0.58]);
 
 export function worldToIso25D(wx: number, wy: number, h = 0): { x: number; y: number } {
   return {
@@ -577,14 +612,23 @@ float smoothBedAt(vec2 wp) {
 // Low-pass bed sampling: konvolusi kernel DISK (pusat + 8 titik melingkar,
 // radius 5 sel). Isolin (garis ambang) dari field hasil konvolusi selalu
 // MULUS di semua arah — ini rumus utk ring/kontur danau yang tidak bergerigi.
+const vec2 RING_DIRS[8] = vec2[8](
+  vec2(1.0, 0.0),
+  vec2(0.70710678, 0.70710678),
+  vec2(0.0, 1.0),
+  vec2(-0.70710678, 0.70710678),
+  vec2(-1.0, 0.0),
+  vec2(-0.70710678, -0.70710678),
+  vec2(0.0, -1.0),
+  vec2(0.70710678, -0.70710678)
+);
+
 float lakeBedSmoothAt(vec2 wp) {
   float cell = uWorldSize / max(1.0, uHeightSize);
   float r = cell * 5.0;
   float acc = 0.0;
   for (int i = 0; i < 8; i++) {
-    float ang = float(i) * 0.7853981634; // 45deg per tap
-    vec2 o = vec2(cos(ang), sin(ang)) * r;
-    acc += smoothBedAt(wp + o);
+    acc += smoothBedAt(wp + RING_DIRS[i] * r);
   }
   return (smoothBedAt(wp) * 2.0 + acc) / 10.0;
 }
@@ -724,13 +768,20 @@ void main() {
     topContactAO = 1.0;
   }
 
+  float bedSmooth;
+  if (flatWater) {
+    bedSmooth = smoothBedAt(flatWaterPos);
+    // Terrain yang tertutup penuh air di kedalaman minimum (dasar terdalam) tidak
+    // perlu dirender: polygon air opak sudah menutupinya. Hanya dilewati saat air tampil.
+    if (uHideDeepBed > 0.5 && bedSmooth <= uMinTerrainZ + 0.05) discard;
+  }
+
   vec2 sampleUv = clamp(hitPos / max(1.0, uWorldSize), 0.0, 1.0);
   vec4 mask = texture(uMaskTex, sampleUv);
   vec4 giData = texture(uGiTex, sampleUv);
-  float bedSmooth = flatWater ? smoothBedAt(flatWaterPos) : smoothBedAt(hitPos);
-  // Terrain yang tertutup penuh air di kedalaman minimum (dasar terdalam) tidak
-  // perlu dirender: polygon air opak sudah menutupinya. Hanya dilewati saat air tampil.
-  if (uHideDeepBed > 0.5 && flatWater && bedSmooth <= uMinTerrainZ + 0.05) discard;
+  if (!flatWater) {
+    bedSmooth = smoothBedAt(hitPos);
+  }
   // Mask air (R) hanya untuk sungai/parit; danau TIDAK ditulis ke mask R.
   // Jadi air sungai boleh masuk sampai bawah tepi poligon danau — sambungan
   // sungai-danau tidak putus (poligon danau menimpa di atasnya).
@@ -743,7 +794,7 @@ void main() {
   // area/tepi danau (field >= 0.40, di-gate sebelum masuk band shallow)
   // tidak dirender — itu wilayah water fill polygon. (Ryan: perbaikan permanen
   // dari rim cyan di pinggir cekungan yang dikeluhkan berulang.)
-  float fieldV = texture(uWaterFieldTex, clamp(vWorldPos / max(1.0, uWorldSize), 0.0, 1.0)).r;
+  float fieldV = texture(uWaterFieldTex, preUv).r;
   // Gate sungai boleh memudar hanya SETELAH masuk area poligon danau (field
   // 0.46–0.54), supaya tidak ada celah antara ujung sungai dan tepi danau.
   float riverGate = 1.0 - smoothstep(0.48, 0.58, fieldV);
@@ -810,27 +861,29 @@ void main() {
   vec3 colWaterDeep = uColWaterDeep;
 
   // Blend guest theme terrain palettes smoothly around their respective fortresses
-  float blendRad = max(12.0, uTownBlendRadius);
-  float edgeNoise = (n1 - 0.5) * 56.0 + (n2 - 0.5) * 28.0;
-  for (int i = 0; i < 4; i++) {
-    if (i >= uTownCount) break;
-    if (uTownPaletteActive[i] == 0) continue;
-    vec4 tb = uTownBounds[i];
-    float distBox = max(
-      max(tb.x - hitPos.x, hitPos.x - tb.z),
-      max(tb.y - hitPos.y, hitPos.y - tb.w)
-    );
-    float blendW = 1.0 - smoothstep(-8.0, blendRad, distBox + edgeNoise);
-    if (blendW > 0.002) {
-      colSoilDry = mix(colSoilDry, uTownSoilDry[i], blendW);
-      colSoilRich = mix(colSoilRich, uTownSoilRich[i], blendW);
-      colGrass1 = mix(colGrass1, uTownGrass1[i], blendW);
-      colGrass2 = mix(colGrass2, uTownGrass2[i], blendW);
-      colRoad = mix(colRoad, uTownRoad[i], blendW);
-      colStone = mix(colStone, uTownStone[i], blendW);
-      colCliff = mix(colCliff, uTownCliff[i], blendW);
-      colWaterShallow = mix(colWaterShallow, uTownWaterShallow[i], blendW);
-      colWaterDeep = mix(colWaterDeep, uTownWaterDeep[i], blendW);
+  if (uTownCount > 0) {
+    float blendRad = max(12.0, uTownBlendRadius);
+    float edgeNoise = (n1 - 0.5) * 56.0 + (n2 - 0.5) * 28.0;
+    for (int i = 0; i < 4; i++) {
+      if (i >= uTownCount) break;
+      if (uTownPaletteActive[i] == 0) continue;
+      vec4 tb = uTownBounds[i];
+      float distBox = max(
+        max(tb.x - hitPos.x, hitPos.x - tb.z),
+        max(tb.y - hitPos.y, hitPos.y - tb.w)
+      );
+      float blendW = 1.0 - smoothstep(-8.0, blendRad, distBox + edgeNoise);
+      if (blendW > 0.002) {
+        colSoilDry = mix(colSoilDry, uTownSoilDry[i], blendW);
+        colSoilRich = mix(colSoilRich, uTownSoilRich[i], blendW);
+        colGrass1 = mix(colGrass1, uTownGrass1[i], blendW);
+        colGrass2 = mix(colGrass2, uTownGrass2[i], blendW);
+        colRoad = mix(colRoad, uTownRoad[i], blendW);
+        colStone = mix(colStone, uTownStone[i], blendW);
+        colCliff = mix(colCliff, uTownCliff[i], blendW);
+        colWaterShallow = mix(colWaterShallow, uTownWaterShallow[i], blendW);
+        colWaterDeep = mix(colWaterDeep, uTownWaterDeep[i], blendW);
+      }
     }
   }
 
@@ -1408,12 +1461,16 @@ void main() {
   const float VOX_H = 1.5;
   const float RAY_XY_PER_Z = 1.25 / 1.12;
   if (uVoxelTerrain > 0.5 && shoreDist < 2.2) {
+    ivec2 prevCol = ivec2(-999999);
     for (int k = 0; k < 10; k++) {
       float dz = float(k) * 0.65;
       vec2 sp = vWorldPos + vec2(RAY_XY_PER_Z * dz);
-      vec2 colCenter = (floor(sp / VOX_W) + 0.5) * VOX_W;
-      float colH = quantizeHeightAt(colCenter, VOX_H);
-      if (colH > uSurfaceZ + dz + 0.03) discard;
+      ivec2 col = ivec2(floor(sp / VOX_W));
+      if (col != prevCol) {
+        prevCol = col;
+        float colH = quantizeHeightAt((vec2(col) + 0.5) * VOX_W, VOX_H);
+        if (colH > uSurfaceZ + dz + 0.03) discard;
+      }
     }
   }
 
@@ -1492,23 +1549,26 @@ void main() {
       float hSW1 = quantizeHeightAt(voxPos + vec2(-VOX_W, -VOX_W), VOX_H);
       float maxRing1 = max(max(max(hN1, hS1), max(hE1, hW1)), max(max(hNE1, hNW1), max(hSE1, hSW1)));
 
-      float hN2 = quantizeHeightAt(voxPos + vec2(0.0, VOX_W * 2.0), VOX_H);
-      float hS2 = quantizeHeightAt(voxPos - vec2(0.0, VOX_W * 2.0), VOX_H);
-      float hE2 = quantizeHeightAt(voxPos + vec2(VOX_W * 2.0, 0.0), VOX_H);
-      float hW2 = quantizeHeightAt(voxPos - vec2(VOX_W * 2.0, 0.0), VOX_H);
-      float maxRing2 = max(max(hN2, hS2), max(hE2, hW2));
-
-      float hN3 = quantizeHeightAt(voxPos + vec2(0.0, VOX_W * 3.0), VOX_H);
-      float hS3 = quantizeHeightAt(voxPos - vec2(0.0, VOX_W * 3.0), VOX_H);
-      float hE3 = quantizeHeightAt(voxPos + vec2(VOX_W * 3.0, 0.0), VOX_H);
-      float hW3 = quantizeHeightAt(voxPos - vec2(VOX_W * 3.0, 0.0), VOX_H);
-      float maxRing3 = max(max(hN3, hS3), max(hE3, hW3));
-
-
-
       float onShore1 = step(uSurfaceZ - 0.25, maxRing1);
-      float onShore2 = step(uSurfaceZ - 0.25, maxRing2) * (1.0 - onShore1);
-      float onShore3 = step(uSurfaceZ - 0.25, maxRing3) * (1.0 - max(onShore1, onShore2));
+      float onShore2 = 0.0;
+      float onShore3 = 0.0;
+      float foamActive = waterPresent * foamGate;
+      if (onShore1 < 0.5 && foamActive > 0.001) {
+        float hN2 = quantizeHeightAt(voxPos + vec2(0.0, VOX_W * 2.0), VOX_H);
+        float hS2 = quantizeHeightAt(voxPos - vec2(0.0, VOX_W * 2.0), VOX_H);
+        float hE2 = quantizeHeightAt(voxPos + vec2(VOX_W * 2.0, 0.0), VOX_H);
+        float hW2 = quantizeHeightAt(voxPos - vec2(VOX_W * 2.0, 0.0), VOX_H);
+        float maxRing2 = max(max(hN2, hS2), max(hE2, hW2));
+        onShore2 = step(uSurfaceZ - 0.25, maxRing2);
+        if (onShore2 < 0.5) {
+          float hN3 = quantizeHeightAt(voxPos + vec2(0.0, VOX_W * 3.0), VOX_H);
+          float hS3 = quantizeHeightAt(voxPos - vec2(0.0, VOX_W * 3.0), VOX_H);
+          float hE3 = quantizeHeightAt(voxPos + vec2(VOX_W * 3.0, 0.0), VOX_H);
+          float hW3 = quantizeHeightAt(voxPos - vec2(VOX_W * 3.0, 0.0), VOX_H);
+          float maxRing3 = max(max(hN3, hS3), max(hE3, hW3));
+          onShore3 = step(uSurfaceZ - 0.25, maxRing3);
+        }
+      }
       float shallowEdge = step(waterDepth, 0.85) * smoothstep(0.0, 0.15, waterDepth);
       float ring1Mask = max(onShore1, shallowEdge);
 
@@ -2386,6 +2446,20 @@ export class WebGL25DRenderer {
   private lineData = new Float32Array(MAX_LINES * 12);
   private projRectsBuf: { x: number; y: number; w: number; h: number; r: number; g: number; b: number; a: number; isProj?: boolean; blendMode?: ProjectileBlendMode; circle?: boolean }[] = [];
   private postRectsBuf: { x: number; y: number; w: number; h: number; r: number; g: number; b: number; a: number; isProj?: boolean; blendMode?: ProjectileBlendMode; circle?: boolean }[] = [];
+  private lineBlendBuckets: Record<ProjectileBlendMode, LineDrawItem[]> = { normal: [], additive: [], subtract: [] };
+  private rectBlendBuckets: Record<ProjectileBlendMode, { x: number; y: number; w: number; h: number; r: number; g: number; b: number; a: number; isProj?: boolean; blendMode?: ProjectileBlendMode; circle?: boolean }[]> = { normal: [], additive: [], subtract: [] };
+  private atlasGroupPool: Array<{ slotIdx: number; list: SpriteDrawItem[] }> = [];
+  private singleAtlasGroup: Array<{ slotIdx: number; list: SpriteDrawItem[] }> = [{ slotIdx: 0, list: [] }];
+  private uploadedGroupPool: Array<{ slotIdx: number; count: number; hasXray: boolean; atlasTex: WebGLTexture; list: SpriteDrawItem[] }> = [];
+  private sunDirVec = new Float32Array(3);
+  private sunColorVec = new Float32Array(3);
+  private ambientColorVec = new Float32Array(3);
+  private spriteLightVec = new Float32Array(3);
+  private waterLightVec = new Float32Array(3);
+  private waterTintVec = new Float32Array(3);
+  private skirtTintXVec = new Float32Array(3);
+  private skirtTintYVec = new Float32Array(3);
+  private aaaScratch: TerrainAaaSettings = { ...DEFAULT_TERRAIN_AAA };
 
   private postVao: WebGLVertexArrayObject;
   private terrainFbo: WebGLFramebuffer;
@@ -3461,17 +3535,17 @@ export class WebGL25DRenderer {
     else if (timeOfDay === 'night') shadowStrength *= 0.35;
     if (weather === 'fog') shadowStrength *= 0.50;
     else if (weather === 'rain') shadowStrength *= 0.65;
-    const shadowColor: [number, number, number] = whiteStudio
-      ? (studioBrownGray ? [0.50, 0.52, 0.56] : [0.64, 0.67, 0.72])
+    const shadowColor = whiteStudio
+      ? (studioBrownGray ? SHADOW_COL_BROWN : SHADOW_COL_STUDIO)
       : timeOfDay === 'night'
-        ? [0.62, 0.66, 0.74]
-        : [0.46, 0.50, 0.58];
+        ? SHADOW_COL_NIGHT
+        : SHADOW_COL_DAY;
 
-    const uploadSpriteList = (list: SpriteDrawItem[]): { count: number; hasFloor: boolean; hasFading: boolean; hasXray: boolean } => {
+    let upOutCount = 0;
+    let upHasXray = false;
+    const uploadSpriteList = (list: SpriteDrawItem[]): number => {
       const n = Math.min(MAX_INSTANCES, list.length);
       let out = 0;
-      let hasFloor = false;
-      let hasFading = false;
       let hasXray = false;
       const cullPad = 8;
       for (let i = 0; i < n; i++) {
@@ -3485,8 +3559,6 @@ export class WebGL25DRenderer {
         const sh = Math.max(0.5, s.h * zoom);
         // Cull sprites fully outside the viewport before touching the GPU buffer.
         if (sx > viewportW + cullPad || sy > viewportH + cullPad || sx + sw < -cullPad || sy + sh < -cullPad) continue;
-        if (s.floor) hasFloor = true;
-        if (s.tintA < 0.98) hasFading = true;
         if (s.xray) hasXray = true;
         const base = out * 18;
         this.spriteData[base + 0] = sx;
@@ -3515,7 +3587,9 @@ export class WebGL25DRenderer {
         gl.bindBuffer(gl.ARRAY_BUFFER, this.spriteInstanceBuf);
         gl.bufferSubData(gl.ARRAY_BUFFER, 0, this.spriteData.subarray(0, out * 18));
       }
-      return { count: out, hasFloor, hasFading, hasXray };
+      upOutCount = out;
+      upHasXray = hasXray;
+      return out;
     };
 
     // Sort main sprites once up front (shared order for legacy shadow pass & main sprite pass)
@@ -3529,9 +3603,12 @@ export class WebGL25DRenderer {
     const shadowSrcList = hasSepShadows ? shadows : sprites;
     const maxAtlasSlot = this.extraAtlases.length;
 
-    // Reusable per-atlas buckets: avoids per-frame filter() allocations.
-    const collectAtlasGroups = (list: SpriteDrawItem[], maxSlot: number): Array<{ slotIdx: number; list: SpriteDrawItem[] }> => {
-      if (maxSlot === 0) return [{ slotIdx: 0, list }];
+    // Reusable per-atlas buckets: avoids per-frame filter() and group wrapper allocations.
+    const collectAtlasGroups = (list: SpriteDrawItem[], maxSlot: number) => {
+      if (maxSlot === 0) {
+        this.singleAtlasGroup[0].list = list;
+        return this.singleAtlasGroup;
+      }
       for (let slotIdx = 0; slotIdx <= maxSlot; slotIdx++) {
         let bucket = this.atlasBuckets[slotIdx];
         if (!bucket) {
@@ -3545,45 +3622,52 @@ export class WebGL25DRenderer {
         const bucket = this.atlasBuckets[s.atlasIndex ?? 0];
         if (bucket) bucket.push(s);
       }
-      const groups: Array<{ slotIdx: number; list: SpriteDrawItem[] }> = [];
+      let gCount = 0;
       for (let slotIdx = 0; slotIdx <= maxSlot; slotIdx++) {
         const bucket = this.atlasBuckets[slotIdx];
-        if (bucket.length > 0) groups.push({ slotIdx, list: bucket });
+        if (bucket.length > 0) {
+          let entry = this.atlasGroupPool[gCount];
+          if (!entry) {
+            entry = { slotIdx, list: bucket };
+            this.atlasGroupPool[gCount] = entry;
+          } else {
+            entry.slotIdx = slotIdx;
+            entry.list = bucket;
+          }
+          gCount++;
+        }
       }
-      return groups;
+      this.atlasGroupPool.length = gCount;
+      return this.atlasGroupPool;
     };
 
     // Skip light-buffer clear + shadow draw when shadow casters and lighting did not change
     // (e.g. paused editor / static camera). Hash covers every field the shadow shader reads.
     let lightHash = (2166136261 ^ lightW ^ (lightH << 16) ^ (hasSepShadows ? 0x9e3779b9 : 0)) >>> 0;
-    const mixLight = (v: number) => {
-      lightHash = Math.imul(lightHash ^ ((Math.round(v * 4096) | 0) >>> 0), 16777619) >>> 0;
-    };
-    // Light buffer is screen-space, so camera/zoom changes must invalidate the cache too.
-    mixLight(camX);
-    mixLight(camY);
-    mixLight(zoom);
-    mixLight(viewportW);
-    mixLight(viewportH);
-    mixLight(shadowStrength);
-    mixLight(shadowColor[0]);
-    mixLight(shadowColor[1]);
-    mixLight(shadowColor[2]);
+    lightHash = Math.imul(lightHash ^ (((camX * 4096 + (camX < 0 ? -0.5 : 0.5)) | 0) >>> 0), 16777619) >>> 0;
+    lightHash = Math.imul(lightHash ^ (((camY * 4096 + (camY < 0 ? -0.5 : 0.5)) | 0) >>> 0), 16777619) >>> 0;
+    lightHash = Math.imul(lightHash ^ (((zoom * 4096 + 0.5) | 0) >>> 0), 16777619) >>> 0;
+    lightHash = Math.imul(lightHash ^ (((viewportW * 4096) | 0) >>> 0), 16777619) >>> 0;
+    lightHash = Math.imul(lightHash ^ (((viewportH * 4096) | 0) >>> 0), 16777619) >>> 0;
+    lightHash = Math.imul(lightHash ^ (((shadowStrength * 4096 + 0.5) | 0) >>> 0), 16777619) >>> 0;
+    lightHash = Math.imul(lightHash ^ (((shadowColor[0] * 4096 + 0.5) | 0) >>> 0), 16777619) >>> 0;
+    lightHash = Math.imul(lightHash ^ (((shadowColor[1] * 4096 + 0.5) | 0) >>> 0), 16777619) >>> 0;
+    lightHash = Math.imul(lightHash ^ (((shadowColor[2] * 4096 + 0.5) | 0) >>> 0), 16777619) >>> 0;
     const shadowListLimit = Math.min(shadowSrcList.length, MAX_INSTANCES);
-    mixLight(shadowListLimit);
+    lightHash = Math.imul(lightHash ^ ((shadowListLimit * 4096) >>> 0), 16777619) >>> 0;
     for (let i = 0; i < shadowListLimit; i++) {
       const s = shadowSrcList[i];
-      mixLight(s.x);
-      mixLight(s.y);
-      mixLight(s.w);
-      mixLight(s.h);
-      mixLight(s.u0);
-      mixLight(s.v0);
-      mixLight(s.u1);
-      mixLight(s.v1);
-      mixLight(s.tintA);
-      mixLight(s.atlasIndex ?? 0);
-      mixLight(s.unitCasterShadow ? 1 : 0);
+      lightHash = Math.imul(lightHash ^ (((s.x * 4096 + (s.x < 0 ? -0.5 : 0.5)) | 0) >>> 0), 16777619) >>> 0;
+      lightHash = Math.imul(lightHash ^ (((s.y * 4096 + (s.y < 0 ? -0.5 : 0.5)) | 0) >>> 0), 16777619) >>> 0;
+      lightHash = Math.imul(lightHash ^ (((s.w * 4096 + 0.5) | 0) >>> 0), 16777619) >>> 0;
+      lightHash = Math.imul(lightHash ^ (((s.h * 4096 + 0.5) | 0) >>> 0), 16777619) >>> 0;
+      lightHash = Math.imul(lightHash ^ (((s.u0 * 4096 + 0.5) | 0) >>> 0), 16777619) >>> 0;
+      lightHash = Math.imul(lightHash ^ (((s.v0 * 4096 + 0.5) | 0) >>> 0), 16777619) >>> 0;
+      lightHash = Math.imul(lightHash ^ (((s.u1 * 4096 + 0.5) | 0) >>> 0), 16777619) >>> 0;
+      lightHash = Math.imul(lightHash ^ (((s.v1 * 4096 + 0.5) | 0) >>> 0), 16777619) >>> 0;
+      lightHash = Math.imul(lightHash ^ (((s.tintA * 4096 + 0.5) | 0) >>> 0), 16777619) >>> 0;
+      lightHash = Math.imul(lightHash ^ (((s.atlasIndex ?? 0) * 4096) >>> 0), 16777619) >>> 0;
+      lightHash = Math.imul(lightHash ^ (s.unitCasterShadow ? 4096 : 0), 16777619) >>> 0;
     }
     if (this.lightW !== lightW || this.lightH !== lightH) {
       this.ensureLightFbo(lightW, lightH);
@@ -3592,21 +3676,20 @@ export class WebGL25DRenderer {
     const lightDirty = lightHash !== this.lightCacheHash;
     this.lightCacheHash = lightHash;
 
-    const getAtlasTextures = (slotIdx: number) => {
+    const drawShadowBatch = (list: SpriteDrawItem[], slotIdx: number) => {
+      const count = uploadSpriteList(list);
+      if (count <= 0) return;
+      let atlasTex = this.atlasTex;
+      let shadowV2 = this.hasHeightEncodedShadows;
       if (slotIdx > 0 && slotIdx <= this.extraAtlases.length) {
         const extra = this.extraAtlases[slotIdx - 1];
-        return { atlasTex: extra.atlasTex, shadowV2: extra.hasHeightEncodedShadows };
+        atlasTex = extra.atlasTex;
+        shadowV2 = extra.hasHeightEncodedShadows;
       }
-      return { atlasTex: this.atlasTex, shadowV2: this.hasHeightEncodedShadows };
-    };
-    const drawShadowBatch = (list: SpriteDrawItem[], slotIdx: number) => {
-      const up = uploadSpriteList(list);
-      if (up.count <= 0) return;
-      const tex = getAtlasTextures(slotIdx);
       gl.activeTexture(gl.TEXTURE0);
-      gl.bindTexture(gl.TEXTURE_2D, tex.atlasTex);
-      gl.uniform1f(this.uLoc(this.shadowProg, 'uShadowDataV2'), tex.shadowV2 ? 1.0 : 0.0);
-      gl.drawArraysInstanced(gl.TRIANGLES, 0, 6, up.count);
+      gl.bindTexture(gl.TEXTURE_2D, atlasTex);
+      gl.uniform1f(this.uLoc(this.shadowProg, 'uShadowDataV2'), shadowV2 ? 1.0 : 0.0);
+      gl.drawArraysInstanced(gl.TRIANGLES, 0, 6, count);
     };
 
     if (lightDirty) {
@@ -3651,7 +3734,14 @@ export class WebGL25DRenderer {
 
     // Day/Night & Weather lighting constants (synced to theme Global Lighting sun direction & intensities)
     const bs = normalizeVoxelBakeSettings(bakeSettings);
-    const aaa: TerrainAaaSettings = { ...DEFAULT_TERRAIN_AAA, ...aaaSettings };
+    const aaa = this.aaaScratch;
+    aaa.giBounce = aaaSettings?.giBounce ?? DEFAULT_TERRAIN_AAA.giBounce;
+    aaa.creviceAo = aaaSettings?.creviceAo ?? DEFAULT_TERRAIN_AAA.creviceAo;
+    aaa.cliffShadow = aaaSettings?.cliffShadow ?? DEFAULT_TERRAIN_AAA.cliffShadow;
+    aaa.shoreFoam = aaaSettings?.shoreFoam ?? DEFAULT_TERRAIN_AAA.shoreFoam;
+    aaa.waterCaustics = aaaSettings?.waterCaustics ?? DEFAULT_TERRAIN_AAA.waterCaustics;
+    aaa.grassOverhang = aaaSettings?.grassOverhang ?? DEFAULT_TERRAIN_AAA.grassOverhang;
+    aaa.acesToneMap = aaaSettings?.acesToneMap ?? DEFAULT_TERRAIN_AAA.acesToneMap;
     // 50% = neutral (exposure 1.0); 0% = 0.5x, 100% = 1.5x.
     const brightnessExposure = 0.5 + Math.max(0, Math.min(100, brightness)) / 100;
     const finalAcesOn = aaaEnabled && aaa.acesToneMap && !whiteStudio;
@@ -3659,34 +3749,39 @@ export class WebGL25DRenderer {
       this.rebakeGi(this.currentLandscape, { sunAzimuth: bs.sunAzimuth, sunElevation: bs.sunElevation });
     }
     const [svx, svy, svz] = getSunVectorFromBake(bs);
-    let sunDir: [number, number, number] = [svx, svz, svy];
-    let sunColor = [0.78 * bs.sunIntensity, 0.74 * bs.sunIntensity, 0.66 * bs.sunIntensity];
-    let ambientColor = [0.58 * bs.ambientIntensity, 0.56 * bs.ambientIntensity, 0.52 * bs.ambientIntensity];
-    let spriteLight = [1.0, 0.98, 0.94];
+    const sunDir = this.sunDirVec;
+    const sunColor = this.sunColorVec;
+    const ambientColor = this.ambientColorVec;
+    const spriteLight = this.spriteLightVec;
     let nightFactor = 0.0;
 
     if (timeOfDay === 'dawn') {
       const sunMul = Math.max(0.35, bs.sunIntensity);
       const ambMul = Math.max(0.4, bs.ambientIntensity);
-      sunDir = [Math.abs(svx) + 0.35, svz * 0.6, Math.min(svy, 0.46)];
-      sunColor = [0.85 * sunMul, 0.56 * sunMul, 0.34 * sunMul];
-      ambientColor = [0.52 * ambMul, 0.42 * ambMul, 0.40 * ambMul];
-      spriteLight = [1.0, 0.85, 0.72];
+      sunDir[0] = Math.abs(svx) + 0.35; sunDir[1] = svz * 0.6; sunDir[2] = Math.min(svy, 0.46);
+      sunColor[0] = 0.85 * sunMul; sunColor[1] = 0.56 * sunMul; sunColor[2] = 0.34 * sunMul;
+      ambientColor[0] = 0.52 * ambMul; ambientColor[1] = 0.42 * ambMul; ambientColor[2] = 0.40 * ambMul;
+      spriteLight[0] = 1.0; spriteLight[1] = 0.85; spriteLight[2] = 0.72;
       nightFactor = 0.25;
     } else if (timeOfDay === 'dusk') {
       const sunMul = Math.max(0.35, bs.sunIntensity);
       const ambMul = Math.max(0.4, bs.ambientIntensity);
-      sunDir = [-(Math.abs(svx) + 0.35), svz * 0.6, Math.min(svy, 0.42)];
-      sunColor = [0.86 * sunMul, 0.44 * sunMul, 0.28 * sunMul];
-      ambientColor = [0.46 * ambMul, 0.34 * ambMul, 0.36 * ambMul];
-      spriteLight = [0.95, 0.72, 0.62];
+      sunDir[0] = -(Math.abs(svx) + 0.35); sunDir[1] = svz * 0.6; sunDir[2] = Math.min(svy, 0.42);
+      sunColor[0] = 0.86 * sunMul; sunColor[1] = 0.44 * sunMul; sunColor[2] = 0.28 * sunMul;
+      ambientColor[0] = 0.46 * ambMul; ambientColor[1] = 0.34 * ambMul; ambientColor[2] = 0.36 * ambMul;
+      spriteLight[0] = 0.95; spriteLight[1] = 0.72; spriteLight[2] = 0.62;
       nightFactor = 0.58;
     } else if (timeOfDay === 'night') {
-      sunDir = [0.4, 0.3, 0.75];
-      sunColor = [0.24, 0.32, 0.52];
-      ambientColor = [0.22, 0.27, 0.40];
-      spriteLight = [0.52, 0.58, 0.74];
+      sunDir[0] = 0.4; sunDir[1] = 0.3; sunDir[2] = 0.75;
+      sunColor[0] = 0.24; sunColor[1] = 0.32; sunColor[2] = 0.52;
+      ambientColor[0] = 0.22; ambientColor[1] = 0.27; ambientColor[2] = 0.40;
+      spriteLight[0] = 0.52; spriteLight[1] = 0.58; spriteLight[2] = 0.74;
       nightFactor = 1.0;
+    } else {
+      sunDir[0] = svx; sunDir[1] = svz; sunDir[2] = svy;
+      sunColor[0] = 0.78 * bs.sunIntensity; sunColor[1] = 0.74 * bs.sunIntensity; sunColor[2] = 0.66 * bs.sunIntensity;
+      ambientColor[0] = 0.58 * bs.ambientIntensity; ambientColor[1] = 0.56 * bs.ambientIntensity; ambientColor[2] = 0.52 * bs.ambientIntensity;
+      spriteLight[0] = 1.0; spriteLight[1] = 0.98; spriteLight[2] = 0.94;
     }
 
     // 1. Render Continuous Heightmap & Spline Terrain multiplied by Light Buffer (disable BLEND so water alpha writes cleanly to sceneColor.a)
@@ -3766,16 +3861,16 @@ export class WebGL25DRenderer {
     gl.uniform1f(this.uLoc(this.terrainProg, 'uAaaCaustics'), aaa.waterCaustics);
     gl.uniform1f(this.uLoc(this.terrainProg, 'uAaaGrassOverhang'), aaa.grassOverhang);
 
-    const defSoilDry: [number, number, number] = marsTheme ? [0.56, 0.39, 0.29] : [0.61, 0.50, 0.34];
-    const defSoilRich: [number, number, number] = marsTheme ? [0.46, 0.31, 0.23] : [0.49, 0.39, 0.25];
-    const defGrass1: [number, number, number] = marsTheme ? [0.49, 0.35, 0.27] : (voxelTerrain ? [0.43, 0.53, 0.21] : [0.36, 0.45, 0.21]);
-    const defGrass2: [number, number, number] = marsTheme ? [0.42, 0.30, 0.24] : (voxelTerrain ? [0.58, 0.67, 0.27] : [0.46, 0.55, 0.27]);
-    const defRoad: [number, number, number] = marsTheme ? [0.41, 0.34, 0.31] : [0.62, 0.50, 0.35];
-    const defStone: [number, number, number] = marsTheme ? [0.46, 0.45, 0.43] : [0.65, 0.63, 0.58];
-    const defCliff: [number, number, number] = marsTheme ? [0.43, 0.34, 0.30] : [0.51, 0.51, 0.47];
-    const defWaterS: [number, number, number] = marsTheme ? [0.28, 0.50, 0.58] : [0.26, 0.62, 0.74];
-    const defWaterD: [number, number, number] = marsTheme ? [0.14, 0.28, 0.38] : [0.11, 0.34, 0.48];
-    const defHazeDay: [number, number, number] = marsTheme ? [0.82, 0.58, 0.44] : [0.76, 0.82, 0.88];
+    const defSoilDry = marsTheme ? DEF_SOIL_DRY_MARS : DEF_SOIL_DRY_NORM;
+    const defSoilRich = marsTheme ? DEF_SOIL_RICH_MARS : DEF_SOIL_RICH_NORM;
+    const defGrass1 = marsTheme ? DEF_GRASS1_MARS : (voxelTerrain ? DEF_GRASS1_VOX : DEF_GRASS1_SMOOTH);
+    const defGrass2 = marsTheme ? DEF_GRASS2_MARS : (voxelTerrain ? DEF_GRASS2_VOX : DEF_GRASS2_SMOOTH);
+    const defRoad = marsTheme ? DEF_ROAD_MARS : DEF_ROAD_NORM;
+    const defStone = marsTheme ? DEF_STONE_MARS : DEF_STONE_NORM;
+    const defCliff = marsTheme ? DEF_CLIFF_MARS : DEF_CLIFF_NORM;
+    const defWaterS = marsTheme ? DEF_WATER_S_MARS : DEF_WATER_S_NORM;
+    const defWaterD = marsTheme ? DEF_WATER_D_MARS : DEF_WATER_D_NORM;
+    const defHazeDay = marsTheme ? DEF_HAZE_DAY_MARS : DEF_HAZE_DAY_NORM;
 
     gl.uniform1f(
       this.uLoc(this.terrainProg, 'uDetailContrast'),
@@ -3882,11 +3977,10 @@ export class WebGL25DRenderer {
       const sunLen = Math.hypot(sunDir[0], sunDir[1], sunDir[2]) || 1;
       const sunUp = sunDir[2] / sunLen;
       const sunDiff = Math.max(0, Math.min(1, (sunUp + 0.28) / 1.28));
-      const wLight = [
-        ambientColor[0] + sunColor[0] * sunDiff * 0.82,
-        ambientColor[1] + sunColor[1] * sunDiff * 0.82,
-        ambientColor[2] + sunColor[2] * sunDiff * 0.82,
-      ];
+      const wLight = this.waterLightVec;
+      wLight[0] = ambientColor[0] + sunColor[0] * sunDiff * 0.82;
+      wLight[1] = ambientColor[1] + sunColor[1] * sunDiff * 0.82;
+      wLight[2] = ambientColor[2] + sunColor[2] * sunDiff * 0.82;
       gl.uniform3fv(this.uLoc(this.waterFillProg, 'uLightTint'), wLight);
       gl.bindVertexArray(this.waterFillVao);
       gl.drawArrays(gl.TRIANGLES, 0, this.waterFillVertexCount);
@@ -3955,11 +4049,11 @@ export class WebGL25DRenderer {
       gl.uniform1f(this.uLoc(this.skirtProg, 'uAaaEnabled'), aaaEnabled ? 1.0 : 0.0);
       const sunLenW = Math.hypot(sunDir[0], sunDir[1], sunDir[2]) || 1;
       const wDiff = Math.max(0, Math.min(1, (sunDir[2] / sunLenW + 0.28) / 1.28));
-      gl.uniform3fv(this.uLoc(this.skirtProg, 'uWaterTint'), [
-        ambientColor[0] + sunColor[0] * wDiff * 0.82,
-        ambientColor[1] + sunColor[1] * wDiff * 0.82,
-        ambientColor[2] + sunColor[2] * wDiff * 0.82,
-      ]);
+      const wt = this.waterTintVec;
+      wt[0] = ambientColor[0] + sunColor[0] * wDiff * 0.82;
+      wt[1] = ambientColor[1] + sunColor[1] * wDiff * 0.82;
+      wt[2] = ambientColor[2] + sunColor[2] * wDiff * 0.82;
+      gl.uniform3fv(this.uLoc(this.skirtProg, 'uWaterTint'), wt);
       gl.uniform3fv(this.uLoc(this.skirtProg, 'uColWaterShallow'), hexToRgb01(terrainPalette?.waterShallow, defWaterS));
       gl.uniform3fv(this.uLoc(this.skirtProg, 'uColWaterDeep'), hexToRgb01(terrainPalette?.waterDeep, defWaterD));
       gl.uniform3fv(this.uLoc(this.skirtProg, 'uColSoilDry'), hexToRgb01(terrainPalette?.soilDry, defSoilDry));
@@ -3967,15 +4061,19 @@ export class WebGL25DRenderer {
       gl.uniform3fv(this.uLoc(this.skirtProg, 'uColGrass1'), hexToRgb01(terrainPalette?.grassPrimary, defGrass1));
       gl.uniform3fv(this.uLoc(this.skirtProg, 'uColGrass2'), hexToRgb01(terrainPalette?.grassSecondary, defGrass2));
       gl.uniform3fv(this.uLoc(this.skirtProg, 'uColCliff'), hexToRgb01(terrainPalette?.cliffStone, defCliff));
-      const sunLen2 = Math.hypot(sunDir[0], sunDir[1], sunDir[2]) || 1;
-      const sd = [sunDir[0] / sunLen2, sunDir[1] / sunLen2, sunDir[2] / sunLen2];
-      const edgeTint = (nx: number, ny: number) => {
-        // Dinding sisi bayangan tetap diberi cahaya minimum supaya tekstur lapisan terbaca.
-        const diff = Math.max(0.32, Math.min(1, (nx * sd[0] + ny * sd[1] + 0.28) / 1.28));
-        return [ambientColor[0] + sunColor[0] * diff * 0.82, ambientColor[1] + sunColor[1] * diff * 0.82, ambientColor[2] + sunColor[2] * diff * 0.82];
-      };
-      gl.uniform3fv(this.uLoc(this.skirtProg, 'uTintX'), edgeTint(1, 0));
-      gl.uniform3fv(this.uLoc(this.skirtProg, 'uTintY'), edgeTint(0, 1));
+      const invSunLen = 1 / sunLenW;
+      const sdx = sunDir[0] * invSunLen;
+      const sdy = sunDir[1] * invSunLen;
+      const diffX = Math.max(0.32, Math.min(1, (sdx + 0.28) / 1.28));
+      const diffY = Math.max(0.32, Math.min(1, (sdy + 0.28) / 1.28));
+      this.skirtTintXVec[0] = ambientColor[0] + sunColor[0] * diffX * 0.82;
+      this.skirtTintXVec[1] = ambientColor[1] + sunColor[1] * diffX * 0.82;
+      this.skirtTintXVec[2] = ambientColor[2] + sunColor[2] * diffX * 0.82;
+      this.skirtTintYVec[0] = ambientColor[0] + sunColor[0] * diffY * 0.82;
+      this.skirtTintYVec[1] = ambientColor[1] + sunColor[1] * diffY * 0.82;
+      this.skirtTintYVec[2] = ambientColor[2] + sunColor[2] * diffY * 0.82;
+      gl.uniform3fv(this.uLoc(this.skirtProg, 'uTintX'), this.skirtTintXVec);
+      gl.uniform3fv(this.uLoc(this.skirtProg, 'uTintY'), this.skirtTintYVec);
       gl.bindVertexArray(this.skirtVao);
       gl.drawArrays(gl.TRIANGLES, 0, this.skirtVertexCount);
       gl.bindVertexArray(null);
@@ -4004,20 +4102,17 @@ export class WebGL25DRenderer {
       gl.bindTexture(gl.TEXTURE_2D, this.unitShadowTex);
       gl.bindBuffer(gl.ARRAY_BUFFER, this.spriteInstanceBuf);
 
-      const bindFlat = (mode: number) => {
-        gl.useProgram(this.spriteFlatProg);
-        gl.uniform1i(this.uLoc(this.spriteFlatProg, 'uAtlasTex'), 0);
-        gl.uniform1i(this.uLoc(this.spriteFlatProg, 'uUnitShadowTex'), 2);
-        gl.uniform2f(this.uLoc(this.spriteFlatProg, 'uViewport'), viewportW, viewportH);
-        gl.uniform1f(this.uLoc(this.spriteFlatProg, 'uDepthMax'), depthMax);
-        gl.uniform3fv(this.uLoc(this.spriteFlatProg, 'uSpriteLight'), spriteLight);
-        gl.uniform1i(this.uLoc(this.spriteFlatProg, 'uPassMode'), mode);
-        gl.uniform1f(this.uLoc(this.spriteFlatProg, 'uHasSepShadows'), hasSepShadows ? 1.0 : 0.0);
-        gl.uniform1f(this.uLoc(this.spriteFlatProg, 'uAaaEnabled'), aaaEnabled ? 1.0 : 0.0);
-      };
+      gl.useProgram(this.spriteFlatProg);
+      gl.uniform1i(this.uLoc(this.spriteFlatProg, 'uAtlasTex'), 0);
+      gl.uniform1i(this.uLoc(this.spriteFlatProg, 'uUnitShadowTex'), 2);
+      gl.uniform2f(this.uLoc(this.spriteFlatProg, 'uViewport'), viewportW, viewportH);
+      gl.uniform1f(this.uLoc(this.spriteFlatProg, 'uDepthMax'), depthMax);
+      gl.uniform3fv(this.uLoc(this.spriteFlatProg, 'uSpriteLight'), spriteLight);
+      gl.uniform1f(this.uLoc(this.spriteFlatProg, 'uHasSepShadows'), hasSepShadows ? 1.0 : 0.0);
+      gl.uniform1f(this.uLoc(this.spriteFlatProg, 'uAaaEnabled'), aaaEnabled ? 1.0 : 0.0);
+      const passModeLoc = this.uLoc(this.spriteFlatProg, 'uPassMode');
 
-      const atlasGroups: Array<{ slotIdx: number; list: SpriteDrawItem[] }> =
-        maxAtlasSlot === 0 ? [{ slotIdx: 0, list: sprites }] : collectAtlasGroups(sprites, maxAtlasSlot);
+      const atlasGroups = collectAtlasGroups(sprites, maxAtlasSlot);
 
       // Painter-order color pass (identical with or without the z-buffer; no depth atlas).
       gl.enable(gl.BLEND);
@@ -4025,17 +4120,36 @@ export class WebGL25DRenderer {
       gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
       gl.disable(gl.DEPTH_TEST);
       gl.depthMask(false);
-      const uploadedGroups: Array<{ g: (typeof atlasGroups)[number]; up: ReturnType<typeof uploadSpriteList>; tex: ReturnType<typeof getAtlasTextures> }> = [];
-      for (const g of atlasGroups) {
-        const up = uploadSpriteList(g.list);
-        if (up.count <= 0) continue;
-        const tex = getAtlasTextures(g.slotIdx);
+      gl.uniform1i(passModeLoc, 0);
+
+      let uploadedCount = 0;
+      let anyXray = false;
+      for (let gi = 0; gi < atlasGroups.length; gi++) {
+        const g = atlasGroups[gi];
+        const count = uploadSpriteList(g.list);
+        if (count <= 0) continue;
+        const atlasTex =
+          g.slotIdx > 0 && g.slotIdx <= this.extraAtlases.length
+            ? this.extraAtlases[g.slotIdx - 1].atlasTex
+            : this.atlasTex;
         gl.activeTexture(gl.TEXTURE0);
-        gl.bindTexture(gl.TEXTURE_2D, tex.atlasTex);
-        bindFlat(0);
-        gl.drawArraysInstanced(gl.TRIANGLES, 0, 6, up.count);
-        uploadedGroups.push({ g, up, tex });
+        gl.bindTexture(gl.TEXTURE_2D, atlasTex);
+        gl.drawArraysInstanced(gl.TRIANGLES, 0, 6, count);
+        let entry = this.uploadedGroupPool[uploadedCount];
+        if (!entry) {
+          entry = { slotIdx: g.slotIdx, count, hasXray: upHasXray, atlasTex, list: g.list };
+          this.uploadedGroupPool[uploadedCount] = entry;
+        } else {
+          entry.slotIdx = g.slotIdx;
+          entry.count = count;
+          entry.hasXray = upHasXray;
+          entry.atlasTex = atlasTex;
+          entry.list = g.list;
+        }
+        if (upHasXray) anyXray = true;
+        uploadedCount++;
       }
+      this.uploadedGroupPool.length = uploadedCount;
 
       if (useZBuf) {
         // Depth + SSR alpha tag for post-processing only, written in painter order
@@ -4045,31 +4159,48 @@ export class WebGL25DRenderer {
         gl.enable(gl.DEPTH_TEST);
         gl.depthFunc(gl.ALWAYS);
         gl.depthMask(true);
-        bindFlat(1);
-        for (const { g, tex } of uploadedGroups) {
-          const up = uploadSpriteList(g.list);
-          if (up.count <= 0) continue;
+        gl.uniform1i(passModeLoc, 1);
+        if (uploadedCount === 1) {
+          // Single-atlas fast path: spriteInstanceBuf already holds all culled instances from Pass 0.
+          const u = this.uploadedGroupPool[0];
           gl.activeTexture(gl.TEXTURE0);
-          gl.bindTexture(gl.TEXTURE_2D, tex.atlasTex);
-          gl.drawArraysInstanced(gl.TRIANGLES, 0, 6, up.count);
+          gl.bindTexture(gl.TEXTURE_2D, u.atlasTex);
+          gl.drawArraysInstanced(gl.TRIANGLES, 0, 6, u.count);
+        } else {
+          for (let ui = 0; ui < uploadedCount; ui++) {
+            const u = this.uploadedGroupPool[ui];
+            const count = uploadSpriteList(u.list);
+            if (count <= 0) continue;
+            gl.activeTexture(gl.TEXTURE0);
+            gl.bindTexture(gl.TEXTURE_2D, u.atlasTex);
+            gl.drawArraysInstanced(gl.TRIANGLES, 0, 6, count);
+          }
         }
         gl.colorMask(true, true, true, true);
 
         // X-Ray Silhouette for units occluded behind walls/trees
-        if (zEffects.xraySilhouette) {
+        if (zEffects.xraySilhouette && anyXray) {
           gl.enable(gl.BLEND);
           gl.blendEquation(gl.FUNC_ADD);
           gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
           gl.depthFunc(gl.GREATER);
           gl.depthMask(false);
-          bindFlat(3);
-          for (const { g, up, tex } of uploadedGroups) {
-            if (!up.hasXray) continue;
-            const upX = uploadSpriteList(g.list);
-            if (upX.count <= 0) continue;
+          gl.uniform1i(passModeLoc, 3);
+          if (uploadedCount === 1) {
+            const u = this.uploadedGroupPool[0];
             gl.activeTexture(gl.TEXTURE0);
-            gl.bindTexture(gl.TEXTURE_2D, tex.atlasTex);
-            gl.drawArraysInstanced(gl.TRIANGLES, 0, 6, upX.count);
+            gl.bindTexture(gl.TEXTURE_2D, u.atlasTex);
+            gl.drawArraysInstanced(gl.TRIANGLES, 0, 6, u.count);
+          } else {
+            for (let ui = 0; ui < uploadedCount; ui++) {
+              const u = this.uploadedGroupPool[ui];
+              if (!u.hasXray) continue;
+              const count = uploadSpriteList(u.list);
+              if (count <= 0) continue;
+              gl.activeTexture(gl.TEXTURE0);
+              gl.bindTexture(gl.TEXTURE_2D, u.atlasTex);
+              gl.drawArraysInstanced(gl.TRIANGLES, 0, 6, count);
+            }
           }
         }
 
@@ -4112,24 +4243,25 @@ export class WebGL25DRenderer {
       }
     };
 
+    const BLEND_MODES: readonly ProjectileBlendMode[] = ['normal', 'additive', 'subtract'];
+
     const drawProjLinesPass = () => {
       const projLineCount = Math.min(MAX_LINES, projLines.length);
       if (projLineCount <= 0) return;
-      const groups: Record<ProjectileBlendMode, LineDrawItem[]> = {
-        normal: [],
-        additive: [],
-        subtract: [],
-      };
+      const groups = this.lineBlendBuckets;
+      groups.normal.length = 0;
+      groups.additive.length = 0;
+      groups.subtract.length = 0;
       for (let i = 0; i < projLineCount; i++) {
         const ln = projLines[i];
-        const mode = ln.blendMode ?? projectileBlend;
-        groups[mode].push(ln);
+        groups[ln.blendMode ?? projectileBlend].push(ln);
       }
       gl.useProgram(this.aaLineProg);
       gl.bindVertexArray(this.aaLineVao);
       gl.uniform2f(this.uLoc(this.aaLineProg, 'uViewport'), viewportW, viewportH);
       gl.bindBuffer(gl.ARRAY_BUFFER, this.aaLineBuf);
-      for (const mode of ['normal', 'additive', 'subtract'] as const) {
+      for (let mi = 0; mi < 3; mi++) {
+        const mode = BLEND_MODES[mi];
         const list = groups[mode];
         if (list.length === 0) continue;
         const hw = mode === 'additive' ? 0.72 : 0.62;
@@ -4157,15 +4289,13 @@ export class WebGL25DRenderer {
     const drawRectsPass = (list: typeof rects, soft: boolean) => {
       const rectCount = Math.min(MAX_PARTICLES, list.length);
       if (rectCount <= 0) return;
-      const groups: Record<ProjectileBlendMode, typeof rects> = {
-        normal: [],
-        additive: [],
-        subtract: [],
-      };
+      const groups = this.rectBlendBuckets;
+      groups.normal.length = 0;
+      groups.additive.length = 0;
+      groups.subtract.length = 0;
       for (let i = 0; i < rectCount; i++) {
         const r = list[i];
-        const mode = r.blendMode ?? 'normal';
-        groups[mode].push(r);
+        groups[r.blendMode ?? 'normal'].push(r);
       }
       gl.useProgram(this.particleProg);
       gl.bindVertexArray(this.particleVao);
@@ -4178,7 +4308,8 @@ export class WebGL25DRenderer {
       gl.uniform1f(this.uLoc(this.particleProg, 'uDepthMax'), depthMax);
       gl.uniform1f(this.uLoc(this.particleProg, 'uSoftParticles'), soft ? 1.0 : 0.0);
       gl.bindBuffer(gl.ARRAY_BUFFER, this.particleInstanceBuf);
-      for (const mode of ['normal', 'additive', 'subtract'] as const) {
+      for (let mi = 0; mi < 3; mi++) {
+        const mode = BLEND_MODES[mi];
         const batch = groups[mode];
         if (batch.length === 0) continue;
         for (let i = 0; i < batch.length; i++) {

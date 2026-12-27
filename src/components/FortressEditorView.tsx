@@ -189,11 +189,11 @@ export const FortressEditorView: React.FC<FortressEditorViewProps> = ({
     template: FortressTemplate;
     isBuiltinTarget: boolean;
   } | null>(null);
-  const [themeLabel, setThemeLabel] = useState<string>(voxelThemeId ?? 'default');
+  const [themeLabel, setThemeLabel] = useState<string>(voxelThemeId ?? 'kerajaan_nobunaga');
   const [themeTextConfig, setThemeTextConfig] = useState<VoxelThemeTextConfig>(
-    () => readLocalThemeTextConfig(voxelThemeId ?? 'default') ?? {},
+    () => readLocalThemeTextConfig(voxelThemeId ?? 'kerajaan_nobunaga') ?? {},
   );
-  const themePaletteId = voxelThemeId ?? 'default';
+  const themePaletteId = voxelThemeId ?? 'kerajaan_nobunaga';
   const buildInitialTerrainPalette = (): Required<ThemeTerrainPalette> => {
     const base = normalizeThemeTerrainPalette(
       resolveThemeTerrainPalette({ id: themePaletteId, name: themePaletteId }),
@@ -227,7 +227,7 @@ export const FortressEditorView: React.FC<FortressEditorViewProps> = ({
   });
   const hoverLocalRef = useRef<{ lx: number; ly: number } | null>(null);
   const themeBakeSettingsRef = useRef<VoxelBakeSettings>(
-    normalizeVoxelBakeSettings(readLocalThemeBakeSettings(voxelThemeId ?? 'default')),
+    normalizeVoxelBakeSettings(readLocalThemeBakeSettings(voxelThemeId ?? 'kerajaan_nobunaga')),
   );
 
   const structuresRef = useRef(structures);
@@ -422,7 +422,7 @@ export const FortressEditorView: React.FC<FortressEditorViewProps> = ({
     setAtlasReady(false);
     setAtlasProgress(0);
 
-    const activeThemeKey = voxelThemeId ?? 'default';
+    const activeThemeKey = voxelThemeId ?? 'kerajaan_nobunaga';
     themeBakeSettingsRef.current = normalizeVoxelBakeSettings(readLocalThemeBakeSettings(activeThemeKey));
     void fetchServerVoxelTheme(activeThemeKey)
       .then((data) => {

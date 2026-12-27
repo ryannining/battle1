@@ -45,7 +45,19 @@ import type { UnitTypeId } from '../src/types/game';
 // Spacing collision dari bbox voxel tema (seperti game asli: SiegeBattleView /
 // BalanceLabView mengisi sim.unitSpacing dari characterFootprintVoxels).
 function loadThemeUnitSpacing(): Partial<Record<UnitTypeId, number>> {
-  const p = path.resolve(process.cwd(), 'data/voxel-themes/romance_3_kingdom.json');
+  let themeId = 'kerajaan_nobunaga';
+  try {
+    const metaPath = path.resolve(process.cwd(), 'data/voxel-themes/_meta.json');
+    if (fs.existsSync(metaPath)) {
+      const meta = JSON.parse(fs.readFileSync(metaPath, 'utf8')) as { activeThemeId?: string };
+      if (meta.activeThemeId && fs.existsSync(path.resolve(process.cwd(), `data/voxel-themes/${meta.activeThemeId}.json`))) {
+        themeId = meta.activeThemeId;
+      }
+    }
+  } catch {
+    // ignore
+  }
+  const p = path.resolve(process.cwd(), `data/voxel-themes/${themeId}.json`);
   if (!fs.existsSync(p)) return {};
   try {
     const data = JSON.parse(fs.readFileSync(p, 'utf8')) as {
@@ -191,7 +203,7 @@ function placeFormation(
     s.heading = heading;
     s.personalWps = undefined;
     s.stuckFrames = 0;
-    s.animState = 'idle';
+    s.animState = 'rest';
   }
 }
 

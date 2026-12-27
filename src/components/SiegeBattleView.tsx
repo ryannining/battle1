@@ -455,6 +455,7 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
   const [rallyFlagSelected, setRallyFlagSelected] = useState(false);
   const rallyFlagSelectedRef = useRef(false);
   const flagAttackBtnRef = useRef<HTMLButtonElement | null>(null);
+  const flagBtnCacheRef = useRef<{ visible: boolean; x: number; y: number }>({ visible: false, x: -9999, y: -9999 });
   const selectRallyFlag = (selected: boolean) => {
     rallyFlagSelectedRef.current = selected;
     setRallyFlagSelected(selected);
@@ -575,7 +576,7 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
   const [showSettingsModal, setShowSettingsModal] = useState(false);
   const [showTextEditor, setShowTextEditor] = useState(false);
   const [themeTextConfig, setThemeTextConfig] = useState<VoxelThemeTextConfig>(() =>
-    readLocalThemeTextConfig(voxelThemeId ?? 'default') ?? {},
+    readLocalThemeTextConfig(voxelThemeId && voxelThemeId !== 'default' ? voxelThemeId : 'kerajaan_nobunaga') ?? {},
   );
   // Per-side theme data for multi-theme battles: which voxel theme each side
   // plays as + that theme's (local-merged) text config. The recruit panel
@@ -586,7 +587,7 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
     textConfigs: Partial<Record<FactionSide, VoxelThemeTextConfig>>;
   }>({ ids: {}, textConfigs: {} });
   const [themeActorVoxel, setThemeActorVoxel] = useState<import('../types/voxel').VoxelCharacter | undefined>(undefined);
-  const [themeDisplayName, setThemeDisplayName] = useState<string>(voxelThemeId ?? 'default');
+  const [themeDisplayName, setThemeDisplayName] = useState<string>(voxelThemeId && voxelThemeId !== 'default' ? voxelThemeId : 'kerajaan_nobunaga');
   const showSettingsModalRef = useRef(false);
   showSettingsModalRef.current = showSettingsModal;
   const [perfStats, setPerfStats] = useState<{
@@ -620,7 +621,7 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
   const voxelTerrainRef = useRef<boolean>(voxelTerrain);
   voxelTerrainRef.current = voxelTerrain;
   const themeBakeSettingsRef = useRef<VoxelBakeSettings>(
-    normalizeVoxelBakeSettings(readLocalThemeBakeSettings(voxelThemeId ?? 'default')),
+    normalizeVoxelBakeSettings(readLocalThemeBakeSettings(voxelThemeId && voxelThemeId !== 'default' ? voxelThemeId : 'kerajaan_nobunaga')),
   );
   const themeTerrainPaletteRef = useRef<ThemeTerrainPalette | undefined>(undefined);
   const [zEffects, setZEffects] = useState<ZBufferEffects>(() => ({
@@ -701,7 +702,7 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
     // tema atlas/palet/audio yang sedang di-render) — disimpan ke header replay
     // supaya battlevid tidak perlu menebak dari tema aktif server yang bisa
     // berubah (PC lain main Mars sementara PC ini main Majapahit).
-    rec.start(sim, map.id, voxelThemeId ?? 'default');
+    rec.start(sim, map.id, voxelThemeId && voxelThemeId !== 'default' ? voxelThemeId : 'kerajaan_nobunaga');
     recorderRef.current = rec;
     lastReplayRef.current = null;
     setRecState({ active: true, snapshots: rec.snapshotCount, duration: 0, bytes: 0, savedNote: '' });
@@ -943,8 +944,8 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
     setFollowSquad(null);
     setBuffCooldowns({ fire: 0, speed: 0, defense: 0 });
 
-    const targetTheme = `${voxelThemeId ?? 'default'}:${battleTheme}`;
-    const activeThemeKey = voxelThemeId ?? 'default';
+    const activeThemeKey = voxelThemeId && voxelThemeId !== 'default' ? voxelThemeId : 'kerajaan_nobunaga';
+    const targetTheme = `${activeThemeKey}:${battleTheme}`;
     const localInitialStats = readLocalThemeUnitStats(activeThemeKey);
     if (localInitialStats) {
       themeUnitStatsRef.current = localInitialStats;
@@ -1441,7 +1442,13 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
         // otomatis saat skuad habis atau sudah tidak ada.
         const followId = followSquadIdRef.current;
         if (followId) {
-          const fsq = sim.squads.find((q) => q.id === followId);
+          let fsq: (typeof sim.squads)[number] | null = null;
+          for (let i = 0; i < sim.squads.length; i++) {
+            if (sim.squads[i].id === followId) {
+              fsq = sim.squads[i];
+              break;
+            }
+          }
           let fAlive = false;
           if (fsq) {
             for (let i = 0; i < sim.soldiers.length; i++) {
@@ -1456,12 +1463,11 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
             setFollowSquad(null);
           } else {
             const fh = sampleHeightAt(sim.landscape, fsq.centerX, fsq.centerY);
-            const fIso = worldToIso25D(fsq.centerX, fsq.centerY, fh);
+            const fIsoX = (fsq.centerX - fsq.centerY) * 1.12;
+            const fIsoY = (fsq.centerX + fsq.centerY) * 0.56 - fh * 1.25;
             const fz = zoomRef.current;
-            camRef.current = {
-              x: fIso.x - window.innerWidth / (2 * fz),
-              y: fIso.y - window.innerHeight / (2 * fz),
-            };
+            camRef.current.x = fIsoX - window.innerWidth / (2 * fz);
+            camRef.current.y = fIsoY - window.innerHeight / (2 * fz);
           }
         }
 
@@ -1606,19 +1612,38 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
           });
           const renderElapsed = performance.now() - tRen0;
 
-          // Keep the floating Rally Flag attack button glued to the flag
-          // (projected world -> canvas px); hide it while the flag is off-screen.
+          // Keep the floating Rally Flag attack button glued to the flag via GPU transform
+          // (avoids browser layout reflow every frame).
           const flagBtn = flagAttackBtnRef.current;
           if (flagBtn && rallyFlagSelectedRef.current) {
-            const iso = worldToIso25D(sim.playerRallyPoint.x, sim.playerRallyPoint.y, 16);
-            const px = (iso.x - camRef.current.x) * zoomRef.current;
-            const py = (iso.y - camRef.current.y) * zoomRef.current;
-            if (px < -60 || py < -60 || px > canvas.clientWidth + 60 || py > canvas.clientHeight + 60) {
-              flagBtn.style.display = 'none';
+            const fIsoX = (sim.playerRallyPoint.x - sim.playerRallyPoint.y) * 1.12;
+            const fIsoY = (sim.playerRallyPoint.x + sim.playerRallyPoint.y) * 0.56 - 20;
+            const px = Math.round((fIsoX - camRef.current.x) * zoomRef.current * 2) * 0.5;
+            const py = Math.round((fIsoY - camRef.current.y) * zoomRef.current * 2) * 0.5;
+            const vis = px >= -60 && py >= -60 && px <= canvas.clientWidth + 60 && py <= canvas.clientHeight + 60;
+            const fc = flagBtnCacheRef.current;
+            if (!vis) {
+              if (fc.visible) {
+                fc.visible = false;
+                flagBtn.style.display = 'none';
+              }
             } else {
-              flagBtn.style.display = '';
-              flagBtn.style.left = `${px}px`;
-              flagBtn.style.top = `${py}px`;
+              if (!fc.visible) {
+                fc.visible = true;
+                flagBtn.style.display = '';
+              }
+              if (fc.x !== px || fc.y !== py) {
+                fc.x = px;
+                fc.y = py;
+                flagBtn.style.transform = `translate3d(${px}px, ${py}px, 0) translate(-50%, -130%)`;
+              }
+            }
+          } else {
+            const fc = flagBtnCacheRef.current;
+            if (fc.visible || fc.x !== -9999) {
+              fc.visible = false;
+              fc.x = -9999;
+              fc.y = -9999;
             }
           }
 
@@ -1737,14 +1762,20 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
             );
           }
           const countsBySq = new Map<string, number>();
-          for (const s of sim.soldiers) {
+          for (let i = 0; i < sim.soldiers.length; i++) {
+            const s = sim.soldiers[i];
             if (s.alive) countsBySq.set(s.squadId, (countsBySq.get(s.squadId) ?? 0) + 1);
           }
-          const activePlayerSq = sim.squads.filter(
-            (sq) => sq.side === playerSide && (countsBySq.get(sq.id) ?? 0) > 0,
-          );
-          const retreatingSquads = activePlayerSq.filter((sq) => sq.aiMode === 'retreat_recover').length;
-          const defendingSquads = activePlayerSq.filter((sq) => sq.aiMode === 'defend_base').length;
+          let activePlayerSquads = 0;
+          let retreatingSquads = 0;
+          let defendingSquads = 0;
+          for (let i = 0; i < sim.squads.length; i++) {
+            const sq = sim.squads[i];
+            if (sq.side !== playerSide || (countsBySq.get(sq.id) ?? 0) <= 0) continue;
+            activePlayerSquads++;
+            if (sq.aiMode === 'retreat_recover') retreatingSquads++;
+            else if (sq.aiMode === 'defend_base') defendingSquads++;
+          }
 
           if (sim.winner && !prevWinnerRef.current) {
             prevWinnerRef.current = sim.winner;
@@ -1753,7 +1784,7 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
           setHudState({
             attackerAlive: sim.attackerAlive,
             defenderAlive: sim.defenderAlive,
-            activePlayerSquads: activePlayerSq.length,
+            activePlayerSquads,
             retreatingSquads,
             defendingSquads,
             playerPalaceHp: sim.playerPalaceHp,
@@ -1788,8 +1819,8 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
             weather: sim.weather,
             timeOfDay: sim.timeOfDay,
             winner: sim.winner,
-            logs: [...sim.logs],
-            aiDebug: [...sim.aiDebugLog],
+            logs: sim.logs.slice(),
+            aiDebug: sim.aiDebugLog.slice(),
             productionQueue: sim.productionQueue
               .filter((q) => q.side === playerSide)
               .map((q) => ({ ...q })),
@@ -1810,11 +1841,15 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
               market: getCityBuildCost(sim, playerSide, 'market'),
             },
           });
-          setBuffCooldowns((prev) => ({
-            fire: Math.max(0, prev.fire - 0.2),
-            speed: Math.max(0, prev.speed - 0.2),
-            defense: Math.max(0, prev.defense - 0.2),
-          }));
+          setBuffCooldowns((prev) =>
+            prev.fire <= 0 && prev.speed <= 0 && prev.defense <= 0
+              ? prev
+              : {
+                  fire: Math.max(0, prev.fire - 0.2),
+                  speed: Math.max(0, prev.speed - 0.2),
+                  defense: Math.max(0, prev.defense - 0.2),
+                },
+          );
           if (selectedSquadIdRef.current) {
             const snap = getSquadConditionSnapshot(sim, selectedSquadIdRef.current, lang);
             if (!snap) {
@@ -4316,7 +4351,7 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
 
       {showTextEditor && (
         <ThemeTextEditorModal
-          themeId={voxelThemeId ?? 'default'}
+          themeId={voxelThemeId && voxelThemeId !== 'default' ? voxelThemeId : 'kerajaan_nobunaga'}
           themeName={themeDisplayName}
           initialConfig={themeTextConfig}
           lang={lang}
@@ -4328,7 +4363,7 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
               simRef.current.unitProjectiles = nextConfig.projectiles;
               for (const q of simRef.current.squads) applySquadFormation(simRef.current, q.id, q.formation);
             }
-            await saveServerVoxelThemeTextConfig(voxelThemeId ?? 'default', nextConfig).catch(() => {});
+            await saveServerVoxelThemeTextConfig(voxelThemeId && voxelThemeId !== 'default' ? voxelThemeId : 'kerajaan_nobunaga', nextConfig).catch(() => {});
             showNotice(lang === 'en' ? 'Theme texts & projectiles updated.' : 'Teks & proyektil tema diperbarui.');
           }}
           onClose={() => setShowTextEditor(false)}

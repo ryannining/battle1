@@ -202,7 +202,7 @@ export function buildPixelSpriteAtlas(): PixelSpriteAtlas {
   let hasSeparatedGShadows = false;
   let hasHeightEncodedGShadows = false;
   let loadInfo: { themeId: string; serverEntries: number; source: 'server_prebaked' | 'static_prebaked' | 'baked' | 'missing_atlas' | 'pending'; staleReason?: string } = {
-    themeId: 'default',
+    themeId: 'kerajaan_nobunaga',
     serverEntries: 0,
     source: 'pending',
   };
@@ -920,7 +920,7 @@ export function buildPixelSpriteAtlas(): PixelSpriteAtlas {
             try { onProgress?.(Math.max(0, Math.min(1, p)), label); } catch { /* user callback must never break the bake */ }
           };
           report(0.01, 'check');
-          let activeThemeId = themeId ?? 'default';
+          let activeThemeId = !themeId || themeId === 'default' ? 'kerajaan_nobunaga' : themeId;
           let themeUpdatedAt = 0;
           let themeAssetsUpdatedAt = 0;
           let themeEntriesHash: string | undefined;
@@ -996,7 +996,7 @@ export function buildPixelSpriteAtlas(): PixelSpriteAtlas {
           };
           try {
             const url = themeId
-              ? `/api/voxel-themes/${encodeURIComponent(themeId)}`
+              ? `/api/voxel-themes/${encodeURIComponent(activeThemeId)}`
               : '/api/voxel-themes/active';
             const res = await fetch(url, { cache: 'no-store' });
             if (res.ok) {
@@ -1271,8 +1271,8 @@ export function buildPixelSpriteAtlas(): PixelSpriteAtlas {
             }
           };
 
-          // 1) Try pre-baked single-file atlas saved on server for this theme (skip if Mars builtin override)
-          if (!isMarsBattle || (activeThemeId !== 'default' && activeThemeId !== 'gurun')) {
+          // 1) Try pre-baked single-file atlas saved on server for this theme
+          {
             const serverPrebaked = await applyPrebakedAtlas(
               `/api/voxel-themes/${encodeURIComponent(activeThemeId)}/atlas.json`,
               `/api/voxel-themes/${encodeURIComponent(activeThemeId)}/atlas.webp`,
@@ -1333,11 +1333,8 @@ export function buildPixelSpriteAtlas(): PixelSpriteAtlas {
             return;
           }
 
-          // 3) Single-pass off-screen voxel bake of all registry slots (theme overrides + builtin defaults or Mars sci-fi)
-          const libVox =
-            isMarsBattle && (activeThemeId === 'default' || activeThemeId === 'gurun')
-              ? []
-              : [...serverEntries].reverse().filter((e) => e?.gameSlot);
+          // 3) Single-pass off-screen voxel bake of all registry slots
+          const libVox = [...serverEntries].reverse().filter((e) => e?.gameSlot);
           const customIds = new Set(libVox.map((e) => e.registryId).filter(Boolean) as string[]);
           const allEntries: VoxelLibraryEntry[] = [...libVox];
           for (const def of VOXEL_ASSET_REGISTRY) {

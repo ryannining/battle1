@@ -65,9 +65,9 @@ export interface VoxelThemeSummary {
 /** Tebakan tema voxel dari battleTheme — dipakai battlevid untuk replay LAMA
  *  yang belum menyimpan themeId di header (sebelum 20 Des 2026). */
 export const BATTLE_THEME_VOXEL_FALLBACK: Record<string, string> = {
-  three_kingdoms: 'romance_3_kingdom',
-  grand_kingdom: 'perang_majapahit',
-  wars_on_mars: 'moon_cyberwar',
+  three_kingdoms: 'kerajaan_nobunaga',
+  grand_kingdom: 'kerajaan_nobunaga',
+  wars_on_mars: 'kerajaan_nobunaga',
 };
 
 /** Dari mana themeId diputuskan (urutan prioritas, 20 Des 2026 — Ryan: "pas rekam
@@ -95,7 +95,7 @@ export function decideThemeId(input: {
   if (fb) return { themeId: fb, source: 'battleTheme' };
   const active = trim(input.activeThemeId);
   if (active) return { themeId: active, source: 'server' };
-  return { themeId: 'default', source: 'default' };
+  return { themeId: 'kerajaan_nobunaga', source: 'default' };
 }
 
 export interface ThemeTerrainPalette {
