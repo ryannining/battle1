@@ -9331,7 +9331,8 @@ export function assetOwnsAtlasKey(slot: VoxelGameSlot, key: string): boolean {
   }
   if (slot.kind === 'tree') {
     if (slot.variant >= 4) {
-      return key === `tree_${slot.variant}_breached` || key === `gshadow_tree_${slot.variant}_breached`;
+      // Ryan 27 Des: prefiks hi untuk varian 4..5 (sinkron atlas baru)
+      return key === `tree_hi${slot.variant}_breached` || key === `gshadow_tree_hi${slot.variant}_breached`;
     }
     if (key === 'tree_breached') return true;
     return [slot.variant, slot.variant + 4, slot.variant + 8, slot.variant + 12].some(
@@ -9536,7 +9537,9 @@ export function mapShadowFramesToGameKeys(
   if (slot.kind === 'tree') {
     const fA = find(0) ?? frames[0];
     if (slot.variant > 3) {
-      if (previewOnly) push(`gshadow_tree_${slot.variant}${suffix}`, fA, 0.85);
+      // Ryan 27 Des: varian 4..5 ikut full bake memakai prefiks hi (anti-bentrok
+      // dengan gshadow_tree_(v+4) milik grid varian 0..3).
+      push(`gshadow_tree_hi${slot.variant}${suffix}`, fA, 0.85);
       return out;
     }
     const fB = find(2) ?? fA;
@@ -9625,10 +9628,13 @@ export function mapFramesToGameKeys(
     // them on full bake; in single-asset previewOnly mode, emit tree_<v>_0..7
     // directly so Rindang (v=4) & Rumpun Tinggi (v=5) preview properly.
     if (slot.variant > 3) {
-      if (!previewOnly) return out;
-      push(`tree_${slot.variant}`, framesA[0], false, 0.85);
+      // Ryan 27 Des: varian 4..5 (Rindang & Bambu) ikut full bake memakai prefiks
+      // `tree_hi<v>` — JANGAN pakai tree_<v> karena key tree_4/tree_5/tree_8/tree_12
+      // sudah dipakai grid alias flip/sizeTier varian 0..3 (bentrok & salin-timpa).
+      const hi = `tree_hi${slot.variant}`;
+      push(hi, framesA[0], false, 0.85);
       for (let f = 0; f < 8; f++) {
-        push(`tree_${slot.variant}_${f}`, framesA[f], false, 0.85);
+        push(`${hi}_${f}`, framesA[f], false, 0.85);
       }
       return out;
     }

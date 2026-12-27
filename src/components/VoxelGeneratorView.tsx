@@ -1,3 +1,6 @@
+// [preview-bake] DIAG: penanda bundle terbaru sudah dimuat di browser
+console.info('[preview-bake] module VoxelGeneratorView (versi diag) loaded');
+
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
@@ -344,9 +347,10 @@ function previewMainKeysFor(slot: VoxelGameSlot, dir8: number, anim: string, f: 
     out.push(breached ? `struct_${id}_${a}_breached` : `struct_${id}_${a}_${f}`, `struct_${id}_${a}_0`);
   } else if (slot.kind === 'tree') {
     const v = slot.variant;
-    if (breached) out.push(`tree_${v}_breached`);
+    // Ryan 27 Des: varian 4..5 dibake dengan prefiks tree_hi<v> (anti-bentrok grid alias)
+    if (breached) out.push(v >= 4 ? `tree_hi${v}_breached` : `tree_${v}_breached`);
     else if (v <= 3) out.push(`tree_${v}_${Math.min(7, f)}`, `tree_${v}`, `tree_${v + 4}`, `tree_${v + 8}`, `tree_${v + 12}`);
-    else out.push(`tree_${v}_${Math.min(7, f)}`, `tree_${v}`);
+    else out.push(`tree_hi${v}_${Math.min(7, f)}`, `tree_hi${v}`, `tree_${v}_${Math.min(7, f)}`, `tree_${v}`);
   } else if (slot.kind === 'scatter') {
     if (breached) out.push(`scatter_${id}_breached`);
     else if (id.startsWith('fauna_')) out.push(`scatter_${id}_${dir8}_${f}`, `scatter_${id}_${dir8}_0`, `scatter_${id}`);
@@ -364,7 +368,10 @@ function previewShadowKeysFor(slot: VoxelGameSlot, dir8: number, breached: boole
     const a = VOXEL_8_ANGLES[dir8]?.gameAngle ?? 0;
     return [`gshadow_struct_${id}_${a}${suf}`];
   }
-  if (slot.kind === 'tree') return [`gshadow_tree_${slot.variant}${suf}`];
+  if (slot.kind === 'tree') {
+    // Ryan 27 Des: varian 4..5 pakai prefiks hi (sinkron atlas)
+    return [slot.variant >= 4 ? `gshadow_tree_hi${slot.variant}${suf}` : `gshadow_tree_${slot.variant}${suf}`];
+  }
   if (slot.kind === 'scatter') return [`gshadow_scatter_${id}${suf}`];
   return [];
 }
@@ -884,6 +891,7 @@ export function VoxelGeneratorView({ lang, onBack, initialThemeId, initialTab, o
           setAtlasPreviewError('');
           const startedAt = performance.now();
           setAtlasPreviewBusy({ stage: canonicalSelectedSlot, startedAt, elapsedMs: 0 });
+          console.info(`[preview-bake] mulai bake 1 aset: ${canonicalSelectedSlot} anim=${meta.targetAnim} cols=${meta.cols} dir8=${dir8}`);
           const single = await bakeDefaultThemeAtlas(
             1.0,
             [{ registryId: canonicalSelectedSlot, character: current, name: current.name }],
@@ -906,6 +914,9 @@ export function VoxelGeneratorView({ lang, onBack, initialThemeId, initialTab, o
           );
           if (cancelled) return;
           const rects = single.manifest.rects as Record<string, PreviewAtlasRect>;
+          // [preview-bake] DIAG: isi rect hasil bake + key yang dicari
+          const rectKeys = Object.keys(rects);
+          console.info(`[preview-bake] bake done ${canonicalSelectedSlot}: rects=${rectKeys.length}`, rectKeys.filter((k) => k.includes('tree')).slice(0, 30));
           const slot = selectedSlotDef.gameSlot;
           const shKey = meta.useShadow
             ? previewShadowKeysFor(slot, dir8, showBreachedPreview).find((k) => rects[k])
@@ -915,7 +926,12 @@ export function VoxelGeneratorView({ lang, onBack, initialThemeId, initialTab, o
           const frames: AtlasPreviewData['frames'] = [];
           for (let f = 0; f < Math.max(1, meta.cols); f++) {
             const k = previewMainKeysFor(slot, dir8, meta.targetAnim, f, showBreachedPreview).find((kk) => rects[kk]);
-            if (!k) break;
+            if (!k) {
+              // [preview-bake] DIAG: key yang dicari tidak ada di rects
+              if (f === 0) console.warn(`[preview-bake] frame 0 TIDAK ketak: cari`, previewMainKeysFor(slot, dir8, meta.targetAnim, f, showBreachedPreview), `cols=${meta.cols} anim=${meta.targetAnim} dir8=${dir8}`);
+              break;
+            }
+            if (f === 0) console.info(`[preview-bake] frame 0 ketemu: key=${k}`);
             frames.push({ sprite: rects[k], shadow: shadowRect, shadowCanvas });
           }
           if (!frames.length) {
@@ -953,11 +969,11 @@ export function VoxelGeneratorView({ lang, onBack, initialThemeId, initialTab, o
             shadowPpv: shadowRect ? (shadowRect.ppv || 1) : undefined,
           });
         } catch (err) {
-          if ((err as DOMException)?.name === 'AbortError') return;
+          if ((err as DOMException)?.name === 'AbortError') { console.info('[preview-bake] dibatalkan (abort)'); return; }
           const msg = err instanceof Error ? err.message : String(err);
           setAtlasPreviewBusy(null);
           setAtlasPreviewError(msg);
-          console.warn('[preview] bake 1 aset gagal:', err);
+          console.warn('[preview-bake] bake 1 aset gagal:', err);
         }
       })();
     }, 80);

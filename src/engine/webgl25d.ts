@@ -608,7 +608,7 @@ float sampleCloudShadow(vec2 worldPos, float timeSec, vec2 windDir, vec2 cloudSe
   float windSpd = 3.1 * mix(1.0, 1.65, clamp(galeFactor, 0.0, 1.0));
   vec2 driftPos = worldPos - wDir * (timeSec * windSpd) + cloudSeed;
   float evolve = timeSec * 0.032;
-  vec2 q = driftPos * 0.0145;
+  vec2 q = driftPos * 0.0048333; // 3x larger cloud shadows
   vec2 warp = vec2(
     cloudFbm(q + vec2(1.7, 9.2) + evolve * 0.24),
     cloudFbm(q + vec2(8.3, 2.8) - evolve * 0.19)
@@ -1270,8 +1270,8 @@ void main() {
   float cloudSh = (uWhiteStudio > 0.5)
     ? 0.0
     : sampleCloudShadow(hitPos, uTime, uWindDir, uCloudSeed, uGaleFactor, uRainFactor, uNightFactor);
-  float cloudSun = 1.0 - cloudSh * 0.42;
-  vec3 cloudCoolTint = mix(vec3(1.0), vec3(0.90, 0.94, 1.02), cloudSh);
+  float cloudSun = 1.0 - cloudSh * 0.588;
+  vec3 cloudCoolTint = mix(vec3(1.0), vec3(0.86, 0.916, 1.028), cloudSh);
 
   vec3 lit;
   if (uAaaEnabled > 0.5) {
@@ -1466,7 +1466,7 @@ float sampleCloudShadow(vec2 worldPos, float timeSec, vec2 windDir, vec2 cloudSe
   float windSpd = 3.1 * mix(1.0, 1.65, clamp(galeFactor, 0.0, 1.0));
   vec2 driftPos = worldPos - wDir * (timeSec * windSpd) + cloudSeed;
   float evolve = timeSec * 0.032;
-  vec2 q = driftPos * 0.0145;
+  vec2 q = driftPos * 0.0048333; // 3x larger cloud shadows
   vec2 warp = vec2(
     cloudFbm(q + vec2(1.7, 9.2) + evolve * 0.24),
     cloudFbm(q + vec2(8.3, 2.8) - evolve * 0.19)
@@ -1694,7 +1694,7 @@ void main() {
   vec3 shadowLight = texture(uShadowLightTex, gl_FragCoord.xy / max(vec2(1.0), uFragViewport)).rgb;
   outRgb *= min(min(cliffShadowTint, aoTint), shadowLight);
   float waterCloudSh = sampleCloudShadow(vWorldPos, uTime, uWindDir, uCloudSeed, uGaleFactor, uRainFactor, uNightFactor);
-  outRgb *= mix(vec3(1.0), vec3(0.70, 0.75, 0.83), waterCloudSh);
+  outRgb *= mix(vec3(1.0), vec3(0.58, 0.65, 0.762), waterCloudSh);
 
   // Fog of War visibility
   float explore = texture(uFogExploreTex, uv).r;
@@ -1799,7 +1799,7 @@ float sampleCloudShadow(vec2 worldPos, float timeSec, vec2 windDir, vec2 cloudSe
   float windSpd = 3.1 * mix(1.0, 1.65, clamp(galeFactor, 0.0, 1.0));
   vec2 driftPos = worldPos - wDir * (timeSec * windSpd) + cloudSeed;
   float evolve = timeSec * 0.032;
-  vec2 q = driftPos * 0.0145;
+  vec2 q = driftPos * 0.0048333; // 3x larger cloud shadows
   vec2 warp = vec2(
     cloudFbm(q + vec2(1.7, 9.2) + evolve * 0.24),
     cloudFbm(q + vec2(8.3, 2.8) - evolve * 0.19)
@@ -1870,7 +1870,7 @@ void main() {
   vec3 shadowLight = texture(uShadowLightTex, gl_FragCoord.xy / max(vec2(1.0), uFragViewport)).rgb;
   rgb *= min(min(cliffShadowTint, aoTint), shadowLight);
   float wfCloudSh = sampleCloudShadow(vWorldPos, uTime, uWindDir, uCloudSeed, uGaleFactor, uRainFactor, uNightFactor);
-  rgb *= mix(vec3(1.0), vec3(0.70, 0.75, 0.83), wfCloudSh);
+  rgb *= mix(vec3(1.0), vec3(0.58, 0.65, 0.762), wfCloudSh);
 
   float explore = texture(uFogExploreTex, uv).r;
   float visBright = mix(0.22, 0.72, smoothstep(0.05, 0.50, explore));

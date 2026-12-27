@@ -1444,6 +1444,13 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
       if (sim && renderer && atlas && canvas && atlasReadyRef.current) {
         // Sinkronkan jumlah frame klip attack asli (sekali, setelah atlas siap).
         if (!sim.attackClipFrames) syncAttackClipFrames(sim, atlas);
+        soundFX.setListenerFromIsoCam(
+          camRef.current.x,
+          camRef.current.y,
+          canvas.clientWidth || window.innerWidth,
+          canvas.clientHeight || window.innerHeight,
+          zoom,
+        );
         const tSim0 = performance.now();
         stepSiegeSimulation(sim, dt);
 

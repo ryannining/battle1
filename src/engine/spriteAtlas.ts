@@ -501,17 +501,23 @@ export function buildPixelSpriteAtlas(): PixelSpriteAtlas {
         // yang di-bake oleh jalur breach di bawah. Fallback: varian lain yang runtuh,
         // lalu varian dasar (v>=4 dipetakan ke 0..3 seperti atlas voxel biasa).
         return (
+          rects.get(`tree_hi${v6}_breached`) ??
           rects.get(`tree_${v6}_breached`) ??
           rects.get(`tree_${v6 % 4}_breached`) ??
           rects.get(`tree_${(v6 + 1) % 6}_breached`) ??
           rects.get(`tree_${(v6 + 2) % 6}_breached`) ??
+          rects.get(`tree_hi${v6}_${f8}`) ??
           rects.get(`tree_${v6}_${f8}`) ??
           rects.get(`tree_${v6}`) ??
           this.getTreeSprite(variant, flip, sizeTier, frame, false)
         );
       }
       if (v6 >= 4) {
-        const hit6 = rects.get(`tree_${v6}_${f8}`) ?? rects.get(`tree_${v6}_${f}`) ?? rects.get(`tree_${v6}`);
+        // Ryan 27 Des: varian 4..5 dibake dengan prefiks `tree_hi<v>` (anti-bentrok
+        // grid alias flip/sizeTier varian 0..3). Legacy tree_<v> tetap dicek untuk
+        // atlas lama (previewOnly) yang masih memakai key tanpa hi.
+        const hit6 = rects.get(`tree_hi${v6}_${f8}`) ?? rects.get(`tree_hi${v6}_${f}`) ?? rects.get(`tree_hi${v6}`)
+          ?? rects.get(`tree_${v6}_${f8}`) ?? rects.get(`tree_${v6}_${f}`) ?? rects.get(`tree_${v6}`);
         if (hit6) return hit6;
       }
       const idx = (Math.abs(variant) % 4) + (flip ? 4 : 0) + (sizeTier === 1 ? 8 : 0);
@@ -1129,15 +1135,15 @@ export function buildPixelSpriteAtlas(): PixelSpriteAtlas {
                 src: baked!.canvas,
               } as MappedGameFrame;
             });
-            // Ryan 23 Des: slot pohon varian 4..5 dilewati mapFramesToGameKeys
-            // (grid 0..15 khusus varian 0..3) — buat manual 1 rect statis
-            // `tree_<v>_breached` supaya pohon runtuh tersedia untuk SEMUA varian flora.
+            // Ryan 23 Des: slot pohon varian 4..5 — fallback 1 rect statis
+            // `tree_hi<v>_breached` (prefiks hi, Ryan 27 Des: tree_<v>_breached
+            // untuk v>=4 bentrok dengan grid alias flip varian 0..3).
             if (slot.kind === 'tree' && frames.length === 0 && baked.manifest.frames.length) {
               const restFrames = baked.manifest.frames.filter((f) => f.anim === 'rest');
               const pick = restFrames[0] ?? baked.manifest.frames[0];
               frames.push({
                 srcKey: pick.key,
-                destKey: `tree_${slot.variant}_breached`,
+                destKey: slot.variant >= 4 ? `tree_hi${slot.variant}_breached` : `tree_${slot.variant}_breached`,
                 frame: pick,
                 flipX: false,
                 scale: 0.85,

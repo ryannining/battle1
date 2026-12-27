@@ -621,6 +621,8 @@ export interface Soldier {
   stuckFrames?: number;
   cachedSepX?: number;
   cachedSepY?: number;
+  /** Cached enemy target ID across a few ticks to avoid full spatial scans every tick. */
+  cachedTargetId?: number;
   /** Short-lived ally-avoidance side commitment (see steerAroundAllies). */
   avoidSide?: number;
   avoidUntil?: number;
@@ -913,30 +915,30 @@ function firePendingShot(sim: SiegeSimulation, s: Soldier): void {
   });
   if (ps.sfx !== 'auto') {
     if (ps.sfx !== 'none' && Math.random() < ps.sfxChance) {
-      playUnitAttackSfx(ps.sfx, ps.sfxIntensity ?? 0.9);
+      playUnitAttackSfx(ps.sfx, ps.sfxIntensity ?? 0.9, s.wx, s.wy);
     }
   } else {
     switch (ps.fallbackSfx) {
       case 'laser':
-        if (Math.random() < 0.14) soundFX.playLaserRifle(0.85);
+        if (Math.random() < 0.14) soundFX.playLaserRifle(0.85, s.wx, s.wy);
         break;
       case 'plasma':
-        if (ps.projectile.unitType === 'heavy_artillery') soundFX.playSiegeImpact(0.75);
-        else soundFX.playPlasmaBlast();
+        if (ps.projectile.unitType === 'heavy_artillery') soundFX.playSiegeImpact(0.75, s.wx, s.wy);
+        else soundFX.playPlasmaBlast(s.wx, s.wy);
         break;
       case 'heavy_siege':
-        soundFX.playSiegeImpact(0.75);
+        soundFX.playSiegeImpact(0.75, s.wx, s.wy);
         break;
       case 'direct':
-        soundFX.playDirectArtillery();
+        soundFX.playDirectArtillery(s.wx, s.wy);
         break;
       case 'volley':
-        if (Math.random() < 0.04) soundFX.playVolley();
+        if (Math.random() < 0.04) soundFX.playVolley(s.wx, s.wy);
         break;
       case 'structure_artillery':
-        if (ps.projectile.kind === 'plasma' || ps.projectile.kind === 'laser') soundFX.playPlasmaBlast();
-        else if (ps.projectile.unitType === 'direct_artillery') soundFX.playDirectArtillery();
-        else soundFX.playSiegeImpact();
+        if (ps.projectile.kind === 'plasma' || ps.projectile.kind === 'laser') soundFX.playPlasmaBlast(s.wx, s.wy);
+        else if (ps.projectile.unitType === 'direct_artillery') soundFX.playDirectArtillery(s.wx, s.wy);
+        else soundFX.playSiegeImpact(1, s.wx, s.wy);
         break;
       default:
         break;
@@ -1273,27 +1275,27 @@ export function resolveUnitImpactSfx(
 }
 
 /** Play the chosen synthesized attack sound for a unit. */
-export function playUnitAttackSfx(sfx: UnitAttackSfxId, intensity = 1): void {
+export function playUnitAttackSfx(sfx: UnitAttackSfxId, intensity = 1, wx?: number, wy?: number): void {
   switch (sfx) {
     case 'none':
       break;
     case 'volley':
-      soundFX.playVolley();
+      soundFX.playVolley(wx, wy);
       break;
     case 'laserRifle':
-      soundFX.playLaserRifle(intensity);
+      soundFX.playLaserRifle(intensity, wx, wy);
       break;
     case 'plasmaBlast':
-      soundFX.playPlasmaBlast();
+      soundFX.playPlasmaBlast(wx, wy);
       break;
     case 'swordClash':
-      soundFX.playSwordClash(intensity);
+      soundFX.playSwordClash(intensity, wx, wy);
       break;
     case 'siegeImpact':
-      soundFX.playSiegeImpact();
+      soundFX.playSiegeImpact(1, wx, wy);
       break;
     case 'directArtillery':
-      soundFX.playDirectArtillery();
+      soundFX.playDirectArtillery(wx, wy);
       break;
     case 'horn':
       soundFX.playHorn();
@@ -1524,6 +1526,8 @@ export interface SiegeSimulation {
   navVersion: number;
   squads: Squad[];
   soldiers: Soldier[];
+  /** Settled corpses separated from sim.soldiers so active simulation loops only scan living units. */
+  corpses?: Soldier[];
   ambientCitizens: AmbientCitizen[];
   projectiles: Projectile[];
   particles: Particle[];
@@ -2881,9 +2885,11 @@ function resolveSoldierPhysicsCollisions(sim: SiegeSimulation) {
   const living = _physLivingScratch;
   living.length = 0;
 
+  _livingSoldierByIdScratch.clear();
   for (let i = 0; i < sim.soldiers.length; i++) {
     const s = sim.soldiers[i];
     if (!s.alive) continue;
+    _livingSoldierByIdScratch.set(s.id, s);
     const idx = living.length;
     living.push(s);
     const gx = Math.max(0, Math.min(gridCols - 1, Math.floor(s.wx / CELL)));
@@ -2995,12 +3001,26 @@ function resolveSoldierPhysicsCollisions(sim: SiegeSimulation) {
   }
 
   // Keep physics-displaced soldiers cleanly outside buildings, walls, and map bounds (never pop across walls!)
+  const obsGrid = sim.obstacleGrid;
+  const obsCells = obsGrid.cells;
+  const obsCols = obsGrid.cols;
+  const obsCellSize = obsGrid.cellSize;
   for (let i = 0; i < count; i++) {
     if (!_physTouched[i]) continue;
     const s = living[i];
     if (s.buildingExit) continue;
+    const oc = Math.floor(s.wx / obsCellSize);
+    const or = Math.floor(s.wy / obsCellSize);
+    const hasNearbyObs =
+      oc <= 0 || oc >= obsCols - 1 || or <= 0 || or >= obsCols - 1 ||
+      Boolean(obsCells[or * obsCols + oc]?.length);
+    if (!hasNearbyObs) {
+      s.wx = Math.max(45, Math.min(maxPos, s.wx));
+      s.wy = Math.max(45, Math.min(maxPos, s.wy));
+      continue;
+    }
     const rad = Math.max(UNIT_DEFINITIONS[s.unitType].category === 'siege' ? 4.2 : 1.8, unitSpacingFor(sim, s.unitType) * 0.3);
-    const resolved = resolveObstacleCollision(sim.obstacleGrid, s.wx, s.wy, rad, s.side, 0, undefined, undefined, _physPreX[i], _physPreY[i]);
+    const resolved = resolveObstacleCollision(obsGrid, s.wx, s.wy, rad, s.side, 0, undefined, undefined, _physPreX[i], _physPreY[i]);
     s.wx = Math.max(45, Math.min(maxPos, resolved.x));
     s.wy = Math.max(45, Math.min(maxPos, resolved.y));
   }
@@ -3785,7 +3805,7 @@ function killSoldierWithImpact(
     victim.deathVz = Math.min(18, 1.2 + flingSpeed * 1.3);
   }
   victim.deathZ = 0.5;
-  soundFX.playDeathCry(heavyImpact ? 1.05 : 0.85);
+  soundFX.playDeathCry(heavyImpact ? 1.05 : 0.85, victim.wx, victim.wy);
 
   if (!isSiege && sim.gore !== false && bloodScale > 0) {
     // Persistent ground blood stains: 2-4 tiny semi-transparent squares with randomized red tones around fallen soldier.
@@ -4717,8 +4737,10 @@ function updateFogOfWar(sim: SiegeSimulation): void {
   // Ryan 26 Des: fog of war mati (config) = seluruh peta terlihat, sama
   // seperti sandboxMode. undefined = nyala (perilaku lama).
   if (sim.sandboxMode || sim.fogOfWar === false) {
-    fog.fill(255);
-    sim.fogDirty = true;
+    if (fog[0] !== 255 || fog[fog.length - 1] !== 255) {
+      fog.fill(255);
+      sim.fogDirty = true;
+    }
     return;
   }
   const ws = sim.landscape.worldSize;
@@ -6068,9 +6090,11 @@ function pickMedicSupportTarget(
   let medicAlive = 0;
   let medicWithSupply = 0;
 
+  _livingSoldierByIdScratch.clear();
   for (let i = 0; i < sim.soldiers.length; i++) {
     const s = sim.soldiers[i];
     if (!s.alive) continue;
+    _livingSoldierByIdScratch.set(s.id, s);
     if (!livingCounts) {
       aliveBySquad.set(s.squadId, (aliveBySquad.get(s.squadId) ?? 0) + 1);
     }
@@ -6494,18 +6518,22 @@ export function selectSquadAtWorld(
   let bestAnySq: Squad | null = null;
   let bestAnyD2 = maxDist * maxDist;
 
+  _livingSoldierByIdScratch.clear();
   for (let i = 0; i < sim.soldiers.length; i++) {
     const s = sim.soldiers[i];
     if (!s.alive) continue;
+    _livingSoldierByIdScratch.set(s.id, s);
     aliveBySq.set(s.squadId, (aliveBySq.get(s.squadId) ?? 0) + 1);
   }
 
   const sqById = new Map(sim.squads.map((q) => [q.id, q]));
 
   // Match individual soldiers first, plus squad banner/center anchor
+  _livingSoldierByIdScratch.clear();
   for (let i = 0; i < sim.soldiers.length; i++) {
     const s = sim.soldiers[i];
     if (!s.alive) continue;
+    _livingSoldierByIdScratch.set(s.id, s);
     const sq = sqById.get(s.squadId);
     if (!sq) continue;
     const d2 = (s.wx - wx) ** 2 + (s.wy - wy) ** 2;
@@ -8059,6 +8087,7 @@ const _livingMembersBySquadScratch = new Map<string, Soldier[]>();
 const _livingMemberPool: Soldier[][] = [];
 const _settledSquadsScratch = new Set<string>();
 const _townsScratch: FortressBounds[] = [];
+const _livingSoldierByIdScratch = new Map<number, Soldier>();
 
 export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
   if (sim.paused || sim.winner || (sim.sandboxMode && sim.sandboxStopped === true)) return;
@@ -8084,7 +8113,7 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
       sim.tempVisionZones.splice(ti, 1);
     }
   }
-  if (sim.tick % 4 === 0) {
+  if (sim.tick % 6 === 0) {
     updateFogOfWar(sim);
   }
 
@@ -8191,9 +8220,11 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
     return _moveVecTick;
   };
 
+  _livingSoldierByIdScratch.clear();
   for (let i = 0; i < sim.soldiers.length; i++) {
     const s = sim.soldiers[i];
     if (!s.alive) continue;
+    _livingSoldierByIdScratch.set(s.id, s);
     const bcx = Math.max(0, Math.min(gridCols - 1, Math.floor(s.wx / CELL)));
     const bcy = Math.max(0, Math.min(gridCols - 1, Math.floor(s.wy / CELL)));
     const bIdx = bcy * gridCols + bcx;
@@ -9252,9 +9283,11 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
     if (_livingMemberPool.length < 256) _livingMemberPool.push(arr);
   }
   livingMembersBySquad.clear();
+  _livingSoldierByIdScratch.clear();
   for (let i = 0; i < sim.soldiers.length; i++) {
     const s = sim.soldiers[i];
     if (!s.alive) continue;
+    _livingSoldierByIdScratch.set(s.id, s);
     let list = livingMembersBySquad.get(s.squadId);
     if (!list) {
       list = _livingMemberPool.pop() ?? [];
@@ -9745,7 +9778,7 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
   squadMap.clear();
   for (let i = 0; i < sim.squads.length; i++) squadMap.set(sim.squads[i].id, sim.squads[i]);
   // Lower per-tick A* budget: worst-case pathfinding spikes drop, queued soldiers get path next tick.
-  let soldierAstarBudget = 10;
+  let soldierAstarBudget = _livingSoldierByIdScratch.size > 350 ? 5 : 10;
 
   // Local ally avoidance ("nyalip/nyisip"): if a friendly unit sits directly
   // in front on our path and is moving slower along that heading, bias the
@@ -10320,7 +10353,7 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
     const cx = Math.floor(s.wx / CELL);
     const cy = Math.floor(s.wy / CELL);
     const isMedic = s.unitType === 'field_medic';
-    const isDenseBattle = sim.soldiers.length > 300;
+    const isDenseBattle = _livingSoldierByIdScratch.size > 250;
     // Always give ranged/artillery units an aggro sight radius LARGER than their
     // firing range — otherwise any enemy 0.1u outside `Range` makes `nearestEnemy`
     // become null and the soldier freezes in `Anim: rest` forever!
@@ -10357,54 +10390,86 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
     const sCheckFog = !sim.sandboxMode && (def.category === 'ranged' || def.category === 'siege');
 
     const skipOuterAllies = !isMedic && (!updateSep || sepChecks >= maxSepChecks);
-    for (let ry = ny0; ry <= ny1; ry++) {
-      const rowOff = ry * gridCols;
-      const inSepRow = ry >= cy - 1 && ry <= cy + 1;
-      for (let rx = nx0; rx <= nx1; rx++) {
-        const b = _soldierBucketGrid[rowOff + rx];
-        if (!b) continue;
-        const inSepRing = inSepRow && rx >= cx - 1 && rx <= cx + 1;
-        for (let j = 0; j < b.length; j++) {
-          const other = b[j];
-          if (!other.alive || other.id === s.id) continue;
-          const oTeam = teamBySide[other.side] ?? (other.side === 'attacker' ? 0 : 1);
-          if (oTeam === sTeam) {
-            if (!isMedic && (skipOuterAllies || !inSepRing || sepChecks >= maxSepChecks)) continue;
+    let skipWideEnemyScan = false;
+    if (!isMedic && s.cachedTargetId !== undefined && ((sim.tick + s.id) & 3) !== 0) {
+      const cached = _livingSoldierByIdScratch.get(s.cachedTargetId);
+      if (cached && cached.alive) {
+        const cdx = cached.wx - s.wx;
+        const cdy = cached.wy - s.wy;
+        const cd2 = cdx * cdx + cdy * cdy;
+        if (
+          cd2 <= nearestD2 &&
+          (!sCheckFog ||
+            (!sIsPlayer && cd2 <= 115 * 115) ||
+            sampleFogAt(sim, cached.wx, cached.wy) >= 165)
+        ) {
+          nearestEnemy = cached;
+          nearestD2 = cd2;
+          skipWideEnemyScan = true;
+        }
+      }
+    }
+    if (!skipWideEnemyScan && isDenseBattle && !isMedic && searchCells >= 4 && ((sim.tick + s.id) & 1) !== 0) {
+      skipWideEnemyScan = true;
+    }
+    const scanCells = skipWideEnemyScan ? (updateSep ? 1 : 0) : searchCells;
+    if (scanCells > 0) {
+      const scanNy0 = Math.max(0, cy - scanCells);
+      const scanNy1 = Math.min(gridCols - 1, cy + scanCells);
+      const scanNx0 = Math.max(0, cx - scanCells);
+      const scanNx1 = Math.min(gridCols - 1, cx + scanCells);
+      for (let ry = scanNy0; ry <= scanNy1; ry++) {
+        const rowOff = ry * gridCols;
+        const inSepRow = ry >= cy - 1 && ry <= cy + 1;
+        for (let rx = scanNx0; rx <= scanNx1; rx++) {
+          const b = _soldierBucketGrid[rowOff + rx];
+          if (!b) continue;
+          const inSepRing = inSepRow && rx >= cx - 1 && rx <= cx + 1;
+          for (let j = 0; j < b.length; j++) {
+            const other = b[j];
+            if (!other.alive || other.id === s.id) continue;
+            const oTeam = teamBySide[other.side] ?? (other.side === 'attacker' ? 0 : 1);
+            if (oTeam === sTeam) {
+              if (!isMedic && (skipOuterAllies || !inSepRing || sepChecks >= maxSepChecks)) continue;
+              const ddx = other.wx - s.wx;
+              const ddy = other.wy - s.wy;
+              const d2 = ddx * ddx + ddy * ddy;
+              if (isMedic && other.hp < other.maxHp && d2 <= 220 * 220 && !(UNIT_DEFINITIONS[other.unitType].category === 'siege' && other.unitType !== 'field_medic')) {
+                const hpRatio = other.hp / Math.max(1, other.maxHp);
+                if (hpRatio < lowestAllyRatio - 0.08 || (Math.abs(hpRatio - lowestAllyRatio) <= 0.08 && d2 < woundedAllyD2)) {
+                  lowestAllyRatio = hpRatio;
+                  woundedAlly = other;
+                  woundedAllyD2 = d2;
+                }
+              }
+              if (!updateSep || sepChecks >= maxSepChecks) continue;
+              const sepDist = sPhysRad + physRadFor(other.unitType);
+              if (d2 < sepDist * sepDist && d2 > 0.01) {
+                const inv = 1 / Math.sqrt(d2);
+                sepX -= ddx * inv;
+                sepY -= ddy * inv;
+                sepChecks++;
+              }
+              continue;
+            }
             const ddx = other.wx - s.wx;
             const ddy = other.wy - s.wy;
             const d2 = ddx * ddx + ddy * ddy;
-            if (isMedic && other.hp < other.maxHp && d2 <= 220 * 220 && !(UNIT_DEFINITIONS[other.unitType].category === 'siege' && other.unitType !== 'field_medic')) {
-              const hpRatio = other.hp / Math.max(1, other.maxHp);
-              if (hpRatio < lowestAllyRatio - 0.08 || (Math.abs(hpRatio - lowestAllyRatio) <= 0.08 && d2 < woundedAllyD2)) {
-                lowestAllyRatio = hpRatio;
-                woundedAlly = other;
-                woundedAllyD2 = d2;
+            if (d2 < nearestD2) {
+              // AI / ranged units must not snipe into unseen darkness (disabled in Balance Lab sandbox)
+              if (sCheckFog) {
+                if (sIsPlayer && sampleFogAt(sim, other.wx, other.wy) < 165) continue;
+                if (!sIsPlayer && d2 > 115 * 115 && sampleFogAt(sim, s.wx, s.wy) < 165) continue;
               }
+              nearestD2 = d2;
+              nearestEnemy = other;
             }
-            if (!updateSep || sepChecks >= maxSepChecks) continue;
-            const sepDist = sPhysRad + physRadFor(other.unitType);
-            if (d2 < sepDist * sepDist && d2 > 0.01) {
-              const inv = 1 / Math.sqrt(d2);
-              sepX -= ddx * inv;
-              sepY -= ddy * inv;
-              sepChecks++;
-            }
-            continue;
-          }
-          const ddx = other.wx - s.wx;
-          const ddy = other.wy - s.wy;
-          const d2 = ddx * ddx + ddy * ddy;
-          if (d2 < nearestD2) {
-            // AI / ranged units must not snipe into unseen darkness (disabled in Balance Lab sandbox)
-            if (sCheckFog) {
-              if (sIsPlayer && sampleFogAt(sim, other.wx, other.wy) < 165) continue;
-              if (!sIsPlayer && d2 > 115 * 115 && sampleFogAt(sim, s.wx, s.wy) < 165) continue;
-            }
-            nearestD2 = d2;
-            nearestEnemy = other;
           }
         }
       }
+    }
+    if (!skipWideEnemyScan || nearestEnemy !== null) {
+      s.cachedTargetId = nearestEnemy ? nearestEnemy.id : undefined;
     }
 
     if (updateSep) {
@@ -11191,18 +11256,18 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
           nearestEnemy.hp -= dmg;
           const meleeSfx = resolveUnitAttackSfx(sim, s.unitType);
           if (meleeSfx !== 'auto') {
-            if (Math.random() < 0.35) playUnitAttackSfx(meleeSfx, 0.9);
+            if (Math.random() < 0.35) playUnitAttackSfx(meleeSfx, 0.9, s.wx, s.wy);
           } else if (s.unitType === 'heavy_artillery') {
-            soundFX.playSiegeImpact(0.75);
+            soundFX.playSiegeImpact(0.75, s.wx, s.wy);
           } else if (s.unitType === 'direct_artillery') {
-            soundFX.playDirectArtillery();
+            soundFX.playDirectArtillery(s.wx, s.wy);
           } else if (Math.random() < 0.28) {
-            soundFX.playSwordClash(0.8 + Math.random() * 0.4);
+            soundFX.playSwordClash(0.8 + Math.random() * 0.4, s.wx, s.wy);
           }
           // Ryan 19 Des: unit dengan attackSfx kustom = hanya suara itu yang
           // bunyi; jangan tumpuk grunt generik di atasnya.
           if (meleeSfx === 'auto' && nearestEnemy.hp > 0 && Math.random() < 0.14) {
-            soundFX.playHitGrunt(0.85);
+            soundFX.playHitGrunt(0.85, nearestEnemy.wx, nearestEnemy.wy);
           }
           if (nearestEnemy.hp <= 0) {
             killSoldierWithImpact(sim, nearestEnemy, s.wx, s.wy, false, {
@@ -11244,18 +11309,18 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
           nearestEnemy.hp -= dmg;
           const meleeSfx = resolveUnitAttackSfx(sim, s.unitType);
           if (meleeSfx !== 'auto') {
-            if (Math.random() < 0.35) playUnitAttackSfx(meleeSfx, 0.9);
+            if (Math.random() < 0.35) playUnitAttackSfx(meleeSfx, 0.9, s.wx, s.wy);
           } else if (s.unitType === 'heavy_artillery') {
-            soundFX.playSiegeImpact(0.75);
+            soundFX.playSiegeImpact(0.75, s.wx, s.wy);
           } else if (s.unitType === 'direct_artillery') {
-            soundFX.playDirectArtillery();
+            soundFX.playDirectArtillery(s.wx, s.wy);
           } else if (Math.random() < 0.28) {
-            soundFX.playSwordClash(0.8 + Math.random() * 0.4);
+            soundFX.playSwordClash(0.8 + Math.random() * 0.4, s.wx, s.wy);
           }
           // Ryan 19 Des: unit dengan attackSfx kustom = hanya suara itu yang
           // bunyi; jangan tumpuk grunt generik di atasnya.
           if (meleeSfx === 'auto' && nearestEnemy.hp > 0 && Math.random() < 0.14) {
-            soundFX.playHitGrunt(0.85);
+            soundFX.playHitGrunt(0.85, nearestEnemy.wx, nearestEnemy.wy);
           }
           if (nearestEnemy.hp <= 0) {
             killSoldierWithImpact(
@@ -11574,7 +11639,7 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
           }
         } else if (step > 1e-4) {
           let released = false;
-          if (escaping) {
+          if (escaping && ((sim.tick + s.id) & 3) === 0) {
             // Hand control back to normal facing only once the direct 8-dir
             // toward the slot is clear over a short lookahead (a one-step gap
             // inside the collider clearance margin is not "clear" yet).
@@ -11987,7 +12052,7 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
                 victim.hp > 0 &&
                 Math.random() < 0.14
               ) {
-                soundFX.playHitGrunt(0.8);
+                soundFX.playHitGrunt(0.8, victim.wx, victim.wy);
               }
               if (victim.hp <= 0) {
                 killSoldierWithImpact(
@@ -12057,10 +12122,10 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
       // Ryan 19 Des: SUARA KENA (Impact SFX) — sekali per proyektil saat mengenai.
       const impactSfxId = resolveUnitImpactSfx(sim, p.unitType);
       if (impactSfxId !== 'auto' && impactSfxId !== 'none') {
-        playUnitAttackSfx(impactSfxId, 1);
+        playUnitAttackSfx(impactSfxId, 1, p.targetX, p.targetY);
       } else if (impactSfxId === 'auto' && (p.areaRadius >= 6 || p.siegeDamage >= 25)) {
         // Default 'auto': heavier projectiles trigger a deeper, longer rumble!
-        soundFX.playSiegeImpact(energyScale);
+        soundFX.playSiegeImpact(energyScale, p.targetX, p.targetY);
       }
 
       if ((p.blendMode === 'additive' && hitCount > 0) || (expScale > 1.15 && hitCount > 0 && p.areaRadius < 6)) {
@@ -12073,7 +12138,7 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
           impactSfxId === 'auto' &&
           Math.random() < 0.2
         ) {
-          soundFX.playLaserImpact(0.7);
+          soundFX.playLaserImpact(0.7, p.targetX, p.targetY);
         }
         if (expScale > 0 && sim.particles.length < 750) {
           const sparkCount = Math.min(8, Math.max(1, Math.round(expScale * (p.blendMode === 'additive' ? 1.5 : 1))));
@@ -12284,11 +12349,14 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
   }
 
   // Update living ambient city citizens, merchants, laborers, and rice farmers
-  for (let i = 0; i < sim.ambientCitizens.length; i++) {
-    const c = sim.ambientCitizens[i];
-    // Briefly check nearby enemy danger every few ticks to flee toward town center/palace
-    let danger = false;
-    if ((sim.tick + i) % 8 === 0) {
+  const throttleCitizens = _livingSoldierByIdScratch.size > 250;
+  if (!throttleCitizens || (sim.tick & 1) === 0) {
+    const citDt = throttleCitizens ? dt * 2 : dt;
+    for (let i = 0; i < sim.ambientCitizens.length; i++) {
+      const c = sim.ambientCitizens[i];
+      // Briefly check nearby enemy danger every few ticks to flee toward town center/palace
+      let danger = false;
+      if (((sim.tick >> (throttleCitizens ? 1 : 0)) + i) % 8 === 0) {
       const cx = Math.floor(c.wx / CELL);
       const cy = Math.floor(c.wy / CELL);
       // PLAN-BBOX-1M F10d: jendela +-3 sel (84 unit), bukan +-2 (56 unit):
@@ -12319,13 +12387,13 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
       }
     }
     // PLAN-BBOX-1M F10d: latch mode lari (lihat field fleeing).
-    if ((sim.tick + i) % 8 === 0) c.fleeing = danger;
+    if (((sim.tick >> (throttleCitizens ? 1 : 0)) + i) % 8 === 0) c.fleeing = danger;
     if (danger || c.fleeing) {
       const dx = c.safeX - c.wx;
       const dy = c.safeY - c.wy;
       const dist = Math.hypot(dx, dy);
       if (dist > 6) {
-        moveCitizenStep(sim, c, c.safeX, c.safeY, c.speed * 1.65, dt);
+        moveCitizenStep(sim, c, c.safeX, c.safeY, c.speed * 1.65, citDt);
         // PLAN-BBOX-1M F10b: warga yang lari tidak membawa timer stuck lama.
         c.checkX = c.wx; c.checkY = c.wy; c.stuckTime = 0;
       } else {
@@ -12360,7 +12428,7 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
         c.checkY = c.wy;
         c.stuckTime = 0;
       } else {
-        c.stuckTime = (c.stuckTime ?? 0) + dt;
+        c.stuckTime = (c.stuckTime ?? 0) + citDt;
         if (c.stuckTime >= 6) {
           c.wpIdx = (c.wpIdx + 1) % c.waypoints.length;
           c.waitTimer = 0;
@@ -12371,8 +12439,9 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
           skipped = true;
         }
       }
-      if (!skipped) moveCitizenStep(sim, c, wp.x, wp.y, c.speed, dt);
+      if (!skipped) moveCitizenStep(sim, c, wp.x, wp.y, c.speed, citDt);
     }
+  }
   }
 
   // Stamp moving soldier trails onto the 256x256 terrain trail map & gradually recover according to weather
@@ -12404,7 +12473,7 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
     }
   }
 
-  if (sim.tick % 4 === 0) {
+  if (sim.tick % 8 === 0) {
     // Weather-driven trail recovery rate: gale blows sand/dust fastest, snow buries tracks steadily, rain/clear linger longer
     const decayRate =
       sim.weather === 'gale'
@@ -12414,21 +12483,27 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
           : sim.weather === 'rain'
             ? 0.032
             : 0.028;
-    const decayStep = decayRate * dt * 4;
+    const decayStep = decayRate * dt * 8;
     const tv = sim.trailValues;
     const tb = sim.trailBytes;
     const len = tv.length;
+    let changed = false;
     for (let i = 0; i < len; i++) {
       const v = tv[i];
       if (v > 0) {
         const nv = v > decayStep ? v - decayStep : 0;
         tv[i] = nv;
-        tb[i] = Math.min(255, (nv * 255) | 0);
+        const nb = Math.min(255, (nv * 255) | 0);
+        if (tb[i] !== nb) {
+          tb[i] = nb;
+          changed = true;
+        }
       } else if (tb[i] !== 0) {
         tb[i] = 0;
+        changed = true;
       }
     }
-    sim.trailDirty = true;
+    if (changed) sim.trailDirty = true;
   }
 
   // Tally living soldiers & Palace HP + ambient melee crowd clamor when big battles rage
@@ -12436,9 +12511,13 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
   let atk = 0;
   let def = 0;
   let activeMeleeFighters = 0;
+  let meleeSumX = 0;
+  let meleeSumY = 0;
+  _livingSoldierByIdScratch.clear();
   for (let i = 0; i < sim.soldiers.length; i++) {
     const s = sim.soldiers[i];
     if (!s.alive) continue;
+    _livingSoldierByIdScratch.set(s.id, s);
     const f = getFaction(sim, s.side);
     f.aliveCount++;
     if (f.teamId === sim.playerTeamId) atk++;
@@ -12451,76 +12530,72 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
       resolveUnitAttackSfx(sim, s.unitType) === 'auto'
     ) {
       activeMeleeFighters++;
+      meleeSumX += s.wx;
+      meleeSumY += s.wy;
     }
   }
   if (sim.tick % 18 === 0 && activeMeleeFighters >= 6) {
     const crowdIntensity = Math.min(1.25, 0.55 + activeMeleeFighters / 65);
-    soundFX.playSwordClash(crowdIntensity);
+    const mx = meleeSumX / activeMeleeFighters;
+    const my = meleeSumY / activeMeleeFighters;
+    soundFX.playSwordClash(crowdIntensity, mx, my);
     if (activeMeleeFighters >= 14 && Math.random() < 0.45) {
-      soundFX.playBattleShout('clash', crowdIntensity);
+      soundFX.playBattleShout('clash', crowdIntensity, mx, my);
     }
   }
   sim.attackerAlive = atk;
   sim.defenderAlive = def;
 
-  // Compact expired corpses and randomly prune excess settled corpses above 1000 (instead of stopping corpse rendering)
-  if ((sim.tick % 15 === 0 || sim.soldiers.length > 1050) && sim.soldiers.length > 0) {
-    const MAX_CORPSES = 1000;
+  // Move settled corpses out of sim.soldiers into sim.corpses, and prune expired/excess corpses above 1000
+  if (sim.tick % 15 === 0 || sim.soldiers.length > 1050) {
+    const corpses = sim.corpses ?? (sim.corpses = []);
     const nowAcc = sim.timeAccumulator;
     const expireCheck = !sim.keepCorpses;
-    let totalCorpses = 0;
-    const settledCorpses: number[] = [];
-    let expiredCount = 0;
+    let writeIdx = 0;
     for (let i = 0; i < sim.soldiers.length; i++) {
       const s = sim.soldiers[i];
-      if (s.alive) continue;
-      const isSettled =
-        !s.deathVx &&
-        !s.deathVy &&
-        (s.deathZ ?? 0) <= 0 &&
-        (s.deathVz ?? 0) === 0;
-      if (expireCheck && isSettled && nowAcc - s.deathTime > 30) {
-        expiredCount++;
-        continue;
-      }
-      totalCorpses++;
-      if (isSettled && nowAcc - s.deathTime >= 0.6) {
-        settledCorpses.push(i);
-      }
-    }
-    const excess = totalCorpses - MAX_CORPSES;
-    if (expiredCount > 0 || excess > 0) {
-      let dropSet: Set<number> | null = null;
-      if (excess > 0 && settledCorpses.length > 0) {
-        dropSet = new Set<number>();
-        const toDrop = Math.min(excess, settledCorpses.length);
-        for (let k = 0; k < toDrop; k++) {
-          const pick = k + Math.floor(Math.random() * (settledCorpses.length - k));
-          const chosenIdx = settledCorpses[pick];
-          settledCorpses[pick] = settledCorpses[k];
-          dropSet.add(chosenIdx);
-        }
-      }
-      let writeIdx = 0;
-      for (let i = 0; i < sim.soldiers.length; i++) {
-        const s = sim.soldiers[i];
-        if (!s.alive) {
-          if (dropSet?.has(i)) continue;
-          if (
-            expireCheck &&
-            nowAcc - s.deathTime > 30 &&
-            !s.deathVx &&
-            !s.deathVy &&
-            (s.deathZ ?? 0) <= 0 &&
-            (s.deathVz ?? 0) === 0
-          ) {
-            continue;
+      if (!s.alive) {
+        const isSettled =
+          !s.deathVx &&
+          !s.deathVy &&
+          (s.deathZ ?? 0) <= 0 &&
+          (s.deathVz ?? 0) === 0;
+        const smokeDone =
+          UNIT_DEFINITIONS[s.unitType].category !== 'siege' ||
+          nowAcc - s.deathTime >= 18;
+        if (isSettled && smokeDone && nowAcc - s.deathTime >= 0.8) {
+          if (!expireCheck || nowAcc - s.deathTime <= 30) {
+            corpses.push(s);
           }
+          continue;
         }
-        if (writeIdx !== i) sim.soldiers[writeIdx] = s;
-        writeIdx++;
       }
-      sim.soldiers.length = writeIdx;
+      if (writeIdx !== i) sim.soldiers[writeIdx] = s;
+      writeIdx++;
+    }
+    sim.soldiers.length = writeIdx;
+
+    const MAX_CORPSES = 1000;
+    if (corpses.length > 0) {
+      let cWrite = 0;
+      if (expireCheck) {
+        for (let i = 0; i < corpses.length; i++) {
+          const c = corpses[i];
+          if (nowAcc - c.deathTime > 30) continue;
+          if (cWrite !== i) corpses[cWrite] = c;
+          cWrite++;
+        }
+        corpses.length = cWrite;
+      }
+      if (corpses.length > MAX_CORPSES) {
+        const toDrop = corpses.length - MAX_CORPSES;
+        for (let k = 0; k < toDrop; k++) {
+          const pick = Math.floor(Math.random() * corpses.length);
+          const last = corpses.length - 1;
+          if (pick !== last) corpses[pick] = corpses[last];
+          corpses.pop();
+        }
+      }
     }
   }
 
@@ -13154,8 +13229,9 @@ export function buildWebGLFrameData(
     if (atlasHasSepFromIdx(tAtlasIdx)) {
       const v6 = Math.abs(t.variant) % 6;
       const shIdx = v6 >= 4 ? v6 : (Math.abs(t.variant) % 4) + (t.flip ? 4 : 0) + (t.sizeTier === 1 ? 8 : 0);
-      const breachedShKey = `tree_${v6}_breached`;
-      const shKey = t.collapsed && tAtlas.getGroundShadowSprite(breachedShKey) ? breachedShKey : `tree_${shIdx}`;
+      // Ryan 27 Des: varian 4..5 bayangan di-bake dengan prefiks hi (sinkron atlas)
+      const breachedShKey = v6 >= 4 ? `tree_hi${v6}_breached` : `tree_${v6}_breached`;
+      const shKey = t.collapsed && tAtlas.getGroundShadowSprite(breachedShKey) ? breachedShKey : v6 >= 4 ? `tree_hi${v6}` : `tree_${shIdx}`;
       pushShadow(shKey, isoX, isoY, 1, 1, tAtlas, tAtlasIdx);
     }
   }
@@ -13376,32 +13452,31 @@ export function buildWebGLFrameData(
   }
 
   // 3. Living & Fallen Soldiers (4 angles x 4 states) + Siege Machines + Faction Palette Tint
-  for (let i = 0; i < sim.soldiers.length; i++) {
-    const s = sim.soldiers[i];
+  const emitSoldierOrCorpse = (s: Soldier) => {
     const isSiegeUnit = UNIT_DEFINITIONS[s.unitType].category === 'siege';
     let corpseAlpha = 1;
     if (!s.alive && !sim.keepCorpses) {
       const deadAge = sim.timeAccumulator - s.deathTime;
       const maxCorpseAge = isSiegeUnit ? 24 : 28;
       const fadeStart = maxCorpseAge - 6;
-      if (deadAge > maxCorpseAge) continue;
+      if (deadAge > maxCorpseAge) return;
       if (deadAge > fadeStart) {
         corpseAlpha = Math.max(0, 1 - (deadAge - fadeStart) / 6);
       }
     }
     const flatIsoX = (s.wx - s.wy) * 1.12;
-    if (flatIsoX < camX - 42 || flatIsoX > camX + viewWorldW + 42) continue;
+    if (flatIsoX < camX - 42 || flatIsoX > camX + viewWorldW + 42) return;
     const flatIsoY = (s.wx + s.wy) * 0.56;
-    if (flatIsoY < camY - 60 || flatIsoY > camY + viewWorldH + 120) continue;
+    if (flatIsoY < camY - 60 || flatIsoY > camY + viewWorldH + 120) return;
     if (!skipFogCheck && !isPlayerTeam(sim, s.side) && sampleFogAt(sim, s.wx, s.wy) < 165) {
-      continue;
+      return;
     }
     const terrainH = sampleHeightAt(sim.landscape, s.wx, s.wy);
     const h = terrainH + (s.alive ? 0 : s.deathZ ?? 0);
     const isoX = flatIsoX;
     const isoY = flatIsoY - h * 1.25;
     if (isoY < camY - 36 || isoY > camY + viewWorldH + 36) {
-      continue;
+      return;
     }
     const footIsoY = s.alive || !s.deathZ ? isoY : flatIsoY - terrainH * 1.25;
 
@@ -13490,6 +13565,14 @@ export function buildWebGLFrameData(
       const brKey = `${uBase}_breached`;
       const shKey = !s.alive && sAtlas.getGroundShadowSprite(brKey) ? brKey : uBase;
       pushShadow(shKey, isoX, isoY, (s.alive ? 1 : corpseAlpha) * spawnFade, 1, sAtlas, sAtlasIdx);
+    }
+  };
+  for (let i = 0; i < sim.soldiers.length; i++) {
+    emitSoldierOrCorpse(sim.soldiers[i]);
+  }
+  if (sim.corpses) {
+    for (let i = 0; i < sim.corpses.length; i++) {
+      emitSoldierOrCorpse(sim.corpses[i]);
     }
   }
 

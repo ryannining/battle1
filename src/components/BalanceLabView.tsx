@@ -658,6 +658,13 @@ export const BalanceLabView: React.FC<BalanceLabViewProps> = ({
       if (sim && renderer && atlas && canvas && atlasReadyRef.current) {
         // Sinkronkan jumlah frame klip attack asli (sekali, setelah atlas siap).
         if (!sim.attackClipFrames) syncAttackClipFrames(sim, atlas);
+        soundFX.setListenerFromIsoCam(
+          camRef.current.x,
+          camRef.current.y,
+          canvas.clientWidth || window.innerWidth,
+          canvas.clientHeight || window.innerHeight,
+          zoomRef.current,
+        );
         // The battle ends automatically as soon as one army is wiped out;
         // sandboxStopped is set by the simulation step. Pause ("Spasi") still
         // works while the run is live.

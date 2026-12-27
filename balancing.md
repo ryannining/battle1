@@ -70,6 +70,28 @@ membandingkannya dengan waktu bake (peringatan "using existing atlas" muncul di
 > → HA menempel tembok & merangsek masuk lewat gerbang jebolan. Probe: minDist 101u,
 > 0 pelanggaran <95u, menembak dari t=46 dtk, struktur rusak dari luar t=51 dtk ✓
 
+### Stat standar pasukan (27 Des 2026)
+
+**Stat standar** = `unitStats` dari `data/voxel-themes/kerajaan_doraemon.json` (json utama).
+Semua tema `kerajaan_*.json` dan `runtime.unitStats` di semua `kerajaan_*.atlas.json` sudah
+disamakan ke angka ini (27 Des). Ubah di sini dulu kalau mau patch stat standar.
+
+| unit | hp | attack | defense | speed | range | lain |
+|---|---|---|---|---|---|---|
+| spearman | 104 | 18 | 3 | 25 | 8 | — |
+| shieldman | 260 | 13 | 17 | 20 | 8 | siegeDamage 6 |
+| halberdier | 134 | 31 | 5 | 23 | 9 | — |
+| archer | 68 | 16 | — | 24 | 180 | — |
+| crossbowman | 72 | 26 | — | 21 | 150 | — |
+| fire_archer | 64 | 22 | — | 23 | 130 | siegeDamage 46 |
+| special_unit | 100 | 34 | 8 | 22 | 100 | siegeDamage 6, soldiersPerSquad 80, ammo 10, massKg 78 |
+| heavy_cavalry | 310 | 36 | 7 | 38 | 10 | siegeDamage 21 |
+| horse_archer | 96 | 17 | — | 34 | 130 | — |
+| heavy_artillery | 330 | 200 | 41 | 16 | 200 | siegeDamage 52, turnRadius 10, attackRate 0.1, scatter 24 |
+| direct_artillery | 290 | 48 | 36 | 16 | 125 | siegeDamage 78 |
+| field_medic | 75 | 17 | 17 | 18 | 8 | ammo 25, retreatChancePct 25 |
+| laser_rifle | 70 | 30 | — | 22 | 170 | — |
+
 ### massKg (kg) — di campaigns.ts & tema
 
 | unit | massKg | justifikasi |
