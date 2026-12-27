@@ -215,9 +215,9 @@ export function buildDirectArtillery(): P {
         id: 'move', duration: 0.9, loop: true, frames: 4,
         keyframes: [
           kf(0.0, [0, 0, 0], { base: [0.03, 0, 0], wheelL: [0, 0, 0], wheelR: [0, 0, 0], mount: [0.02, 0, 0], barrel: [-0.015, 0, 0] }),
-          kf(0.33, [0, 0.04, 0], { base: [-0.02, 0, 0], wheelL: [1.2, 0, 0], wheelR: [1.2, 0, 0], mount: [-0.02, 0, 0], barrel: [0.02, 0, 0] }),
-          kf(0.67, [0, 0, 0], { base: [0.03, 0, 0], wheelL: [2.4, 0, 0], wheelR: [2.4, 0, 0], mount: [0.02, 0, 0], barrel: [-0.015, 0, 0] }),
-          kf(1.0, [0, 0.04, 0], { base: [-0.02, 0, 0], wheelL: [3.6, 0, 0], wheelR: [3.6, 0, 0], mount: [-0.02, 0, 0], barrel: [0.02, 0, 0] }),
+          kf(0.33, [0, 0.04, 0], { base: [-0.02, 0, 0], wheelL: [0, 0, 0], wheelR: [0, 0, 0], mount: [-0.02, 0, 0], barrel: [0.02, 0, 0] }),
+          kf(0.67, [0, 0, 0], { base: [0.03, 0, 0], wheelL: [0, 0, 0], wheelR: [0, 0, 0], mount: [0.02, 0, 0], barrel: [-0.015, 0, 0] }),
+          kf(1.0, [0, 0.04, 0], { base: [-0.02, 0, 0], wheelL: [0, 0, 0], wheelR: [0, 0, 0], mount: [-0.02, 0, 0], barrel: [0.02, 0, 0] }),
         ],
       },
       {
