@@ -8,6 +8,7 @@ import {
   atlasPpvForSlot,
   defaultClipFrameFor,
   getSunVectorFromBake,
+  isVoxelKeyframeVisible,
   normalizeVoxelBakeSettings,
   normalizeVoxelPTBakeSettings,
   resolveClipFrameCount,
@@ -593,6 +594,8 @@ export function repairCharacter(input: unknown, kind: VoxelAssetKind = 'characte
         .map((k) => {
           const rot = vec3(k[1] ?? [0, 0, 0], [0, 0, 0], -360, 360);
           const pos = Array.isArray(k[2]) ? vec3(k[2], [0, 0, 0]) : undefined;
+          const vis = k.length >= 4 && (k[3] === false || (k[3] && typeof k[3] === 'object' && k[3].visible === false)) ? false : undefined;
+          if (vis === false) return [clampNum(k[0], 0, 0, 1), rot, pos ?? [0, 0, 0], false] as VoxelKeyframe;
           return pos ? ([clampNum(k[0], 0, 0, 1), rot, pos] as VoxelKeyframe) : ([clampNum(k[0], 0, 0, 1), rot] as VoxelKeyframe);
         })
         .sort((a, b) => a[0] - b[0]);
@@ -3852,7 +3855,7 @@ function rotVec(v: V3, deg: V3): V3 {
   return [x, y, z];
 }
 
-interface Pose { rot: V3; pos: V3 }
+interface Pose { rot: V3; pos: V3; visible?: boolean }
 
 /** Ambil klip animasi char berdasarkan nama (rest/move/attack/death). */
 export function resolveCharClip(char: VoxelCharacter, animName: string): VoxelAnimClip | undefined {
@@ -3873,13 +3876,14 @@ export function samplePose(char: VoxelCharacter, clipName: string, timeSec: numb
     for (let i = 0; i < sorted.length - 1; i++) {
       if (t >= sorted[i][0] && t <= sorted[i + 1][0]) { a = sorted[i]; b = sorted[i + 1]; break; }
     }
-    const span = Math.max(1e-6, b[0] - a[0]);
-    const f = Math.max(0, Math.min(1, (t - a[0]) / span));
+    const rawSpan = b[0] - a[0];
+    const f = rawSpan > 1e-6 ? Math.max(0, Math.min(1, (t - a[0]) / rawSpan)) : 0;
     const lerp3 = (p: V3 | undefined, q: V3 | undefined): V3 => {
       const pp = p ?? [0, 0, 0], qq = q ?? [0, 0, 0];
       return [pp[0] + (qq[0] - pp[0]) * f, pp[1] + (qq[1] - pp[1]) * f, pp[2] + (qq[2] - pp[2]) * f];
     };
-    pose.set(part, { rot: lerp3(a[1], b[1]), pos: lerp3(a[2], b[2]) });
+    const visKey = f >= 0.5 ? b : a;
+    pose.set(part, { rot: lerp3(a[1], b[1]), pos: lerp3(a[2], b[2]), visible: isVoxelKeyframeVisible(visKey) });
   }
   return pose;
 }
@@ -3927,6 +3931,7 @@ const DEFAULT_PART_PARENTS: Record<string, readonly string[]> = {
   handL: ['armL'],
   handR: ['armR'],
   weaponR: ['handR', 'armR', 'torso'],
+  weaponEx: ['weaponR', 'handR', 'armR', 'torso'],
   weaponL: ['handL', 'armL', 'torso'],
   shieldL: ['handL', 'armL', 'torso'],
   legL: ['pelvis', 'horseBody'],
@@ -4045,10 +4050,25 @@ export function resolveWorldPartTransforms(
     return res;
   };
 
+  const visMemo = new Map<string, boolean>();
+  const isPartVisible = (name: string): boolean => {
+    const cached = visMemo.get(name);
+    if (cached !== undefined) return cached;
+    if (pose.get(name)?.visible === false) {
+      visMemo.set(name, false);
+      return false;
+    }
+    const parentName = parentOf.get(name);
+    const vis = parentName && parentName !== name ? isPartVisible(parentName) : true;
+    visMemo.set(name, vis);
+    return vis;
+  };
+
   const out: WorldPartTransform[] = [];
   for (const [partName, part] of Object.entries(parts)) {
     const [sx, sy, sz] = part.size;
     if (sx <= 0 || sy <= 0 || sz <= 0) continue;
+    if (!isPartVisible(partName)) continue;
     const w = resolveModel(partName);
     const M = matMul(yawMat, w.R);
     const T = applyMat(yawMat, w.t);
@@ -5904,6 +5924,11 @@ function frameTimeRatio(
     }
     if (m >= 2) {
       if (clip.loop && cols === 2) {
+        // 3 keyframe loop simetris [0, 0.5, 1]: jangan ambil idx=2 (t=1 sama dengan t=0!)
+        if (m === 3 && Math.abs(sorted[2] - 1) < 1e-4 && Math.abs(sorted[0]) < 1e-4) {
+          const t = sorted[f === 0 ? 0 : 1];
+          return ((t + phaseOffset) % 1 + 1) % 1;
+        }
         const idx = Math.min(m - 1, Math.round((f * m) / cols) % m);
         const t = sorted[idx];
         return ((t + phaseOffset) % 1 + 1) % 1;
@@ -8383,9 +8408,15 @@ export async function bakeDefaultThemeAtlas(
     const hasAnimatedClip = anims.some((a) => {
       const clip = resolveCharClip(char, a);
       if (!clip || (clip.duration ?? 0) <= 0.01) return false;
-      return Object.values(clip.tracks ?? {}).some((keys) =>
-        keys.some((k) => k[1]?.some((v) => Math.abs(v) > 0.01) || k[2]?.some((v) => Math.abs(v) > 0.01)),
-      );
+      return Object.values(clip.tracks ?? {}).some((keys) => {
+        if (!keys.length) return false;
+        const firstVis = isVoxelKeyframeVisible(keys[0]);
+        return keys.some((k) =>
+          k[1]?.some((v) => Math.abs(v) > 0.01) ||
+          k[2]?.some((v) => Math.abs(v) > 0.01) ||
+          isVoxelKeyframeVisible(k) !== firstVis
+        );
+      });
     });
     let framesPerClip =
       def.kind === 'character' || def.kind === 'siege'
@@ -8707,7 +8738,7 @@ export async function bakeDefaultThemeAtlas(
     // Separate ground shadow from main sprites: main cells stay tightly cropped to voxel geometry!
     const m = measureModel(p.char, bakeDir8(p), p.anims, p.framesPerClip, false, p.clipFrames);
     const seen = new Map<string, { scale: number; w: number; h: number }>();
-    for (const mg of mapFramesToGameKeys(m.frames, p.def.gameSlot)) {
+    for (const mg of mapFramesToGameKeys(m.frames, p.def.gameSlot, Boolean(opts?.previewOnly))) {
       const vk = `${mg.srcKey}|${mg.flipX ? 'f' : 'n'}|${mg.scale ?? 1}`;
       if (!seen.has(vk)) {
         const fb = m.perFrame.get(mg.srcKey);
@@ -8743,7 +8774,7 @@ export async function bakeDefaultThemeAtlas(
       }
       if (Number.isFinite(shMinX)) {
         const sSeen = new Map<string, number>();
-        for (const mg of mapShadowFramesToGameKeys(shFrames, p.def.gameSlot)) {
+        for (const mg of mapShadowFramesToGameKeys(shFrames, p.def.gameSlot, false, Boolean(opts?.previewOnly))) {
           const vk = `${mg.srcKey}|${mg.scale ?? 1}`;
           if (!sSeen.has(vk)) sSeen.set(vk, mg.scale ?? 1);
         }
@@ -8964,7 +8995,7 @@ export async function bakeDefaultThemeAtlas(
       },
     );
     checkAborted();
-    collectSheet(baked.canvas, mapFramesToGameKeys(baked.frames, p.def.gameSlot), assetPpv);
+    collectSheet(baked.canvas, mapFramesToGameKeys(baked.frames, p.def.gameSlot, Boolean(opts?.previewOnly)), assetPpv);
 
     // Compact separated ground shadow sheet (1 rest frame per angle, lower ppv, no depth needed)
     // Use WebGL2 Path Tracer when enabled so ground shadows get soft penumbra & ambient occlusion!
@@ -9013,7 +9044,7 @@ export async function bakeDefaultThemeAtlas(
               });
         },
       );
-      collectSheet(shBaked.canvas, mapShadowFramesToGameKeys(shBaked.frames, p.def.gameSlot), shPpv);
+      collectSheet(shBaked.canvas, mapShadowFramesToGameKeys(shBaked.frames, p.def.gameSlot, false, Boolean(opts?.previewOnly)), shPpv);
 
       // Bayangan MAYAT (pose akhir klip death) -> gshadow_unit_<id>_<a8>_breached.
       // Renderer mayat mencoba key ini dulu (siegeEngine pushShadow), fallback ke
@@ -9190,7 +9221,7 @@ export async function bakeDefaultThemeAtlas(
                 });
           },
         );
-        collectSheet(rubbleShBaked.canvas, mapShadowFramesToGameKeys(rubbleShBaked.frames, p.def.gameSlot, true), shPpv);
+        collectSheet(rubbleShBaked.canvas, mapShadowFramesToGameKeys(rubbleShBaked.frames, p.def.gameSlot, true, Boolean(opts?.previewOnly)), shPpv);
       }
     }
     registryIds.push(p.def.id);
@@ -9489,6 +9520,7 @@ export function mapShadowFramesToGameKeys(
   frames: BakeManifestFrame[],
   slot: VoxelGameSlot,
   breached = false,
+  previewOnly = false,
 ): MappedGameFrame[] {
   if (!frames.length) return [];
   const dir8Of = (f: BakeManifestFrame): number => f.angle8 ?? GAME_TO_DIR8[f.angle] ?? f.angle;
@@ -9502,10 +9534,11 @@ export function mapShadowFramesToGameKeys(
     if (frame) out.push({ srcKey: frame.key, destKey, frame, flipX: false, scale });
   };
   if (slot.kind === 'tree') {
-    // Same 0..15 grid as mapFramesToGameKeys: variants >= 4 would collide
-    // with the flip/scale families of variants 0..3 — skip them.
-    if (slot.variant > 3) return out;
     const fA = find(0) ?? frames[0];
+    if (slot.variant > 3) {
+      if (previewOnly) push(`gshadow_tree_${slot.variant}${suffix}`, fA, 0.85);
+      return out;
+    }
     const fB = find(2) ?? fA;
     push(`gshadow_tree_${slot.variant}${suffix}`, fA, 0.85);
     push(`gshadow_tree_${slot.variant + 4}${suffix}`, fB, 0.85);
@@ -9549,6 +9582,7 @@ export function mapShadowFramesToGameKeys(
 export function mapFramesToGameKeys(
   frames: BakeManifestFrame[],
   slot: VoxelGameSlot,
+  previewOnly = false,
 ): MappedGameFrame[] {
   const dir8Of = (f: BakeManifestFrame): number => f.angle8 ?? GAME_TO_DIR8[f.angle] ?? f.angle;
   const find = (dir8: number, anim: string, fIdx: number): BakeManifestFrame | undefined =>
@@ -9573,17 +9607,11 @@ export function mapFramesToGameKeys(
   const restN = animN('rest') || bakedN;
 
   if (slot.kind === 'tree') {
-    // The battle renderer only draws tree variants 0..3 (landscapeGenerator
-    // clamps grove variants to 0..3), keyed on a fully-occupied 0..15 grid:
-    // tree_<v> (dir0 0.85x), +4 (dir2), +8 (dir0 1.15x), +12 (dir2 1.15x).
-    // Slots with variant >= 4 would collide with the flip/scale families of
-    // variants 0..3 and corrupt which tree each animation frame shows, so
-    // they must not be mapped into the atlas.
-    if (slot.variant > 3) return out;
     const isRest = (f: BakeManifestFrame) => f.anim === 'rest';
     const dir0 = frames.filter((f) => dir8Of(f) === 0 && isRest(f));
     const dir2 = frames.filter((f) => dir8Of(f) === 2 && isRest(f));
-    const restA = dir0.length ? dir0 : frames.filter(isRest);
+    const restFallback = frames.filter(isRest);
+    const restA = dir0.length ? dir0 : (restFallback.length ? restFallback : frames);
     const restB = dir2.length ? dir2 : restA;
     // Time-accurate resample to the 8 game keys: sources with fewer frames hold
     // each baked frame for an equal slice of the sway cycle (a 2-frame sway holds
@@ -9593,6 +9621,17 @@ export function mapFramesToGameKeys(
         arr.length ? (arr[Math.min(arr.length - 1, Math.floor((idx * arr.length) / 8))] ?? arr[0]) : frames[0],
       );
     const framesA = pick8(restA);
+    // Variants >= 4 collide with the +4/+8/+12 grid in the full atlas, so skip
+    // them on full bake; in single-asset previewOnly mode, emit tree_<v>_0..7
+    // directly so Rindang (v=4) & Rumpun Tinggi (v=5) preview properly.
+    if (slot.variant > 3) {
+      if (!previewOnly) return out;
+      push(`tree_${slot.variant}`, framesA[0], false, 0.85);
+      for (let f = 0; f < 8; f++) {
+        push(`tree_${slot.variant}_${f}`, framesA[f], false, 0.85);
+      }
+      return out;
+    }
     const framesB = pick8(restB);
     // Rotate 3D tree (dir8=0 vs dir8=2) without flipX so sun lighting & ground shadow stay consistent!
     push(`tree_${slot.variant}`, framesA[0], false, 0.85);

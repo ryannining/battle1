@@ -1736,19 +1736,265 @@ async function startServer() {
     }
   });
 
-  // Battleforge API (dipasang in-process): server battle2 :3000 juga melayani
-  // /battleforge beserta API-nya (/api/themes, /api/chat-sculpt, dll).
-  try {
-    const forgeServerUrl = pathToFileURL(path.resolve(__dirname, '..', 'battleforge', 'server.ts')).href;
-    const forgeMod = (await import(forgeServerUrl)) as { buildForgeApp?: () => Promise<express.Express> };
-    if (typeof forgeMod.buildForgeApp === 'function') {
-      app.use(await forgeMod.buildForgeApp());
-      console.log('[battleforge] API mounted');
-    } else {
-      console.warn('[battleforge] buildForgeApp tidak ditemukan');
+  // Track per-session edited entries so Battleforge draft status badge & download work directly.
+  const forgeDraftHistory = new Map<string, { changed: Set<string>; updatedAt: number }>();
+
+  const normalizeKeyframeForStorage = (kfRaw: unknown): Record<string, unknown> | null => {
+    if (!kfRaw || typeof kfRaw !== 'object' || Array.isArray(kfRaw)) return null;
+    const kf = { ...(kfRaw as Record<string, unknown>) };
+    const hiddenSet = new Set<string>();
+    if (Array.isArray(kf.hiddenParts)) {
+      for (const p of kf.hiddenParts) {
+        if (typeof p === 'string' && p.trim()) hiddenSet.add(p.trim());
+      }
     }
-  } catch (err) {
-    console.error('[battleforge] gagal memuat API:', err);
+    if (kf.partsHidden && typeof kf.partsHidden === 'object' && !Array.isArray(kf.partsHidden)) {
+      for (const [p, v] of Object.entries(kf.partsHidden as Record<string, unknown>)) {
+        if (v === true && p.trim()) hiddenSet.add(p.trim());
+        else if (v === false) hiddenSet.delete(p.trim());
+      }
+    }
+    if (kf.partsVisible && typeof kf.partsVisible === 'object' && !Array.isArray(kf.partsVisible)) {
+      for (const [p, v] of Object.entries(kf.partsVisible as Record<string, unknown>)) {
+        if (v === false && p.trim()) hiddenSet.add(p.trim());
+        else if (v === true) hiddenSet.delete(p.trim());
+      }
+    }
+    delete kf.partsHidden;
+    delete kf.partsVisible;
+    if (hiddenSet.size > 0) kf.hiddenParts = Array.from(hiddenSet).sort();
+    else delete kf.hiddenParts;
+    return kf;
+  };
+
+  const normalizeAnimationsForStorage = (clipsRaw: unknown): unknown[] => {
+    if (!Array.isArray(clipsRaw)) return [];
+    const out: unknown[] = [];
+    for (const cRaw of clipsRaw) {
+      if (!cRaw || typeof cRaw !== 'object' || Array.isArray(cRaw)) continue;
+      const c = { ...(cRaw as Record<string, unknown>) };
+      if (!Array.isArray(c.keyframes)) continue;
+      const kfs = c.keyframes
+        .map(normalizeKeyframeForStorage)
+        .filter((k): k is Record<string, unknown> => k !== null);
+      if (kfs.length === 0) continue;
+      c.keyframes = kfs;
+      out.push(c);
+    }
+    return out;
+  };
+
+  const resolveExistingThemeId = async (rawId: unknown): Promise<string | null> => {
+    const id = sanitizeThemeId(rawId);
+    if (!id) return null;
+    if (await readThemeFile(id)) return id;
+    if (id === 'default' && (await readThemeFile('kerajaan_nobunaga'))) return 'kerajaan_nobunaga';
+    return null;
+  };
+
+  // Optional external ../battleforge/server.ts mount only if it exists
+  let externalForgeMounted = false;
+  const externalForgeServerPath = path.resolve(__dirname, '..', 'battleforge', 'server.ts');
+  const hasExternalForgeServer = await fs.access(externalForgeServerPath).then(() => true, () => false);
+  if (hasExternalForgeServer) {
+    try {
+      const forgeServerUrl = pathToFileURL(externalForgeServerPath).href;
+      const forgeMod = (await import(forgeServerUrl)) as { buildForgeApp?: () => Promise<express.Express> };
+      if (typeof forgeMod.buildForgeApp === 'function') {
+        app.use(await forgeMod.buildForgeApp());
+        externalForgeMounted = true;
+        console.log('[battleforge] API mounted');
+      }
+    } catch (err) {
+      console.error('[battleforge] gagal memuat API eksternal:', err);
+    }
+  }
+
+  if (!externalForgeMounted) {
+    app.get('/api/themes', async (_req, res) => {
+      try {
+        await ensureThemesDir();
+        const files = await fs.readdir(THEMES_DIR);
+        const meta = await readThemeMeta();
+        const themes: Array<{ id: string; name: string; updatedAt: number; entryCount: number }> = [];
+        for (const f of files) {
+          if (!f.endsWith('.json') || f === '_meta.json' || f.endsWith('.atlas.json')) continue;
+          const id = sanitizeThemeId(f.slice(0, -5));
+          if (!id) continue;
+          const payload = await readThemeFile(id);
+          if (!payload || payload.entries.length === 0) continue;
+          themes.push({
+            id: payload.id,
+            name: payload.name,
+            updatedAt: payload.updatedAt,
+            entryCount: payload.entries.length,
+          });
+        }
+        themes.sort((a, b) => (a.id === 'kerajaan_nobunaga' ? -1 : b.id === 'kerajaan_nobunaga' ? 1 : a.updatedAt - b.updatedAt));
+        const activeThemeId = themes.some((t) => t.id === meta.activeThemeId)
+          ? meta.activeThemeId
+          : themes.some((t) => t.id === 'kerajaan_nobunaga')
+            ? 'kerajaan_nobunaga'
+            : (themes[0]?.id ?? null);
+        return res.json({ activeThemeId, themes });
+      } catch (err) {
+        return res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
+      }
+    });
+
+    app.get('/api/themes/:id', async (req, res) => {
+      const id = await resolveExistingThemeId(req.params.id);
+      if (!id) return res.status(404).json({ error: 'Tema tidak ditemukan' });
+      const theme = await readThemeFile(id);
+      if (!theme) return res.status(404).json({ error: 'Tema tidak ditemukan' });
+      return res.json(theme);
+    });
+
+    app.get('/api/themes/:id/draft', async (req, res) => {
+      const id = await resolveExistingThemeId(req.params.id);
+      if (!id) return res.status(404).json({ error: 'Tema tidak ditemukan' });
+      const hist = forgeDraftHistory.get(id);
+      return res.json({
+        exists: Boolean(hist),
+        changed: hist ? Array.from(hist.changed) : [],
+        settingsChanged: false,
+        updatedAt: hist ? hist.updatedAt : null,
+      });
+    });
+
+    app.post('/api/themes/:id/draft/apply', async (req, res) => {
+      const id = await resolveExistingThemeId(req.params.id);
+      const filePath = id ? resolveThemePath(id) : null;
+      if (!id || !filePath) return res.status(404).json({ error: 'Tema tidak ditemukan' });
+
+      const body = (req.body ?? {}) as { entryId?: unknown; v4?: unknown };
+      const entryId = typeof body.entryId === 'string' ? body.entryId.trim() : '';
+      if (!entryId || !body.v4 || typeof body.v4 !== 'object' || Array.isArray(body.v4)) {
+        return res.status(400).json({ error: 'Payload { entryId, v4 } tidak valid' });
+      }
+
+      const theme = await readThemeFile(id);
+      if (!theme) return res.status(404).json({ error: 'Tema tidak ditemukan' });
+
+      const nextEntries = structuredClone(theme.entries) as Array<Record<string, unknown>>;
+      const entry = nextEntries.find((e) => e && e.id === entryId);
+      if (!entry) {
+        return res.status(404).json({ error: `Entry "${entryId}" tidak ditemukan di tema ${id}` });
+      }
+
+      const rawV4 = { ...(body.v4 as Record<string, unknown>) };
+      delete rawV4._meta;
+      delete rawV4.dust3dGraph;
+      delete rawV4.normalPostProcess;
+      delete rawV4.gouraudSettings;
+      const primitives = Array.isArray(rawV4.primitives)
+        ? rawV4.primitives
+        : Array.isArray(rawV4.parts)
+          ? rawV4.parts
+          : [];
+      delete rawV4.primitives;
+
+      const assetsV4 = Array.isArray(theme.assetsV4)
+        ? (structuredClone(theme.assetsV4) as Array<Record<string, unknown>>)
+        : [];
+      let target: 'character' | 'v4' | 'assetsV4' = 'character';
+      let assetIndex = -1;
+      let oldV4: Record<string, unknown> = {};
+
+      const entryChar =
+        entry.character && typeof entry.character === 'object'
+          ? (entry.character as Record<string, unknown>)
+          : null;
+      if (entryChar?.__v4 && typeof entryChar.__v4 === 'object') {
+        target = 'character';
+        oldV4 = entryChar.__v4 as Record<string, unknown>;
+      } else if (entry.v4 && typeof entry.v4 === 'object') {
+        target = 'v4';
+        oldV4 = entry.v4 as Record<string, unknown>;
+      } else {
+        const assetId = typeof entry.assetId === 'string' ? entry.assetId : null;
+        const registryId = typeof entry.registryId === 'string' ? entry.registryId : null;
+        const idx = assetsV4.findIndex(
+          (a) =>
+            a &&
+            typeof a === 'object' &&
+            ((assetId && a.id === assetId) || (registryId && a.registryId === registryId)),
+        );
+        if (idx >= 0) {
+          target = 'assetsV4';
+          assetIndex = idx;
+          oldV4 = assetsV4[idx];
+        }
+      }
+
+      const merged: Record<string, unknown> = {
+        ...oldV4,
+        ...rawV4,
+        id: target === 'assetsV4' && typeof oldV4.id === 'string' && oldV4.id ? oldV4.id : entryId,
+        parts: primitives,
+      };
+      delete merged.primitives;
+      delete merged.mirrorX;
+      if ('customAnimations' in rawV4) {
+        const normalizedAnims = normalizeAnimationsForStorage(rawV4.customAnimations);
+        if (normalizedAnims.length > 0) merged.customAnimations = normalizedAnims;
+        else delete merged.customAnimations;
+      } else {
+        delete merged.customAnimations;
+      }
+
+      if (target === 'v4') {
+        entry.v4 = merged;
+      } else if (target === 'assetsV4') {
+        assetsV4[assetIndex] = merged;
+      } else {
+        entry.character = { ...(entryChar ?? {}), __v4: merged };
+      }
+
+      const now = Date.now();
+      const updatedTheme: StoredThemePayload = {
+        ...theme,
+        updatedAt: now,
+        assetsUpdatedAt: now,
+        entries: nextEntries,
+        entriesHash: computeEntriesHash(nextEntries),
+        ...(assetsV4.length > 0 ? { assetsV4 } : {}),
+      };
+
+      try {
+        await writeJsonAtomic(filePath, updatedTheme);
+        let hist = forgeDraftHistory.get(id);
+        if (!hist) {
+          hist = { changed: new Set(), updatedAt: now };
+          forgeDraftHistory.set(id, hist);
+        }
+        hist.changed.add(entryId);
+        hist.updatedAt = now;
+        return res.json({
+          ok: true,
+          id,
+          entryId,
+          updatedAt: now,
+          changed: Array.from(hist.changed),
+        });
+      } catch (err) {
+        return res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
+      }
+    });
+
+    app.get('/api/themes/:id/download', async (req, res) => {
+      const id = await resolveExistingThemeId(req.params.id);
+      const filePath = id ? resolveThemePath(id) : null;
+      if (!id || !filePath) return res.status(404).json({ error: 'Tema tidak ditemukan' });
+      try {
+        const raw = await fs.readFile(filePath, 'utf8');
+        res.setHeader('Content-Type', 'application/json; charset=utf-8');
+        res.setHeader('Content-Disposition', `attachment; filename="${id}.json"`);
+        return res.send(raw);
+      } catch (err) {
+        return res.status(404).json({ error: err instanceof Error ? err.message : 'Tema tidak ditemukan' });
+      }
+    });
   }
 
   // Prevent unmatched /api/* paths from falling through to Vite SPA index.html
@@ -1756,17 +2002,16 @@ async function startServer() {
     res.status(404).json({ error: 'API route not found' });
   });
 
-  // Battlevid: disajikan dari server yang sama (satu origin, port 3000) di
-  // /battlevid — supaya IndexedDB (dan localStorage) bisa dibaca bersama
-  // battle2 dan battlevid. JANGAN jalankan server battlevid terpisah :8322.
-  // - Dev: vite kedua (middleware mode, root = folder battlevid) di proses
-  //   yang sama — bukan server kedua; refresh langsung ambil source terbaru.
-  // - Prod: folder battlevid/dist (hasil `npm run build` di battlevid)
-  //   disajikan statis di /battlevid.
   const BATTLEVID_DIR = path.resolve(__dirname, '..', 'battlevid');
   const BATTLEVID_DIST = path.resolve(BATTLEVID_DIR, 'dist');
   const BATTLEFORGE_DIR = path.resolve(__dirname, '..', 'battleforge');
   const BATTLEFORGE_DIST = path.resolve(BATTLEFORGE_DIR, 'dist');
+  const hasExternalForgeIndex = await fs
+    .access(path.join(BATTLEFORGE_DIR, 'index.html'))
+    .then(() => true, () => false);
+  const hasExternalForgeDist = await fs
+    .access(path.join(BATTLEFORGE_DIST, 'index.html'))
+    .then(() => true, () => false);
 
   if (process.env.NODE_ENV !== 'production') {
     const { createServer: createViteServer } = await import('vite');
@@ -1777,20 +2022,9 @@ async function startServer() {
     const viteBv = await createViteServer({
       root: BATTLEVID_DIR,
       base: '/battlevid/',
-      // HMR battlevid di port sendiri (24679) — vite game memakai 24678,
-      // dua instance dalam satu proses tidak boleh rebutan satu port.
       server: { middlewareMode: true, hmr: { port: 24679 } },
       appType: 'custom',
     });
-    // PENTING — BUG 19 Des 23:09: vite battlevid HANYA boleh menangani path
-    // /battlevid/*. Tanpa guard ini, viteBv (di-mount tanpa prefix, sebelum
-    // vite game) ikut melayani /src/main.tsx milik game dengan main.tsx
-    // battlevid — halaman / (game) me-mount React Battlevid padahal URL
-    // tetap /. HTML / benar (judul game), tapi JS-nya ketukar. Guard ini
-    // menjamin: /src/*, /@vite/*, /@react-refresh milik game TIDAK PERNAH
-    // disentuh vite battlevid; modul battlevid hanya di /battlevid/*.
-    // HTML battlevid (transform index.html lewat vite battlevid) — didaftarkan
-    // sebelum guard middleware Vite (Vite melepas base prefix dari req.url).
     app.get(['/battlevid', '/battlevid/', '/battlevid/index.html'], async (req, res, next) => {
       try {
         const html = await fs.readFile(path.resolve(BATTLEVID_DIR, 'index.html'), 'utf-8');
@@ -1808,34 +2042,37 @@ async function startServer() {
       }
     });
 
-    // Battleforge: Vite middleware hanya untuk prefix-nya sendiri (pola sama dengan battlevid).
-    const viteForge = await createViteServer({
-      root: BATTLEFORGE_DIR,
-      base: '/battleforge/',
-      server: { middlewareMode: true, hmr: { port: 24680 } },
-      appType: 'custom',
-    });
-    const mountSubApp = async (prefix: string, rootDir: string, viteInst: typeof viteBv) => {
-      // HTML dulu (sebelum middleware Vite, karena middleware Vite bisa
-      // mengubah req.url saat melepas base prefix).
-      app.get([prefix, `${prefix}/`, `${prefix}/index.html`], async (req, res, next) => {
-        try {
-          const html = await fs.readFile(path.resolve(rootDir, 'index.html'), 'utf-8');
-          const transformed = await viteInst.transformIndexHtml(req.originalUrl, html);
-          res.status(200).set({ 'Content-Type': 'text/html' }).end(transformed);
-        } catch (e) {
-          next(e);
-        }
+    if (hasExternalForgeIndex) {
+      const viteForge = await createViteServer({
+        root: BATTLEFORGE_DIR,
+        base: '/battleforge/',
+        server: { middlewareMode: true, hmr: { port: 24680 } },
+        appType: 'custom',
       });
-      app.use((req, res, next) => {
-        if (req.path === prefix || req.path.startsWith(`${prefix}/`)) {
-          viteInst.middlewares(req, res, next);
-        } else {
-          next();
-        }
+      const mountSubApp = async (prefix: string, rootDir: string, viteInst: typeof viteBv) => {
+        app.get([prefix, `${prefix}/`, `${prefix}/index.html`], async (req, res, next) => {
+          try {
+            const html = await fs.readFile(path.resolve(rootDir, 'index.html'), 'utf-8');
+            const transformed = await viteInst.transformIndexHtml(req.originalUrl, html);
+            res.status(200).set({ 'Content-Type': 'text/html' }).end(transformed);
+          } catch (e) {
+            next(e);
+          }
+        });
+        app.use((req, res, next) => {
+          if (req.path === prefix || req.path.startsWith(`${prefix}/`)) {
+            viteInst.middlewares(req, res, next);
+          } else {
+            next();
+          }
+        });
+      };
+      await mountSubApp('/battleforge', BATTLEFORGE_DIR, viteForge);
+    } else {
+      app.get(['/battleforge', '/battleforge/', '/battleforge/index.html'], (_req, res) => {
+        res.redirect(302, '/battleforge.html');
       });
-    };
-    await mountSubApp('/battleforge', BATTLEFORGE_DIR, viteForge);
+    }
     app.use(vite.middlewares);
   } else {
     const distPath = path.resolve(__dirname, 'dist');
@@ -1850,20 +2087,26 @@ async function startServer() {
         }
       });
     });
-    const mountDistSpa = (prefix: string, distDir: string, label: string) => {
-      app.use(prefix, express.static(distDir));
-      app.get([prefix, `${prefix}/*`], (_req, res) => {
-        res.sendFile(path.join(distDir, 'index.html'), (err) => {
-          if (err) {
-            res
-              .status(503)
-              .type('text/plain')
-              .send(`${label} belum di-build. Jalankan \`npm run build\` di folder ${label}, lalu restart server battle2.`);
-          }
+    if (hasExternalForgeDist) {
+      const mountDistSpa = (prefix: string, distDir: string, label: string) => {
+        app.use(prefix, express.static(distDir));
+        app.get([prefix, `${prefix}/*`], (_req, res) => {
+          res.sendFile(path.join(distDir, 'index.html'), (err) => {
+            if (err) {
+              res
+                .status(503)
+                .type('text/plain')
+                .send(`${label} belum di-build. Jalankan \`npm run build\` di folder ${label}, lalu restart server battle2.`);
+            }
+          });
         });
+      };
+      mountDistSpa('/battleforge', BATTLEFORGE_DIST, 'battleforge');
+    } else {
+      app.get(['/battleforge', '/battleforge/', '/battleforge/*'], (_req, res) => {
+        res.redirect(302, '/battleforge.html');
       });
-    };
-    mountDistSpa('/battleforge', BATTLEFORGE_DIST, 'battleforge');
+    }
     app.use(express.static(distPath));
     app.get('*', (_req, res) => {
       res.sendFile(path.join(distPath, 'index.html'));

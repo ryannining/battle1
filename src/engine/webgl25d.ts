@@ -49,6 +49,17 @@ const SHADOW_COL_STUDIO = new Float32Array([0.64, 0.67, 0.72]);
 const SHADOW_COL_NIGHT = new Float32Array([0.62, 0.66, 0.74]);
 const SHADOW_COL_DAY = new Float32Array([0.46, 0.50, 0.58]);
 
+// Randomized wind direction & cloud layout seed per game launch
+const LAUNCH_WIND_ANGLE = Math.random() * Math.PI * 2;
+const LAUNCH_WIND_DIR = new Float32Array([
+  Math.cos(LAUNCH_WIND_ANGLE),
+  Math.sin(LAUNCH_WIND_ANGLE),
+]);
+const LAUNCH_CLOUD_SEED = new Float32Array([
+  Math.random() * 512 + 19.3,
+  Math.random() * 512 + 73.7,
+]);
+
 export function worldToIso25D(wx: number, wy: number, h = 0): { x: number; y: number } {
   return {
     x: (wx - wy) * 1.12,
@@ -391,6 +402,8 @@ export interface SpriteDrawItem {
   unitCasterShadow?: boolean;
   /** Optional multi-theme atlas slot (0 = main theme atlas, 1..3 = guest theme atlases). */
   atlasIndex?: number;
+  /** Optional screen-space rotation in radians around bottom-center pivot (e.g. fallen squad banner). */
+  rot?: number;
 }
 
 export interface ZBufferEffects {
@@ -537,6 +550,8 @@ uniform float uWaterPaint; // debug: 0 = matikan shader air di terrain (murni te
 uniform float uMinTerrainZ; // tinggi terrain minimum (dasar laut terdalam)
 uniform float uHideDeepBed; // 1 = terrain di dasar terdalam (tertutup air) tidak dirender
 uniform sampler2D uWaterFieldTex; // field danau (0=land, 1=basin) — gate shader air sungai vs danau
+uniform vec2 uWindDir;
+uniform vec2 uCloudSeed;
 
 // AAA Upgrade Uniforms
 uniform float uAaaEnabled;
@@ -574,6 +589,38 @@ float causticPattern(vec2 p, float t) {
   float c2 = cos(b.y * 2.2 + sin(b.x * 1.9 - t * 0.8));
   float ridge = 1.0 - abs(c1 + c2) * 0.5;
   return pow(clamp(ridge, 0.0, 1.0), 3.2);
+}
+
+float cloudFbm(vec2 p) {
+  float v = 0.0;
+  float a = 0.5;
+  mat2 rot = mat2(0.80, 0.60, -0.60, 0.80);
+  for (int i = 0; i < 3; i++) {
+    v += a * noise(p);
+    p = rot * p * 2.04 + vec2(17.1, 31.7);
+    a *= 0.5;
+  }
+  return v;
+}
+
+float sampleCloudShadow(vec2 worldPos, float timeSec, vec2 windDir, vec2 cloudSeed, float galeFactor, float rainFactor, float nightFactor) {
+  vec2 wDir = length(windDir) > 0.001 ? normalize(windDir) : vec2(0.8387, 0.5446);
+  float windSpd = 3.1 * mix(1.0, 1.65, clamp(galeFactor, 0.0, 1.0));
+  vec2 driftPos = worldPos - wDir * (timeSec * windSpd) + cloudSeed;
+  float evolve = timeSec * 0.032;
+  vec2 q = driftPos * 0.0145;
+  vec2 warp = vec2(
+    cloudFbm(q + vec2(1.7, 9.2) + evolve * 0.24),
+    cloudFbm(q + vec2(8.3, 2.8) - evolve * 0.19)
+  );
+  float base = cloudFbm(q + (warp - 0.5) * 0.90 + vec2(evolve * 0.16, -evolve * 0.11));
+  float billow = cloudFbm(q * 2.10 + (warp - 0.5) * 1.10 - vec2(evolve * 0.20, evolve * 0.14));
+  float cloudShape = base * 0.66 + billow * 0.34;
+  float edgeLo = mix(0.515, 0.44, clamp(rainFactor, 0.0, 1.0));
+  float edgeHi = edgeLo + 0.18;
+  float mask = smoothstep(edgeLo, edgeHi, cloudShape);
+  float nightDim = 1.0 - clamp(nightFactor, 0.0, 1.0) * 0.68;
+  return mask * nightDim;
 }
 
 vec3 acesFilmic(vec3 x) {
@@ -1156,65 +1203,50 @@ void main() {
     return;
   }
 
-  // Stepped Voxel Pixel-Art Grass Blades (AAA)
-  if (uGrassShader > 0.5 && hitFace == 0 && uZoom >= 0.45 && slopeRock < 0.55) {
+  // Flowing Meadow Wind Waves with rich dark-green noise & strong light/shadow contrast
+  if (uGrassShader > 0.5 && hitFace == 0 && slopeRock < 0.55) {
     float grassAmt = clamp(
       grassBlend * (1.0 - slopeRock * 1.5) * (1.0 - roadMaskAmt) * (1.0 - smoothstep(0.02, 0.25, water)) *
       (1.0 - smoothstep(0.12, 0.45, trench)) * (1.0 - smoothstep(0.10, 0.50, fordMask)) *
-      (1.0 - (insideFortress ? 0.85 : 0.0)),
+      (1.0 - (insideFortress ? 0.85 : 0.0)) * (1.0 - smoothstep(0.25, 0.75, uSnowFactor)),
       0.0, 1.0);
     if (grassAmt > 0.02) {
-      float PIX = clamp(0.95 / max(uZoom, 0.45), 0.40, 0.72);
-      float gu = (hitPos.x - hitPos.y) * 1.12;
-      float gv = (hitPos.x + hitPos.y) * 0.56 - hitZ * 1.25;
-      float qU = floor(gu / PIX);
-      float qV = floor(gv / PIX);
-      float stepTime = floor(uTime * 4.5) / 4.5;
-      float bladeMask = 0.0;
-      float bladeTone = -1.0;
-      for (int layer = 0; layer < 2; layer++) {
-        // LOD: layer kedua hanya saat zoom cukup tinggi (hemat ~50% kerja rumput di zoom rendah).
-        if (layer == 1 && uZoom < 0.75) continue;
-        float fl = float(layer);
-        float colStride = layer == 0 ? 3.0 : 4.0;
-        float rowStride = layer == 0 ? 7.0 : 8.0;
-        float uShift = qU + (layer == 1 ? 1.0 : 0.0);
-        float vShift = qV + (layer == 1 ? 3.0 : 0.0);
-        float tuftX = floor(uShift / colStride);
-        float tuftY = floor(vShift / rowStride);
-        vec2 tuftId = vec2(tuftX + fl * 41.0, tuftY + fl * 67.0);
-        float spawnRoll = hash(tuftId + vec2(1.7, 9.2));
-        float minRoll = layer == 0 ? 0.22 : 0.26;
-        if (spawnRoll > minRoll) {
-          float localX = uShift - tuftX * colStride;
-          float localY = vShift - tuftY * rowStride;
-          float baseCol = colStride > 3.5
-            ? (1.0 + floor(hash(tuftId + vec2(4.1, 2.3)) * 2.0))
-            : 1.0;
-          float bladeH = 3.0 + floor(hash(tuftId + vec2(8.3, 5.7)) * 2.0);
-          float rowSpan = max(0.0, rowStride - bladeH);
-          float baseRow = (rowStride - 1.0) - floor(hash(tuftId + vec2(3.1, 7.4)) * (rowSpan + 0.99));
-          float dyUp = baseRow - localY;
-          if (dyUp >= 0.0 && dyUp < bladeH) {
-            float phase = hash(tuftId + vec2(13.9, 7.7)) * 6.2832;
-            float windRaw = sin(stepTime * 2.6 + tuftX * 0.55 + tuftY * 0.35 + phase);
-            float swayPix = clamp(floor(windRaw * 1.45 + 0.5), -1.0, 1.0) * step(2.0, dyUp);
-            if (abs(localX - (baseCol + swayPix)) < 0.1) {
-              float tone = dyUp < 0.5
-                ? 0.0
-                : mix(0.38, 1.0, (dyUp - 1.0) / max(1.0, bladeH - 2.0));
-              bladeMask = 1.0;
-              bladeTone = max(bladeTone, tone);
-            }
-          }
-        }
-      }
-      if (bladeMask > 0.5) {
-        vec3 bladeCol = bladeTone < 0.15
-          ? ground * 0.66
-          : mix(ground * 1.16 + vec3(0.02, 0.05, 0.01), ground * 1.38 + vec3(0.06, 0.10, 0.02), clamp((bladeTone - 0.35) / 0.65, 0.0, 1.0));
-        ground = mix(ground, bladeCol, clamp(grassAmt * 0.90, 0.0, 0.92));
-      }
+      vec2 windDir = length(uWindDir) > 0.001 ? normalize(uWindDir) : vec2(0.8387, 0.5446);
+      vec2 perpDir = vec2(-windDir.y, windDir.x);
+      float along = dot(hitPos, windDir);
+      float across = dot(hitPos, perpDir);
+      float spd = mix(1.0, 1.75, clamp(uGaleFactor, 0.0, 1.0));
+      float t = uTime * spd;
+
+      // Multi-scale dark-green clump & directional blade noise ("hijau tua") so grass has rich depth
+      float darkClump = noise(hitPos * 0.34 + vec2(3.1, 7.7));
+      float darkBlade = noise(vec2(along * 0.72 - t * 0.30, across * 2.25));
+      float darkMicro = noise(vec2(along * 1.55, across * 4.10));
+      float darkMask = smoothstep(0.24, 0.80, darkClump * 0.48 + darkBlade * 0.32 + darkMicro * 0.20);
+      vec3 deepGreen = mix(ground * vec3(0.46, 0.62, 0.40), colGrass1 * vec3(0.48, 0.64, 0.40), 0.35);
+      vec3 texturedGrass = mix(ground, deepGreen, darkMask * 0.56);
+
+      // Low-frequency domain warp so wave fronts curve organically rather than marching in straight lines
+      float warp = noise(hitPos * 0.036 - windDir * (t * 0.22));
+      float gustEnv = smoothstep(0.24, 0.82, noise(vec2(along * 0.028 - t * 0.14, across * 0.034 + t * 0.05)));
+
+      // Two overlapping traveling swells that rise, shimmer, and dissipate like ripples
+      float wave1 = sin(along * 0.14 - t * 1.45 + warp * 3.6 + cos(across * 0.065 + t * 0.32) * 1.15);
+      float wave2 = sin(along * 0.23 - t * 1.95 + across * 0.085 - warp * 2.2);
+      float swell = wave1 * 0.64 + wave2 * 0.36;
+
+      float crest = smoothstep(0.14, 0.88, swell) * (0.28 + 0.72 * gustEnv);
+      float trough = smoothstep(-0.18, -0.88, swell) * (0.35 + 0.65 * gustEnv);
+
+      // Soft wind-aligned blade shimmer inside wave crests (bright crest lift reduced, dark troughs preserved)
+      float brushed = noise(vec2(along * 0.46 - t * 0.90, across * 1.95));
+      float shimmer = crest * mix(0.55, 1.25, smoothstep(0.22, 0.82, brushed));
+
+      vec3 troughCol = deepGreen * vec3(0.84, 0.92, 0.82);
+      vec3 crestCol = ground * vec3(1.14, 1.19, 1.03) + vec3(0.022, 0.036, 0.006);
+      vec3 waveGround = mix(texturedGrass, troughCol, trough * 0.70);
+      waveGround = mix(waveGround, crestCol, clamp(shimmer * 0.44, 0.0, 0.46));
+      ground = mix(ground, waveGround, grassAmt);
     }
   }
 
@@ -1233,8 +1265,13 @@ void main() {
   float diff = clamp((rawDot + 0.28) / 1.28, 0.0, 1.0);
   if (uVoxelTerrain > 0.5 && hitFace > 0) diff = max(diff, 0.36);
 
-  // Sprite Shadow Light Buffer (trees, scatter rocks)
+  // Sprite Shadow Light Buffer (trees, scatter rocks) + Drifting Isometric Cloud Shadows
   vec3 shadowLight = texture(uShadowLightTex, gl_FragCoord.xy / max(vec2(1.0), uFragViewport)).rgb;
+  float cloudSh = (uWhiteStudio > 0.5)
+    ? 0.0
+    : sampleCloudShadow(hitPos, uTime, uWindDir, uCloudSeed, uGaleFactor, uRainFactor, uNightFactor);
+  float cloudSun = 1.0 - cloudSh * 0.42;
+  vec3 cloudCoolTint = mix(vec3(1.0), vec3(0.90, 0.94, 1.02), cloudSh);
 
   vec3 lit;
   if (uAaaEnabled > 0.5) {
@@ -1244,27 +1281,27 @@ void main() {
     float skyVis = giData.b;
 
     // Hemisphere ambient: warm golden ground fill + cool zenith sky
-    vec3 skyFill = uAmbientColor * mix(vec3(0.76, 0.86, 1.08), vec3(0.95, 0.96, 1.02), skyVis);
+    vec3 skyFill = uAmbientColor * mix(vec3(0.76, 0.86, 1.08), vec3(0.95, 0.96, 1.02), skyVis) * cloudCoolTint;
     // Bounced GI from sunlit horizontal ground onto vertical cliff faces and shadow areas
-    float bounceMask = (hitFace > 0 ? 0.55 : 0.22) + (1.0 - diff * castShadow) * 0.35;
-    vec3 warmBounce = vec3(0.46, 0.34, 0.20) * uSunColor * bounceMask * uAaaGiBounce * (0.45 + 0.55 * skyVis);
+    float bounceMask = (hitFace > 0 ? 0.55 : 0.22) + (1.0 - diff * castShadow * cloudSun) * 0.35;
+    vec3 warmBounce = vec3(0.46, 0.34, 0.20) * uSunColor * bounceMask * uAaaGiBounce * (0.45 + 0.55 * skyVis) * mix(1.0, 0.72, cloudSh);
 
     // Subtle crisp sun rim on voxel cliff ledges
     float treeSunPass = smoothstep(0.45, 0.95, (shadowLight.r + shadowLight.g + shadowLight.b) / 3.0);
-    vec3 rimGlow = vec3(1.0, 0.92, 0.72) * uSunColor * topEdgeRim * min(castShadow, treeSunPass) * 0.24;
+    vec3 rimGlow = vec3(1.0, 0.92, 0.72) * uSunColor * topEdgeRim * min(castShadow, treeSunPass) * cloudSun * 0.24;
 
     // Combine tree shadow and terrain AO/cliff shadow with min() so shadowed slopes never double-darken
-    vec3 unoccludedLit = ground * (skyFill + warmBounce + uSunColor * diff * 0.84);
-    vec3 terrainAoLit = ground * ((skyFill + warmBounce) * cavityAo + uSunColor * diff * castShadow * 0.84);
+    vec3 unoccludedLit = ground * (skyFill + warmBounce + uSunColor * diff * cloudSun * 0.84);
+    vec3 terrainAoLit = ground * ((skyFill + warmBounce) * cavityAo + uSunColor * diff * castShadow * cloudSun * 0.84);
     vec3 treeShadedLit = unoccludedLit * shadowLight;
 
     // Wet shoreline specular glint
     vec3 halfVec = normalize(sunN + vec3(-0.35, -0.35, 0.86));
-    float spec = pow(max(0.0, dot(surfNormal, halfVec)), 24.0) * wetSpecular * min(castShadow, treeSunPass);
+    float spec = pow(max(0.0, dot(surfNormal, halfVec)), 24.0) * wetSpecular * min(castShadow, treeSunPass) * cloudSun;
 
     lit = min(terrainAoLit, treeShadedLit) + rimGlow + vec3(0.95, 0.98, 1.0) * spec;
   } else {
-    lit = ground * (uAmbientColor + uSunColor * diff * 0.82) * shadowLight;
+    lit = ground * (uAmbientColor * cloudCoolTint + uSunColor * diff * cloudSun * 0.82) * shadowLight;
   }
 
   // Warm flickering torch point lights at Dusk/Night (tight, grounded radius + clamped sum so terrain never glows)
@@ -1387,6 +1424,11 @@ uniform float uAaaCliffShadow;
 uniform float uAaaShoreFoam;
 uniform float uAaaCaustics;
 uniform float uAaaAces;
+uniform vec2 uWindDir;
+uniform vec2 uCloudSeed;
+uniform float uGaleFactor;
+uniform float uRainFactor;
+uniform float uNightFactor;
 
 out vec4 outColor;
 
@@ -1405,6 +1447,38 @@ float noise(vec2 p) {
     mix(hash(i + vec2(0.0, 1.0)), hash(i + vec2(1.0, 1.0)), u.x),
     u.y
   );
+}
+
+float cloudFbm(vec2 p) {
+  float v = 0.0;
+  float a = 0.5;
+  mat2 rot = mat2(0.80, 0.60, -0.60, 0.80);
+  for (int i = 0; i < 3; i++) {
+    v += a * noise(p);
+    p = rot * p * 2.04 + vec2(17.1, 31.7);
+    a *= 0.5;
+  }
+  return v;
+}
+
+float sampleCloudShadow(vec2 worldPos, float timeSec, vec2 windDir, vec2 cloudSeed, float galeFactor, float rainFactor, float nightFactor) {
+  vec2 wDir = length(windDir) > 0.001 ? normalize(windDir) : vec2(0.8387, 0.5446);
+  float windSpd = 3.1 * mix(1.0, 1.65, clamp(galeFactor, 0.0, 1.0));
+  vec2 driftPos = worldPos - wDir * (timeSec * windSpd) + cloudSeed;
+  float evolve = timeSec * 0.032;
+  vec2 q = driftPos * 0.0145;
+  vec2 warp = vec2(
+    cloudFbm(q + vec2(1.7, 9.2) + evolve * 0.24),
+    cloudFbm(q + vec2(8.3, 2.8) - evolve * 0.19)
+  );
+  float base = cloudFbm(q + (warp - 0.5) * 0.90 + vec2(evolve * 0.16, -evolve * 0.11));
+  float billow = cloudFbm(q * 2.10 + (warp - 0.5) * 1.10 - vec2(evolve * 0.20, evolve * 0.14));
+  float cloudShape = base * 0.66 + billow * 0.34;
+  float edgeLo = mix(0.515, 0.44, clamp(rainFactor, 0.0, 1.0));
+  float edgeHi = edgeLo + 0.18;
+  float mask = smoothstep(edgeLo, edgeHi, cloudShape);
+  float nightDim = 1.0 - clamp(nightFactor, 0.0, 1.0) * 0.68;
+  return mask * nightDim;
 }
 
 float smoothBedAt(vec2 wp) {
@@ -1619,6 +1693,8 @@ void main() {
     : vec3(1.0);
   vec3 shadowLight = texture(uShadowLightTex, gl_FragCoord.xy / max(vec2(1.0), uFragViewport)).rgb;
   outRgb *= min(min(cliffShadowTint, aoTint), shadowLight);
+  float waterCloudSh = sampleCloudShadow(vWorldPos, uTime, uWindDir, uCloudSeed, uGaleFactor, uRainFactor, uNightFactor);
+  outRgb *= mix(vec3(1.0), vec3(0.70, 0.75, 0.83), waterCloudSh);
 
   // Fog of War visibility
   float explore = texture(uFogExploreTex, uv).r;
@@ -1682,6 +1758,11 @@ uniform sampler2D uGiTex;
 uniform sampler2D uShadowLightTex;
 uniform sampler2D uFogExploreTex;
 uniform sampler2D uMaskTex;
+uniform vec2 uWindDir;
+uniform vec2 uCloudSeed;
+uniform float uGaleFactor;
+uniform float uRainFactor;
+uniform float uNightFactor;
 out vec4 outColor;
 
 float hash(vec2 p) {
@@ -1699,6 +1780,38 @@ float noise(vec2 p) {
     mix(hash(i + vec2(0.0, 1.0)), hash(i + vec2(1.0, 1.0)), u.x),
     u.y
   );
+}
+
+float cloudFbm(vec2 p) {
+  float v = 0.0;
+  float a = 0.5;
+  mat2 rot = mat2(0.80, 0.60, -0.60, 0.80);
+  for (int i = 0; i < 3; i++) {
+    v += a * noise(p);
+    p = rot * p * 2.04 + vec2(17.1, 31.7);
+    a *= 0.5;
+  }
+  return v;
+}
+
+float sampleCloudShadow(vec2 worldPos, float timeSec, vec2 windDir, vec2 cloudSeed, float galeFactor, float rainFactor, float nightFactor) {
+  vec2 wDir = length(windDir) > 0.001 ? normalize(windDir) : vec2(0.8387, 0.5446);
+  float windSpd = 3.1 * mix(1.0, 1.65, clamp(galeFactor, 0.0, 1.0));
+  vec2 driftPos = worldPos - wDir * (timeSec * windSpd) + cloudSeed;
+  float evolve = timeSec * 0.032;
+  vec2 q = driftPos * 0.0145;
+  vec2 warp = vec2(
+    cloudFbm(q + vec2(1.7, 9.2) + evolve * 0.24),
+    cloudFbm(q + vec2(8.3, 2.8) - evolve * 0.19)
+  );
+  float base = cloudFbm(q + (warp - 0.5) * 0.90 + vec2(evolve * 0.16, -evolve * 0.11));
+  float billow = cloudFbm(q * 2.10 + (warp - 0.5) * 1.10 - vec2(evolve * 0.20, evolve * 0.14));
+  float cloudShape = base * 0.66 + billow * 0.34;
+  float edgeLo = mix(0.515, 0.44, clamp(rainFactor, 0.0, 1.0));
+  float edgeHi = edgeLo + 0.18;
+  float mask = smoothstep(edgeLo, edgeHi, cloudShape);
+  float nightDim = 1.0 - clamp(nightFactor, 0.0, 1.0) * 0.68;
+  return mask * nightDim;
 }
 
 vec3 acesFilmic(vec3 x) {
@@ -1756,6 +1869,8 @@ void main() {
   vec3 aoTint = uAaaEnabled > 0.5 ? mix(vec3(0.45, 0.50, 0.58), vec3(1.0), shoreCrevice) : vec3(1.0);
   vec3 shadowLight = texture(uShadowLightTex, gl_FragCoord.xy / max(vec2(1.0), uFragViewport)).rgb;
   rgb *= min(min(cliffShadowTint, aoTint), shadowLight);
+  float wfCloudSh = sampleCloudShadow(vWorldPos, uTime, uWindDir, uCloudSeed, uGaleFactor, uRainFactor, uNightFactor);
+  rgb *= mix(vec3(1.0), vec3(0.70, 0.75, 0.83), wfCloudSh);
 
   float explore = texture(uFogExploreTex, uv).r;
   float visBright = mix(0.22, 0.72, smoothstep(0.05, 0.50, explore));
@@ -1894,6 +2009,7 @@ layout(location = 4) in float aEmissive;
 layout(location = 5) in float aBaseDepth;
 layout(location = 6) in float aXray;
 layout(location = 7) in vec3 aUnitShadow; // footScreenX, footScreenY, unitMinCasterH (<0 = do not receive, >1.5 = shadow quad of a mobile/unit caster)
+layout(location = 8) in float aRot;
 
 uniform vec2 uViewport;
 uniform float uDepthMax;
@@ -1924,7 +2040,15 @@ void main() {
     return;
   }
 
-  vec2 pxPos = aPosSize.xy + aCorner * aPosSize.zw;
+  vec2 localOff = aCorner * aPosSize.zw;
+  if (abs(aRot) > 0.0001) {
+    vec2 pivot = vec2(aPosSize.z * 0.5, aPosSize.w * 0.90);
+    vec2 d = localOff - pivot;
+    float cs = cos(aRot);
+    float sn = sin(aRot);
+    localOff = pivot + vec2(d.x * cs - d.y * sn, d.x * sn + d.y * cs);
+  }
+  vec2 pxPos = aPosSize.xy + localOff;
   float ndcX = (pxPos.x / uViewport.x) * 2.0 - 1.0;
   float ndcY = 1.0 - (pxPos.y / uViewport.y) * 2.0;
   float ndcZ = uPassMode == 6
@@ -2435,7 +2559,7 @@ export class WebGL25DRenderer {
   private quadBuf: WebGLBuffer;
   private spriteVao: WebGLVertexArrayObject;
   private spriteInstanceBuf: WebGLBuffer;
-  private spriteData = new Float32Array(MAX_INSTANCES * 18);
+  private spriteData = new Float32Array(MAX_INSTANCES * 19);
 
   private particleVao: WebGLVertexArrayObject;
   private particleInstanceBuf: WebGLBuffer;
@@ -2652,7 +2776,7 @@ export class WebGL25DRenderer {
     this.spriteInstanceBuf = gl.createBuffer()!;
     gl.bindBuffer(gl.ARRAY_BUFFER, this.spriteInstanceBuf);
     gl.bufferData(gl.ARRAY_BUFFER, this.spriteData.byteLength, gl.DYNAMIC_DRAW);
-    const stride = 18 * 4;
+    const stride = 19 * 4;
     gl.enableVertexAttribArray(1);
     gl.vertexAttribPointer(1, 4, gl.FLOAT, false, stride, 0);
     gl.vertexAttribDivisor(1, 1);
@@ -2674,6 +2798,9 @@ export class WebGL25DRenderer {
     gl.enableVertexAttribArray(7);
     gl.vertexAttribPointer(7, 3, gl.FLOAT, false, stride, 60);
     gl.vertexAttribDivisor(7, 1);
+    gl.enableVertexAttribArray(8);
+    gl.vertexAttribPointer(8, 1, gl.FLOAT, false, stride, 72);
+    gl.vertexAttribDivisor(8, 1);
 
     // Fullscreen quad VAO for Z-buffer post-processing
     this.postVao = gl.createVertexArray()!;
@@ -3470,6 +3597,7 @@ export class WebGL25DRenderer {
     torchesWorld: { x: number; y: number }[];
     shadows?: SpriteDrawItem[];
     sprites: SpriteDrawItem[];
+    groundRects?: { x: number; y: number; w: number; h: number; r: number; g: number; b: number; a: number; isProj?: boolean; blendMode?: ProjectileBlendMode; circle?: boolean }[];
     rects: { x: number; y: number; w: number; h: number; r: number; g: number; b: number; a: number; isProj?: boolean; blendMode?: ProjectileBlendMode; circle?: boolean }[];
     lines?: LineDrawItem[];
     projLines?: LineDrawItem[];
@@ -3503,6 +3631,7 @@ export class WebGL25DRenderer {
       torchesWorld,
       shadows = [],
       sprites,
+      groundRects = [],
       rects,
       lines = [],
       projLines = [],
@@ -3558,9 +3687,10 @@ export class WebGL25DRenderer {
         const sw = Math.max(0.5, s.w * zoom);
         const sh = Math.max(0.5, s.h * zoom);
         // Cull sprites fully outside the viewport before touching the GPU buffer.
-        if (sx > viewportW + cullPad || sy > viewportH + cullPad || sx + sw < -cullPad || sy + sh < -cullPad) continue;
+        const rotPad = s.rot ? Math.max(sw, sh) : 0;
+        if (sx - rotPad > viewportW + cullPad || sy - rotPad > viewportH + cullPad || sx + sw + rotPad < -cullPad || sy + sh + rotPad < -cullPad) continue;
         if (s.xray) hasXray = true;
-        const base = out * 18;
+        const base = out * 19;
         this.spriteData[base + 0] = sx;
         this.spriteData[base + 1] = sy;
         this.spriteData[base + 2] = sw;
@@ -3581,11 +3711,12 @@ export class WebGL25DRenderer {
         this.spriteData[base + 16] = recv ? ((s.footY ?? (s.y + s.h * 0.85)) - camY) * zoom : 0;
         // 2.0 = penanda "quad gshadow caster bergerak": SHADOW_FS memaksa oUnitShadow = 1.
         this.spriteData[base + 17] = s.unitCasterShadow ? 2.0 : recv ? s.shadowMinCasterH! : -1.0;
+        this.spriteData[base + 18] = s.rot ?? 0;
         out++;
       }
       if (out > 0) {
         gl.bindBuffer(gl.ARRAY_BUFFER, this.spriteInstanceBuf);
-        gl.bufferSubData(gl.ARRAY_BUFFER, 0, this.spriteData.subarray(0, out * 18));
+        gl.bufferSubData(gl.ARRAY_BUFFER, 0, this.spriteData.subarray(0, out * 19));
       }
       upOutCount = out;
       upHasXray = hasXray;
@@ -3838,6 +3969,8 @@ export class WebGL25DRenderer {
     gl.uniform1f(this.uLoc(this.terrainProg, 'uSnowFactor'), snowFactor);
     gl.uniform1f(this.uLoc(this.terrainProg, 'uFogFactor'), fogFactor);
     gl.uniform1f(this.uLoc(this.terrainProg, 'uGaleFactor'), galeFactor);
+    gl.uniform2fv(this.uLoc(this.terrainProg, 'uWindDir'), LAUNCH_WIND_DIR);
+    gl.uniform2fv(this.uLoc(this.terrainProg, 'uCloudSeed'), LAUNCH_CLOUD_SEED);
     gl.uniform1f(this.uLoc(this.terrainProg, 'uMarsTheme'), marsTheme ? 1.0 : 0.0);
     gl.uniform1f(this.uLoc(this.terrainProg, 'uTerrainDetail'), terrainDetail ? 1.0 : 0.0);
     gl.uniform1f(this.uLoc(this.terrainProg, 'uGrassShader'), grassShader ? 1.0 : 0.0);
@@ -3952,6 +4085,11 @@ export class WebGL25DRenderer {
       gl.uniform1f(this.uLoc(this.waterFillProg, 'uAaaCliffShadow'), aaa.cliffShadow);
       gl.uniform1f(this.uLoc(this.waterFillProg, 'uAaaShoreFoam'), aaa.shoreFoam);
       gl.uniform1f(this.uLoc(this.waterFillProg, 'uAaaCaustics'), aaa.waterCaustics);
+      gl.uniform2fv(this.uLoc(this.waterFillProg, 'uWindDir'), LAUNCH_WIND_DIR);
+      gl.uniform2fv(this.uLoc(this.waterFillProg, 'uCloudSeed'), LAUNCH_CLOUD_SEED);
+      gl.uniform1f(this.uLoc(this.waterFillProg, 'uGaleFactor'), galeFactor);
+      gl.uniform1f(this.uLoc(this.waterFillProg, 'uRainFactor'), rainFactor);
+      gl.uniform1f(this.uLoc(this.waterFillProg, 'uNightFactor'), nightFactor);
       gl.activeTexture(gl.TEXTURE3);
       gl.bindTexture(gl.TEXTURE_2D, this.heightTex);
       gl.uniform1i(this.uLoc(this.waterFillProg, 'uHeightTex'), 3);
@@ -4019,6 +4157,11 @@ export class WebGL25DRenderer {
       gl.uniform1f(this.uLoc(this.waterfallProg, 'uAaaEnabled'), aaaEnabled ? 1.0 : 0.0);
       gl.uniform1f(this.uLoc(this.waterfallProg, 'uAaaCliffShadow'), aaa.cliffShadow);
       gl.uniform1f(this.uLoc(this.waterfallProg, 'uAaaAces'), aaa.acesToneMap ? 1.0 : 0.0);
+      gl.uniform2fv(this.uLoc(this.waterfallProg, 'uWindDir'), LAUNCH_WIND_DIR);
+      gl.uniform2fv(this.uLoc(this.waterfallProg, 'uCloudSeed'), LAUNCH_CLOUD_SEED);
+      gl.uniform1f(this.uLoc(this.waterfallProg, 'uGaleFactor'), galeFactor);
+      gl.uniform1f(this.uLoc(this.waterfallProg, 'uRainFactor'), rainFactor);
+      gl.uniform1f(this.uLoc(this.waterfallProg, 'uNightFactor'), nightFactor);
       gl.activeTexture(gl.TEXTURE0);
       gl.bindTexture(gl.TEXTURE_2D, this.maskTex);
       gl.uniform1i(this.uLoc(this.waterfallProg, 'uMaskTex'), 0);
@@ -4094,6 +4237,75 @@ export class WebGL25DRenderer {
       gl.drawArrays(gl.TRIANGLES, 0, 6);
     }
     gl.enable(gl.BLEND);
+
+    const applyBlendMode = (mode: ProjectileBlendMode) => {
+      if (mode === 'additive') {
+        gl.blendEquation(gl.FUNC_ADD);
+        gl.blendFunc(gl.SRC_ALPHA, gl.ONE);
+      } else if (mode === 'subtract') {
+        gl.blendEquation(gl.FUNC_REVERSE_SUBTRACT);
+        gl.blendFunc(gl.SRC_ALPHA, gl.ONE);
+      } else {
+        gl.blendEquation(gl.FUNC_ADD);
+        gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+      }
+    };
+
+    const BLEND_MODES: readonly ProjectileBlendMode[] = ['normal', 'additive', 'subtract'];
+
+    const drawRectsPass = (list: typeof rects, soft: boolean) => {
+      if (list.length <= 0) return;
+      gl.useProgram(this.particleProg);
+      gl.bindVertexArray(this.particleVao);
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D, soft ? this.sceneDepthTex : null);
+      gl.uniform1i(this.uLoc(this.particleProg, 'uDepthTex'), 0);
+      gl.uniform2f(this.uLoc(this.particleProg, 'uViewport'), viewportW, viewportH);
+      gl.uniform1f(this.uLoc(this.particleProg, 'uCamY'), camY);
+      gl.uniform1f(this.uLoc(this.particleProg, 'uZoom'), zoom);
+      gl.uniform1f(this.uLoc(this.particleProg, 'uDepthMax'), depthMax);
+      gl.uniform1f(this.uLoc(this.particleProg, 'uSoftParticles'), soft ? 1.0 : 0.0);
+      gl.bindBuffer(gl.ARRAY_BUFFER, this.particleInstanceBuf);
+      const groups = this.rectBlendBuckets;
+      for (let offset = 0; offset < list.length; offset += MAX_PARTICLES) {
+        const end = Math.min(list.length, offset + MAX_PARTICLES);
+        groups.normal.length = 0;
+        groups.additive.length = 0;
+        groups.subtract.length = 0;
+        for (let i = offset; i < end; i++) {
+          const r = list[i];
+          groups[r.blendMode ?? 'normal'].push(r);
+        }
+        for (let mi = 0; mi < 3; mi++) {
+          const mode = BLEND_MODES[mi];
+          const batch = groups[mode];
+          if (batch.length === 0) continue;
+          for (let i = 0; i < batch.length; i++) {
+            const r = batch[i];
+            const base = i * 8;
+            this.particleData[base + 0] = r.x;
+            this.particleData[base + 1] = r.y;
+            this.particleData[base + 2] = r.circle ? -Math.abs(r.w) : Math.abs(r.w);
+            this.particleData[base + 3] = Math.abs(r.h);
+            this.particleData[base + 4] = r.r;
+            this.particleData[base + 5] = r.g;
+            this.particleData[base + 6] = r.b;
+            this.particleData[base + 7] = r.a;
+          }
+          applyBlendMode(mode);
+          gl.bufferSubData(gl.ARRAY_BUFFER, 0, this.particleData.subarray(0, batch.length * 8));
+          gl.drawArraysInstanced(gl.TRIANGLES, 0, 6, batch.length);
+        }
+      }
+      applyBlendMode('normal');
+    };
+
+    // 1b. Persistent Ground Decals (blood stains, scorch dots) rendered strictly beneath sprites
+    if (groundRects.length > 0) {
+      gl.disable(gl.DEPTH_TEST);
+      gl.depthMask(false);
+      drawRectsPass(groundRects, false);
+    }
 
     // 2. Upload & draw all 2.5D Voxel Sprites (already sorted before Light Buffer pass)
     if (sprites.length > 0) {
@@ -4230,21 +4442,6 @@ export class WebGL25DRenderer {
       gl.colorMask(true, true, true, true);
     }
 
-    const applyBlendMode = (mode: ProjectileBlendMode) => {
-      if (mode === 'additive') {
-        gl.blendEquation(gl.FUNC_ADD);
-        gl.blendFunc(gl.SRC_ALPHA, gl.ONE);
-      } else if (mode === 'subtract') {
-        gl.blendEquation(gl.FUNC_REVERSE_SUBTRACT);
-        gl.blendFunc(gl.SRC_ALPHA, gl.ONE);
-      } else {
-        gl.blendEquation(gl.FUNC_ADD);
-        gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
-      }
-    };
-
-    const BLEND_MODES: readonly ProjectileBlendMode[] = ['normal', 'additive', 'subtract'];
-
     const drawProjLinesPass = () => {
       const projLineCount = Math.min(MAX_LINES, projLines.length);
       if (projLineCount <= 0) return;
@@ -4283,51 +4480,6 @@ export class WebGL25DRenderer {
         gl.drawArraysInstanced(gl.TRIANGLES, 0, 6, list.length);
       }
       gl.bindVertexArray(null);
-      applyBlendMode('normal');
-    };
-
-    const drawRectsPass = (list: typeof rects, soft: boolean) => {
-      const rectCount = Math.min(MAX_PARTICLES, list.length);
-      if (rectCount <= 0) return;
-      const groups = this.rectBlendBuckets;
-      groups.normal.length = 0;
-      groups.additive.length = 0;
-      groups.subtract.length = 0;
-      for (let i = 0; i < rectCount; i++) {
-        const r = list[i];
-        groups[r.blendMode ?? 'normal'].push(r);
-      }
-      gl.useProgram(this.particleProg);
-      gl.bindVertexArray(this.particleVao);
-      gl.activeTexture(gl.TEXTURE0);
-      gl.bindTexture(gl.TEXTURE_2D, soft ? this.sceneDepthTex : null);
-      gl.uniform1i(this.uLoc(this.particleProg, 'uDepthTex'), 0);
-      gl.uniform2f(this.uLoc(this.particleProg, 'uViewport'), viewportW, viewportH);
-      gl.uniform1f(this.uLoc(this.particleProg, 'uCamY'), camY);
-      gl.uniform1f(this.uLoc(this.particleProg, 'uZoom'), zoom);
-      gl.uniform1f(this.uLoc(this.particleProg, 'uDepthMax'), depthMax);
-      gl.uniform1f(this.uLoc(this.particleProg, 'uSoftParticles'), soft ? 1.0 : 0.0);
-      gl.bindBuffer(gl.ARRAY_BUFFER, this.particleInstanceBuf);
-      for (let mi = 0; mi < 3; mi++) {
-        const mode = BLEND_MODES[mi];
-        const batch = groups[mode];
-        if (batch.length === 0) continue;
-        for (let i = 0; i < batch.length; i++) {
-          const r = batch[i];
-          const base = i * 8;
-          this.particleData[base + 0] = r.x;
-          this.particleData[base + 1] = r.y;
-          this.particleData[base + 2] = r.circle ? -Math.abs(r.w) : Math.abs(r.w);
-          this.particleData[base + 3] = Math.abs(r.h);
-          this.particleData[base + 4] = r.r;
-          this.particleData[base + 5] = r.g;
-          this.particleData[base + 6] = r.b;
-          this.particleData[base + 7] = r.a;
-        }
-        applyBlendMode(mode);
-        gl.bufferSubData(gl.ARRAY_BUFFER, 0, this.particleData.subarray(0, batch.length * 8));
-        gl.drawArraysInstanced(gl.TRIANGLES, 0, 6, batch.length);
-      }
       applyBlendMode('normal');
     };
 

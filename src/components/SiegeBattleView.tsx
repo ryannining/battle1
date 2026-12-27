@@ -258,6 +258,7 @@ interface SavedRenderSettings {
   showTrajectories?: boolean;
   fogOfWar?: boolean;
   keepCorpses?: boolean;
+  gore?: boolean;
   zEffects?: Partial<ZBufferEffects>;
 }
 
@@ -281,6 +282,7 @@ function loadSavedRenderSettings(): SavedRenderSettings {
     if (typeof parsed.showTrajectories === 'boolean') out.showTrajectories = parsed.showTrajectories;
     if (typeof parsed.fogOfWar === 'boolean') out.fogOfWar = parsed.fogOfWar;
     if (typeof parsed.keepCorpses === 'boolean') out.keepCorpses = parsed.keepCorpses;
+    if (typeof parsed.gore === 'boolean') out.gore = parsed.gore;
     if (parsed.zEffects && typeof parsed.zEffects === 'object') {
       out.zEffects = {
         enabled: typeof parsed.zEffects.enabled === 'boolean' ? parsed.zEffects.enabled : DEFAULT_ZBUFFER_EFFECTS.enabled,
@@ -570,6 +572,7 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
   const [fogOfWar, setFogOfWar] = useState<boolean>(() => loadSavedRenderSettings().fogOfWar ?? true);
   // Ryan 26 Des: Biarkan Mayat (default mati = perilaku lama, mayat pudar).
   const [keepCorpses, setKeepCorpses] = useState<boolean>(() => loadSavedRenderSettings().keepCorpses ?? false);
+  const [gore, setGore] = useState<boolean>(() => loadSavedRenderSettings().gore ?? true);
   const [showAtlasModal, setShowAtlasModal] = useState(false);
   const [atlasViewerTab, setAtlasViewerTab] = useState<'assets' | 'sheet'>('assets');
   const [assetFilter, setAssetFilter] = useState<'all' | 'struct' | 'nature' | 'unit' | 'ruin'>('all');
@@ -637,12 +640,12 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
     try {
       window.localStorage.setItem(
         RENDER_SETTINGS_STORAGE_KEY,
-        JSON.stringify({ resScale, bilinearFilter, terrainDetail, grassShader, brightness, acesToneMap, voxelTerrain, showTrajectories, fogOfWar, keepCorpses, zEffects }),
+        JSON.stringify({ resScale, bilinearFilter, terrainDetail, grassShader, brightness, acesToneMap, voxelTerrain, showTrajectories, fogOfWar, keepCorpses, gore, zEffects }),
       );
     } catch {
       // ignore storage quota/privacy errors
     }
-  }, [resScale, bilinearFilter, terrainDetail, grassShader, brightness, acesToneMap, voxelTerrain, showTrajectories, fogOfWar, keepCorpses, zEffects]);
+  }, [resScale, bilinearFilter, terrainDetail, grassShader, brightness, acesToneMap, voxelTerrain, showTrajectories, fogOfWar, keepCorpses, gore, zEffects]);
   // Ryan 26 Des: Fog of War on/off — terapkan ke sim yang sedang jalan.
   useEffect(() => {
     if (simRef.current) {
@@ -655,6 +658,11 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
       simRef.current.keepCorpses = keepCorpses;
     }
   }, [keepCorpses]);
+  useEffect(() => {
+    if (simRef.current) {
+      simRef.current.gore = gore;
+    }
+  }, [gore]);
   // On small screens the command drawer starts closed so the map is visible
   // first; on desktop it keeps the old default-open behaviour.
   const [commandDrawerOpen, setCommandDrawerOpen] = useState<boolean>(
@@ -924,6 +932,7 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
     sim.fogOfWar = loadSavedRenderSettings().fogOfWar ?? true;
     // Ryan 26 Des: Biarkan Mayat dari config (default mati).
     sim.keepCorpses = loadSavedRenderSettings().keepCorpses ?? false;
+    sim.gore = loadSavedRenderSettings().gore ?? true;
     // HP benteng mengikuti multiplier tema sejak awal (idempoten — dipanggil lagi
     // saat tema lokal/server selesai dimuat).
     applyThemeStructureHp(sim);
@@ -1497,7 +1506,7 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
 
           const tRen0 = performance.now();
           const renderZoom = zoom * rScale;
-          const { shadows, sprites, rects, lines, projLines, torchesWorld } = buildWebGLFrameData(
+          const { shadows, sprites, groundRects, rects, lines, projLines, torchesWorld } = buildWebGLFrameData(
             sim,
             atlas,
             camRef.current.x,
@@ -1606,6 +1615,7 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
             torchesWorld,
             shadows,
             sprites,
+            groundRects,
             rects,
             lines,
             projLines,
@@ -2689,6 +2699,19 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
               <span>{lang === 'id' ? 'Biarkan Mayat' : 'Keep Corpses'}</span>
               <span className={keepCorpses ? 'text-emerald-400 font-bold' : 'text-[#8C7B65]'}>
                 {keepCorpses ? 'ON' : 'OFF'}
+              </span>
+            </button>
+            <button
+              onClick={() => {
+                setGore((prev) => !prev);
+                soundFX.playClick();
+              }}
+              title={lang === 'id' ? 'ON = tampilkan bercak & percikan darah, OFF = nonaktifkan efek darah' : 'ON = show blood splashes & ground stains, OFF = disable blood effects'}
+              className="w-full flex items-center justify-between px-2 py-1 text-[10px] rounded-sm bg-[#241B12] hover:bg-[#312519] border border-[#4B3923] text-[#E9DEC7]"
+            >
+              <span>Gore</span>
+              <span className={gore ? 'text-emerald-400 font-bold' : 'text-[#8C7B65]'}>
+                {gore ? 'ON' : 'OFF'}
               </span>
             </button>
             <button

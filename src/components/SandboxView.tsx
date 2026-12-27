@@ -617,6 +617,7 @@ export const SandboxView: React.FC<{ onBack?: () => void }> = ({ onBack }) => {
     sim.showUnitArrows = showUnitArrows;
     // Ryan 26 Des: Biarkan Mayat — baca dari store pengaturan render game utama.
     sim.keepCorpses = loadSavedRenderSettings().keepCorpses ?? false;
+    sim.gore = loadSavedRenderSettings().gore ?? true;
     sim.paused = true;
     sim.speedMultiplier = speed;
     applyThemeDataToSim(sim, themeId);
@@ -971,7 +972,7 @@ export const SandboxView: React.FC<{ onBack?: () => void }> = ({ onBack }) => {
 
         const resMul = canvas.width / cw;
         const zRender = zoomRef.current * resMul;
-        const { sprites, shadows, rects, lines, projLines, torchesWorld } = buildWebGLFrameData(
+        const { sprites, shadows, groundRects, rects, lines, projLines, torchesWorld } = buildWebGLFrameData(
           sim, atlas, cx, cy, canvas.width, canvas.height, false, zRender, extraAtlasesRef.current,
         );
 
@@ -1230,6 +1231,7 @@ export const SandboxView: React.FC<{ onBack?: () => void }> = ({ onBack }) => {
           torchesWorld,
           shadows,
           sprites,
+          groundRects,
           rects,
           lines,
           projLines,

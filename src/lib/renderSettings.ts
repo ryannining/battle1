@@ -20,6 +20,8 @@ export interface SavedRenderSettings {
   showTrajectories?: boolean;
   /** Ryan 26 Des: true = mayat tetap terbaring (biar ngeri), tidak pudar/hilang. */
   keepCorpses?: boolean;
+  /** Toggle percikan & bercak darah permanen di medan perang (default true). */
+  gore?: boolean;
   zEffects?: Partial<ZBufferEffects>;
 }
 
@@ -42,6 +44,7 @@ export function loadSavedRenderSettings(): SavedRenderSettings {
     if (typeof parsed.voxelTerrain === 'boolean') out.voxelTerrain = parsed.voxelTerrain;
     if (typeof parsed.showTrajectories === 'boolean') out.showTrajectories = parsed.showTrajectories;
     if (typeof parsed.keepCorpses === 'boolean') out.keepCorpses = parsed.keepCorpses;
+    if (typeof parsed.gore === 'boolean') out.gore = parsed.gore;
     if (parsed.zEffects && typeof parsed.zEffects === 'object') {
       out.zEffects = {
         enabled: typeof parsed.zEffects.enabled === 'boolean' ? parsed.zEffects.enabled : DEFAULT_ZBUFFER_EFFECTS.enabled,
@@ -69,10 +72,13 @@ export function saveRenderSettings(settings: {
   brightness?: number;
   acesToneMap?: boolean;
   voxelTerrain: boolean;
+  keepCorpses?: boolean;
+  gore?: boolean;
   zEffects: ZBufferEffects;
 }): void {
   try {
-    window.localStorage.setItem(RENDER_SETTINGS_STORAGE_KEY, JSON.stringify(settings));
+    const merged = { ...loadSavedRenderSettings(), ...settings };
+    window.localStorage.setItem(RENDER_SETTINGS_STORAGE_KEY, JSON.stringify(merged));
   } catch {
     // ignore storage quota/privacy errors
   }

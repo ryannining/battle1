@@ -13,8 +13,16 @@ export interface VoxelPart {
   layers: string[];
 }
 
-/** [timeRatio 0..1, [rotX,rotY,rotZ degrees], [posOffset dx,dy,dz] optional] */
-export type VoxelKeyframe = [number, VoxelVec3, VoxelVec3?];
+/** [timeRatio 0..1, [rotX,rotY,rotZ degrees], [posOffset dx,dy,dz] optional, visible optional] */
+export type VoxelKeyframe = [number, VoxelVec3, VoxelVec3?, (boolean | { visible?: boolean })?];
+
+export function isVoxelKeyframeVisible(k: VoxelKeyframe | readonly unknown[] | undefined | null): boolean {
+  if (!Array.isArray(k) || k.length < 4) return true;
+  const v = k[3];
+  if (v === false) return false;
+  if (v && typeof v === 'object' && (v as { visible?: unknown }).visible === false) return false;
+  return true;
+}
 
 export interface VoxelAnimClip {
   duration: number; // seconds

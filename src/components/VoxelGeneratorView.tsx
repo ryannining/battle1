@@ -36,6 +36,7 @@ import {
   Undo2,
   Upload,
   Volume2,
+  Wand2,
   X,
 } from 'lucide-react';
 import { FortressEditorView } from './FortressEditorView';
@@ -345,6 +346,7 @@ function previewMainKeysFor(slot: VoxelGameSlot, dir8: number, anim: string, f: 
     const v = slot.variant;
     if (breached) out.push(`tree_${v}_breached`);
     else if (v <= 3) out.push(`tree_${v}_${Math.min(7, f)}`, `tree_${v}`, `tree_${v + 4}`, `tree_${v + 8}`, `tree_${v + 12}`);
+    else out.push(`tree_${v}_${Math.min(7, f)}`, `tree_${v}`);
   } else if (slot.kind === 'scatter') {
     if (breached) out.push(`scatter_${id}_breached`);
     else if (id.startsWith('fauna_')) out.push(`scatter_${id}_${dir8}_${f}`, `scatter_${id}_${dir8}_0`, `scatter_${id}`);
@@ -916,7 +918,11 @@ export function VoxelGeneratorView({ lang, onBack, initialThemeId, initialTab, o
             if (!k) break;
             frames.push({ sprite: rects[k], shadow: shadowRect, shadowCanvas });
           }
-          if (!frames.length) return;
+          if (!frames.length) {
+            setAtlasPreviewBusy(null);
+            setAtlasPreviewError(`Frame preview tidak ditemukan (${canonicalSelectedSlot}).`);
+            return;
+          }
           let maxL = 0, maxR = 0, maxT = 0, maxB = 0;
           const grow = (r: PreviewAtlasRect | undefined) => {
             if (!r) return;
@@ -2597,6 +2603,17 @@ export function VoxelGeneratorView({ lang, onBack, initialThemeId, initialTab, o
               <span>{chatHidden ? L('Tampilkan Chat', 'Show Chat') : L('Sembunyikan Chat', 'Hide Chat')}</span>
             </button>
           )}
+          <a
+            href="/battleforge.html"
+            target="_blank"
+            rel="noopener noreferrer"
+            onClick={() => soundFX.playClick()}
+            className="imperial-btn px-2.5 py-1.5 text-xs rounded-sm flex items-center gap-1.5"
+            title={L('Buka Battleforge (Editor Rig & Animasi V4)', 'Open Battleforge (V4 Rig & Animation Editor)')}
+          >
+            <Wand2 className="w-3.5 h-3.5 text-[#D4A13E]" />
+            <span>Battleforge</span>
+          </a>
         </div>
       </header>
 

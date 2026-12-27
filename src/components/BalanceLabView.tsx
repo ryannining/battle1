@@ -722,7 +722,7 @@ export const BalanceLabView: React.FC<BalanceLabViewProps> = ({
           // different resolution, so scale the zoom to keep visual scale intact.
           const zoom = zoomRef.current * rScale;
           const renderT0 = performance.now();
-          const { shadows, sprites, rects, lines, projLines, torchesWorld } = buildWebGLFrameData(
+          const { shadows, sprites, groundRects, rects, lines, projLines, torchesWorld } = buildWebGLFrameData(
             sim,
             atlas,
             camRef.current.x,
@@ -758,6 +758,7 @@ export const BalanceLabView: React.FC<BalanceLabViewProps> = ({
             torchesWorld,
             shadows,
             sprites,
+            groundRects,
             rects,
             lines,
             projLines,

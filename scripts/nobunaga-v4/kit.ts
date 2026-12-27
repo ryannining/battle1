@@ -303,16 +303,51 @@ export function onlyParts(parts: P[], tracks: Record<string, number[]>): Record<
   return out;
 }
 
+export type ClipKeyInput = {
+  t: number;
+  rootPos?: [number, number, number];
+  parts: Record<string, number[]>;
+  hiddenParts?: string[];
+  partsVisible?: Record<string, boolean>;
+};
+
+export type ClipKeyframe = {
+  t: number;
+  rootPos: [number, number, number];
+  parts: Record<string, number[]>;
+  hiddenParts?: string[];
+  partsVisible?: Record<string, boolean>;
+};
+
 export type Clip = {
   id: string; duration: number; loop: boolean; frames: number;
-  keyframes: Array<{ t: number; rootPos: [number, number, number]; parts: Record<string, number[]> }>;
+  keyframes: ClipKeyframe[];
 };
 
 /** Buat klip 4-keyframe (atau 3 untuk death) sambil membuang track part yang tidak ada. */
-export function makeClip(parts: P[], id: string, duration: number, loop: boolean, keys: Array<{ t: number; rootPos?: [number, number, number]; parts: Record<string, number[]> }>): Clip {
+export function makeClip(parts: P[], id: string, duration: number, loop: boolean, keys: ClipKeyInput[]): Clip {
+  const names = new Set(parts.map((p) => p.part));
   return {
     id, duration, loop, frames: keys.length,
-    keyframes: keys.map((k) => ({ t: k.t, rootPos: k.rootPos ?? [0, 0, 0], parts: onlyParts(parts, k.parts) })),
+    keyframes: keys.map((k) => {
+      const kf: ClipKeyframe = {
+        t: k.t,
+        rootPos: k.rootPos ?? [0, 0, 0],
+        parts: onlyParts(parts, k.parts),
+      };
+      if (k.hiddenParts?.length) {
+        const hidden = k.hiddenParts.filter((n) => names.has(n));
+        if (hidden.length) kf.hiddenParts = hidden;
+      }
+      if (k.partsVisible) {
+        const vis: Record<string, boolean> = {};
+        for (const [pName, flag] of Object.entries(k.partsVisible)) {
+          if (names.has(pName)) vis[pName] = flag;
+        }
+        if (Object.keys(vis).length) kf.partsVisible = vis;
+      }
+      return kf;
+    }),
   };
 }
 

@@ -10,8 +10,76 @@ function idleAsset(k: NobuKit, id: string, reg: string, name: string, rigKind: s
   const valid = tracks.filter((t) => names.has(t.part));
   if (!valid.length) valid.push({ part: k.parts[0].part, axis: 'rotZ', amp: 0.006, freq: 0.7 });
   return k.finish(id, reg, name, category, rigKind, {
-    combatKind: 'unarmed', animations: [{ name: 'idle', tracks: valid }], customAnimations: [],
+    combatKind: 'unarmed', animations: [{ name: 'rest', tracks: valid }], customAnimations: [],
   });
+}
+
+function bottomPivots(parts: P[]): BoneMap {
+  const grouped = new Map<string, P[]>();
+  for (const p of parts) {
+    const list = grouped.get(p.part);
+    if (list) list.push(p);
+    else grouped.set(p.part, [p]);
+  }
+  const out: BoneMap = {};
+  for (const [name, list] of grouped) {
+    const b = measureV4Bounds(list);
+    out[name] = {
+      parent: null,
+      pivot: [(b.mnX + b.mxX) * 0.5, b.mnY, (b.mnZ + b.mxZ) * 0.5],
+    };
+  }
+  return out;
+}
+
+function floraSwayAsset(
+  k: NobuKit,
+  id: string,
+  reg: string,
+  name: string,
+  target: [number, number, number],
+  parents: Record<string, string | null>,
+  sway: Record<string, { x?: number; y?: number; z?: number }>,
+  duration = 2.4,
+): P {
+  const bones = bottomPivots(k.parts);
+  const partParents: Record<string, string | null> = {};
+  for (const partName of Object.keys(bones)) {
+    const par = parents[partName] ?? null;
+    partParents[partName] = par && bones[par] ? par : null;
+    bones[partName].parent = partParents[partName];
+  }
+  const poseAt = (phase: number, cross: number): Record<string, number[]> => {
+    const tracks: Record<string, number[]> = {};
+    for (const [partName, amp] of Object.entries(sway)) {
+      const ax = amp.x ?? 0;
+      const ay = amp.y ?? 0;
+      const az = amp.z ?? 0;
+      tracks[partName] = [
+        ax * phase + az * cross * 0.35,
+        ay * phase,
+        az * phase - ax * cross * 0.35,
+      ];
+    }
+    return tracks;
+  };
+  const restClip = makeClip(k.parts, 'rest', duration, true, [
+    { t: 0.0, rootPos: [0, 0, 0], parts: poseAt(-1, 0) },
+    { t: 0.33, rootPos: [0, 0, 0], parts: poseAt(0.05, 0.35) },
+    { t: 0.67, rootPos: [0, 0, 0], parts: poseAt(1, 0) },
+    { t: 1.0, rootPos: [0, 0, 0], parts: poseAt(-0.05, -0.35) },
+  ]);
+  const asset = k.finish(id, reg, name, 'prop', 'vegetation', {
+    combatKind: 'unarmed',
+    partParents,
+    bones,
+    animations: [],
+    customAnimations: [restClip],
+  });
+  const before = measureV4Bounds(asset.parts);
+  fitAndGround(asset, target, { ground: true });
+  rescaleBones(bones, before, target, true);
+  return asset;
 }
 
 // ================= FLORA =================
@@ -230,10 +298,16 @@ function buildFlora(themeId: string): P[] {
     addPine(k, 'trunk3', 'canopy3', 1.75, 1.15, 5.4, 0.2);
     // batu & rumput kecil di kaki pohon
     k.ell('trunk2', -2.1, 0.15, -0.85, 0.36, 0.22, 0.3, C.stone, { radialSegs: 7, heightSegs: 4, roughness: 0.94 });
-    const a = idleAsset(k, mkId('prop.flora.tall'), 'prop.flora.tall', 'Pohon Pinus', 'vegetation', 'prop', [
-      { part: 'canopy1', axis: 'rotZ', amp: 0.025, freq: 0.65 }, { part: 'canopy2', axis: 'rotX', amp: 0.03, freq: 0.7 }, { part: 'canopy3', axis: 'rotZ', amp: 0.028, freq: 0.6 },
-    ]);
-    out.push(fitAndGround(a, [5.6, 6.8, 5.6], { ground: true }) && a);
+    out.push(floraSwayAsset(k, mkId('prop.flora.tall'), 'prop.flora.tall', 'Pohon Pinus', [5.6, 6.8, 5.6], {
+      trunk1: null, trunk2: null, trunk3: null, canopy1: 'trunk1', canopy2: 'trunk2', canopy3: 'trunk3',
+    }, {
+      trunk1: { x: 0.012, z: 0.016 },
+      trunk2: { x: -0.014, z: 0.018 },
+      trunk3: { x: 0.014, z: -0.015 },
+      canopy1: { x: 0.036, z: 0.068 },
+      canopy2: { x: -0.044, z: 0.072 },
+      canopy3: { x: 0.042, z: -0.064 },
+    }));
   }
   // ---- Pohon Sakura (rumpun 3 sakura) ----
   {
@@ -241,10 +315,16 @@ function buildFlora(themeId: string): P[] {
     addSakura(k, 'trunk1', 'canopy1', 0.15, 0.1, 6.3, 0.4);
     addSakura(k, 'trunk2', 'canopy2', -1.65, -0.95, 4.9, -0.3);
     addSakura(k, 'trunk3', 'canopy3', 1.55, 1.0, 5.2, 0.25);
-    const a = idleAsset(k, mkId('prop.flora.bloom'), 'prop.flora.bloom', 'Pohon Sakura', 'vegetation', 'prop', [
-      { part: 'canopy1', axis: 'rotZ', amp: 0.035, freq: 0.65 }, { part: 'canopy2', axis: 'rotX', amp: 0.04, freq: 0.72 }, { part: 'canopy3', axis: 'rotZ', amp: 0.038, freq: 0.6 },
-    ]);
-    out.push(fitAndGround(a, [5.6, 6.8, 5.6], { ground: true }) && a);
+    out.push(floraSwayAsset(k, mkId('prop.flora.bloom'), 'prop.flora.bloom', 'Pohon Sakura', [5.6, 6.8, 5.6], {
+      trunk1: null, trunk2: null, trunk3: null, canopy1: 'trunk1', canopy2: 'trunk2', canopy3: 'trunk3',
+    }, {
+      trunk1: { x: 0.014, z: 0.018 },
+      trunk2: { x: -0.015, z: 0.02 },
+      trunk3: { x: 0.014, z: -0.018 },
+      canopy1: { x: 0.042, z: 0.078 },
+      canopy2: { x: -0.05, z: 0.082 },
+      canopy3: { x: 0.046, z: -0.072 },
+    }));
   }
   // ---- Pohon Kanopi / Momiji ----
   {
@@ -252,10 +332,16 @@ function buildFlora(themeId: string): P[] {
     addMaple(k, 'trunk1', 'canopy1', 0.1, 0.1, 6.3, 0.3);
     addMaple(k, 'trunk2', 'canopy2', -1.75, -1.0, 4.9, -0.25);
     addMaple(k, 'trunk3', 'canopy3', 1.65, 1.05, 5.3, 0.25);
-    const a = idleAsset(k, mkId('prop.flora.canopy'), 'prop.flora.canopy', 'Pohon Kanopi', 'vegetation', 'prop', [
-      { part: 'canopy1', axis: 'rotZ', amp: 0.032, freq: 0.7 }, { part: 'canopy2', axis: 'rotX', amp: 0.036, freq: 0.62 }, { part: 'canopy3', axis: 'rotZ', amp: 0.034, freq: 0.68 },
-    ]);
-    out.push(fitAndGround(a, [5.6, 6.8, 5.6], { ground: true }) && a);
+    out.push(floraSwayAsset(k, mkId('prop.flora.canopy'), 'prop.flora.canopy', 'Pohon Kanopi', [5.6, 6.8, 5.6], {
+      trunk1: null, trunk2: null, trunk3: null, canopy1: 'trunk1', canopy2: 'trunk2', canopy3: 'trunk3',
+    }, {
+      trunk1: { x: 0.014, z: 0.018 },
+      trunk2: { x: -0.014, z: 0.02 },
+      trunk3: { x: 0.014, z: -0.018 },
+      canopy1: { x: 0.04, z: 0.074 },
+      canopy2: { x: -0.046, z: 0.078 },
+      canopy3: { x: 0.044, z: -0.07 },
+    }));
   }
   // ---- Pohon Kering (rumpun kayu mati) ----
   {
@@ -265,10 +351,13 @@ function buildFlora(themeId: string): P[] {
     addDeadTree(k, 'trunk3', 1.65, 1.05, 5.2, 0.25, 3.7);
     // batu & dahan jatuh
     k.ell('trunk2', 1.25, 0.18, -0.7, 0.34, 0.22, 0.3, C.stoneLo, { radialSegs: 7, heightSegs: 4, roughness: 0.94 });
-    const a = idleAsset(k, mkId('prop.flora.dry'), 'prop.flora.dry', 'Pohon Kering', 'vegetation', 'prop', [
-      { part: 'trunk1', axis: 'rotZ', amp: 0.012, freq: 0.5 }, { part: 'trunk2', axis: 'rotX', amp: 0.014, freq: 0.55 }, { part: 'trunk3', axis: 'rotZ', amp: 0.013, freq: 0.52 },
-    ]);
-    out.push(fitAndGround(a, [5.6, 6.0, 5.6], { ground: true }) && a);
+    out.push(floraSwayAsset(k, mkId('prop.flora.dry'), 'prop.flora.dry', 'Pohon Kering', [5.6, 6.0, 5.6], {
+      trunk1: null, trunk2: null, trunk3: null,
+    }, {
+      trunk1: { x: 0.018, z: 0.032 },
+      trunk2: { x: -0.02, z: 0.034 },
+      trunk3: { x: 0.018, z: -0.03 },
+    }, 2.8));
   }
   // ---- Pohon Rindang (kanopi melebar + sulur) ----
   {
@@ -276,10 +365,16 @@ function buildFlora(themeId: string): P[] {
     addSpreading(k, 'trunk1', 'canopy1', 0.1, 0.1, 6.4, 2.6);
     addSpreading(k, 'trunk2', 'canopy2', -1.9, -1.1, 4.7, 1.6);
     addSpreading(k, 'trunk3', 'canopy3', 1.8, 1.05, 5.0, 1.6);
-    const a = idleAsset(k, mkId('prop.flora.spreading'), 'prop.flora.spreading', 'Pohon Rindang', 'vegetation', 'prop', [
-      { part: 'canopy1', axis: 'rotZ', amp: 0.03, freq: 0.62 }, { part: 'canopy2', axis: 'rotX', amp: 0.034, freq: 0.7 }, { part: 'canopy3', axis: 'rotZ', amp: 0.032, freq: 0.66 },
-    ]);
-    out.push(fitAndGround(a, [5.6, 6.8, 5.6], { ground: true }) && a);
+    out.push(floraSwayAsset(k, mkId('prop.flora.spreading'), 'prop.flora.spreading', 'Pohon Rindang', [5.6, 6.8, 5.6], {
+      trunk1: null, trunk2: null, trunk3: null, canopy1: 'trunk1', canopy2: 'trunk2', canopy3: 'trunk3',
+    }, {
+      trunk1: { x: 0.012, z: 0.016 },
+      trunk2: { x: -0.014, z: 0.018 },
+      trunk3: { x: 0.014, z: -0.016 },
+      canopy1: { x: 0.036, z: 0.068 },
+      canopy2: { x: -0.044, z: 0.072 },
+      canopy3: { x: 0.042, z: -0.066 },
+    }));
   }
   // ---- Rumpun Bambu ----
   {
@@ -296,10 +391,12 @@ function buildFlora(themeId: string): P[] {
       k.raw('bamboo', 'cone', { x0: x, y0: 0, z0: z, x1: x + 0.05, y1: 0.72, z1: z + 0.03, rBot: 0.14, rTop: 0.035, radialSegments: 6 }, C.bambooHi, { roughness: 0.82 });
       k.torus('bamboo', x + 0.02, 0.36, z + 0.01, 0.09, 0.028, C.bambooLo, { roughness: 0.85 });
     }
-    const a = idleAsset(k, mkId('prop.flora.stalks'), 'prop.flora.stalks', 'Rumpun Bambu', 'vegetation', 'prop', [
-      { part: 'bamboo', axis: 'rotZ', amp: 0.025, freq: 0.8 }, { part: 'leaves', axis: 'rotZ', amp: 0.06, freq: 1.0 },
-    ]);
-    out.push(fitAndGround(a, [4.8, 6.4, 4.8], { ground: true }) && a);
+    out.push(floraSwayAsset(k, mkId('prop.flora.stalks'), 'prop.flora.stalks', 'Rumpun Bambu', [4.8, 6.4, 4.8], {
+      bamboo: null, leaves: 'bamboo',
+    }, {
+      bamboo: { x: 0.022, z: 0.042 },
+      leaves: { x: 0.048, z: 0.088 },
+    }, 2.1));
   }
 
   return out;
@@ -330,10 +427,12 @@ function buildGrassRocksFx(themeId: string): P[] {
       }
       k.ell('flower', x, y + 0.035, z, 0.04, 0.04, 0.04, C.goldHi, { radialSegs: 5, heightSegs: 3, roughness: 0.7 });
     }
-    const a = idleAsset(k, mkId('prop.grass.tuft'), 'prop.grass.tuft', 'Semak Kecil', 'vegetation', 'prop', [
-      { part: 'tuft', axis: 'rotZ', amp: 0.055, freq: 1.2 }, { part: 'flower', axis: 'rotZ', amp: 0.08, freq: 1.35 },
-    ]);
-    out.push(fitAndGround(a, [0.8, 0.7, 0.8], { ground: true }) && a);
+    out.push(floraSwayAsset(k, mkId('prop.grass.tuft'), 'prop.grass.tuft', 'Semak Kecil', [0.8, 0.7, 0.8], {
+      tuft: null, flower: 'tuft',
+    }, {
+      tuft: { x: 0.03, z: 0.07 },
+      flower: { x: 0.04, z: 0.09 },
+    }, 1.8));
   }
 
   // ---- Semak Tinggi (susuki) ----
@@ -354,10 +453,11 @@ function buildGrassRocksFx(themeId: string): P[] {
       // daun panjang melengkung
       k.raw('grass', 'cone', { x0: x * 0.6, y0: 0.12, z0: z * 0.6, x1: tx * 1.4 + (i % 2 ? 0.22 : -0.22), y1: h * 0.5, z1: tz * 1.4, rBot: 0.075, rTop: 0.012, radialSegments: 4 }, i % 2 ? C.moss : C.bamboo, { roughness: 0.86 });
     }
-    const a = idleAsset(k, mkId('prop.grass.tall'), 'prop.grass.tall', 'Semak Tinggi', 'vegetation', 'prop', [
-      { part: 'grass', axis: 'rotZ', amp: 0.07, freq: 1.15 },
-    ]);
-    out.push(fitAndGround(a, [0.8, 1.0, 0.8], { ground: true }) && a);
+    out.push(floraSwayAsset(k, mkId('prop.grass.tall'), 'prop.grass.tall', 'Semak Tinggi', [0.8, 1.0, 0.8], {
+      grass: null,
+    }, {
+      grass: { x: 0.04, z: 0.085 },
+    }, 1.9));
   }
 
   // ---- Batu Kecil ----

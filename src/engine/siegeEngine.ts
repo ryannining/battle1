@@ -1489,6 +1489,29 @@ export interface TreeProximityGrid {
   buckets: LandscapeTree[][];
 }
 
+export interface BloodStain {
+  wx: number;
+  wy: number;
+  wz: number;
+  size: number;
+  r: number;
+  g: number;
+  b: number;
+  a: number;
+}
+
+export interface FallenBanner {
+  squadId: string;
+  side: FactionSide;
+  wx: number;
+  wy: number;
+  wz: number;
+  fallTime: number;
+  fallWallMs?: number;
+  fallAngle: number;
+  atlasIndex: number;
+}
+
 export interface SiegeSimulation {
   battleTheme: BattleThemeId;
   map: FortressMapData;
@@ -1504,6 +1527,8 @@ export interface SiegeSimulation {
   ambientCitizens: AmbientCitizen[];
   projectiles: Projectile[];
   particles: Particle[];
+  bloodStains: BloodStain[];
+  fallenBanners: FallenBanner[];
   orderPings: { wx: number; wy: number; life: number; maxLife: number; isAttack: boolean }[];
   weather: WeatherType;
   timeOfDay: TimeOfDay;
@@ -1541,6 +1566,8 @@ export interface SiegeSimulation {
   fogOfWar?: boolean;
   /** Ryan 26 Des: true = mayat tidak hilang karena umur dan tidak pudar. undefined = perilaku lama. */
   keepCorpses?: boolean;
+  /** true = percikan & bercak darah aktif (default true). false = nonaktifkan efek darah. */
+  gore?: boolean;
   /** Jumlah frame klip attack asli per unit|side (disinkronkan atlas via syncAttackClipFrames). */
   attackClipFrames?: Record<string, number>;
   tempVisionZones: { wx: number; wy: number; radius: number; ttl: number }[];
@@ -3638,6 +3665,33 @@ function killSoldierWithImpact(
   const dx = dist > 0.05 ? dx0 / dist : Math.cos(fallbackAng);
   const dy = dist > 0.05 ? dy0 / dist : Math.sin(fallbackAng);
   const isSiege = UNIT_DEFINITIONS[victim.unitType].category === 'siege';
+
+  // If the entire squad has just been wiped out, drop its regimental banner on the ground permanently.
+  const victimSquad = sim.squads.find((q) => q.id === victim.squadId);
+  if (victimSquad && !victimSquad.isScoutSquad) {
+    let anyAliveInSquad = false;
+    for (let i = 0; i < sim.soldiers.length; i++) {
+      const m = sim.soldiers[i];
+      if (m.alive && m.squadId === victim.squadId) {
+        anyAliveInSquad = true;
+        break;
+      }
+    }
+    if (!anyAliveInSquad && !sim.fallenBanners.some((fb) => fb.squadId === victim.squadId)) {
+      const dirSign = Math.abs(dx) > 0.08 ? (dx >= 0 ? 1 : -1) : (Math.random() < 0.5 ? 1 : -1);
+      sim.fallenBanners.push({
+        squadId: victimSquad.id,
+        side: victimSquad.side,
+        wx: victim.wx,
+        wy: victim.wy,
+        wz: sampleHeightAt(sim.landscape, victim.wx, victim.wy),
+        fallTime: sim.timeAccumulator,
+        fallWallMs: Date.now(),
+        fallAngle: dirSign * (1.16 + Math.random() * 0.22),
+        atlasIndex: sim.sideAtlasIndex?.[victimSquad.side] ?? 0,
+      });
+    }
+  }
   // Ryan 21 Des 2026 — Fisika terpental mayat: impulse serangan (kg·m/s) vs massa
   // korban (kg, stats.massKg dari volume voxel + perlengkapan). Δv fisik = I/m,
   // lalu gameifikasi monoton (sqrt + cap) supaya rentang panah ↔ batu trebuchet
@@ -3733,7 +3787,32 @@ function killSoldierWithImpact(
   victim.deathZ = 0.5;
   soundFX.playDeathCry(heavyImpact ? 1.05 : 0.85);
 
-  if (bloodScale > 0 && sim.particles.length < 750) {
+  if (!isSiege && sim.gore !== false && bloodScale > 0) {
+    // Persistent ground blood stains: 2-4 tiny semi-transparent squares with randomized red tones around fallen soldier.
+    const stainCount = 2 + Math.floor(Math.random() * 3);
+    const stainCx = victim.wx + dx * 0.7;
+    const stainCy = victim.wy + dy * 0.7;
+    const stainScale = Math.min(1.5, Math.max(0.7, bloodScale));
+    for (let k = 0; k < stainCount; k++) {
+      const ang = Math.random() * Math.PI * 2;
+      const distR = 0.5 + Math.random() * 2.2;
+      const sx = stainCx + Math.cos(ang) * distR;
+      const sy = stainCy + Math.sin(ang) * distR;
+      const redTone = Math.random();
+      sim.bloodStains.push({
+        wx: sx,
+        wy: sy,
+        wz: sampleHeightAt(sim.landscape, sx, sy),
+        size: (0.4 + Math.random() * 0.4) * stainScale,
+        r: 0.26 + redTone * 0.56,
+        g: 0.01 + Math.random() * (redTone > 0.65 ? 0.055 : 0.03),
+        b: 0.01 + Math.random() * 0.038,
+        a: 0.34 + Math.random() * 0.22,
+      });
+    }
+  }
+
+  if (sim.gore !== false && bloodScale > 0 && sim.particles.length < 750) {
     const baseDroplets = heavyImpact ? 5 : 3;
     const droplets = Math.min(15, Math.max(1, Math.round(baseDroplets * bloodScale)));
     for (let b = 0; b < droplets; b++) {
@@ -4477,6 +4556,9 @@ export function createInitialSiegeSimulation(
     ambientCitizens,
     projectiles: [],
     particles: [],
+    bloodStains: [],
+    fallenBanners: [],
+    gore: true,
     orderPings: [],
     weather,
     timeOfDay,
@@ -12381,26 +12463,65 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
   sim.attackerAlive = atk;
   sim.defenderAlive = def;
 
-  // Compact expired invisible corpses periodically so long sieges don't accumulate thousands of dead objects
-  if (!sim.keepCorpses && sim.tick % 120 === 0 && sim.soldiers.length > 0) {
-    let writeIdx = 0;
+  // Compact expired corpses and randomly prune excess settled corpses above 1000 (instead of stopping corpse rendering)
+  if ((sim.tick % 15 === 0 || sim.soldiers.length > 1050) && sim.soldiers.length > 0) {
+    const MAX_CORPSES = 1000;
     const nowAcc = sim.timeAccumulator;
+    const expireCheck = !sim.keepCorpses;
+    let totalCorpses = 0;
+    const settledCorpses: number[] = [];
+    let expiredCount = 0;
     for (let i = 0; i < sim.soldiers.length; i++) {
       const s = sim.soldiers[i];
-      if (
-        !s.alive &&
-        nowAcc - s.deathTime > 30 &&
+      if (s.alive) continue;
+      const isSettled =
         !s.deathVx &&
         !s.deathVy &&
         (s.deathZ ?? 0) <= 0 &&
-        (s.deathVz ?? 0) === 0
-      ) {
+        (s.deathVz ?? 0) === 0;
+      if (expireCheck && isSettled && nowAcc - s.deathTime > 30) {
+        expiredCount++;
         continue;
       }
-      if (writeIdx !== i) sim.soldiers[writeIdx] = s;
-      writeIdx++;
+      totalCorpses++;
+      if (isSettled && nowAcc - s.deathTime >= 0.6) {
+        settledCorpses.push(i);
+      }
     }
-    sim.soldiers.length = writeIdx;
+    const excess = totalCorpses - MAX_CORPSES;
+    if (expiredCount > 0 || excess > 0) {
+      let dropSet: Set<number> | null = null;
+      if (excess > 0 && settledCorpses.length > 0) {
+        dropSet = new Set<number>();
+        const toDrop = Math.min(excess, settledCorpses.length);
+        for (let k = 0; k < toDrop; k++) {
+          const pick = k + Math.floor(Math.random() * (settledCorpses.length - k));
+          const chosenIdx = settledCorpses[pick];
+          settledCorpses[pick] = settledCorpses[k];
+          dropSet.add(chosenIdx);
+        }
+      }
+      let writeIdx = 0;
+      for (let i = 0; i < sim.soldiers.length; i++) {
+        const s = sim.soldiers[i];
+        if (!s.alive) {
+          if (dropSet?.has(i)) continue;
+          if (
+            expireCheck &&
+            nowAcc - s.deathTime > 30 &&
+            !s.deathVx &&
+            !s.deathVy &&
+            (s.deathZ ?? 0) <= 0 &&
+            (s.deathVz ?? 0) === 0
+          ) {
+            continue;
+          }
+        }
+        if (writeIdx !== i) sim.soldiers[writeIdx] = s;
+        writeIdx++;
+      }
+      sim.soldiers.length = writeIdx;
+    }
   }
 
   for (const f of sim.factions) {
@@ -12609,6 +12730,8 @@ export function createBalanceLabSimulation(opts: {
   sim.ambientCitizens = [];
   sim.projectiles = [];
   sim.particles = [];
+  sim.bloodStains = [];
+  sim.fallenBanners = [];
   sim.orderPings = [];
   sim.productionQueue = [];
   sim.logs = [];
@@ -12971,6 +13094,7 @@ export function buildWebGLFrameData(
       unitCasterShadow: !key.startsWith('tree_') && !key.startsWith('struct_'),
     });
   };
+  const groundRects: { x: number; y: number; w: number; h: number; r: number; g: number; b: number; a: number; isProj?: boolean; blendMode?: ProjectileBlendMode; circle?: boolean }[] = [];
   const rects: { x: number; y: number; w: number; h: number; r: number; g: number; b: number; a: number; isProj?: boolean; blendMode?: ProjectileBlendMode; circle?: boolean }[] = [];
   const lines: LineDrawItem[] = [];
   const projLines: LineDrawItem[] = [];
@@ -13222,26 +13346,47 @@ export function buildWebGLFrameData(
     }
   }
 
-  // 3. Living & Fallen Soldiers (4 angles x 4 states) + Siege Machines + Faction Palette Tint
-  let corpseCount = 0;
+  // 2b. Persistent Soldier Blood Stains (2-4 small ground squares per fallen soldier)
   const skipFogCheck = Boolean(sim.sandboxMode || sim.fogOfWar === false);
+  if (sim.gore !== false && sim.bloodStains.length > 0) {
+    for (let bi = 0; bi < sim.bloodStains.length; bi++) {
+      const st = sim.bloodStains[bi];
+      const bFlatX = (st.wx - st.wy) * 1.12;
+      if (bFlatX < camX - 16 || bFlatX > camX + viewWorldW + 16) continue;
+      const bFlatY = (st.wx + st.wy) * 0.56;
+      if (bFlatY < camY - 24 || bFlatY > camY + viewWorldH + 64) continue;
+      const isoY = bFlatY - st.wz * 1.25;
+      if (isoY < camY - 16 || isoY > camY + viewWorldH + 16) continue;
+      const fogV = skipFogCheck ? 255 : sampleFogAt(sim, st.wx, st.wy);
+      if (!skipFogCheck && fogV < 80) continue;
+      const fogMul = fogV < 180 ? 0.65 : 1.0;
+      const sz = Math.max(0.75, st.size * zoom);
+      groundRects.push({
+        x: (bFlatX - camX) * zoom - sz * 0.5,
+        y: (isoY - camY) * zoom - sz * 0.5,
+        w: sz,
+        h: sz,
+        r: st.r * fogMul,
+        g: st.g * fogMul,
+        b: st.b * fogMul,
+        a: st.a,
+        circle: false,
+      });
+    }
+  }
+
+  // 3. Living & Fallen Soldiers (4 angles x 4 states) + Siege Machines + Faction Palette Tint
   for (let i = 0; i < sim.soldiers.length; i++) {
     const s = sim.soldiers[i];
     const isSiegeUnit = UNIT_DEFINITIONS[s.unitType].category === 'siege';
     let corpseAlpha = 1;
-    if (!s.alive) {
-      if (sim.keepCorpses) {
-        if (corpseCount > 700) continue;
-        corpseCount++;
-      } else {
-        const deadAge = sim.timeAccumulator - s.deathTime;
-        const maxCorpseAge = isSiegeUnit ? 24 : 28;
-        const fadeStart = maxCorpseAge - 6;
-        if (corpseCount > 700 || deadAge > maxCorpseAge) continue;
-        corpseCount++;
-        if (deadAge > fadeStart) {
-          corpseAlpha = Math.max(0, 1 - (deadAge - fadeStart) / 6);
-        }
+    if (!s.alive && !sim.keepCorpses) {
+      const deadAge = sim.timeAccumulator - s.deathTime;
+      const maxCorpseAge = isSiegeUnit ? 24 : 28;
+      const fadeStart = maxCorpseAge - 6;
+      if (deadAge > maxCorpseAge) continue;
+      if (deadAge > fadeStart) {
+        corpseAlpha = Math.max(0, 1 - (deadAge - fadeStart) / 6);
       }
     }
     const flatIsoX = (s.wx - s.wy) * 1.12;
@@ -13720,6 +13865,73 @@ export function buildWebGLFrameData(
     }
   }
 
+  // 4b. Persistent Fallen Squad Banners lying on the ground after squad wipeout
+  if (sim.fallenBanners.length > 0) {
+    for (let fi = 0; fi < sim.fallenBanners.length; fi++) {
+      const fb = sim.fallenBanners[fi];
+      const flatIsoX = (fb.wx - fb.wy) * 1.12;
+      if (flatIsoX < camX - 40 || flatIsoX > camX + viewWorldW + 40) continue;
+      const flatIsoY = (fb.wx + fb.wy) * 0.56;
+      if (flatIsoY < camY - 60 || flatIsoY > camY + viewWorldH + 120) continue;
+      const fogV = skipFogCheck ? 255 : sampleFogAt(sim, fb.wx, fb.wy);
+      if (!skipFogCheck && !isPlayerTeam(sim, fb.side) && fogV < 80) continue;
+      const isoX = flatIsoX;
+      const isoY = flatIsoY - fb.wz * 1.25;
+      if (isoY < camY - 40 || isoY > camY + viewWorldH + 40) continue;
+      const bAtlasIdx = fb.atlasIndex > 0 && extraAtlases && extraAtlases[fb.atlasIndex - 1]
+        ? fb.atlasIndex
+        : resolveSideAtlasIdx(fb.side);
+      const bAtlas = atlasFromIdx(bAtlasIdx);
+      const b = bAtlas.getBannerSprite(fb.side, 0);
+      const bTint = getFaction(sim, fb.side).bannerTint;
+      const simAge = Math.max(0, sim.timeAccumulator - fb.fallTime);
+      const matchFrozen = sim.winner !== null || (sim.sandboxMode && sim.sandboxStopped === true);
+      const wallAge = !sim.paused && fb.fallWallMs !== undefined
+        ? Math.max(0, (Date.now() - fb.fallWallMs) * 0.001)
+        : 0;
+      const effectiveAge = matchFrozen
+        ? Math.max(simAge, sim.paused ? 0.32 : Math.max(0.08, wallAge))
+        : simAge;
+      const fallT = Math.min(1, effectiveAge / 0.32);
+      const easeFall = 0.25 + 0.75 * (1 - (1 - fallT) * (1 - fallT));
+      const rot = fb.fallAngle * easeFall;
+      const fFog = !skipFogCheck && fogV < 180 ? 0.65 : 1.0;
+      const groundShade = 0.82 * fFog;
+      const gsz = Math.max(2, Math.round(2.6 * zoom));
+      groundRects.push({
+        x: (isoX - camX) * zoom - gsz * 0.6,
+        y: (isoY - camY) * zoom - gsz * 0.35,
+        w: gsz * 1.4,
+        h: gsz * 0.8,
+        r: 0.05,
+        g: 0.04,
+        b: 0.03,
+        a: 0.42 * fFog,
+        circle: false,
+      });
+      sprites.push({
+        sortY: isoY - 1020,
+        depth: isoY + fb.wz * 1.70 - 0.32,
+        x: isoX - b.w * b.anchorX + 1.5,
+        y: isoY - b.h * b.anchorY - 1.5,
+        w: b.w,
+        h: b.h * 0.88,
+        u0: b.u0,
+        v0: b.v0,
+        u1: b.u1,
+        v1: b.v1,
+        tintR: bTint[0] * groundShade,
+        tintG: bTint[1] * groundShade,
+        tintB: bTint[2] * groundShade,
+        tintA: 1,
+        emissive: 0,
+        floor: true,
+        rot,
+        atlasIndex: bAtlasIdx,
+      });
+    }
+  }
+
   // 4c. Player Rally Point Flag (Gold/Cyan Beacon Ring + Flagpole + Waving Banner)
   // Hidden in Balance Lab: each squad gets its own rally marker below instead.
   if (!sim.sandboxMode) {
@@ -14081,7 +14293,7 @@ export function buildWebGLFrameData(
     }
   }
 
-  return { shadows, sprites, rects, lines, projLines, torchesWorld };
+  return { shadows, sprites, groundRects, rects, lines, projLines, torchesWorld };
 }
 
 // ===== SANDBOX COMPAT (23 Des 2026) =====
@@ -14163,6 +14375,8 @@ export function createCustomSandboxSimulation(opts: {
   // Start with a completely blank battlefield (no auto-spawned fog scouts, no default structures)
   sim.squads = [];
   sim.soldiers = [];
+  sim.bloodStains = [];
+  sim.fallenBanners = [];
   sim.scoutRespawnTimers = [0, 0, 0];
   if (!opts.structures || opts.structures.length === 0) {
     sim.structures = [];

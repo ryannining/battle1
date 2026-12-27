@@ -14,7 +14,7 @@ export interface VoxelLightDef {
 export interface VoxelAnimationClip {
   duration?: number;
   loop?: boolean;
-  tracks: Record<string, Array<[number, number[]?, number[]?]>>;
+  tracks: Record<string, Array<[number, number[]?, number[]?, (boolean | { visible?: boolean })?]>>;
 }
 
 export interface VoxelAsset {

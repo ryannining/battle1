@@ -17,6 +17,7 @@ export interface V4AnimKeyframe {
   t: number;
   rot: Vec3;
   pos: Vec3;
+  visible?: boolean;
 }
 
 export interface V4AnimClip {
@@ -105,6 +106,7 @@ const CANON_PARENTS: Record<string, string> = {
   wingL: 'torso',
   wingR: 'torso',
   weaponR: 'forearmR',
+  weaponEx: 'weaponR',
   shieldL: 'forearmL',
   legL: 'pelvis',
   shinL: 'legL',
@@ -1439,17 +1441,22 @@ export class V4MeshRenderer {
     this.animations = {};
     if (voxelAnims) {
       for (const [clipName, rawClip] of Object.entries(voxelAnims)) {
-        const rc = rawClip as { duration?: number; loop?: boolean; tracks?: Record<string, Array<[number, number[]?, number[]?]>> };
+        const rc = rawClip as { duration?: number; loop?: boolean; tracks?: Record<string, Array<[number, number[]?, number[]?, (boolean | { visible?: boolean })?]>> };
         if (!rc?.tracks) continue;
         const tracks: Record<string, V4AnimKeyframe[]> = {};
         for (const [pName, kfs] of Object.entries(rc.tracks)) {
           if (!Array.isArray(kfs) || !kfs.length) continue;
-          tracks[pName] = kfs.map((k) => ({
-            t: k[0] ?? 0,
-            rot: [k[1]?.[0] ?? 0, k[1]?.[1] ?? 0, k[1]?.[2] ?? 0],
-            // Voxel pos offset is in 0.1m units
-            pos: [(k[2]?.[0] ?? 0) * 0.1, (k[2]?.[1] ?? 0) * 0.1, (k[2]?.[2] ?? 0) * 0.1],
-          }));
+          tracks[pName] = kfs.map((k) => {
+            const vRaw = k[3];
+            const visible = vRaw === false || (vRaw && typeof vRaw === 'object' && vRaw.visible === false) ? false : true;
+            return {
+              t: k[0] ?? 0,
+              rot: [k[1]?.[0] ?? 0, k[1]?.[1] ?? 0, k[1]?.[2] ?? 0],
+              // Voxel pos offset is in 0.1m units
+              pos: [(k[2]?.[0] ?? 0) * 0.1, (k[2]?.[1] ?? 0) * 0.1, (k[2]?.[2] ?? 0) * 0.1],
+              visible,
+            };
+          });
         }
         this.animations[clipName] = {
           duration: Math.max(0.05, rc.duration || 1.2),
@@ -1462,8 +1469,8 @@ export class V4MeshRenderer {
     this.isReady = this.parts.length > 0;
   }
 
-  private sampleTrack(clipName: string, timeSec: number): Map<string, { rot: Vec3; pos: Vec3 }> {
-    const out = new Map<string, { rot: Vec3; pos: Vec3 }>();
+  private sampleTrack(clipName: string, timeSec: number): Map<string, { rot: Vec3; pos: Vec3; visible: boolean }> {
+    const out = new Map<string, { rot: Vec3; pos: Vec3; visible: boolean }>();
     const clip = this.animations[clipName];
     if (!clip) return out;
     const rawT = timeSec / Math.max(0.01, clip.duration);
@@ -1478,13 +1485,30 @@ export class V4MeshRenderer {
           break;
         }
       }
-      const f = Math.max(0, Math.min(1, (tNorm - a.t) / Math.max(1e-5, b.t - a.t)));
+      const span = b.t - a.t;
+      const f = span > 1e-5 ? Math.max(0, Math.min(1, (tNorm - a.t) / span)) : 0;
+      const visKey = f >= 0.5 ? b : a;
       out.set(partName, {
         rot: [a.rot[0] + (b.rot[0] - a.rot[0]) * f, a.rot[1] + (b.rot[1] - a.rot[1]) * f, a.rot[2] + (b.rot[2] - a.rot[2]) * f],
         pos: [a.pos[0] + (b.pos[0] - a.pos[0]) * f, a.pos[1] + (b.pos[1] - a.pos[1]) * f, a.pos[2] + (b.pos[2] - a.pos[2]) * f],
+        visible: visKey.visible !== false,
       });
     }
     return out;
+  }
+
+  private isPartHierarchyVisible(name: string, trackPose: Map<string, { visible: boolean }>, visiting = new Set<string>()): boolean {
+    if (visiting.has(name)) return true;
+    const pose = trackPose.get(name);
+    if (pose && pose.visible === false) return false;
+    const part = this.partMap.get(name);
+    const vbone = part ? undefined : this.virtualBones.get(name);
+    const parentRaw = part ? part.parent : vbone?.parent;
+    if (!parentRaw || (!this.partMap.has(parentRaw) && !this.virtualBones.has(parentRaw))) return true;
+    visiting.add(name);
+    const parentVis = this.isPartHierarchyVisible(parentRaw, trackPose, visiting);
+    visiting.delete(name);
+    return parentVis;
   }
 
   render(yawDeg: number, animName: string, timeSec: number, opts: V4RenderOptions): void {
@@ -1581,7 +1605,7 @@ export class V4MeshRenderer {
     const uBoneTrans = gl.getUniformLocation(this.prog, 'uBoneTrans');
 
     for (const part of this.parts) {
-      if (!part.vao) continue;
+      if (!part.vao || !this.isPartHierarchyVisible(part.name, trackPose)) continue;
       const { R, t } = computeBone(part.name);
       const rCM = new Float32Array([R[0], R[3], R[6], R[1], R[4], R[7], R[2], R[5], R[8]]);
       gl.uniformMatrix3fv(uBoneRot, false, rCM);
@@ -1745,13 +1769,18 @@ export class V4MeshRenderer {
     // ShadowOnly (gshadow) ikut PT bila groundAlphaOnly diminta — supaya bayangan sama dengan preview.
     if (opts.usePT !== false && (!fo?.shadowOnly || opts.groundAlphaOnly) && this.pt?.supported) {
       const liftY = opts.liftY ?? 0;
+      const visibleParts: PartGeo[] = [];
       let totalVerts = 0;
-      for (const part of this.parts) totalVerts += part.vertCount;
+      for (const part of this.parts) {
+        if (!this.isPartHierarchyVisible(part.name, trackPose)) continue;
+        visibleParts.push(part);
+        totalVerts += part.vertCount;
+      }
       const posed = new Float32Array(totalVerts * 13);
       let cursor = 0;
       let mnX = Infinity, mnY = Infinity, mnZ = Infinity;
       let mxX = -Infinity, mxY = -Infinity, mxZ = -Infinity;
-      for (const part of this.parts) {
+      for (const part of visibleParts) {
         const { R, t } = computeBone(part.name);
         for (let i = 0; i < part.vertCount; i++) {
           const i3 = i * 3, i4 = i * 4;
@@ -1771,6 +1800,10 @@ export class V4MeshRenderer {
           posed[o + 9] = part.mat[i4]; posed[o + 10] = part.mat[i4 + 1]; posed[o + 11] = part.mat[i4 + 2]; posed[o + 12] = part.mat[i4 + 3];
           cursor++;
         }
+      }
+      if (!Number.isFinite(mnX)) {
+        mnX = -0.1; mnY = 0; mnZ = -0.1;
+        mxX = 0.1; mxY = 0.2; mxZ = 0.1;
       }
       if (this.canvas.width !== wSS || this.canvas.height !== hSS) {
         this.canvas.width = wSS;
@@ -1940,7 +1973,7 @@ export class V4MeshRenderer {
       const suBoneRot = gl.getUniformLocation(this.shadowProg!, 'uBoneRot');
       const suBoneTrans = gl.getUniformLocation(this.shadowProg!, 'uBoneTrans');
       for (const part of this.parts) {
-        if (!part.vao) continue;
+        if (!part.vao || !this.isPartHierarchyVisible(part.name, trackPose)) continue;
         const { R, t } = computeBone(part.name);
         const rCM = new Float32Array([R[0], R[3], R[6], R[1], R[4], R[7], R[2], R[5], R[8]]);
         gl.uniformMatrix3fv(suBoneRot, false, rCM);
@@ -2012,7 +2045,7 @@ export class V4MeshRenderer {
       const uBoneRot = gl.getUniformLocation(this.prog, 'uBoneRot');
       const uBoneTrans = gl.getUniformLocation(this.prog, 'uBoneTrans');
       for (const part of this.parts) {
-        if (!part.vao) continue;
+        if (!part.vao || !this.isPartHierarchyVisible(part.name, trackPose)) continue;
         const { R, t } = computeBone(part.name);
         const rCM = new Float32Array([R[0], R[3], R[6], R[1], R[4], R[7], R[2], R[5], R[8]]);
         gl.uniformMatrix3fv(uBoneRot, false, rCM);

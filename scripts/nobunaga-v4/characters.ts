@@ -297,7 +297,7 @@ export function parentsFor(parts: P[], mounted = false): Record<string, string |
     pelvis: mounted ? 'horseBody' : null, torso: 'pelvis', head: 'torso',
     armL: 'torso', forearmL: 'armL', armR: 'torso', forearmR: 'armR',
     legL: 'pelvis', shinL: 'legL', legR: 'pelvis', shinR: 'legR',
-    shieldL: 'forearmL', weaponR: 'forearmR', cape: 'torso', banner: 'torso', backpack: 'torso',
+    shieldL: 'forearmL', weaponR: 'forearmR', weaponEx: 'weaponR', cape: 'torso', banner: 'torso', backpack: 'torso',
     horseBody: null, horseNeck: 'horseBody', horseHead: 'horseNeck', horseTail: 'horseBody',
     mountLegFL: 'horseBody', mountLegFR: 'horseBody', mountLegBL: 'horseBody', mountLegBR: 'horseBody',
   };
@@ -464,8 +464,8 @@ export function addTeppo(k: NobuKit, hand: Pt, len = 1.18, o: { fire?: boolean; 
     for (const sx of [-1, 1]) k.cylBetween('weaponR', x, y - 0.02, z + len - 0.12, x + sx * 0.14, y - 0.4, z + len + 0.32, 0.035, 0.035, C.woodLo, { radialSegments: 6, roughness: 0.8 });
   }
   if (o.fire) {
-    k.raw('weaponR', 'cone', { x0: x, y0: y + 0.02, z0: z + len + 0.04, x1: x, y1: y + 0.02, z1: z + len + 0.42, rBot: 0.09, rTop: 0.035, radialSegments: 7 }, C.fire, { emissive: true, emissiveIntensity: 2.1, roughness: 0.6 });
-    k.ell('weaponR', x, y + 0.05, z + len + 0.16, 0.12, 0.1, 0.18, C.fireHi, { radialSegs: 7, heightSegs: 4, emissive: true, emissiveIntensity: 2.2, roughness: 0.5 });
+    k.raw('weaponEx', 'cone', { x0: x, y0: y + 0.02, z0: z + len + 0.04, x1: x, y1: y + 0.02, z1: z + len + 0.42, rBot: 0.09, rTop: 0.035, radialSegments: 7 }, C.fire, { emissive: true, emissiveIntensity: 2.1, roughness: 0.6 });
+    k.ell('weaponEx', x, y + 0.05, z + len + 0.16, 0.12, 0.1, 0.18, C.fireHi, { radialSegs: 7, heightSegs: 4, emissive: true, emissiveIntensity: 2.2, roughness: 0.5 });
   }
 }
 
@@ -478,10 +478,10 @@ export function addHandCannon(k: NobuKit, hand: Pt): void {
   for (const dz of [0.3, 0.52]) k.cylBetween('weaponR', x, y + 0.02, z + dz - 0.03, x, y + 0.02, z + dz + 0.03, 0.135, 0.135, C.goldLo, { radialSegments: 10, metalness: 0.6 });
   k.box('weaponR', x, y + 0.09, z + 0.3, 0.08, 0.08, 0.16, C.gold, { bevel: 0.02, metalness: 0.6, roughness: 0.4 });
   k.tube('weaponR', [[x, y + 0.11, z + 0.36, 0.035], [x + 0.06, y + 0.19, z + 0.42, 0.035], [x + 0.04, y + 0.24, z + 0.48, 0.035]], C.woodPale, { radialSegments: 5 });
-  // api menyembur dari mulut
-  k.raw('weaponR', 'cone', { x0: x, y0: y + 0.02, z0: z + 0.9, x1: x, y1: y + 0.06, z1: z + 1.36, rBot: 0.15, rTop: 0.04, radialSegments: 7 }, C.fire, { emissive: true, emissiveIntensity: 2.2, roughness: 0.55 });
-  k.ell('weaponR', x, y + 0.06, z + 1.06, 0.17, 0.14, 0.24, C.fireHi, { radialSegs: 8, heightSegs: 4, emissive: true, emissiveIntensity: 2.3, roughness: 0.5 });
-  for (const sx of [-1, 1]) k.raw('weaponR', 'cone', { x0: x + sx * 0.08, y0: y + 0.2, z0: z + 0.96, x1: x + sx * 0.2, y1: y + 0.36, z1: z + 1.14, rBot: 0.06, rTop: 0.025, radialSegments: 5 }, C.fire, { emissive: true, emissiveIntensity: 2.0 });
+  // api menyembur dari mulut -> part terpisah weaponEx (menginduk ke weaponR, default hide)
+  k.raw('weaponEx', 'cone', { x0: x, y0: y + 0.02, z0: z + 0.9, x1: x, y1: y + 0.06, z1: z + 1.36, rBot: 0.15, rTop: 0.04, radialSegments: 7 }, C.fire, { emissive: true, emissiveIntensity: 2.2, roughness: 0.55 });
+  k.ell('weaponEx', x, y + 0.06, z + 1.06, 0.17, 0.14, 0.24, C.fireHi, { radialSegs: 8, heightSegs: 4, emissive: true, emissiveIntensity: 2.3, roughness: 0.5 });
+  for (const sx of [-1, 1]) k.raw('weaponEx', 'cone', { x0: x + sx * 0.08, y0: y + 0.2, z0: z + 0.96, x1: x + sx * 0.2, y1: y + 0.36, z1: z + 1.14, rBot: 0.06, rTop: 0.025, radialSegments: 5 }, C.fire, { emissive: true, emissiveIntensity: 2.0 });
 }
 
 export function addStaff(k: NobuKit, hand: Pt): void {
@@ -592,6 +592,21 @@ export function bipedClips(parts: P[], attack: AttackKind): Clip[] {
     { t: 0.5, rootPos: p3(0, -0.3, -0.12), parts: { pelvis: [-0.55, 0, 0.12], torso: [-0.42, 0.2, 0.15], head: [-0.35, -0.15, -0.2], armL: [-0.9, 0, 0.55], forearmL: [-0.3, 0, 0], armR: [-0.65, 0, -0.55], forearmR: [-0.25, 0, 0], weaponR: [0.3, 0, 0], shieldL: [-0.2, 0, 0.2], legL: [0.4, 0, 0], shinL: [0.45, 0, 0], legR: [0.25, 0, 0], shinR: [0.35, 0, 0], cape: [0.3, 0, 0.1], banner: [0.1, 0, 0.1] } },
     { t: 1.0, rootPos: p3(0, -0.84, -0.24), parts: { pelvis: [-1.52, 0, 0.06], torso: [-0.08, 0.05, 0.04], head: [-0.05, 0.25, -0.15], armL: [-0.15, 0, 1.05], forearmL: [-0.2, 0, 0], armR: [-0.1, 0, -0.95], forearmR: [-0.15, 0, 0], weaponR: [0.85, 0.35, 0], shieldL: [-0.35, 0, 0.5], legL: [0.1, 0, 0.18], shinL: [0.12, 0, 0], legR: [0.05, 0, -0.16], shinR: [0.08, 0, 0], cape: [0.2, 0, 0.3], banner: [0.4, 0, 0.2] } },
   ]);
+
+  if (parts.some((p) => p.part === 'weaponEx')) {
+    for (const clip of [rest, move, death]) {
+      for (const kf of clip.keyframes) {
+        kf.hiddenParts = ['weaponEx'];
+      }
+    }
+    attackClip.keyframes.forEach((kf, idx) => {
+      if (idx === 2) {
+        kf.partsVisible = { weaponEx: true };
+      } else {
+        kf.hiddenParts = ['weaponEx'];
+      }
+    });
+  }
 
   return [rest, move, attackClip, death];
 }
@@ -806,6 +821,10 @@ export function buildCharacters(themeId: string): P[] {
     const k = new NobuKit();
     const h = buildHumanoid(k, { armor: 'dark', headgear: 'jingasa', stance: 'gun', jingasaColor: C.lacquerLo });
     addHandCannon(k, h.pts.handR);
+    h.bones.weaponEx = {
+      parent: 'weaponR',
+      pivot: [h.pts.handR[0], h.pts.handR[1] + 0.02, h.pts.handR[2] + 0.9],
+    };
     k.box('pelvis', -0.24, 0.92, 0.02, 0.14, 0.17, 0.17, C.woodLo, { bevel: 0.03, roughness: 0.8 });
     for (let i = 0; i < 3; i++) k.ell('pelvis', -0.24, 0.98, 0.06, 0.06, 0.07, 0.06, C.iron, { radialSegs: 6, heightSegs: 4, metalness: 0.5 });
     const asset = finishCharacter(k, mkId('char.explosive_ranged'), 'char.explosive_ranged', 'Penembak Api / Peledak', 'rifle', h.bones, bipedClips(k.parts, 'rifle'));

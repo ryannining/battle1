@@ -19,8 +19,11 @@ import {
   Swords,
   Box,
   Boxes,
+  ChevronDown,
+  ChevronUp,
   Hammer,
   ScanSearch,
+  SlidersHorizontal,
   Wind,
   Wrench,
 } from 'lucide-react';
@@ -290,6 +293,8 @@ export default function App() {
   const islandFileRef = useRef<HTMLInputElement | null>(null);
   // Launch: bagian Pengaturan di menu utama (collapsed secara default).
   const [launchSettingsOpen, setLaunchSettingsOpen] = useState(false);
+  const [advancedSetupOpen, setAdvancedSetupOpen] = useState(false);
+  const [toolsOpen, setToolsOpen] = useState(false);
   const [voxelThemes, setVoxelThemes] = useState<VoxelThemeSummary[]>([
     { id: 'kerajaan_nobunaga', name: 'Kerajaan Nobunaga', updatedAt: 0, entryCount: 45 },
   ]);
@@ -847,10 +852,10 @@ export default function App() {
 
   return (
     <AppErrorBoundary>
-      <div className="w-screen h-dvh overflow-hidden bg-[var(--ui-bg)] text-[var(--ui-text)]">
+      <div className="w-full h-dvh overflow-hidden bg-[var(--ui-bg)] text-[var(--ui-text)]">
         {/* 1. OFFLINE TWIN-FORTRESS SKIRMISH SETUP */}
         {screen === 'TITLE_MENU' && (
-          <div className="relative w-full h-full flex flex-col justify-between p-5 bg-[var(--ui-bg)] overflow-y-auto">
+          <div className="relative w-full h-full flex flex-col gap-3 sm:gap-4 p-3 sm:p-5 bg-[var(--ui-bg)] overflow-y-auto overflow-x-hidden">
             {LAUNCH_MODE && (
               <>
                 <div
@@ -868,14 +873,14 @@ export default function App() {
               }}
             />
 
-            {/* Header: judul + Layar Penuh + Bahasa dalam satu panel di atas panel game */}
+            {/* Header: judul + Layar Penuh + Bahasa — wrap rapi tanpa overflow horizontal */}
             <header
-              className={`relative z-10 max-w-6xl w-full mx-auto imperial-panel rounded-sm flex items-center justify-between gap-4 ${LAUNCH_MODE ? 'px-3 py-2' : 'px-4 py-3'}`}
+              className={`relative z-10 max-w-6xl w-full mx-auto imperial-panel rounded-sm flex flex-wrap items-center justify-between gap-2.5 ${LAUNCH_MODE ? 'px-3 py-2' : 'px-3.5 py-2.5 sm:px-4 sm:py-3'}`}
               style={LAUNCH_MODE ? { background: 'rgba(24, 17, 11, 0.78)', backdropFilter: 'blur(2px)' } : undefined}
             >
-              <div className="flex items-center gap-3">
+              <div className="flex items-center gap-2.5 min-w-0 flex-1">
                 <span
-                  className={`w-9 h-9 flex items-center justify-center rounded-sm border font-display text-sm font-bold ${
+                  className={`w-9 h-9 shrink-0 flex items-center justify-center rounded-sm border font-display text-sm font-bold ${
                     battleTheme === 'wars_on_mars'
                       ? 'bg-[#6B1C16] border-[#F97316] text-[#FDE68A]'
                       : battleTheme === 'grand_kingdom'
@@ -891,30 +896,30 @@ export default function App() {
                     <Swords className="w-5 h-5" />
                   )}
                 </span>
-                <div>
-                  <h1 className={`font-display font-bold text-[#F5DFAD] leading-tight whitespace-nowrap ${LAUNCH_MODE ? 'text-base' : 'text-lg'}`}>
+                <div className="min-w-0">
+                  <h1 className={`font-display font-bold text-[#F5DFAD] leading-tight break-words ${LAUNCH_MODE ? 'text-base' : 'text-sm sm:text-lg'}`}>
                     {LAUNCH_MODE
                       ? 'Voxel Siege Battle'
-                      : `${activeThemeWithLocal?.name ?? selectedThemeSummary?.name ?? 'Kerajaan Nobunaga'}: Twin-Fortress Skirmish`}
+                      : `${activeThemeWithLocal?.name ?? selectedThemeSummary?.name ?? 'Kerajaan Nobunaga'}`}
                   </h1>
-                  <p className="text-xs text-[#B6A489]">
+                  <p className="text-[11px] sm:text-xs text-[#B6A489] leading-snug">
                     {LAUNCH_MODE
                       ? (lang === 'en' ? 'Twin-Fortress Skirmish · Offline' : 'Skirmish 2 Benteng · Offline')
                       : lang === 'en'
-                        ? `Active Voxel Theme · ${activeThemeWithLocal?.entries.length ?? selectedThemeSummary?.entryCount ?? 45} Voxel Assets & Voxel Actors`
-                        : `Tema Voxel Aktif · ${activeThemeWithLocal?.entries.length ?? selectedThemeSummary?.entryCount ?? 45} Aset Voxel & Aktor Voxel`}
+                        ? `Twin-Fortress Skirmish · ${activeThemeWithLocal?.entries.length ?? selectedThemeSummary?.entryCount ?? 45} Voxel Assets`
+                        : `Skirmish 2 Benteng · ${activeThemeWithLocal?.entries.length ?? selectedThemeSummary?.entryCount ?? 45} Aset Voxel`}
                   </p>
                 </div>
               </div>
 
-              <div className="flex items-center gap-2">
+              <div className="flex items-center gap-1.5 shrink-0">
                 <button
                   onClick={toggleFullscreen}
                   title={isFullscreen ? (lang === 'id' ? 'Keluar layar penuh' : 'Exit fullscreen') : (lang === 'id' ? 'Layar penuh' : 'Fullscreen')}
-                  className={`imperial-btn rounded-sm flex items-center gap-1 whitespace-nowrap shrink-0 ${LAUNCH_MODE ? 'px-2 py-1 text-[11px]' : 'px-3 py-1.5 text-xs'}`}
+                  className={`imperial-btn rounded-sm flex items-center gap-1 whitespace-nowrap ${LAUNCH_MODE ? 'px-2 py-1 text-[11px]' : 'px-2.5 py-1.5 text-xs'}`}
                 >
                   {isFullscreen ? <Minimize2 className="w-3.5 h-3.5 text-[#D4A13E]" /> : <Maximize2 className="w-3.5 h-3.5 text-[#D4A13E]" />}
-                  <span>
+                  <span className="hidden sm:inline">
                     {LAUNCH_MODE
                       ? (isFullscreen ? (lang === 'id' ? 'Keluar' : 'Exit') : 'Full')
                       : (isFullscreen ? (lang === 'id' ? 'Keluar Full' : 'Exit Full') : (lang === 'id' ? 'Layar Penuh' : 'Fullscreen'))}
@@ -922,115 +927,98 @@ export default function App() {
                 </button>
                 <button
                   onClick={() => setLang((l) => (l === 'id' ? 'en' : 'id'))}
-                  className={`imperial-btn rounded-sm flex items-center gap-1 whitespace-nowrap shrink-0 ${LAUNCH_MODE ? 'px-2 py-1 text-[11px]' : 'px-3 py-1.5 text-xs'}`}
+                  className={`imperial-btn rounded-sm flex items-center gap-1 whitespace-nowrap ${LAUNCH_MODE ? 'px-2 py-1 text-[11px]' : 'px-2.5 py-1.5 text-xs'}`}
                 >
                   <Globe className="w-3.5 h-3.5" />
-                  <span>{LAUNCH_MODE ? (lang === 'id' ? 'ID' : 'EN') : (lang === 'id' ? 'Bahasa: ID' : 'Lang: EN')}</span>
+                  <span>{lang === 'id' ? 'ID' : 'EN'}</span>
                 </button>
               </div>
             </header>
 
-            {/* Main Skirmish Setup Grid (side-by-side at >= 768px so itch.io embeds fit without scrolling) */}
-            <main className={`relative z-10 max-w-6xl w-full mx-auto grid grid-cols-12 my-auto ${LAUNCH_MODE ? 'gap-2 py-1.5' : 'gap-5 py-4'}`}>
-              {/* Left Col: Theme, Factions, Biome, Environment, Difficulty */}
+            {/* Main Skirmish Setup Grid */}
+            <main className={`relative z-10 max-w-6xl w-full mx-auto grid grid-cols-12 my-auto ${LAUNCH_MODE ? 'gap-2 py-1' : 'gap-3 sm:gap-4'}`}>
+              {/* Left Col: Primary Match Configuration */}
               <section
-                className={`col-span-12 ${LAUNCH_MODE ? 'md:col-span-6 p-2.5 space-y-1.5' : 'lg:col-span-7 p-5 space-y-4'} imperial-panel rounded-sm`}
+                className={`col-span-12 ${LAUNCH_MODE ? 'md:col-span-6 p-2.5 space-y-1.5' : 'lg:col-span-7 p-3.5 sm:p-5 space-y-3.5'} imperial-panel rounded-sm min-w-0`}
                 style={LAUNCH_MODE ? { background: 'rgba(24, 17, 11, 0.78)', backdropFilter: 'blur(2px)' } : undefined}
               >
-                {/* Unified Theme Selector & Fortress Side Position */}
-                <div className={`flex items-center justify-between gap-2 flex-wrap ${LAUNCH_MODE ? 'pb-0' : 'pb-3 border-b border-[#47331F]'}`}>
-                  <div className="flex items-center gap-2 flex-1 min-w-[240px]">
+                {/* Theme Selector & Player Side Position — clean non-overlapping wrap */}
+                <div className={`flex flex-wrap items-center justify-between gap-x-4 gap-y-2 ${LAUNCH_MODE ? 'pb-0' : 'pb-3 border-b border-[#47331F]'}`}>
+                  <div className="flex flex-wrap items-center gap-x-2 gap-y-1 min-w-0">
                     <Box className="w-4 h-4 text-[#D4A13E] shrink-0" />
                     <span className="text-xs font-display font-bold text-[#F5DFAD] shrink-0">
-                      {lang === 'id' ? 'Tema Aktif:' : 'Active Theme:'}
+                      {lang === 'id' ? 'Tema:' : 'Theme:'}
                     </span>
-                    {voxelThemes.length > 1 ? (
                     <select
                       value={activeVoxelThemeId}
                       onChange={(e) => {
                         const nextId = e.target.value;
                         setBattleTheme(battleThemeIdForVoxelTheme(nextId));
                         setActiveVoxelThemeId(nextId);
-                        // Launch build has no server: skip the activate call and just
-                        // swap the bundled theme data/atlas from voxel-themes/.
                         if (!LAUNCH_MODE) void activateServerVoxelTheme(nextId).catch(() => { /* ignore */ });
                         soundFX.playClick();
                       }}
-                      className="imperial-select px-2.5 py-1.5 text-xs rounded-sm text-[#F5DFAD] flex-1 min-w-[140px] font-medium"
-                      title={LAUNCH_MODE ? (lang === 'id' ? 'Pilih tema skirmish' : 'Choose skirmish theme') : undefined}
+                      className="imperial-select px-2.5 py-1 text-xs rounded-sm text-[#F5DFAD] font-medium min-w-[155px]"
+                      title={lang === 'id' ? 'Pilih tema skirmish' : 'Choose skirmish theme'}
                     >
-                      {voxelThemes.map((t) => (
+                      {(voxelThemes.length > 0
+                        ? voxelThemes
+                        : [
+                            {
+                              id: activeVoxelThemeId,
+                              name: selectedThemeSummary?.name ?? activeThemeWithLocal?.name ?? 'Kerajaan Nobunaga',
+                              updatedAt: 0,
+                              entryCount: 45,
+                            },
+                          ]
+                      ).map((t) => (
                         <option key={t.id} value={t.id}>
                           {LAUNCH_MODE ? t.name : `${t.name} (${t.entryCount} aset)${t.atlasUpToDate === false ? ' ⚠' : ''}`}
                         </option>
                       ))}
                     </select>
-                    ) : (
-                      <span className="text-xs text-[#F5DFAD] flex-1 min-w-0">
-                        {selectedThemeSummary?.name ?? activeThemeWithLocal?.name ?? 'Kerajaan Nobunaga'}
-                      </span>
-                    )}
                     {!LAUNCH_MODE && selectedThemeSummary && (
-                      <span
-                        className={`text-[10px] px-1.5 py-0.5 rounded-sm border font-semibold shrink-0 ${
-                          selectedThemeSummary.atlasUpToDate === true
-                            ? 'border-[#2E6B3E] bg-[#162C1C] text-[#8EE6A4]'
-                            : 'border-[#966824] bg-[#2D1F0D] text-[#F5C56B]'
-                        }`}
-                      >
-                        {selectedThemeSummary.atlasUpToDate === true
-                          ? (lang === 'id' ? 'Atlas Siap' : 'Atlas Ready')
-                          : (lang === 'id' ? '⚠ Belum Dibake' : '⚠ Unbaked Atlas')}
-                      </span>
-                    )}
-                    {!LAUNCH_MODE && cacheProgress && cacheProgress.total > 0 && (
-                      <span
-                        className={`text-[10px] px-1.5 py-0.5 rounded-sm border font-medium shrink-0 ${
-                          cacheProgress.done >= cacheProgress.total
-                            ? 'border-[#3B6B8A] bg-[#142530] text-[#9ED6F5]'
-                            : 'border-[#5C5346] bg-[#231E18] text-[#D6C5AA]'
-                        }`}
-                        title={
-                          lang === 'id'
-                            ? 'Status precache data & atlas tema di memory'
-                            : 'In-memory theme data & atlas precache status'
-                        }
-                      >
-                        {cacheProgress.done >= cacheProgress.total
-                          ? (lang === 'id' ? `Cache ${cacheProgress.total}/${cacheProgress.total}` : `Cached ${cacheProgress.total}/${cacheProgress.total}`)
-                          : (lang === 'id' ? `Precache ${cacheProgress.done}/${cacheProgress.total}...` : `Caching ${cacheProgress.done}/${cacheProgress.total}...`)}
+                      <span className={`text-[11px] ${selectedThemeSummary.atlasUpToDate === true ? 'text-[#8EE6A4]' : 'text-[#F5C56B]'}`}>
+                        · {selectedThemeSummary.atlasUpToDate === true
+                          ? (lang === 'id' ? 'Atlas siap' : 'Atlas ready')
+                          : (lang === 'id' ? 'Atlas perlu dibake' : 'Atlas needs bake')}
+                        {cacheProgress && cacheProgress.total > 0 && (
+                          <span className="text-[#9ED6F5]">
+                            {' '}({cacheProgress.done}/{cacheProgress.total})
+                          </span>
+                        )}
                       </span>
                     )}
                   </div>
 
-{!LAUNCH_MODE && (
-                  <div className="flex items-center gap-1 text-[11px]">
-                    <span className="text-[#B6A489] mr-1">
-                      {lang === 'id' ? 'Posisi Anda:' : 'Your Side:'}
-                    </span>
-                    {(
-                      [
-                        ['left', lang === 'id' ? 'Kiri' : 'Left'],
-                        ['right', lang === 'id' ? 'Kanan' : 'Right'],
-                        ['random', lang === 'id' ? 'Acak' : 'Random'],
-                      ] as const
-                    ).map(([posId, label]) => (
-                      <button
-                        key={posId}
-                        type="button"
-                        onClick={() => {
-                          setCustomBattleMap(null);
-                          setPlayerSidePos(posId);
-                          soundFX.playClick();
-                        }}
-                        className={`px-2 py-1 rounded-sm ${
-                          playerSidePos === posId ? 'imperial-btn-primary font-bold' : 'imperial-btn'
-                        }`}
-                      >
-                        {label}
-                      </button>
-                    ))}
-                  </div>
+                  {!LAUNCH_MODE && (
+                    <div className="flex items-center gap-1 text-[11px] shrink-0">
+                      <span className="text-[#B6A489] mr-1">
+                        {lang === 'id' ? 'Posisi:' : 'Side:'}
+                      </span>
+                      {(
+                        [
+                          ['left', lang === 'id' ? 'Kiri' : 'Left'],
+                          ['right', lang === 'id' ? 'Kanan' : 'Right'],
+                          ['random', lang === 'id' ? 'Acak' : 'Random'],
+                        ] as const
+                      ).map(([posId, label]) => (
+                        <button
+                          key={posId}
+                          type="button"
+                          onClick={() => {
+                            setCustomBattleMap(null);
+                            setPlayerSidePos(posId);
+                            soundFX.playClick();
+                          }}
+                          className={`px-2 py-1 rounded-sm ${
+                            playerSidePos === posId ? 'imperial-btn-primary font-bold' : 'imperial-btn'
+                          }`}
+                        >
+                          {label}
+                        </button>
+                      ))}
+                    </div>
                   )}
                 </div>
 
@@ -1079,294 +1067,115 @@ export default function App() {
                     <span>{launchSettingsOpen ? '▴ Tutup' : '▾ Buka'}</span>
                   </button>
                 )}
-{(!LAUNCH_MODE || launchSettingsOpen) && (
+
+                {(!LAUNCH_MODE || launchSettingsOpen) && (
                   <>
-                {/* Match Format (1v1, 1v2, 2v1, 3-Way FFA, 2v2, 4-Way FFA) & Factions */}
-                <div className="space-y-2.5">
-                  <div className="flex items-center justify-between gap-2 flex-wrap">
-                    <span className="font-display text-xs font-bold text-[#F5DFAD]">
-                      {lang === 'id' ? 'Format Kubu Tempur:' : 'Match Format:'}
-                    </span>
-                    <div className="flex items-center gap-1 flex-wrap">
-                      {(
-                        [
-                          ['1v1', '1 vs 1'],
-                          ['1v2', '1 vs 2'],
-                          ['2v1', '2 vs 1'],
-                          ['ffa3', lang === 'id' ? '3 Kubu (FFA)' : '3-Way FFA'],
-                          ['2v2', '2 vs 2'],
-                          ['ffa4', lang === 'id' ? '4 Kubu (FFA)' : '4-Way FFA'],
-                        ] as [BattleMatchFormat, string][]
-                      ).map(([fmt, label]) => (
-                        <button
-                          key={fmt}
-                          type="button"
-                          onClick={() => {
-                            setCustomBattleMap(null);
-                            setMatchFormat(fmt);
-                            soundFX.playClick();
-                          }}
-                          className={`px-2 py-0.5 text-[11px] rounded-sm ${
-                            matchFormat === fmt ? 'imperial-btn-primary font-bold' : 'imperial-btn'
-                          }`}
-                        >
-                          {label}
-                        </button>
-                      ))}
-                    </div>
-                  </div>
-
-                  {matchFormat === '1v1' ? (
-                    <div className={LAUNCH_MODE ? 'grid grid-cols-1 gap-4' : 'grid grid-cols-2 gap-4'}>
-                      <div className="space-y-2">
-                        <div className="font-display text-xs font-bold text-[#E6BA64] uppercase tracking-wide flex items-center gap-1.5">
-                          <Shield className="w-3.5 h-3.5" />
-                          <span>
-                            {lang === 'id'
-                              ? `Benteng Anda (${playerIsOnLeft ? 'Kiri' : 'Kanan'})`
-                              : `Your Fortress (${playerIsOnLeft ? 'Left' : 'Right'})`}
-                          </span>
-                        </div>
-                        <div className="grid grid-cols-3 gap-1.5">
-                          {playerCast.factions.map((fac) => {
-                            const ruler = playerCast.officers.find((o) => o.id === fac.rulerOfficerId);
-                            const selected = playerFaction.id === fac.id;
-                            return (
-                              <button
-                                key={fac.id}
-                                onClick={() => {
-                                  setPlayerFactionId(fac.id);
-                                  if (enemyFaction.id === fac.id && !slotThemeIds[0] && !slotThemeIds[1]) {
-                                    const other = enemyCast.factions.find((f) => f.id !== fac.id);
-                                    if (other) setEnemyFactionId(other.id);
-                                  }
-                                }}
-                                className={`p-1.5 rounded-sm border text-center transition-colors ${
-                                  selected
-                                    ? 'bg-[#3D2918] border-[#E6BA64]'
-                                    : 'bg-[#1D150F] border-[#4A3622] hover:border-[#8C6A3F]'
-                                }`}
-                              >
-                                <div className="flex flex-col items-center gap-1">
-                                  {ruler && <OfficerPortrait officer={ruler} size={32} bakeSettings={playerCast.bakeSettings} accentColor={fac.color} />}
-                                  <div className="w-full min-w-0">
-                                    <div className="font-display text-[10px] font-bold text-[#F5DFAD] leading-tight truncate">
-                                      {fac.name}
-                                    </div>
-                                    <div className="text-[9px] text-[#B6A489] leading-tight truncate">{ruler?.name}</div>
-                                  </div>
-                                </div>
-                              </button>
-                            );
-                          })}
-                        </div>
-                        <select
-                          value={slotTemplateIds[0]}
-                          onChange={(e) => {
-                            const val = e.target.value;
-                            setSlotTemplateIds((p) => [val, p[1], p[2], p[3]]);
-                          }}
-                          className="w-full imperial-select px-2 py-1 text-[11px] rounded-sm text-[#F5DFAD]"
-                          title={lang === 'id' ? 'Template Benteng Anda' : 'Your Fortress Template'}
-                        >
-                          {fortressTemplates.map((t) => (
-                            <option key={t.id} value={t.id}>
-                              {t.name}
-                            </option>
+                    {/* Match Format & Factions */}
+                    <div className="space-y-3">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="font-display text-xs font-bold text-[#F5DFAD]">
+                          {lang === 'id' ? 'Format Tempur' : 'Match Format'}
+                        </span>
+                        <div className="flex items-center gap-1 flex-wrap">
+                          {(
+                            [
+                              ['1v1', '1 vs 1'],
+                              ['1v2', '1 vs 2'],
+                              ['2v1', '2 vs 1'],
+                              ['ffa3', lang === 'id' ? '3 Kubu' : '3 FFA'],
+                              ['2v2', '2 vs 2'],
+                              ['ffa4', lang === 'id' ? '4 Kubu' : '4 FFA'],
+                            ] as [BattleMatchFormat, string][]
+                          ).map(([fmt, label]) => (
+                            <button
+                              key={fmt}
+                              type="button"
+                              onClick={() => {
+                                setCustomBattleMap(null);
+                                setMatchFormat(fmt);
+                                soundFX.playClick();
+                              }}
+                              className={`px-2 py-1 text-[11px] rounded-sm ${
+                                matchFormat === fmt ? 'imperial-btn-primary font-bold' : 'imperial-btn'
+                              }`}
+                            >
+                              {label}
+                            </button>
                           ))}
-                        </select>
-                        {voxelThemes.length > 1 && (
-                          <div className="space-y-1">
+                        </div>
+                      </div>
+
+                      {matchFormat === '1v1' ? (
+                        <div className={LAUNCH_MODE ? 'grid grid-cols-1 gap-3' : 'grid grid-cols-1 sm:grid-cols-2 gap-3'}>
+                          {/* Player Fortress Slot */}
+                          <div className="space-y-2 p-2.5 rounded-sm bg-[#1A130D]/70 border border-[#4A3622] min-w-0">
+                            <div className="font-display text-xs font-bold text-[#E6BA64] uppercase tracking-wide flex items-center gap-1.5">
+                              <Shield className="w-3.5 h-3.5 shrink-0" />
+                              <span className="truncate">
+                                {lang === 'id'
+                                  ? `Anda (${playerIsOnLeft ? 'Kiri' : 'Kanan'})`
+                                  : `You (${playerIsOnLeft ? 'Left' : 'Right'})`}
+                              </span>
+                            </div>
+                            <div className="grid grid-cols-3 gap-1.5">
+                              {playerCast.factions.map((fac) => {
+                                const ruler = playerCast.officers.find((o) => o.id === fac.rulerOfficerId);
+                                const selected = playerFaction.id === fac.id;
+                                return (
+                                  <button
+                                    key={fac.id}
+                                    onClick={() => {
+                                      setPlayerFactionId(fac.id);
+                                      if (enemyFaction.id === fac.id && !slotThemeIds[0] && !slotThemeIds[1]) {
+                                        const other = enemyCast.factions.find((f) => f.id !== fac.id);
+                                        if (other) setEnemyFactionId(other.id);
+                                      }
+                                    }}
+                                    className={`p-1.5 rounded-sm border text-center transition-colors min-w-0 ${
+                                      selected
+                                        ? 'bg-[#3D2918] border-[#E6BA64]'
+                                        : 'bg-[#1D150F] border-[#4A3622] hover:border-[#8C6A3F]'
+                                    }`}
+                                  >
+                                    <div className="flex flex-col items-center gap-1">
+                                      {ruler && <OfficerPortrait officer={ruler} size={30} bakeSettings={playerCast.bakeSettings} accentColor={fac.color} />}
+                                      <div className="w-full min-w-0">
+                                        <div className="font-display text-[10px] font-bold text-[#F5DFAD] leading-tight truncate">
+                                          {fac.name}
+                                        </div>
+                                        <div className="text-[9px] text-[#B6A489] leading-tight truncate">{ruler?.name}</div>
+                                      </div>
+                                    </div>
+                                  </button>
+                                );
+                              })}
+                            </div>
                             <select
-                              value={slotThemeIds[0]}
+                              value={slotTemplateIds[0]}
                               onChange={(e) => {
                                 const val = e.target.value;
-                                if (val) preloadThemeData(val);
-                                setSlotThemeIds((p) => [val, p[1], p[2], p[3]]);
+                                setSlotTemplateIds((p) => [val, p[1], p[2], p[3]]);
                               }}
-                              className="w-full imperial-select px-2 py-1 text-[10px] rounded-sm text-[#E8C885]"
-                              title={lang === 'id' ? 'Tema Istana Anda' : 'Your Fortress Theme'}
+                              className="w-full imperial-select px-2 py-1.5 text-[11px] rounded-sm text-[#F5DFAD]"
+                              title={lang === 'id' ? 'Template Benteng Anda' : 'Your Fortress Template'}
                             >
-                              <option value="">
-                                {lang === 'id' ? 'Ikut Tema Utama' : 'Follow Main Theme'}
-                              </option>
-                              {voxelThemes.map((t) => (
+                              {fortressTemplates.map((t) => (
                                 <option key={t.id} value={t.id}>
                                   {t.name}
                                 </option>
                               ))}
                             </select>
-                            {guestBalanceBySlot[0] && (
-                              <div className="text-[10px] text-[#9BE6B5] px-1">
-                                ⚖ HP ×{guestBalanceBySlot[0].hpMultiplier.toFixed(2)} · ATK ×{guestBalanceBySlot[0].atkMultiplier.toFixed(2)}
-                              </div>
-                            )}
-                          </div>
-                        )}
-                      </div>
-
-                      <div className="space-y-2">
-                        <div className="font-display text-xs font-bold text-[#7FB2F5] uppercase tracking-wide flex items-center gap-1.5">
-                          <Swords className="w-3.5 h-3.5" />
-                          <span>
-                            {lang === 'id'
-                              ? `Benteng AI Musuh (${playerIsOnLeft ? 'Kanan' : 'Kiri'})`
-                              : `Enemy AI Fortress (${playerIsOnLeft ? 'Right' : 'Left'})`}
-                          </span>
-                        </div>
-                        <div className="grid grid-cols-3 gap-1.5">
-                          {enemyCast.factions.map((fac) => {
-                            const ruler = enemyCast.officers.find((o) => o.id === fac.rulerOfficerId);
-                            const selected = enemyFaction.id === fac.id;
-                            return (
-                              <button
-                                key={fac.id}
-                                onClick={() => setEnemyFactionId(fac.id)}
-                                className={`p-1.5 rounded-sm border text-center transition-colors ${
-                                  selected
-                                    ? 'bg-[#1D2E47] border-[#6FA5F2]'
-                                    : 'bg-[#1D150F] border-[#4A3622] hover:border-[#6C88B2]'
-                                }`}
-                              >
-                                <div className="flex flex-col items-center gap-1">
-                                  {ruler && <OfficerPortrait officer={ruler} size={32} bakeSettings={enemyCast.bakeSettings} accentColor={fac.color} />}
-                                  <div className="w-full min-w-0">
-                                    <div className="font-display text-[10px] font-bold text-[#E6F0FF] leading-tight truncate">
-                                      {fac.name}
-                                    </div>
-                                    <div className="text-[9px] text-[#9BB4D6] leading-tight truncate">{ruler?.name}</div>
-                                  </div>
-                                </div>
-                              </button>
-                            );
-                          })}
-                        </div>
-                        <select
-                          value={slotTemplateIds[1]}
-                          onChange={(e) => {
-                            const val = e.target.value;
-                            setSlotTemplateIds((p) => [p[0], val, p[2], p[3]]);
-                          }}
-                          className="w-full imperial-select px-2 py-1 text-[11px] rounded-sm text-[#DCEBFF]"
-                          title={lang === 'id' ? 'Template Benteng Musuh' : 'Enemy Fortress Template'}
-                        >
-                          {fortressTemplates.map((t) => (
-                            <option key={t.id} value={t.id}>
-                              {t.name}
-                            </option>
-                          ))}
-                        </select>
-                        {voxelThemes.length > 1 && (
-                          <div className="space-y-1">
-                            <select
-                              value={slotThemeIds[1]}
-                              onChange={(e) => {
-                                const val = e.target.value;
-                                if (val) preloadThemeData(val);
-                                setSlotThemeIds((p) => [p[0], val, p[2], p[3]]);
-                              }}
-                              className="w-full imperial-select px-2 py-1 text-[10px] rounded-sm text-[#B8D5FF]"
-                              title={lang === 'id' ? 'Tema Istana Musuh' : 'Enemy Fortress Theme'}
-                            >
-                              <option value="">
-                                {lang === 'id' ? 'Ikut Tema Utama' : 'Follow Main Theme'}
-                              </option>
-                              {voxelThemes.map((t) => (
-                                <option key={t.id} value={t.id}>
-                                  {t.name}
-                                </option>
-                              ))}
-                            </select>
-                            {guestBalanceBySlot[1] && (
-                              <div className="text-[10px] text-[#9BE6B5] px-1">
-                                ⚖ HP ×{guestBalanceBySlot[1].hpMultiplier.toFixed(2)} · ATK ×{guestBalanceBySlot[1].atkMultiplier.toFixed(2)}
-                              </div>
-                            )}
-                          </div>
-                        )}
-                      </div>
-                    </div>
-                  ) : (
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                      {battleSlots.map((sl, idx) => {
-                        const sc = slotCasts[idx] ?? { factions: activeFactions, officers: activeOfficers, bakeSettings: activeBakeSettings };
-                        const ruler = sc.officers.find((o) => o.factionId === sl.factionId) ?? sc.officers[0];
-                        const isAlly = sl.teamId === 0;
-                        return (
-                          <div
-                            key={sl.side}
-                            className={`p-2 rounded-sm border space-y-1.5 ${
-                              sl.isPlayer
-                                ? 'bg-[#3A2717] border-[#E6BA64]'
-                                : isAlly
-                                  ? 'bg-[#1D3223] border-[#54C77B]'
-                                  : 'bg-[#1B2638] border-[#5B86C4]'
-                            }`}
-                          >
-                            <div className="flex items-center justify-between gap-2">
-                              <div className="flex items-center gap-2 min-w-0">
-                                {ruler && (
-                                  <OfficerPortrait
-                                    officer={ruler}
-                                    size={30}
-                                    bakeSettings={sc.bakeSettings}
-                                    accentColor={sl.color}
-                                  />
-                                )}
-                                <div className="min-w-0">
-                                  <div className="text-[11px] font-bold text-[#F5DFAD] leading-tight break-words">
-                                    {sl.isPlayer
-                                      ? (lang === 'id' ? 'ANDA (Pemain)' : 'YOU (Player)')
-                                      : isAlly
-                                        ? (lang === 'id' ? `SEKUTU AI #${idx}` : `ALLY AI #${idx}`)
-                                        : (lang === 'id' ? `MUSUH AI (Tim ${sl.teamId})` : `ENEMY AI (Team ${sl.teamId})`)}
-                                  </div>
-                                  <div className="text-[10px] text-[#B6A489] leading-tight break-words">{sl.actorName}</div>
-                                </div>
-                              </div>
-                            </div>
-                            <div className="grid grid-cols-2 gap-1.5">
-                              <select
-                                value={sc.factions.some((f) => f.id === (idx === 0 ? playerFactionId : slotFactionIds[idx])) ? (idx === 0 ? playerFactionId : slotFactionIds[idx]) : sc.factions[0]?.id ?? ''}
-                                onChange={(e) => {
-                                  const v = e.target.value;
-                                  if (idx === 0) setPlayerFactionId(v);
-                                  else setSlotFactionIds((p) => p.map((old, pi) => (pi === idx ? v : old)));
-                                }}
-                                className="imperial-inset px-1.5 py-1 text-[10px] rounded-sm text-[#F5DFAD]"
-                              >
-                                {sc.factions.map((fac) => (
-                                  <option key={fac.id} value={fac.id}>
-                                    {fac.name}
-                                  </option>
-                                ))}
-                              </select>
-                              <select
-                                value={slotTemplateIds[idx]}
-                                onChange={(e) => {
-                                  const v = e.target.value;
-                                  setSlotTemplateIds((p) => p.map((old, pi) => (pi === idx ? v : old)));
-                                }}
-                                className="imperial-inset px-1.5 py-1 text-[10px] rounded-sm text-[#D6C5AA]"
-                              >
-                                {fortressTemplates.map((t) => (
-                                  <option key={t.id} value={t.id}>
-                                    {t.name}
-                                  </option>
-                                ))}
-                              </select>
-                            </div>
                             {voxelThemes.length > 1 && (
                               <div className="space-y-1">
                                 <select
-                                  value={slotThemeIds[idx] ?? ''}
+                                  value={slotThemeIds[0]}
                                   onChange={(e) => {
-                                    const v = e.target.value;
-                                    if (v) preloadThemeData(v);
-                                    setSlotThemeIds((p) => p.map((old, pi) => (pi === idx ? v : old)));
+                                    const val = e.target.value;
+                                    if (val) preloadThemeData(val);
+                                    setSlotThemeIds((p) => [val, p[1], p[2], p[3]]);
                                   }}
-                                  className="w-full imperial-select px-1.5 py-1 text-[10px] rounded-sm text-[#E8C885]"
-                                  title={lang === 'id' ? 'Tema Istana' : 'Fortress Theme'}
+                                  className="w-full imperial-select px-2 py-1 text-[10px] rounded-sm text-[#E8C885]"
+                                  title={lang === 'id' ? 'Tema Istana Anda' : 'Your Fortress Theme'}
                                 >
                                   <option value="">
                                     {lang === 'id' ? 'Ikut Tema Utama' : 'Follow Main Theme'}
@@ -1377,205 +1186,462 @@ export default function App() {
                                     </option>
                                   ))}
                                 </select>
-                                {guestBalanceBySlot[idx] && (
+                                {guestBalanceBySlot[0] && (
                                   <div className="text-[10px] text-[#9BE6B5] px-1">
-                                    ⚖ HP ×{guestBalanceBySlot[idx]!.hpMultiplier.toFixed(2)} · ATK ×{guestBalanceBySlot[idx]!.atkMultiplier.toFixed(2)}
+                                    ⚖ HP ×{guestBalanceBySlot[0].hpMultiplier.toFixed(2)} · ATK ×{guestBalanceBySlot[0].atkMultiplier.toFixed(2)}
                                   </div>
                                 )}
                               </div>
                             )}
                           </div>
-                        );
-                      })}
-                    </div>
-                  )}
-                  {hasGuestThemes && (
-                    <div className="mt-2 p-2.5 rounded-sm border border-[#4E6B52] bg-[#162118] flex flex-wrap items-center justify-between gap-3">
-                      <div className="flex items-center gap-2">
-                        <span className="text-[10px] font-bold text-[#9BE6B5] uppercase tracking-wide shrink-0">
-                          {lang === 'id' ? 'Rumus Keadilan:' : 'Fairness Formula:'}
-                        </span>
-                        <select
-                          value={themeBalanceMode}
-                          onChange={(e) => setThemeBalanceMode(e.target.value as ThemeBalanceMode)}
-                          className="imperial-inset px-2 py-1 text-[10px] rounded-sm text-[#E8F8EC]"
-                        >
-                          {THEME_BALANCE_MODES.map((m) => (
-                            <option key={m.id} value={m.id}>
-                              {lang === 'id' ? m.labelId : m.labelEn}
-                            </option>
-                          ))}
-                        </select>
-                      </div>
-                      <label className="flex items-center gap-2 text-[10px] text-[#CFEAD6]">
-                        <span>{lang === 'id' ? 'Radius Blend Terrain:' : 'Terrain Blend Radius:'}</span>
-                        <input
-                          type="range"
-                          min={60}
-                          max={420}
-                          step={10}
-                          value={terrainBlendRadius}
-                          onChange={(e) => setTerrainBlendRadius(Number(e.target.value))}
-                          className="w-24 accent-[#59C48A]"
-                        />
-                        <span className="font-mono text-[#9BE6B5] w-8 text-right">{terrainBlendRadius}</span>
-                      </label>
-                    </div>
-                  )}
-                </div>
 
-                {/* Auto-Generated Map Biome */}
-                <div className="space-y-2 border-t border-[#47331F] pt-3">
-                  <div className="font-display text-xs font-bold text-[#F5DFAD] flex items-center gap-1.5">
-                    <Mountain className="w-3.5 h-3.5 text-[#D4A13E]" />
-                    <span>{lang === 'id'
-                      ? (LAUNCH_MODE ? 'Tipe Medan' : 'Tipe Medan Otomatis (Heightmap + Spline)')
-                      : (LAUNCH_MODE ? 'Biome' : 'Procedural Battlefield Biome')}</span>
-                  </div>
-                  <div className="grid grid-cols-3 gap-2">
-                    {BIOME_OPTIONS.map((b) => (
-                      <button
-                        key={b.id}
-                        onClick={() => {
-                          setCustomBattleMap(null);
-                          setBiome(b.id);
-                        }}
-                        className={`p-2.5 rounded-sm border text-left transition-colors ${
-                          biome === b.id
-                            ? 'bg-[#3A291A] border-[#E6BA64]'
-                            : 'bg-[#1D150F] border-[#4A3622] hover:border-[#8C6A3F]'
-                        }`}
-                      >
-                        <div className="font-display text-xs font-bold text-[#F5DFAD]">
-                          {lang === 'id' ? b.idLabel : b.en}
+                          {/* Enemy Fortress Slot */}
+                          <div className="space-y-2 p-2.5 rounded-sm bg-[#161A22]/70 border border-[#3E4C63] min-w-0">
+                            <div className="font-display text-xs font-bold text-[#7FB2F5] uppercase tracking-wide flex items-center gap-1.5">
+                              <Swords className="w-3.5 h-3.5 shrink-0" />
+                              <span className="truncate">
+                                {lang === 'id'
+                                  ? `AI Musuh (${playerIsOnLeft ? 'Kanan' : 'Kiri'})`
+                                  : `Enemy AI (${playerIsOnLeft ? 'Right' : 'Left'})`}
+                              </span>
+                            </div>
+                            <div className="grid grid-cols-3 gap-1.5">
+                              {enemyCast.factions.map((fac) => {
+                                const ruler = enemyCast.officers.find((o) => o.id === fac.rulerOfficerId);
+                                const selected = enemyFaction.id === fac.id;
+                                return (
+                                  <button
+                                    key={fac.id}
+                                    onClick={() => setEnemyFactionId(fac.id)}
+                                    className={`p-1.5 rounded-sm border text-center transition-colors min-w-0 ${
+                                      selected
+                                        ? 'bg-[#1D2E47] border-[#6FA5F2]'
+                                        : 'bg-[#1D150F] border-[#4A3622] hover:border-[#6C88B2]'
+                                    }`}
+                                  >
+                                    <div className="flex flex-col items-center gap-1">
+                                      {ruler && <OfficerPortrait officer={ruler} size={30} bakeSettings={enemyCast.bakeSettings} accentColor={fac.color} />}
+                                      <div className="w-full min-w-0">
+                                        <div className="font-display text-[10px] font-bold text-[#E6F0FF] leading-tight truncate">
+                                          {fac.name}
+                                        </div>
+                                        <div className="text-[9px] text-[#9BB4D6] leading-tight truncate">{ruler?.name}</div>
+                                      </div>
+                                    </div>
+                                  </button>
+                                );
+                              })}
+                            </div>
+                            <select
+                              value={slotTemplateIds[1]}
+                              onChange={(e) => {
+                                const val = e.target.value;
+                                setSlotTemplateIds((p) => [p[0], val, p[2], p[3]]);
+                              }}
+                              className="w-full imperial-select px-2 py-1.5 text-[11px] rounded-sm text-[#DCEBFF]"
+                              title={lang === 'id' ? 'Template Benteng Musuh' : 'Enemy Fortress Template'}
+                            >
+                              {fortressTemplates.map((t) => (
+                                <option key={t.id} value={t.id}>
+                                  {t.name}
+                                </option>
+                              ))}
+                            </select>
+                            {voxelThemes.length > 1 && (
+                              <div className="space-y-1">
+                                <select
+                                  value={slotThemeIds[1]}
+                                  onChange={(e) => {
+                                    const val = e.target.value;
+                                    if (val) preloadThemeData(val);
+                                    setSlotThemeIds((p) => [p[0], val, p[2], p[3]]);
+                                  }}
+                                  className="w-full imperial-select px-2 py-1 text-[10px] rounded-sm text-[#B8D5FF]"
+                                  title={lang === 'id' ? 'Tema Istana Musuh' : 'Enemy Fortress Theme'}
+                                >
+                                  <option value="">
+                                    {lang === 'id' ? 'Ikut Tema Utama' : 'Follow Main Theme'}
+                                  </option>
+                                  {voxelThemes.map((t) => (
+                                    <option key={t.id} value={t.id}>
+                                      {t.name}
+                                    </option>
+                                  ))}
+                                </select>
+                                {guestBalanceBySlot[1] && (
+                                  <div className="text-[10px] text-[#9BE6B5] px-1">
+                                    ⚖ HP ×{guestBalanceBySlot[1].hpMultiplier.toFixed(2)} · ATK ×{guestBalanceBySlot[1].atkMultiplier.toFixed(2)}
+                                  </div>
+                                )}
+                              </div>
+                            )}
+                          </div>
                         </div>
-                        {!LAUNCH_MODE && (
-                          <div className="text-[11px] text-[#B6A489] mt-0.5 leading-snug">{b.desc}</div>
+                      ) : (
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                          {battleSlots.map((sl, idx) => {
+                            const sc = slotCasts[idx] ?? { factions: activeFactions, officers: activeOfficers, bakeSettings: activeBakeSettings };
+                            const ruler = sc.officers.find((o) => o.factionId === sl.factionId) ?? sc.officers[0];
+                            const isAlly = sl.teamId === 0;
+                            return (
+                              <div
+                                key={sl.side}
+                                className={`p-2 rounded-sm border space-y-1.5 ${
+                                  sl.isPlayer
+                                    ? 'bg-[#3A2717] border-[#E6BA64]'
+                                    : isAlly
+                                      ? 'bg-[#1D3223] border-[#54C77B]'
+                                      : 'bg-[#1B2638] border-[#5B86C4]'
+                                }`}
+                              >
+                                <div className="flex items-center gap-2 min-w-0">
+                                  {ruler && (
+                                    <OfficerPortrait
+                                      officer={ruler}
+                                      size={30}
+                                      bakeSettings={sc.bakeSettings}
+                                      accentColor={sl.color}
+                                    />
+                                  )}
+                                  <div className="min-w-0">
+                                    <div className="text-[11px] font-bold text-[#F5DFAD] leading-tight truncate">
+                                      {sl.isPlayer
+                                        ? (lang === 'id' ? 'ANDA (Pemain)' : 'YOU (Player)')
+                                        : isAlly
+                                          ? (lang === 'id' ? `SEKUTU AI #${idx}` : `ALLY AI #${idx}`)
+                                          : (lang === 'id' ? `MUSUH AI (Tim ${sl.teamId})` : `ENEMY AI (Team ${sl.teamId})`)}
+                                    </div>
+                                    <div className="text-[10px] text-[#B6A489] leading-tight truncate">{sl.actorName}</div>
+                                  </div>
+                                </div>
+                                <div className="grid grid-cols-2 gap-1.5">
+                                  <select
+                                    value={sc.factions.some((f) => f.id === (idx === 0 ? playerFactionId : slotFactionIds[idx])) ? (idx === 0 ? playerFactionId : slotFactionIds[idx]) : sc.factions[0]?.id ?? ''}
+                                    onChange={(e) => {
+                                      const v = e.target.value;
+                                      if (idx === 0) setPlayerFactionId(v);
+                                      else setSlotFactionIds((p) => p.map((old, pi) => (pi === idx ? v : old)));
+                                    }}
+                                    className="imperial-inset px-1.5 py-1 text-[10px] rounded-sm text-[#F5DFAD]"
+                                  >
+                                    {sc.factions.map((fac) => (
+                                      <option key={fac.id} value={fac.id}>
+                                        {fac.name}
+                                      </option>
+                                    ))}
+                                  </select>
+                                  <select
+                                    value={slotTemplateIds[idx]}
+                                    onChange={(e) => {
+                                      const v = e.target.value;
+                                      setSlotTemplateIds((p) => p.map((old, pi) => (pi === idx ? v : old)));
+                                    }}
+                                    className="imperial-inset px-1.5 py-1 text-[10px] rounded-sm text-[#D6C5AA]"
+                                  >
+                                    {fortressTemplates.map((t) => (
+                                      <option key={t.id} value={t.id}>
+                                        {t.name}
+                                      </option>
+                                    ))}
+                                  </select>
+                                </div>
+                                {voxelThemes.length > 1 && (
+                                  <div className="space-y-1">
+                                    <select
+                                      value={slotThemeIds[idx] ?? ''}
+                                      onChange={(e) => {
+                                        const v = e.target.value;
+                                        if (v) preloadThemeData(v);
+                                        setSlotThemeIds((p) => p.map((old, pi) => (pi === idx ? v : old)));
+                                      }}
+                                      className="w-full imperial-select px-1.5 py-1 text-[10px] rounded-sm text-[#E8C885]"
+                                      title={lang === 'id' ? 'Tema Istana' : 'Fortress Theme'}
+                                    >
+                                      <option value="">
+                                        {lang === 'id' ? 'Ikut Tema Utama' : 'Follow Main Theme'}
+                                      </option>
+                                      {voxelThemes.map((t) => (
+                                        <option key={t.id} value={t.id}>
+                                          {t.name}
+                                        </option>
+                                      ))}
+                                    </select>
+                                    {guestBalanceBySlot[idx] && (
+                                      <div className="text-[10px] text-[#9BE6B5] px-1">
+                                        ⚖ HP ×{guestBalanceBySlot[idx]!.hpMultiplier.toFixed(2)} · ATK ×{guestBalanceBySlot[idx]!.atkMultiplier.toFixed(2)}
+                                      </div>
+                                    )}
+                                  </div>
+                                )}
+                              </div>
+                            );
+                          })}
+                        </div>
+                      )}
+
+                      {hasGuestThemes && (
+                        <div className="p-2 rounded-sm border border-[#4E6B52] bg-[#162118] flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex items-center gap-2">
+                            <span className="text-[10px] font-bold text-[#9BE6B5] uppercase tracking-wide shrink-0">
+                              {lang === 'id' ? 'Rumus Keadilan:' : 'Fairness:'}
+                            </span>
+                            <select
+                              value={themeBalanceMode}
+                              onChange={(e) => setThemeBalanceMode(e.target.value as ThemeBalanceMode)}
+                              className="imperial-inset px-2 py-1 text-[10px] rounded-sm text-[#E8F8EC]"
+                            >
+                              {THEME_BALANCE_MODES.map((m) => (
+                                <option key={m.id} value={m.id}>
+                                  {lang === 'id' ? m.labelId : m.labelEn}
+                                </option>
+                              ))}
+                            </select>
+                          </div>
+                          <label className="flex items-center gap-2 text-[10px] text-[#CFEAD6]">
+                            <span>{lang === 'id' ? 'Blend:' : 'Blend:'}</span>
+                            <input
+                              type="range"
+                              min={60}
+                              max={420}
+                              step={10}
+                              value={terrainBlendRadius}
+                              onChange={(e) => setTerrainBlendRadius(Number(e.target.value))}
+                              className="w-20 accent-[#59C48A]"
+                            />
+                            <span className="font-mono text-[#9BE6B5] w-7 text-right">{terrainBlendRadius}</span>
+                          </label>
+                        </div>
+                      )}
+                    </div>
+
+                    {/* Biome Selector — stacks cleanly on narrow viewports */}
+                    <div className="space-y-2 border-t border-[#47331F] pt-3">
+                      <div className="font-display text-xs font-bold text-[#F5DFAD] flex items-center gap-1.5">
+                        <Mountain className="w-3.5 h-3.5 text-[#D4A13E] shrink-0" />
+                        <span>{lang === 'id' ? 'Medan Pertempuran' : 'Battlefield Biome'}</span>
+                      </div>
+                      <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                        {BIOME_OPTIONS.map((b) => (
+                          <button
+                            key={b.id}
+                            onClick={() => {
+                              setCustomBattleMap(null);
+                              setBiome(b.id);
+                            }}
+                            className={`p-2 sm:p-2.5 rounded-sm border text-left transition-colors ${
+                              biome === b.id
+                                ? 'bg-[#3A291A] border-[#E6BA64]'
+                                : 'bg-[#1D150F] border-[#4A3622] hover:border-[#8C6A3F]'
+                            }`}
+                          >
+                            <div className="font-display text-xs font-bold text-[#F5DFAD]">
+                              {lang === 'id' ? b.idLabel : b.en}
+                            </div>
+                            {!LAUNCH_MODE && (
+                              <div className="text-[10px] text-[#B6A489] mt-0.5 leading-snug line-clamp-2">{b.desc}</div>
+                            )}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+
+                    {/* Environment & AI Difficulty — stacks cleanly on narrow screens */}
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 border-t border-[#47331F] pt-3">
+                      <div className="space-y-1">
+                        <div className="text-[11px] font-bold text-[#D6C5AA]">
+                          {lang === 'id' ? 'Cuaca' : 'Weather'}
+                        </div>
+                        <div className="grid grid-cols-4 sm:grid-cols-2 gap-1">
+                          {(
+                            [
+                              ['clear', Sun, 'Clear'],
+                              ['rain', CloudRain, 'Rain'],
+                              ['fog', Wind, 'Fog'],
+                              ['snow', CloudSnow, 'Snow'],
+                            ] as const
+                          ).map(([wId, Icon, label]) => (
+                            <button
+                              key={wId}
+                              onClick={() => setWeather(wId)}
+                              className={`px-2 py-1 text-[11px] rounded-sm flex items-center justify-center sm:justify-start gap-1 ${
+                                weather === wId ? 'imperial-btn-primary' : 'imperial-btn'
+                              }`}
+                            >
+                              <Icon className="w-3 h-3 shrink-0" />
+                              <span>{label}</span>
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+
+                      <div className="space-y-1">
+                        <div className="text-[11px] font-bold text-[#D6C5AA]">
+                          {lang === 'id' ? 'Waktu' : 'Time'}
+                        </div>
+                        <div className="grid grid-cols-4 sm:grid-cols-2 gap-1">
+                          {(
+                            [
+                              ['dawn', Sunrise, 'Dawn'],
+                              ['noon', Sun, 'Noon'],
+                              ['dusk', Sunset, 'Dusk'],
+                              ['night', Moon, 'Night'],
+                            ] as const
+                          ).map(([tId, Icon, label]) => (
+                            <button
+                              key={tId}
+                              onClick={() => setTimeOfDay(tId)}
+                              className={`px-2 py-1 text-[11px] rounded-sm flex items-center justify-center sm:justify-start gap-1 ${
+                                timeOfDay === tId ? 'imperial-btn-primary' : 'imperial-btn'
+                              }`}
+                            >
+                              <Icon className="w-3 h-3 shrink-0" />
+                              <span>{label}</span>
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+
+                      <div className="space-y-1">
+                        <div className="text-[11px] font-bold text-[#D6C5AA]">
+                          {lang === 'id' ? 'Tingkat AI' : 'AI Difficulty'}
+                        </div>
+                        <div className="grid grid-cols-3 sm:grid-cols-1 gap-1">
+                          {DIFFICULTY_OPTIONS.map((d) => (
+                            <button
+                              key={d.id}
+                              onClick={() => setDifficulty(d.id)}
+                              className={`px-2 py-1 text-[11px] rounded-sm text-center sm:text-left ${
+                                difficulty === d.id ? 'imperial-btn-primary' : 'imperial-btn'
+                              }`}
+                            >
+                              {d.label}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                    </div>
+
+                    {/* Collapsible Secondary Map Options (Lakes, Tree Density, Island Import) */}
+                    {!LAUNCH_MODE && (
+                      <div className="border-t border-[#47331F] pt-2.5 space-y-2">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setAdvancedSetupOpen((v) => !v);
+                            soundFX.playClick();
+                          }}
+                          className="w-full imperial-btn px-3 py-1.5 text-xs rounded-sm flex items-center justify-between"
+                        >
+                          <span className="flex items-center gap-1.5">
+                            <SlidersHorizontal className="w-3.5 h-3.5 text-[#D4A13E]" />
+                            <span>{lang === 'id' ? 'Opsi Peta & Lanjutan (Danau, Pohon, Impor)' : 'Map & Advanced Options'}</span>
+                          </span>
+                          {advancedSetupOpen ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
+                        </button>
+
+                        {advancedSetupOpen && (
+                          <div className="p-2.5 rounded-sm bg-[#19120C] border border-[#47331F] space-y-2.5">
+                            <label className="flex items-center justify-between gap-3 text-xs text-[#D6C5AA]">
+                              <span>
+                                {lang === 'id' ? 'Jumlah Danau:' : 'Lakes:'}{' '}
+                                <span className="font-mono-num text-[#59C4E6]">{lakeCount}</span>
+                              </span>
+                              <input
+                                type="range"
+                                min={0}
+                                max={6}
+                                step={1}
+                                value={lakeCount}
+                                onChange={(e) => setLakeCount(Number(e.target.value))}
+                                className="w-32 sm:w-40 accent-[#59C4E6]"
+                              />
+                            </label>
+
+                            <label className="flex items-center justify-between gap-3 text-xs text-[#D6C5AA]">
+                              <span>
+                                {lang === 'id' ? 'Jumlah Pohon:' : 'Tree Density:'}{' '}
+                                <span className="font-mono-num text-[#F5DFAD]">{Math.round(treeDensity * 100)}%</span>
+                              </span>
+                              <input
+                                type="range"
+                                min={0}
+                                max={200}
+                                step={10}
+                                value={Math.round(treeDensity * 100)}
+                                onChange={(e) => {
+                                  setCustomBattleMap(null);
+                                  setTreeDensity(Number(e.target.value) / 100);
+                                }}
+                                className="w-32 sm:w-40 accent-[#E6BA64]"
+                              />
+                            </label>
+
+                            <div className="flex items-center gap-2 flex-wrap pt-1">
+                              <button
+                                type="button"
+                                onClick={() => islandFileRef.current?.click()}
+                                className="imperial-btn px-2.5 py-1 text-xs rounded-sm"
+                              >
+                                {lang === 'id' ? 'Impor Peta Pulau (.json)' : 'Import Island Map (.json)'}
+                              </button>
+                              {importedIslandName && (
+                                <span className="text-[11px] text-[#9BE6B5]">
+                                  {lang === 'id' ? `Pulau aktif: ${importedIslandName}` : `Active island: ${importedIslandName}`}
+                                </span>
+                              )}
+                            </div>
+                          </div>
                         )}
-                      </button>
-                    ))}
-                  </div>
-                  <label className="flex items-center justify-between gap-2 text-[11px] text-[#D6C5AA] pt-1">
-                    <span>
-                      {lang === 'id' ? 'Danau' : 'Lakes'}:{' '}
-                      <span className="font-mono text-[#59C4E6]">{lakeCount}</span>
-                    </span>
-                    <input
-                      type="range"
-                      min={0}
-                      max={6}
-                      step={1}
-                      value={lakeCount}
-                      onChange={(e) => setLakeCount(Number(e.target.value))}
-                      className="w-28 accent-[#59C4E6]"
-                    />
-                  </label>
-                  <div className="text-[10px] text-[#B6A489] leading-snug">
-                    {lang === 'id'
-                      ? '0 = tanpa danau. Danau ditempatkan otomatis di luar benteng dan jalur spawn.'
-                      : '0 = no lakes. Lakes are placed automatically away from fortresses and spawn lanes.'}
-                  </div>
-                </div>
-
-                {/* Weather, Time of Day & AI Difficulty */}
-                <div className="grid grid-cols-3 gap-3 border-t border-[#47331F] pt-3">
-                  <div className="space-y-1.5">
-                    <div className="text-[11px] font-bold text-[#D6C5AA]">
-                      {lang === 'id' ? 'Cuaca' : 'Weather'}
-                    </div>
-                    <div className="grid grid-cols-2 gap-1">
-                      {(
-                        [
-                          ['clear', Sun, 'Clear'],
-                          ['rain', CloudRain, 'Rain'],
-                          ['fog', Wind, 'Fog'],
-                          ['snow', CloudSnow, 'Snow'],
-                        ] as const
-                      ).map(([wId, Icon, label]) => (
-                        <button
-                          key={wId}
-                          onClick={() => setWeather(wId)}
-                          className={`px-2 py-1 text-[11px] rounded-sm flex items-center gap-1 ${
-                            weather === wId ? 'imperial-btn-primary' : 'imperial-btn'
-                          }`}
-                        >
-                          <Icon className="w-3 h-3" />
-                          <span>{label}</span>
-                        </button>
-                      ))}
-                    </div>
-                  </div>
-
-                  <div className="space-y-1.5">
-                    <div className="text-[11px] font-bold text-[#D6C5AA]">
-                      {lang === 'id' ? 'Waktu' : 'Time of Day'}
-                    </div>
-                    <div className="grid grid-cols-2 gap-1">
-                      {(
-                        [
-                          ['dawn', Sunrise, 'Dawn'],
-                          ['noon', Sun, 'Noon'],
-                          ['dusk', Sunset, 'Dusk'],
-                          ['night', Moon, 'Night'],
-                        ] as const
-                      ).map(([tId, Icon, label]) => (
-                        <button
-                          key={tId}
-                          onClick={() => setTimeOfDay(tId)}
-                          className={`px-2 py-1 text-[11px] rounded-sm flex items-center gap-1 ${
-                            timeOfDay === tId ? 'imperial-btn-primary' : 'imperial-btn'
-                          }`}
-                        >
-                          <Icon className="w-3 h-3" />
-                          <span>{label}</span>
-                        </button>
-                      ))}
-                    </div>
-                  </div>
-
-                  <div className="space-y-1.5">
-                    <div className="text-[11px] font-bold text-[#D6C5AA]">
-                      {lang === 'id' ? 'Tingkat AI Musuh' : 'AI Difficulty'}
-                    </div>
-                    <div className="grid grid-cols-1 gap-1">
-                      {DIFFICULTY_OPTIONS.map((d) => (
-                        <button
-                          key={d.id}
-                          onClick={() => setDifficulty(d.id)}
-                          className={`px-2 py-1 text-[11px] rounded-sm text-left ${
-                            difficulty === d.id ? 'imperial-btn-primary' : 'imperial-btn'
-                          }`}
-                        >
-                          {d.label}
-                        </button>
-                      ))}
-                    </div>
-                  </div>
-                </div>
-
-
+                      </div>
+                    )}
                   </>
                 )}
+
+                <input
+                  ref={islandFileRef}
+                  type="file"
+                  accept=".json,application/json"
+                  className="hidden"
+                  onChange={(e) => {
+                    const file = e.target.files?.[0];
+                    e.target.value = '';
+                    if (!file) return;
+                    file
+                      .text()
+                      .then((txt) => {
+                        const island = parseIslandMapFile(JSON.parse(txt));
+                        const base = generateSkirmishMap(seed, biome, battleTheme, {
+                          playerSidePos,
+                          battleSlots,
+                          templatesById,
+                          lakeCount,
+                        });
+                        setCustomBattleMap(buildIslandSkirmishMap(island, base));
+                        setImportedIslandName(island.name ?? 'pulau');
+                        soundFX.playClick();
+                      })
+                      .catch((err) => {
+                        window.alert(
+                          `Gagal impor peta pulau: ${err instanceof Error ? err.message : String(err)}`,
+                        );
+                      });
+                  }}
+                />
+
                 {/* Primary Launch Action */}
                 <div className="space-y-2 pt-2 border-t border-[#47331F]">
                   {needsAtlasBakeWarning && (
-                    <div className="flex items-start justify-between gap-2 px-3 py-2 rounded-sm border border-[#966824] bg-[#26190B] text-[11px] text-[#F5D08A]">
-                      <div className="flex items-start gap-2">
+                    <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded-sm border border-[#966824] bg-[#26190B] text-[11px] text-[#F5D08A]">
+                      <div className="flex items-start gap-2 min-w-0 flex-1">
                         <AlertTriangle className="w-4 h-4 text-[#E6BA64] shrink-0 mt-0.5" />
                         <span>
                           {lang === 'id'
                             ? selectedThemeSummary?.hasBakedAtlas
-                              ? `Peringatan: Atlas tema "${selectedThemeSummary?.name ?? activeVoxelThemeId}" perlu diperbarui (${
-                                  selectedThemeSummary?.atlasStatusReason === 'incomplete'
-                                    ? 'atlas belum lengkap'
-                                    : selectedThemeSummary?.atlasStatusReason === 'bake_settings_changed'
-                                      ? 'setting bake berubah'
-                                      : 'ada perubahan aset'
-                                }). Game tetap memakai file atlas yang ada; bake ulang di Tema & Benteng jika ingin memperbarui.`
-                              : `Atlas tema "${selectedThemeSummary?.name ?? activeVoxelThemeId}" belum ada di server. Silakan bake di Tema & Benteng terlebih dahulu.`
+                              ? `Atlas tema perlu diperbarui (tetap memakai atlas yang ada).`
+                              : `Atlas tema belum dibake di server. Silakan bake di Tema & Benteng.`
                             : selectedThemeSummary?.hasBakedAtlas
-                              ? `Warning: Atlas for "${selectedThemeSummary?.name ?? activeVoxelThemeId}" is outdated. The existing atlas file will still be used; rebake in Theme & Fortress Studio to update.`
-                              : `Atlas for theme "${selectedThemeSummary?.name ?? activeVoxelThemeId}" is missing. Please bake in Theme & Fortress Studio first.`}
+                              ? `Theme atlas is outdated (existing atlas will still be used).`
+                              : `Theme atlas is missing. Please bake in Theme & Fortress Studio first.`}
                         </span>
                       </div>
                       {!LAUNCH_MODE && (
@@ -1584,56 +1650,13 @@ export default function App() {
                           onClick={() => setScreen('VOXEL_GENERATOR')}
                           className="imperial-btn px-2 py-1 text-[10px] rounded-sm shrink-0 text-[#F5DFAD]"
                         >
-                          {lang === 'id' ? 'Buka Tema & Benteng' : 'Open Studio'}
+                          {lang === 'id' ? 'Buka Studio' : 'Open Studio'}
                         </button>
                       )}
                     </div>
                   )}
-                  <div className="flex items-center gap-2 flex-wrap">
-                    <button
-                      type="button"
-                      onClick={() => islandFileRef.current?.click()}
-                      className="imperial-btn px-3 py-1.5 text-xs rounded-sm"
-                    >
-                      {lang === 'id' ? 'Impor Peta Pulau (.json)' : 'Import Island Map (.json)'}
-                    </button>
-                    {importedIslandName && (
-                      <span className="text-[11px] text-[#9BE6B5]">
-                        {lang === 'id' ? `Pulau aktif: ${importedIslandName}` : `Active island: ${importedIslandName}`}
-                      </span>
-                    )}
-                    <input
-                      ref={islandFileRef}
-                      type="file"
-                      accept=".json,application/json"
-                      className="hidden"
-                      onChange={(e) => {
-                        const file = e.target.files?.[0];
-                        e.target.value = '';
-                        if (!file) return;
-                        file
-                          .text()
-                          .then((txt) => {
-                            const island = parseIslandMapFile(JSON.parse(txt));
-                            const base = generateSkirmishMap(seed, biome, battleTheme, {
-                              playerSidePos,
-                              battleSlots,
-                              templatesById,
-                              lakeCount,
-                            });
-                            setCustomBattleMap(buildIslandSkirmishMap(island, base));
-                            setImportedIslandName(island.name ?? 'pulau');
-                            soundFX.playClick();
-                          })
-                          .catch((err) => {
-                            window.alert(
-                              `Gagal impor peta pulau: ${err instanceof Error ? err.message : String(err)}`,
-                            );
-                          });
-                      }}
-                    />
-                  </div>
-                  <div className={LAUNCH_MODE ? 'flex flex-col items-stretch gap-2' : 'flex items-center gap-3'}>
+
+                  <div className={LAUNCH_MODE ? 'flex flex-col items-stretch gap-2' : 'flex flex-col sm:flex-row sm:items-center gap-2.5'}>
                     <button
                       onClick={() => {
                         if (missingAtlasFile) {
@@ -1645,20 +1668,16 @@ export default function App() {
                         soundFX.playHorn();
                         setScreen('SIEGE_BATTLE');
                       }}
-                      className={
-                        LAUNCH_MODE
-                          ? 'imperial-btn-primary w-full justify-center px-4 py-2 text-sm rounded-sm flex items-center gap-2 font-display font-bold'
-                          : 'imperial-btn-primary px-6 py-2.5 text-sm rounded-sm flex items-center gap-2 font-display font-bold'
-                      }
+                      className="imperial-btn-primary w-full sm:w-auto justify-center px-6 py-2.5 text-sm rounded-sm flex items-center gap-2 font-display font-bold shrink-0"
                     >
                       <Play className="w-4 h-4" />
                       <span>
                         {LAUNCH_MODE
                           ? 'Mulai Skirmish'
-                          : (lang === 'id' ? 'Mulai Skirmish 2 Benteng' : 'Start Twin-Fortress Skirmish')}
+                          : (lang === 'id' ? 'Mulai Skirmish' : 'Start Skirmish')}
                       </span>
                     </button>
-                    {LAUNCH_MODE && (
+                    {LAUNCH_MODE ? (
                       <a
                         href="./panduan.html"
                         target="_blank"
@@ -1667,21 +1686,20 @@ export default function App() {
                       >
                         <span>{lang === 'id' ? 'Panduan' : 'Guide'}</span>
                       </a>
-                    )}
-                    {!LAUNCH_MODE && (
+                    ) : (
                       <div className="text-[11px] text-[#B6A489] leading-snug">
                         {lang === 'id'
-                          ? 'Rekrut pasukan dari Barak/Bengkel, hancurkan Markas Utama musuh, & perbaiki benteng saat aman.'
-                          : 'Recruit troops from Barracks/Armory, destroy enemy Command Citadel, and repair walls when clear.'}
+                          ? 'Rekrut pasukan, hancurkan Markas Utama musuh, dan pertahankan benteng Anda.'
+                          : 'Recruit troops, destroy the enemy Command Citadel, and defend your fortress.'}
                       </div>
                     )}
                   </div>
                 </div>
               </section>
 
-              {/* Right Col: Seed Control + Live Auto-Generated Map & Towns Preview */}
+              {/* Right Col: Live Battlefield Map Preview + Compact Seed Controls */}
               <section
-                className={`col-span-12 ${LAUNCH_MODE ? 'md:col-span-6 p-2.5 gap-1.5' : 'lg:col-span-5 p-4 gap-3'} imperial-panel rounded-sm flex flex-col justify-between`}
+                className={`col-span-12 ${LAUNCH_MODE ? 'md:col-span-6 p-2.5 gap-1.5' : 'lg:col-span-5 p-3.5 sm:p-4 gap-3'} imperial-panel rounded-sm flex flex-col justify-between min-w-0`}
                 style={LAUNCH_MODE ? { background: 'rgba(24, 17, 11, 0.78)', backdropFilter: 'blur(2px)' } : undefined}
               >
                 <div className={LAUNCH_MODE ? 'space-y-1.5' : 'space-y-2.5'}>
@@ -1706,229 +1724,205 @@ export default function App() {
                       </button>
                     </div>
                   ) : (
-                  <>
-                  <div className="flex items-center justify-between gap-2">
-                    <h2 className="font-display text-sm font-bold text-[#F5DFAD]">
-                      {lang === 'id' ? 'Pratinjau Peta & Kota Otomatis' : 'Auto-Generated Map & Towns'}
-                    </h2>
-                    <div className="flex items-center gap-1.5">
-                      <button
-                        onClick={() => {
-                          regenerateMap();
-                          soundFX.playClick();
-                        }}
-                        disabled={!isMapStale}
-                        className={`px-2.5 py-1 text-xs rounded-sm flex items-center gap-1.5 ${
-                          isMapStale ? 'imperial-btn-primary' : 'imperial-btn opacity-50'
-                        }`}
-                        title={
-                          isMapStale
-                            ? (lang === 'id' ? 'Buat peta baru dari pengaturan saat ini' : 'Build a new map from current settings')
-                            : (lang === 'id' ? 'Peta sudah sesuai pengaturan' : 'Map already matches settings')
-                        }
-                      >
-                        <span>{lang === 'id' ? 'Buat Peta Baru' : 'Build New Map'}</span>
-                      </button>
-                      <button
-                        onClick={handleRandomize}
-                        className="imperial-btn-primary px-2.5 py-1 text-xs rounded-sm flex items-center gap-1.5"
-                      >
-                        <Dices className="w-3.5 h-3.5" />
-                        <span>{lang === 'id' ? 'Acak Peta & Kota' : 'Randomize'}</span>
-                      </button>
-                    </div>
-                  </div>
+                    <>
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <h2 className="font-display text-sm font-bold text-[#F5DFAD]">
+                          {lang === 'id' ? 'Pratinjau Peta' : 'Map Preview'}
+                        </h2>
+                        <div className="flex items-center gap-1.5">
+                          {isMapStale && (
+                            <button
+                              onClick={() => {
+                                regenerateMap();
+                                soundFX.playClick();
+                              }}
+                              className="imperial-btn-primary px-2.5 py-1 text-xs rounded-sm flex items-center gap-1"
+                            >
+                              <span>{lang === 'id' ? 'Buat Peta' : 'Apply Map'}</span>
+                            </button>
+                          )}
+                          <button
+                            onClick={handleRandomize}
+                            className="imperial-btn px-2.5 py-1 text-xs rounded-sm flex items-center gap-1.5"
+                          >
+                            <Dices className="w-3.5 h-3.5 text-[#E6BA64]" />
+                            <span>{lang === 'id' ? 'Acak Peta' : 'Randomize'}</span>
+                          </button>
+                        </div>
+                      </div>
 
-                  {isMapStale && (
-                    <div className="px-2.5 py-1.5 rounded-sm border border-[#966824] bg-[#26190B] text-[11px] text-[#F5D08A]">
-                      {lang === 'id'
-                        ? 'Pengaturan berubah — peta di pratinjau belum dibuat ulang. Klik “Buat Peta Baru” untuk regenerate.'
-                        : 'Settings changed — preview map not regenerated yet. Click “Build New Map” to regenerate.'}
-                    </div>
-                  )}
-                  <div className="flex items-center gap-2">
-                    <label className="text-xs text-[#B6A489] shrink-0">Seed:</label>
-                    <input
-                      type="text"
-                      value={seed}
-                      maxLength={24}
-                      onChange={(e) => {
-                        setCustomBattleMap(null);
-                        setSeed(e.target.value.toUpperCase());
-                      }}
-                      className="flex-1 imperial-inset px-2.5 py-1 text-xs font-mono-num text-[#F5DFAD] rounded-sm"
-                    />
-                  </div>
+                      <div className="flex items-center gap-2">
+                        <label className="text-xs text-[#B6A489] shrink-0">Seed:</label>
+                        <input
+                          type="text"
+                          value={seed}
+                          maxLength={24}
+                          onChange={(e) => {
+                            setCustomBattleMap(null);
+                            setSeed(e.target.value.toUpperCase());
+                          }}
+                          className="flex-1 min-w-0 imperial-inset px-2.5 py-1 text-xs font-mono-num text-[#F5DFAD] rounded-sm"
+                        />
+                      </div>
 
-                  <div className="flex items-center gap-2">
-                    <label className="text-xs text-[#B6A489] shrink-0">
-                      {lang === 'id' ? 'Jumlah Pohon:' : 'Tree Count:'}
-                    </label>
-                    <input
-                      type="range"
-                      min={0}
-                      max={200}
-                      step={10}
-                      value={Math.round(treeDensity * 100)}
-                      onChange={(e) => {
-                        setCustomBattleMap(null);
-                        setTreeDensity(Number(e.target.value) / 100);
-                      }}
-                      className="flex-1 accent-[#E6BA64]"
-                      title={
-                        lang === 'id'
-                          ? 'Jumlah pohon di peta (0% = tanpa pohon, 100% = default)'
-                          : 'Number of trees on map (0% = none, 100% = default)'
-                      }
-                    />
-                    <span className="font-mono-num text-xs text-[#F5DFAD] w-10 text-right">
-                      {Math.round(treeDensity * 100)}%
-                    </span>
-                  </div>
-
-                  <div className="relative imperial-inset p-1 rounded-sm">
-                    <canvas
-                      ref={previewCanvasRef}
-                      width={340}
-                      height={260}
-                      className="w-full h-[250px] block pixel-canvas"
-                    />
-                    {(!previewLandscape || previewProgress < 1) && (
-                      <PreviewBuildOverlay lang={lang} progress={previewProgress} />
-                    )}
-                  </div>
-                  </>
+                      <div className="relative imperial-inset p-1 rounded-sm">
+                        <canvas
+                          ref={previewCanvasRef}
+                          width={340}
+                          height={260}
+                          className="w-full h-[210px] sm:h-[250px] block pixel-canvas"
+                        />
+                        {(!previewLandscape || previewProgress < 1) && (
+                          <PreviewBuildOverlay lang={lang} progress={previewProgress} />
+                        )}
+                      </div>
+                    </>
                   )}
                 </div>
 
                 {!LAUNCH_MODE && (
-                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-[11px] text-[#C7B497] border-t border-[#47331F] pt-2.5">
-                  <div>
-                    <div className="text-[#E6BA64] font-bold">
-                      {generatedMap.worldSize ?? 1600}×{generatedMap.worldSize ?? 1600}
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-[11px] text-[#C7B497] border-t border-[#47331F] pt-2.5">
+                    <div>
+                      <div className="text-[#E6BA64] font-bold font-mono-num">
+                        {generatedMap.worldSize ?? 1600}×{generatedMap.worldSize ?? 1600}
+                      </div>
+                      <div>{lang === 'id' ? 'Luas Peta' : 'Map Size'}</div>
                     </div>
-                    <div>{lang === 'id' ? 'Skala Lembah Luas' : 'Grand Valley Map'}</div>
-                  </div>
-                  <div>
-                    <div className="text-[#7EE092] font-bold">
-                      {(generatedMap.placedStructures ?? []).filter((s) => s.type === 'rice_paddy').length}
+                    <div>
+                      <div className="text-[#7EE092] font-bold font-mono-num">
+                        {(generatedMap.placedStructures ?? []).filter((s) => s.type === 'rice_paddy').length}
+                      </div>
+                      <div>{lang === 'id' ? 'Sumber Daya' : 'Fields'}</div>
                     </div>
-                    <div>{lang === 'id' ? 'Lahan Sumber Daya' : 'Resource Fields'}</div>
-                  </div>
-                  <div>
-                    <div className="text-[#7FB2F5] font-bold">
-                      {(generatedMap.placedStructures ?? []).filter((s) => s.type === 'bridge').length}
+                    <div>
+                      <div className="text-[#7FB2F5] font-bold font-mono-num">
+                        {(generatedMap.placedStructures ?? []).filter((s) => s.type === 'bridge').length}
+                      </div>
+                      <div>{lang === 'id' ? 'Jembatan' : 'Bridges'}</div>
                     </div>
-                    <div>{lang === 'id' ? 'Jembatan Sungai' : 'Bridges'}</div>
+                    <div>
+                      <div className="text-[#9BE6B5] font-bold font-mono-num">
+                        {previewLandscape ? previewLandscape.trees.length : '…'}
+                      </div>
+                      <div>{lang === 'id' ? 'Pohon' : 'Trees'}</div>
+                    </div>
                   </div>
-                  <div>
-                    <div className="text-[#9BE6B5] font-bold">{previewLandscape ? previewLandscape.trees.length : '…'}</div>
-                    <div>{lang === 'id' ? 'Pohon' : 'Trees'}</div>
-                  </div>
-                </div>
                 )}
               </section>
             </main>
 
-            {/* Panel Tools + Konfigurasi Build: semua alat bantu di halaman utama.
-                Semua tombol Panel Tools buka di tab baru supaya halaman ini tetap. */}
+            {/* Compact Developer Tools Bar + Collapsible Build/Extra Tools Drawer */}
             {!LAUNCH_MODE && (
-              <div className="relative z-10 max-w-6xl w-full mx-auto grid grid-cols-1 lg:grid-cols-2 gap-2 mb-2 items-stretch">
-                <section className="imperial-panel rounded-sm px-4 py-3 h-full">
-                <div className="flex items-center justify-center gap-2 mb-2">
-                  <Wrench className="w-4 h-4 text-[#D4A13E]" />
-                  <h2 className="font-display text-sm font-bold text-[#F5DFAD]">Panel Tools</h2>
-                </div>
-                <div className="flex flex-wrap items-center justify-center gap-2">
-                  <a
-                    href="?screen=studio"
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    onClick={() => soundFX.playClick()}
-                    className="imperial-btn px-3 py-1.5 text-xs rounded-sm flex items-center gap-1.5"
-                  >
-                    <Box className="w-3.5 h-3.5 text-[#D4A13E]" />
-                    <span>{lang === 'id' ? 'Tema & Benteng' : 'Theme & Fortress Studio'}</span>
-                  </a>
-                  <a
-                    href="?screen=balance"
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    onClick={(e) => {
-                      if (missingAtlasFile) {
-                        e.preventDefault();
+              <div className="relative z-10 max-w-6xl w-full mx-auto space-y-2">
+                <section className="imperial-panel rounded-sm px-3 py-2.5 sm:px-4 flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-center gap-1.5 sm:gap-2">
+                    <span className="text-xs font-display font-bold text-[#F5DFAD] flex items-center gap-1.5 mr-1">
+                      <Wrench className="w-3.5 h-3.5 text-[#D4A13E]" />
+                      <span>Tools</span>
+                    </span>
+                    <a
+                      href="/?screen=studio"
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      onClick={() => soundFX.playClick()}
+                      className="imperial-btn px-2.5 py-1 text-xs rounded-sm flex items-center gap-1.5"
+                    >
+                      <Box className="w-3.5 h-3.5 text-[#D4A13E]" />
+                      <span>{lang === 'id' ? 'Tema & Benteng' : 'Studio'}</span>
+                    </a>
+                    <a
+                      href="/?screen=balance"
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      onClick={(e) => {
+                        if (missingAtlasFile) {
+                          e.preventDefault();
+                          soundFX.playClick();
+                          setConfirmUnbakedModal(true);
+                          return;
+                        }
                         soundFX.playClick();
-                        setConfirmUnbakedModal(true);
-                        return;
-                      }
-                      soundFX.playClick();
-                    }}
-                    className="imperial-btn px-3 py-1.5 text-xs rounded-sm flex items-center gap-1.5"
-                    title={
-                      lang === 'id'
-                        ? 'Sandbox uji balance pertempuran 3 panel'
-                        : '3-panel battle balance sandbox'
-                    }
-                  >
-                    <Swords className="w-3.5 h-3.5 text-[#D4A13E]" />
-                    <span>Balance Lab</span>
-                  </a>
-                  <a
-                    href="/voxelgenerator4.html"
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="imperial-btn px-3 py-1.5 text-xs rounded-sm flex items-center gap-1.5"
-                  >
-                    <Boxes className="w-3.5 h-3.5 text-[#D4A13E]" />
-                    <span>VoxelRenderer</span>
-                  </a>
-                  <a
-                    href="/atlas-inspector.html"
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="imperial-btn px-3 py-1.5 text-xs rounded-sm flex items-center gap-1.5"
-                  >
-                    <ScanSearch className="w-3.5 h-3.5 text-[#D4A13E]" />
-                    <span>Atlas Inspector</span>
-                  </a>
-                  <a
-                    href="/battleforge/"
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="imperial-btn px-3 py-1.5 text-xs rounded-sm flex items-center gap-1.5"
-                  >
-                    <Hammer className="w-3.5 h-3.5 text-[#D4A13E]" />
-                    <span>Battleforge</span>
-                  </a>
+                      }}
+                      className="imperial-btn px-2.5 py-1 text-xs rounded-sm flex items-center gap-1.5"
+                    >
+                      <Swords className="w-3.5 h-3.5 text-[#D4A13E]" />
+                      <span>Balance Lab</span>
+                    </a>
+                    <button
+                      type="button"
+                      onClick={() => setScreen('SANDBOX')}
+                      className="imperial-btn px-2.5 py-1 text-xs rounded-sm flex items-center gap-1.5"
+                    >
+                      <Swords className="w-3.5 h-3.5 text-[#D4A13E]" />
+                      <span>Battle Sandbox</span>
+                    </button>
+                    <a
+                      href="./panduan.html"
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="imperial-btn px-2.5 py-1 text-xs rounded-sm flex items-center gap-1.5"
+                    >
+                      <span>{lang === 'id' ? 'Panduan' : 'Guide'}</span>
+                    </a>
+                  </div>
+
                   <button
                     type="button"
-                    onClick={() => setScreen('SANDBOX')}
-                    className="imperial-btn px-3 py-1.5 text-xs rounded-sm flex items-center gap-1.5"
+                    onClick={() => {
+                      setToolsOpen((v) => !v);
+                      soundFX.playClick();
+                    }}
+                    className="imperial-btn px-2.5 py-1 text-xs rounded-sm flex items-center gap-1 shrink-0"
                   >
-                    <Swords className="w-3.5 h-3.5 text-[#D4A13E]" />
-                    <span>Battle Sandbox</span>
+                    <span>{lang === 'id' ? 'Alat & Build' : 'More Tools'}</span>
+                    {toolsOpen ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
                   </button>
-                  <a
-                    href="./panduan.html"
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="imperial-btn px-3 py-1.5 text-xs rounded-sm flex items-center gap-1.5"
-                  >
-                    <span>{lang === 'id' ? 'Panduan' : 'Guide'}</span>
-                  </a>
-                </div>
                 </section>
-                <BuildConfigPanel
-                  lang={lang}
-                  themes={voxelThemes}
-                  themesReady={themesReady}
-                  activeThemeId={activeVoxelThemeId}
-                />
+
+                {toolsOpen && (
+                  <div className="grid grid-cols-1 lg:grid-cols-2 gap-2 items-stretch">
+                    <section className="imperial-panel rounded-sm px-4 py-3 flex flex-wrap items-center gap-2">
+                      <a
+                        href="/voxelgenerator4.html"
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="imperial-btn px-3 py-1.5 text-xs rounded-sm flex items-center gap-1.5"
+                      >
+                        <Boxes className="w-3.5 h-3.5 text-[#D4A13E]" />
+                        <span>VoxelRenderer</span>
+                      </a>
+                      <a
+                        href="/atlas-inspector.html"
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="imperial-btn px-3 py-1.5 text-xs rounded-sm flex items-center gap-1.5"
+                      >
+                        <ScanSearch className="w-3.5 h-3.5 text-[#D4A13E]" />
+                        <span>Atlas Inspector</span>
+                      </a>
+                      <a
+                        href="/battleforge.html"
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="imperial-btn px-3 py-1.5 text-xs rounded-sm flex items-center gap-1.5"
+                      >
+                        <Hammer className="w-3.5 h-3.5 text-[#D4A13E]" />
+                        <span>Battleforge</span>
+                      </a>
+                    </section>
+                    <BuildConfigPanel
+                      lang={lang}
+                      themes={voxelThemes}
+                      themesReady={themesReady}
+                      activeThemeId={activeVoxelThemeId}
+                    />
+                  </div>
+                )}
               </div>
             )}
 
-            <footer className="relative z-10 text-center text-[11px] text-[#8F7C62]">
-              {LAUNCH_MODE ? 'Voxel Siege Battle · Offline Skirmish' : 'WebGL 2.5D Isometric Heightmap & Spline Engine · 4-Angle Micro-Scale Troops · Offline Skirmish AI'}
+            <footer className="relative z-10 text-center text-[11px] text-[#8F7C62] pb-1">
+              {LAUNCH_MODE ? 'Voxel Siege Battle · Offline Skirmish' : 'WebGL 2.5D Isometric Engine · Offline Skirmish'}
             </footer>
 
             {!LAUNCH_MODE && confirmUnbakedModal && (
@@ -1965,7 +1959,7 @@ export default function App() {
                     </button>
                     {!LAUNCH_MODE && (
                       <a
-                        href="?screen=studio"
+                        href="/?screen=studio"
                         target="_blank"
                         rel="noopener noreferrer"
                         onClick={() => setConfirmUnbakedModal(false)}

@@ -150,6 +150,7 @@ const MARS_PART_MAP: Record<string, string> = {
   legR: 'legR',
   shinR: 'shinR',
   weaponR: 'weaponR',
+  weaponEx: 'weaponEx',
   shieldL: 'shieldL',
 };
 
@@ -162,6 +163,7 @@ const CANON_PARENTS: Record<string, string> = {
   armR: 'torso',
   forearmR: 'armR',
   weaponR: 'forearmR',
+  weaponEx: 'weaponR',
   shieldL: 'forearmL',
   backpack: 'torso',
   wingL: 'torso',
@@ -1598,7 +1600,7 @@ function convertForgeAnimations(
     const name = /run|jog|sprint|move|fly|swim|glide/.test(lower) ? 'move'
       : /attack|hit|swing|slash/.test(lower) ? 'attack'
       : /death|die|dead/.test(lower) ? 'death'
-      : /rest|breath/.test(lower) ? 'rest'
+      : /rest|breath|idle/.test(lower) ? 'rest'
       : rawName.replace(/\s+/g, '_');
     const tracksRaw = (clip.tracks as Array<Record<string, unknown>>) ?? [];
     if (!tracksRaw.length) continue;
@@ -1753,6 +1755,7 @@ function convertCustomKeyframeAnimations(
       // double-rotate (armR + rightUpperArm dijumlahkan).
       const direct = partNameMap[bone];
       if (direct && existingParts[direct]) return direct;
+      if (existingParts[bone]) return bone;
       if (bone === 'spine' && existingParts.torso) return hasVirtual ? 'spine' : 'torso';
       if (bone === 'neck' && existingParts.head) return hasVirtual ? 'neck' : 'head';
       return null;
@@ -1780,7 +1783,7 @@ function convertCustomKeyframeAnimations(
     const name = /run|jog|sprint|lari|move/.test(lower) ? 'move'
       : /attack|slash|swing|thrust|stab|tusuk|tebas|serang|hit|melee|battle_slash/.test(lower) ? 'attack'
       : /death|die|dead|mati/.test(lower) ? 'death'
-      : /rest|breath|diam/.test(lower) ? 'rest'
+      : /rest|breath|diam|idle/.test(lower) ? 'rest'
       : rawId.replace(/[^a-zA-Z0-9_-]+/g, '_') || 'custom_clip';
 
     const sorted = kfs
@@ -1791,6 +1794,7 @@ function convertCustomKeyframeAnimations(
       t: number;
       rot: Map<string, [number, number, number]>;
       pos: Map<string, [number, number, number]>;
+      vis: Map<string, boolean>;
       rootRot: [number, number, number];
       rootPos: [number, number, number];
     }> = [];
@@ -1821,23 +1825,52 @@ function convertCustomKeyframeAnimations(
         cur[0] += d[0]; cur[1] += d[1]; cur[2] += d[2];
         aggPos.set(target, cur);
       }
+      // Visibilitas part per keyframe: `hiddenParts: string[]`, `partsVisible: Record<string, boolean>`,
+      // dan/atau `partsHidden: Record<string, boolean>` (kompatibel penuh dengan Battleforge).
+      const visMap = new Map<string, boolean>();
+      if (Array.isArray(kf.hiddenParts)) {
+        for (const rawBone of kf.hiddenParts) {
+          const target = mapBone(String(rawBone));
+          if (target) visMap.set(target, false);
+        }
+      }
+      const partsHiddenPose = (kf.partsHidden && typeof kf.partsHidden === 'object' ? kf.partsHidden : null) as Record<string, unknown> | null;
+      if (partsHiddenPose) {
+        for (const [bone, hRaw] of Object.entries(partsHiddenPose)) {
+          const target = mapBone(bone);
+          if (target && typeof hRaw === 'boolean') visMap.set(target, !hRaw);
+        }
+      }
+      const partsVisPose = (kf.partsVisible && typeof kf.partsVisible === 'object' ? kf.partsVisible : null) as Record<string, unknown> | null;
+      if (partsVisPose) {
+        for (const [bone, vRaw] of Object.entries(partsVisPose)) {
+          const target = mapBone(bone);
+          if (target && typeof vRaw === 'boolean') visMap.set(target, vRaw);
+        }
+      }
       const rootRot = vec3(kf.rootRot);
       const rootPos = vec3(kf.rootPos);
       if (rootRot[0] || rootRot[1] || rootRot[2] || rootPos[0] || rootPos[1] || rootPos[2]) {
         hasRootMotion = true;
       }
-      frames.push({ t, rot: agg, pos: aggPos, rootRot, rootPos });
+      frames.push({ t, rot: agg, pos: aggPos, vis: visMap, rootRot, rootPos });
     }
 
     const touched = new Set<string>();
+    const hasVisToggle = new Set<string>();
     for (const f of frames) {
       for (const k of f.rot.keys()) touched.add(k);
       for (const k of f.pos.keys()) touched.add(k);
+      for (const [k, v] of f.vis.entries()) {
+        touched.add(k);
+        if (v === false) hasVisToggle.add(k);
+      }
     }
     if (hasRootMotion) touched.add(rootPart);
     const tracks: Record<string, unknown> = {};
     for (const target of touched) {
       if (!existingParts[target] && !(hasVirtual && (target === 'spine' || target === 'neck'))) continue;
+      const trackHasHidden = hasVisToggle.has(target);
       const keys: unknown[] = [];
       for (const f of frames) {
         const own = f.rot.get(target) ?? [0, 0, 0];
@@ -1893,12 +1926,17 @@ function convertCustomKeyframeAnimations(
             round1((mirror ? -1 : 1) * own[2] * rad2deg),
           ];
         }
+        const visFlag = f.vis.get(target) ?? true;
         if (target === rootPart && hasRootMotion) {
-          keys.push([f.t, rotDeg, [
+          const sumPos: [number, number, number] = [
             round1(rootPosVox[0] + posVox[0]),
             round1(rootPosVox[1] + posVox[1]),
             round1(rootPosVox[2] + posVox[2]),
-          ]]);
+          ];
+          if (trackHasHidden) keys.push([f.t, rotDeg, sumPos, visFlag]);
+          else keys.push([f.t, rotDeg, sumPos]);
+        } else if (trackHasHidden) {
+          keys.push([f.t, rotDeg, posVox, visFlag]);
         } else if (posVox[0] || posVox[1] || posVox[2]) {
           keys.push([f.t, rotDeg, posVox]);
         } else {

@@ -635,11 +635,17 @@ export function preparePTAsset(char: VoxelCharacter): PreparedPTAsset {
 // Animation sampling + posing (yt / Be in the demo)
 // ---------------------------------------------------------------------------
 
-type AnimSample = { rot: PTVec3; pos: PTVec3 };
+type AnimSample = { rot: PTVec3; pos: PTVec3; visible: boolean };
 
+function ptKfVisible(k: VoxelKeyframe | undefined): boolean {
+  if (!Array.isArray(k) || k.length < 4) return true;
+  const v = k[3];
+  if (v === false) return false;
+  if (v && typeof v === 'object' && (v as { visible?: unknown }).visible === false) return false;
+  return true;
+}
 
-
-/** Sample all tracks of one clip at timeSec -> per-part {rot, pos} (degrees/voxels). */
+/** Sample all tracks of one clip at timeSec -> per-part {rot, pos, visible} (degrees/voxels). */
 export function samplePTAnimTracks(
   char: VoxelCharacter,
   animName: string,
@@ -665,8 +671,8 @@ export function samplePTAnimTracks(
         break;
       }
     }
-    const span = Math.max(1e-6, last[0] - first[0]);
-    const t = clampNum((ratio - first[0]) / span, 0, 1);
+    const rawSpan = last[0] - first[0];
+    const t = rawSpan > 1e-6 ? clampNum((ratio - first[0]) / rawSpan, 0, 1) : 0;
     const lerp = (a?: PTVec3, b?: PTVec3): PTVec3 => {
       const va: PTVec3 = a || [0, 0, 0];
       const vb: PTVec3 = b || [0, 0, 0];
@@ -676,7 +682,8 @@ export function samplePTAnimTracks(
         va[2] + (vb[2] - va[2]) * t,
       ];
     };
-    out.set(partName, { rot: lerp(first[1], last[1]), pos: lerp(first[2], last[2]) });
+    const visKey = t >= 0.5 ? last : first;
+    out.set(partName, { rot: lerp(first[1], last[1]), pos: lerp(first[2], last[2]), visible: ptKfVisible(visKey) });
   }
   return out;
 }
@@ -700,6 +707,19 @@ export function computePTPose(
     asset.rig === 'fk' || Object.values(parts).some((p) => p.parent !== undefined);
   const memo = new Map<string, { R: PTMat3; t: PTVec3 }>();
   const visiting = new Set<string>();
+  const visMemo = new Map<string, boolean>();
+  const isPartVisible = (partName: string): boolean => {
+    const cached = visMemo.get(partName);
+    if (cached !== undefined) return cached;
+    if (samples.get(partName)?.visible === false) {
+      visMemo.set(partName, false);
+      return false;
+    }
+    const parentName = parentOf.get(partName);
+    const vis = parentName && parentName !== partName ? isPartVisible(parentName) : true;
+    visMemo.set(partName, vis);
+    return vis;
+  };
 
   const resolve = (partName: string): { R: PTMat3; t: PTVec3 } => {
     const cached = memo.get(partName);
@@ -713,7 +733,7 @@ export function computePTPose(
     const parent =
       parentName && parentName !== partName ? resolve(parentName) : undefined;
     visiting.delete(partName);
-    const sample = samples.get(partName) || { rot: [0, 0, 0], pos: [0, 0, 0] };
+    const sample = samples.get(partName) || { rot: [0, 0, 0], pos: [0, 0, 0], visible: true };
     const pivot: PTVec3 = part.pivot;
     let result: { R: PTMat3; t: PTVec3 };
     if (parent) {
@@ -741,6 +761,7 @@ export function computePTPose(
 
   const posed: PTPosedPart[] = [];
   for (const prep of partList) {
+    if (!isPartVisible(prep.name)) continue;
     const local = resolve(prep.name);
     const M = yawDeg === 0 ? local.R : mat3Mul(yawMat, local.R);
     const T = yawDeg === 0 ? local.t : mat3Vec(yawMat, local.t);
