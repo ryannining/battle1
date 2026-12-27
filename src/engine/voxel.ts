@@ -6708,6 +6708,8 @@ export async function bakeSpritesheetNativePT(
     terrainPalette?: ThemeTerrainPalette;
     /** Override jumlah frame per klip (kunci nama anim) — mengalahkan clip.frames. */
     clipFrames?: Record<string, number>;
+    /** Bayangan mayat: sampling pose death pada index frame ini (0-based) sebagai caster. */
+    deathShadowFrameIndex?: number;
   },
   ptRenderer: VoxelPTRenderer,
 ): Promise<BakeResult> {
@@ -6725,14 +6727,15 @@ export async function bakeSpritesheetNativePT(
     opts.groundShadowMode ?? (opts.groundShadow ? 'combined' : 'none');
   const v4Src = (char as VoxelCharacter & { __v4?: Record<string, unknown> }).__v4;
   const v4Mode = pt.v4RenderMode ?? (pt.v4UsePT ? 'v4_pt' : 'v4_fast');
-  const gshadowPT = pt.gshadowPT !== false;
+  // Bayangan ikut mode render: PCF (v4_fast) pakai shadow map, hanya v4_pt yang PT.
+  const gshadowPT = v4Mode === 'v4_pt' && pt.gshadowPT !== false;
   // Sprite utama (gMode 'none') di v4_pt: trace SEKALI combined (mesh + ground catcher);
   // layer mesh jadi sprite, layer ground disimpan untuk sheet bayangan (crop + skala ppv).
   const captureGroundMain =
     gMode === 'none' && !!v4Src && gshadowPT && v4Mode === 'v4_pt' && pt.ptBvhEnabled !== false;
   const groundLayerSig = JSON.stringify([
     bs.sunAzimuth, bs.sunElevation, bs.sunIntensity, bs.ambientIntensity, bs.gamma, bs.sharpen,
-    pt.softShadows, pt.sunSoftness, pt.giBounces, pt.giStrength, pt.denoise, pt.toneMap, pt.maxDomeDist,
+    pt.softShadows, pt.sunSoftness, pt.giBounces, pt.giStrength, pt.shadowDarkness ?? 1, pt.denoise, pt.toneMap, pt.maxDomeDist,
     pt.ptBvhEnabled, pt.ptBvhSplit, pt.ptBvhLeafSize, pt.ptPack3Texels, pt.ptProgressive, pt.ptSppPerPass,
     pt.ptQmcR2, pt.ptRussianRoulette, pt.ptAtrous, pt.ptShadowAnyHit, pt.ptMeshQuality,
     opts.terrainPalette ?? null,
@@ -6748,7 +6751,16 @@ export async function bakeSpritesheetNativePT(
       const dur = clip?.duration ?? 1;
       const cols = clipCols(anim);
       for (let f = 0; f < cols; f++) {
-        const ratio = frameTimeRatio(anim, f, cols, clip, bs.phaseOffset);
+        let ratio: number;
+        if (opts.deathShadowFrameIndex !== undefined && anim === 'death' && cols <= 1) {
+          const fullCols = Math.max(2, Math.min(8, clip?.frames ?? bs.framesUnit ?? 2));
+          const rawIdx = Math.round(opts.deathShadowFrameIndex);
+          // Nilai negatif dihitung dari belakang: -1 = frame terakhir, -2 = terakhir - 1.
+          const idx = rawIdx < 0 ? Math.max(0, fullCols + rawIdx) : Math.max(0, Math.min(fullCols - 1, rawIdx));
+          ratio = frameTimeRatio('death', idx, fullCols, clip, bs.phaseOffset);
+        } else {
+          ratio = frameTimeRatio(anim, f, cols, clip, bs.phaseOffset);
+        }
         jobs.push({ angleId: angle.id, gameAngle: angle.gameAngle, yawDeg: angle.yawDeg, anim, f, timeSec: ratio * dur, row });
       }
       row++;
@@ -6873,7 +6885,8 @@ export async function bakeSpritesheetNativePT(
         for (let ji = 0; ji < jobs.length; ji++) {
           const job = jobs[ji];
           // Sheet bayangan: ambil layer ground dari trace sprite utama (cache), skala ke ppv bayangan.
-          if (isShadowOnly && gshadowPT) {
+          // Kecuali pose death: trace ground-only sendiri dengan frame death tertentu (caster).
+          if (isShadowOnly && gshadowPT && job.anim !== 'death') {
                           const hit = findGroundShadowLayer(char, job.yawDeg, job.anim, job.timeSec, groundLayerSig);
               if (hit) {
                 const dx = job.f * cellW, dy = job.row * cellH;
@@ -6943,6 +6956,10 @@ export async function bakeSpritesheetNativePT(
                 continue;
               }
           }
+          // Trace combined + capture layer ground (presentLayer(2)) untuk SEMUA
+          // shadowOnly PT — jalur groundAlphaOnly sendiri menghasilkan kosong di
+          // sebagian sudut (mis. dir8 0/1 humanoid → rect 1x1).
+          const deathDirectGround = isShadowOnly && gshadowPT;
           const v4Res = v4.bakeSprite(job.yawDeg, job.anim, job.timeSec, {
             voxelCm: 10,
             voxelScale: ppv,
@@ -6956,10 +6973,10 @@ export async function bakeSpritesheetNativePT(
             aaFilter: v4SS <= 1 ? 'box' : (isPreview ? 'lanczos' : 'bilinear'),
             sharpen: bs.sharpen,
             gamma: bs.gamma,
-            toneMap: pt.toneMap,
             spp: v4Spp,
             bounces: pt.giBounces,
             giStrength: pt.giStrength,
+            shadowDarkness: pt.shadowDarkness ?? 1,
             denoise: pt.denoise,
             // BVH + optimasi path tracer (port voxelgenerator-v4-bvh) dari panel popup V4 renderer
             ptFlags: {
@@ -6974,11 +6991,13 @@ export async function bakeSpritesheetNativePT(
               atrousDenoise: pt.ptAtrous,
               shadowAnyHit: pt.ptShadowAnyHit,
             },
-            // ShadowOnly (gshadow) ikut PT bila gshadowPT aktif — sama dengan preview (combined).
-            // false = fallback lama PCF 512x512 shadow map.
+            // ShadowOnly (gshadow): PT hanya di mode v4_pt + gshadowPT aktif.
+            // Mode v4_fast (PCF) memakai shadow map untuk bayangan juga.
             usePT: isShadowOnly ? gshadowPT : (v4Mode === 'v4_pt'),
-            groundAlphaOnly: isShadowOnly && gshadowPT,
-            captureGroundLayer: isShadowOnly ? false : captureMain,
+            groundAlphaOnly: isShadowOnly && gshadowPT && !deathDirectGround,
+            captureGroundLayer: deathDirectGround ? true : (isShadowOnly ? false : captureMain),
+            // Mayat pose akhir tenggelam di bawah y=0; angkat 0.8 m supaya jadi caster.
+            liftY: deathDirectGround && job.anim === 'death' ? 0.8 : 0,
             keepCanvasSize: true,
             // Exact 1:1 atlas cell framing matching voxel.ts (zero fit<1 shrinking, exact anchor feet alignment)
             frameOverride: {
@@ -6987,8 +7006,8 @@ export async function bakeSpritesheetNativePT(
               centerX: renderCX,
               centerY: renderCY,
               pxPerM: ppv * 10,
-              noGroundShadow: gMode === 'none' && !captureMain,
-              shadowOnly: isShadowOnly,
+              noGroundShadow: gMode === 'none' && !captureMain && !deathDirectGround,
+              shadowOnly: deathDirectGround ? false : isShadowOnly,
             },
           });
           if (captureMain && v4Res?.groundCanvas1x) {
@@ -6999,7 +7018,16 @@ export async function bakeSpritesheetNativePT(
             });
           }
           const dx = job.f * cellW, dy = job.row * cellH;
-          if (v4Res) {
+          if (deathDirectGround) {
+            if (v4Res?.groundCanvas1x) {
+              const gc = document.createElement('canvas');
+              gc.width = cellW; gc.height = cellH;
+              const gctx = gc.getContext('2d')!;
+              gctx.drawImage(v4Res.groundCanvas1x, 0, 0, cellW, cellH);
+              encodeGroundShadowRgbZ(gc);
+              sctx.drawImage(gc, dx, dy);
+            }
+          } else if (v4Res) {
             if (captureMain) {
               let sx = cropOffX, sy = cropOffY, sw = cellW, sh = cellH, ox = 0, oy = 0;
               if (sx < 0) { ox = -sx; sw -= ox; sx = 0; }
@@ -8488,6 +8516,7 @@ export async function bakeDefaultThemeAtlas(
     ppv: number;
   }
   const usePTForAtlas = pt.renderer !== 'canvas2d' && getPTRenderer() !== null;
+  const v4ModeAtlas = pt.v4RenderMode ?? (pt.v4UsePT ? 'v4_pt' : 'v4_fast');
   const ptRenderSettings: PTRenderSettings = { ...bs, ...pt, ...(opts?.terrainPalette ? { terrainPalette: opts.terrainPalette } : {}) };
   // Palette affects path-traced ground bounce; include it in the PT cache tag so
   // palette edits do not reuse sheets baked with the previous ground colour.
@@ -8659,7 +8688,7 @@ export async function bakeDefaultThemeAtlas(
           groundShadow: true,
           ppv: shadowPpv,
           cacheScope: opts?.cacheScope,
-          tag: (usePTForAtlas ? `${pt.gshadowPT !== false ? 'pt|gshadow7' : 'pt|gshadow2'}|${paletteTag}` : 'gshadow2') + v4CacheTag(p),
+          tag: (usePTForAtlas ? `${(v4ModeAtlas === 'v4_pt' && pt.gshadowPT !== false) ? 'pt|gshadow27' : 'pt|gshadow2'}|${paletteTag}` : 'gshadow2') + v4CacheTag(p),
         }));
       }
       if (cached) cachedCount++;
@@ -8941,27 +8970,33 @@ export async function bakeDefaultThemeAtlas(
     // Use WebGL2 Path Tracer when enabled so ground shadows get soft penumbra & ambient occlusion!
     if (p.wantGroundShadow && !p.def.id.startsWith('fx.')) {
       const shPpv = shadowPpv /* SATU nilai slider ppvShadow untuk semua bayangan */;
+      // Preview animasi death: bayangan ikut pose death frame ke-2 (index 1).
+      const pvDeathShadow = !!opts?.previewOnly && opts.previewOnly.anim === 'death' &&
+        (p.def.gameSlot.kind === 'unit' || p.def.gameSlot.kind === 'siege');
+      const shAnims = pvDeathShadow ? ['death'] : ['rest'];
+      const shClipFrames: Record<string, number> = pvDeathShadow ? { death: 1 } : { rest: 1 };
       const shBaked = await loadOrBake(
         trackedKey({
           registryId: p.def.id,
           character: p.char,
           sourceHash: p.sourceHash,
           angles: bakeDir8(p),
-          anims: ['rest'],
+          anims: shAnims,
           framesPerClip: 1,
           groundShadow: true,
           ppv: shPpv,
           cacheScope: opts?.cacheScope,
-          tag: (usePT ? `${pt.gshadowPT !== false ? 'pt|gshadow7' : 'pt|gshadow2'}|q${pt.ptMeshQuality}|${paletteTag}` : `gshadow2|q${pt.ptMeshQuality}`) + v4CacheTag(p),
+          tag: (usePT ? `${(v4ModeAtlas === 'v4_pt' && pt.gshadowPT !== false) ? 'pt|gshadow27' : 'pt|gshadow2'}|q${pt.ptMeshQuality}|${paletteTag}` : `gshadow2|q${pt.ptMeshQuality}`) + v4CacheTag(p),
         }),
         async () => {
           const renderChar = await p.resolveRenderChar();
           return usePT
             ? bakeSpritesheetNativePT(renderChar, {
                 angles: bakeDir8(p),
-                anims: ['rest'],
+                anims: shAnims,
                 framesPerClip: 1,
-                clipFrames: { rest: 1 },
+                clipFrames: shClipFrames,
+                deathShadowFrameIndex: pvDeathShadow ? -1 : undefined,
                 pxPerVoxel: shPpv,
                 groundShadow: true,
                 groundShadowMode: 'shadowOnly',
@@ -8969,10 +9004,12 @@ export async function bakeDefaultThemeAtlas(
                 ptSettings: pt,
                 terrainPalette: opts?.terrainPalette,
               }, getPTRenderer()!)
-            : bakeGroundShadowSheet(renderChar, {
+                          : bakeGroundShadowSheet(renderChar, {
                 angles: bakeDir8(p),
                 pxPerVoxel: shPpv,
                 bakeSettings: bs,
+                anim: pvDeathShadow ? 'death' : 'rest',
+                frame: 0,
               });
         },
       );
@@ -8996,7 +9033,7 @@ export async function bakeDefaultThemeAtlas(
             groundShadow: true,
             ppv: shPpv,
             cacheScope: opts?.cacheScope,
-            tag: (usePT ? `${pt.gshadowPT !== false ? 'pt|gshadow7' : 'pt|gshadow3'}|death|q${pt.ptMeshQuality}|${paletteTag}` : `gshadow3|death|q${pt.ptMeshQuality}`) + v4CacheTag(p),
+            tag: (usePT ? `${(v4ModeAtlas === 'v4_pt' && pt.gshadowPT !== false) ? 'pt|gshadow27' : 'pt|gshadow3'}|death|q${pt.ptMeshQuality}|${paletteTag}` : `gshadow3|death|q${pt.ptMeshQuality}`) + v4CacheTag(p),
           }),
           async () => {
             const renderChar = await p.resolveRenderChar();
@@ -9005,7 +9042,8 @@ export async function bakeDefaultThemeAtlas(
                   angles: bakeDir8(p),
                   anims: ['death'],
                   framesPerClip: 1,
-                  clipFrames: { death: 1 }, // frameTimeRatio('death',0,1)=1.0 -> pose mayat akhir
+                  clipFrames: { death: 1 },
+                  deathShadowFrameIndex: -1, // pose death frame terakhir sebagai caster
                   pxPerVoxel: shPpv,
                   groundShadow: true,
                   groundShadowMode: 'shadowOnly',
@@ -9128,7 +9166,7 @@ export async function bakeDefaultThemeAtlas(
             groundShadow: true,
             ppv: shPpv,
             cacheScope: opts?.cacheScope,
-            tag: usePT ? `${pt.gshadowPT !== false ? 'pt|gshadow7' : 'pt|gshadow2'}|rubble|${ruinTag}|${paletteTag}` : `gshadow2|rubble|${ruinTag}`,
+            tag: usePT ? `${pt.gshadowPT !== false ? 'pt|gshadow27' : 'pt|gshadow2'}|rubble|${ruinTag}|${paletteTag}` : `gshadow2|rubble|${ruinTag}`,
           }),
           async () => {
             const rubbleChar = (await p.resolveRubble!())!;

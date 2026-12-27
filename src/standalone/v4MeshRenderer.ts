@@ -942,10 +942,7 @@ void main() {
   if (emissive > 0.01) {
     lit = max(lit, base * (0.85 + emissive * 0.45));
   }
-  if (uToneMap == 0) {
-    // Subtle ACES-like shoulder
-    lit = (lit * (2.51 * lit + 0.03)) / (lit * (2.43 * lit + 0.59) + 0.14);
-  }
+  // Tone mapping tidak dipakai di bake (tone ada di game sebagai filter akhir).
   float g = uGamma > 0.1 ? uGamma : 1.08;
   lit = pow(clamp(lit, 0.0, 1.0), vec3(1.0 / g));
   // Kaca (negatif) memblend seperti dulu; noise kanopi & solid = opaque penuh
@@ -1621,6 +1618,7 @@ export class V4MeshRenderer {
       spp?: number;
       bounces?: number;
       giStrength?: number;
+      shadowDarkness?: number;
       denoise?: boolean;
       usePT?: boolean;
       /** BVH/optimasi path tracer (port voxelgenerator-v4-bvh) — diteruskan ke renderPT. */
@@ -1632,6 +1630,8 @@ export class V4MeshRenderer {
       /** Sprite utama: trace sekali combined (mesh+ground), kembalikan mesh saja + ground layer
        *  terpisah (dipakai untuk crop bayangan tanpa ray tracing kedua). */
       captureGroundLayer?: boolean;
+      /** Angkat mesh sebesar ini (meter) — bayangan mayat supaya caster di atas y=0. */
+      liftY?: number;
       /** Exact atlas cell framing matching voxel.ts (eliminates fit<1 shrinking & clipping). */
       frameOverride?: {
         wRaw: number;
@@ -1744,6 +1744,7 @@ export class V4MeshRenderer {
     // Real GPU Triangle Path Tracing path (multi-bounce GI + soft sun penumbra + emissive bounce + denoise)
     // ShadowOnly (gshadow) ikut PT bila groundAlphaOnly diminta — supaya bayangan sama dengan preview.
     if (opts.usePT !== false && (!fo?.shadowOnly || opts.groundAlphaOnly) && this.pt?.supported) {
+      const liftY = opts.liftY ?? 0;
       let totalVerts = 0;
       for (const part of this.parts) totalVerts += part.vertCount;
       const posed = new Float32Array(totalVerts * 13);
@@ -1757,6 +1758,7 @@ export class V4MeshRenderer {
           const sx = part.pos[i3] * mirrorX, sy = part.pos[i3 + 1], sz = part.pos[i3 + 2];
           const mp = add3(applyMat3(R, [sx, sy, sz]), t);
           const wp = applyMat3(yawMat, mp);
+          if (liftY) wp[1] += liftY;
           const mn = applyMat3(R, [part.norm[i3] * mirrorX, part.norm[i3 + 1], part.norm[i3 + 2]]);
           const wn = norm3(applyMat3(yawMat, mn));
           if (wp[0] < mnX) mnX = wp[0]; if (wp[0] > mxX) mxX = wp[0];
@@ -1790,6 +1792,7 @@ export class V4MeshRenderer {
           spp: Math.max(1, Math.min(32, opts.spp ?? 12)),
           bounces: Math.max(1, Math.min(3, opts.bounces ?? 2)),
           giStrength: opts.giStrength ?? 0.85,
+          shadowDarkness: opts.shadowDarkness ?? 1,
           denoise: opts.denoise !== false,
           softShadows: opts.softShadows !== false,
           gamma: opts.gamma ?? 1.15,

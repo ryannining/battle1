@@ -1,13 +1,13 @@
 {
   "activeThemeId": "kerajaan_nobunaga",
   "defaultBakeSettings": {
-    "sunIntensity": 1.75,
-    "ambientIntensity": 0.8,
-    "aoRays": 3,
+    "sunIntensity": 1.05,
+    "ambientIntensity": 0.9,
+    "aoRays": 6,
     "shareSkyVis": true,
-    "maxSupersample": 1,
-    "sharpen": false,
-    "gamma": 1.2,
+    "maxSupersample": 2,
+    "sharpen": true,
+    "gamma": 1.15,
     "sunAzimuth": 330,
     "sunElevation": 38,
     "ruinHeightRatio": 0.38,
@@ -18,7 +18,7 @@
     "ruinVoxelPpv": 0.5,
     "ppvBuilding": 1,
     "ppvFlora": 1,
-    "ppvCharacter": 2,
+    "ppvCharacter": 1.5,
     "ppvShadow": 0.5,
     "framesUnit": 4,
     "framesStructure": 1,
@@ -28,15 +28,16 @@
   "defaultPtBakeSettings": {
     "aoMode": "ray",
     "shadowMode": "dome",
-    "maxDomeDist": 40,
+    "maxDomeDist": 13,
     "softShadows": true,
-    "sunSoftness": 0.04,
+    "sunSoftness": 0.015,
     "giBounces": 2,
-    "giStrength": 1.4,
+    "giStrength": 1.2,
+    "shadowDarkness": 1.35,
     "emissiveGI": true,
     "specularStrength": 0.35,
     "groundBounceStrength": 100,
-    "denoise": true,
+    "denoise": false,
     "toneMap": "classic",
     "aaFilter": "lanczos",
     "renderer": "webgl2",
@@ -54,7 +55,8 @@
     "ptRussianRoulette": true,
     "ptAtrous": false,
     "ptShadowAnyHit": true,
-    "ptMeshQuality": "full"
+    "ptMeshQuality": "full",
+    "gshadowPT": true
   },
   "defaultUiTheme": {
     "background": "#241d0f",
@@ -67,6 +69,6 @@
     "text": "#f5eedb",
     "textDim": "#bfb291"
   },
-  "defaultUpdatedAt": 1798342696524,
-  "defaultAssetsUpdatedAt": 1798342696524
+  "defaultUpdatedAt": 1798359941264,
+  "defaultAssetsUpdatedAt": 1798359941264
 }

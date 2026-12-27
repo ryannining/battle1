@@ -34,6 +34,8 @@ export interface V4PTParams {
   spp: number;
   bounces: number;
   giStrength: number;
+  /** Pengali kegelapan ground shadow (default 1). */
+  shadowDarkness?: number;
   denoise: boolean;
   softShadows: boolean;
   gamma?: number;
@@ -261,6 +263,7 @@ uniform float uSunIntensity;
 uniform float uAmbientIntensity;
 uniform float uSunSoft;
 uniform float uGiStrength;
+uniform float uShadowDarkness;
 uniform int uSpp;
 uniform int uBounces;
 uniform float uGamma;
@@ -435,6 +438,9 @@ void main() {
   vec3 openSkyAccum = vec3(0.0);
   int spp = max(1, min(32, uSpp));
   vec3 sunCol = vec3(1.0, 0.96, 0.88) * uSunIntensity;
+  // GI intensity mengali SEMUA indirect/ambient (ground + sprite), dinormalisasi
+  // ke default 0.85 supaya tampilan default tidak berubah.
+  float giScale = max(0.0, uGiStrength) / 0.85;
 
   for (int s = 0; s < 32; s++) {
     if (s >= spp) break;
@@ -460,7 +466,7 @@ void main() {
       } else if (he > 0.05) {
         giAccum += hc * (he * 0.45);
       } else {
-        giAccum += hc * skyColor(hn) * (0.28 * uGiStrength);
+        giAccum += hc * skyColor(hn) * 0.238; // 0.28 * 0.85; skala GI di giScale akhir
       }
       // Extra contact AO path: ray pendek (0.9 m) ke hemisfer — occlusion dekat kaki bangunan.
       vec2 uAO = fract(vec2(0.754877666 * fn, 0.569840291 * fn) + jit + vec2(0.83, 0.29));
@@ -487,7 +493,7 @@ void main() {
           rad += throughput * hc * (he * 1.4);
           break;
         }
-        throughput *= hc * max(0.3, uGiStrength);
+        throughput *= hc * 0.85; // skala GI di giScale akhir
         // Next-event direct sun on bounce vertex
         vec3 bp = ro + rd * ht;
         float bnds = max(0.0, dot(hn, normalize(uSunDir)));
@@ -508,30 +514,27 @@ void main() {
   if (isGround) {
     // Match voxel PT ground shadow formula (src/engine/webglPathTracer.ts)
     float sunNdy = max(0.0, normalize(uSunDir).y);
-    vec3 openSky = openSkyAccum / float(spp);
-    vec3 skyContrib = giAccum / float(spp);
+    vec3 openSky = (openSkyAccum / float(spp)) * giScale;
+    vec3 skyContrib = (giAccum / float(spp)) * giScale;
     // Contact AO: ambient dekat kaki bangunan digelapkan.
     skyContrib *= 1.0 - 0.75 * (contactOcc / float(spp));
     float litRefLum = max(0.05, dot(sunCol * sunNdy + openSky, vec3(0.299, 0.587, 0.114)));
     vec3 totalGround = sunCol * (sunNdy * sunVis) + skyContrib;
     float lum = dot(totalGround, vec3(0.299, 0.587, 0.114));
-    float alpha = clamp(1.0 - (lum / litRefLum), 0.0, 1.0);
+    float alpha = clamp((1.0 - (lum / litRefLum)) * uShadowDarkness, 0.0, 1.0);
     if (alpha < 0.01) { oColor = vec4(0.0); return; }
     vec3 baseShadow = vec3(0.075, 0.090, 0.130);
     oColor = vec4(baseShadow, alpha);
     return;
   }
 
-  vec3 gi = giAccum / float(spp);
-  float ndl = max(0.0, dot(N, normalize(uSunDir)));
+      vec3 gi = (giAccum / float(spp)) * giScale;
+    float ndl = max(0.0, dot(N, normalize(uSunDir)));
   vec3 col = albedo * (gi * 0.88 + sunCol * ndl * sunVis * 0.92);
   if (emissive > 0.05) {
     col = max(col, albedo * (0.9 + emissive * 0.55));
   }
-  if (uToneMap == 0) {
-    // ACES filmic tone map
-    col = (col * (2.51 * col + 0.03)) / (col * (2.43 * col + 0.59) + 0.14);
-  }
+  // Tone mapping tidak dipakai di bake (tone ada di game sebagai filter akhir).
   col = pow(clamp(col, 0.0, 1.0), vec3(1.0 / max(0.2, uGamma)));
   oColor = vec4(col, 1.0);
 }`;
@@ -565,6 +568,7 @@ uniform float uSunIntensity;
 uniform float uAmbientIntensity;
 uniform float uSunSoft;
 uniform float uGiStrength;
+uniform float uShadowDarkness;
 uniform vec3 uTriMin;
 uniform vec3 uTriMax;
 /** Ryan 23 Des: ukuran sel noise kanopi (meter). */
@@ -803,6 +807,9 @@ void main() {
   float contactOcc = 0.0;
   vec3 giAccum = vec3(0.0);
   vec3 openSkyAccum = vec3(0.0);
+  // GI intensity mengali SEMUA indirect/ambient (ground + sprite), dinormalisasi
+  // ke default 0.85 supaya tampilan default tidak berubah.
+  float giScale = max(0.0, uGiStrength) / 0.85;
 
   int spp = max(1, min(32, uSamplesPerPass));
   for (int s = 0; s < 32; s++) {
@@ -829,7 +836,7 @@ void main() {
       } else if (he > 0.05) {
         giAccum += hc * (he * 0.45);
       } else {
-        giAccum += hc * skyColor(hn) * (0.28 * uGiStrength);
+        giAccum += hc * skyColor(hn) * 0.238; // 0.28 * 0.85; skala GI di giScale akhir
       }
       // Extra contact AO path: ray pendek (0.9 m) ke hemisfer — occlusion dekat kaki bangunan.
       vec2 uAO = (uUseQmc == 1) ? qmcR2(globalS, jit + vec2(0.83, 0.29)) : rand2(rng);
@@ -856,7 +863,7 @@ void main() {
           rad += throughput * hc * (he * 1.4);
           break;
         }
-        throughput *= hc * max(0.3, uGiStrength);
+        throughput *= hc * 0.85; // skala GI di giScale akhir
         vec3 bp = ro + rd * ht;
         float bnds = max(0.0, dot(hn, sunNorm));
         if (bnds > 0.0 && uSunIntensity > 0.01) {
@@ -884,19 +891,19 @@ void main() {
   if (isGround) {
     // Formula bayangan ground battle2 — IDENTIK dengan jalur legacy (RGB tanpa premultiply)
     float sunNdy = max(0.0, sunNorm.y);
-    vec3 openSky = openSkyAccum / float(spp);
-    vec3 skyContrib = giAccum / float(spp);
+    vec3 openSky = (openSkyAccum / float(spp)) * giScale;
+    vec3 skyContrib = (giAccum / float(spp)) * giScale;
     // Contact AO: ambient dekat kaki bangunan digelapkan.
     skyContrib *= 1.0 - 0.75 * (contactOcc / float(spp));
     float litRefLum = max(0.05, dot(sunCol * sunNdy + openSky, vec3(0.299, 0.587, 0.114)));
     vec3 totalGround = sunCol * (sunNdy * sunVis) + skyContrib;
     float lum = dot(totalGround, vec3(0.299, 0.587, 0.114));
-    float alpha = clamp(1.0 - (lum / litRefLum), 0.0, 1.0);
+    float alpha = clamp((1.0 - (lum / litRefLum)) * uShadowDarkness, 0.0, 1.0);
     vec3 baseShadow = vec3(0.075, 0.090, 0.130);
     curOut = alpha < 0.01 ? vec4(0.0) : vec4(baseShadow, alpha);
   } else {
     // LINEAR HDR — tonemap/gamma dilakukan pass post terpisah (sekali di akhir)
-    vec3 gi = giAccum / float(spp);
+    vec3 gi = (giAccum / float(spp)) * giScale;
     float ndl = max(0.0, dot(N, sunNorm));
     vec3 col = albedo * (gi * 0.88 + sunCol * ndl * sunVis * 0.92);
     if (emissive > 0.05) col = max(col, albedo * (0.9 + emissive * 0.55));
@@ -991,13 +998,15 @@ void main() {
   if (p.w < 0.5) { oColor = vec4(0.0); return; }
   if (p.w > 1.5) {
     if (uLayerMode == 1) { oColor = vec4(0.0); return; }
-    oColor = c; return; // ground: pass-through
+    // Gamma juga berlaku ke ground shadow: alpha' = 1 - (1-alpha)^(1/gamma)
+    // (konsisten dengan lum ground yang di-gamma relatif terhadap lit reference).
+    float ga = clamp(c.a, 0.0, 1.0);
+    ga = 1.0 - pow(1.0 - ga, 1.0 / max(0.2, uGamma));
+    oColor = vec4(c.rgb, ga); return;
   }
   if (uLayerMode == 2) { oColor = vec4(0.0); return; }
   vec3 col = c.rgb;
-  if (uToneMap == 0) {
-    col = (col * (2.51 * col + 0.03)) / (col * (2.43 * col + 0.59) + 0.14);
-  }
+  // Tone mapping tidak dipakai di bake (tone ada di game sebagai filter akhir).
   col = pow(clamp(col, 0.0, 1.0), vec3(1.0 / max(0.2, uGamma)));
   oColor = vec4(col, c.a);
 }`;
@@ -1370,6 +1379,7 @@ export class V4TrianglePathTracer {
       gl.uniform1f(gl.getUniformLocation(this.ptProg, 'uAmbientIntensity'), params.ambientIntensity);
       gl.uniform1f(gl.getUniformLocation(this.ptProg, 'uSunSoft'), params.softShadows ? params.sunSoftness : 0);
       gl.uniform1f(gl.getUniformLocation(this.ptProg, 'uGiStrength'), params.giStrength);
+      gl.uniform1f(gl.getUniformLocation(this.ptProg, 'uShadowDarkness'), params.shadowDarkness ?? 1);
       gl.uniform1i(gl.getUniformLocation(this.ptProg, 'uSpp'), params.spp);
       gl.uniform1i(gl.getUniformLocation(this.ptProg, 'uBounces'), params.bounces);
       gl.uniform1f(gl.getUniformLocation(this.ptProg, 'uGamma'), params.gamma ?? 1.15);
@@ -1429,6 +1439,7 @@ export class V4TrianglePathTracer {
     gl.uniform1f(gl.getUniformLocation(this.ptBvhProg, 'uAmbientIntensity'), params.ambientIntensity);
     gl.uniform1f(gl.getUniformLocation(this.ptBvhProg, 'uSunSoft'), params.softShadows ? params.sunSoftness : 0);
     gl.uniform1f(gl.getUniformLocation(this.ptBvhProg, 'uGiStrength'), params.giStrength);
+    gl.uniform1f(gl.getUniformLocation(this.ptBvhProg, 'uShadowDarkness'), params.shadowDarkness ?? 1);
     gl.uniform3f(gl.getUniformLocation(this.ptBvhProg, 'uTriMin'), bvh!.triMin[0], bvh!.triMin[1], bvh!.triMin[2]);
     gl.uniform3f(gl.getUniformLocation(this.ptBvhProg, 'uTriMax'), bvh!.triMax[0], bvh!.triMax[1], bvh!.triMax[2]);
     gl.uniform1f(gl.getUniformLocation(this.ptBvhProg, 'uVoxelCm'), voxelCm);

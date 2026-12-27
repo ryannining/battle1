@@ -1017,7 +1017,7 @@ export function VoxelGeneratorView({ lang, onBack, initialThemeId, initialTab, o
       : 'i';
     // ptMeshQuality (Compile Mesh Asli/Ringan/Lowest) masuk cache key supaya
     // ganti kualitas compile benar-benar me-rebake preview CPU.
-    const cacheKey = `${modeTag}|${targetAnim}|${dir8}|${useShadow ? 1 : 0}|${cols}|${ptSettings.ptMeshQuality}|${bakeSettings.sunIntensity},${bakeSettings.ambientIntensity},${bakeSettings.aoRays},${bakeSettings.shareSkyVis ? 1 : 0},${bakeSettings.maxSupersample},${bakeSettings.sharpen ? 1 : 0},${bakeSettings.gamma},${bakeSettings.sunAzimuth},${bakeSettings.sunElevation}`;
+    const cacheKey = `${modeTag}|${targetAnim}|${dir8}|${useShadow ? 1 : 0}|${cols}|${ptSettings.ptMeshQuality}|${ptSettings.giStrength}|${ptSettings.shadowDarkness}|${bakeSettings.sunIntensity},${bakeSettings.ambientIntensity},${bakeSettings.aoRays},${bakeSettings.shareSkyVis ? 1 : 0},${bakeSettings.maxSupersample},${bakeSettings.sharpen ? 1 : 0},${bakeSettings.gamma},${bakeSettings.sunAzimuth},${bakeSettings.sunElevation}`;
     let charMap = previewBakeCacheRef.current.get(previewSource);
     const hit = charMap?.get(cacheKey);
     if (hit) return hit;
@@ -2952,6 +2952,22 @@ export function VoxelGeneratorView({ lang, onBack, initialThemeId, initialTab, o
 
                   <label className="block">
                     <div className="flex justify-between text-[#D6C5AA] leading-tight">
+                      <span>{L('Kegelapan Bayangan', 'Shadow Darkness')}</span>
+                      <span className="font-mono-num text-[#E6BA64]">{ptSettings.shadowDarkness.toFixed(2)}×</span>
+                    </div>
+                    <input
+                      type="range"
+                      min={0.2}
+                      max={3}
+                      step={0.05}
+                      value={ptSettings.shadowDarkness}
+                      onChange={(e) => updatePTSetting('shadowDarkness', Number(e.target.value))}
+                      className="w-full h-2.5 accent-[#D4A13E]"
+                    />
+                  </label>
+
+                  <label className="block">
+                    <div className="flex justify-between text-[#D6C5AA] leading-tight">
                       <span>{L('Pantulan Terrain', 'Terrain Bounce')}</span>
                       <span className="font-mono-num text-[#E6BA64]">{ptSettings.groundBounceStrength}%</span>
                     </div>
@@ -3145,17 +3161,6 @@ export function VoxelGeneratorView({ lang, onBack, initialThemeId, initialTab, o
                     >
                       <option value="dome">Dome</option>
                       <option value="sun">{L('Matahari', 'Sun')}</option>
-                    </select>
-                  </label>
-                  <label className="flex items-center gap-1 text-[#D6C5AA]">
-                    <span>{L('Tone:', 'Tone:')}</span>
-                    <select
-                      value={ptSettings.toneMap}
-                      onChange={(e) => updatePTSetting('toneMap', e.target.value as VoxelPTBakeSettings['toneMap'])}
-                      className="imperial-inset px-1 py-0.5 text-[10px] rounded-sm font-mono-num"
-                    >
-                      <option value="aces">aces</option>
-                      <option value="classic">classic</option>
                     </select>
                   </label>
                   <label className="flex items-center gap-1 text-[#D6C5AA]">

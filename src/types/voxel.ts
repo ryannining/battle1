@@ -344,6 +344,8 @@ export interface VoxelPTBakeSettings {
   giBounces: number;
   /** GI intensity multiplier (0..2, default 0.85). */
   giStrength: number;
+  /** Pengali kegelapan ground shadow (0.2..3, default 1). */
+  shadowDarkness: number;
   /** Lantern/emissive lights contribute to GI. */
   emissiveGI: boolean;
   /** Specular highlight strength (0..1, default 0.35). */
@@ -407,6 +409,7 @@ export const DEFAULT_VOXEL_PT_BAKE_SETTINGS: VoxelPTBakeSettings = {
   sunSoftness: 0.045,
   giBounces: 2,
   giStrength: 0.85,
+  shadowDarkness: 1,
   emissiveGI: true,
   specularStrength: 0.35,
   groundBounceStrength: 100,
@@ -448,6 +451,7 @@ export function normalizeVoxelPTBakeSettings(raw?: Partial<VoxelPTBakeSettings> 
     sunSoftness: Math.round(clamp(raw?.sunSoftness, d.sunSoftness, 0, 0.2) * 1000) / 1000,
     giBounces: Math.round(clamp(raw?.giBounces, d.giBounces, 1, 3)),
     giStrength: Math.round(clamp(raw?.giStrength, d.giStrength, 0, 2) * 100) / 100,
+    shadowDarkness: Math.round(clamp(raw?.shadowDarkness, d.shadowDarkness, 0.2, 3) * 100) / 100,
     emissiveGI: typeof raw?.emissiveGI === 'boolean' ? raw.emissiveGI : d.emissiveGI,
     specularStrength: Math.round(clamp(raw?.specularStrength, d.specularStrength, 0, 1) * 100) / 100,
     groundBounceStrength: Math.round(clamp(raw?.groundBounceStrength, d.groundBounceStrength, 0, 100)),

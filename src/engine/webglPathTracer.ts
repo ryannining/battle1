@@ -766,11 +766,6 @@ uniform float uSharpAmount;
 
 out vec4 oColor;
 
-vec3 acesFilm(vec3 x) {
-  float a = 2.51, b = 0.03, c = 2.43, d = 0.59, e = 0.14;
-  return clamp((x * (a * x + b)) / (x * (c * x + d) + e), 0.0, 1.0);
-}
-
 vec4 mapSample(ivec2 pix) {
   vec4 c = texelFetch(uColorTex, pix, 0);
   vec4 p = texelFetch(uPosTex, pix, 0);
@@ -784,7 +779,8 @@ vec4 mapSample(ivec2 pix) {
     return vec4(straight * a, a);
   }
   vec3 rgb = max(c.rgb, vec3(0.0));
-  rgb = (uToneMap == 1) ? acesFilm(rgb) : clamp(rgb, 0.0, 1.0);
+  // Tone mapping tidak dipakai di bake (tone ada di game sebagai filter akhir).
+  rgb = clamp(rgb, 0.0, 1.0);
   rgb = pow(rgb, vec3(uInvGamma));
   return vec4(rgb, 1.0);
 }
