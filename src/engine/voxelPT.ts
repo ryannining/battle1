@@ -2006,7 +2006,6 @@ export class VoxelPTRenderer {
     const viewDirModel = mat3Vec(invYawMat, PT_VIEW);
     const groundBounceColor = resolvePTGroundBounceColor(settings.terrainPalette);
     let denoisedPingIdx = 0;
-    const aoModeInt = settings.aoMode === 'off' ? 0 : settings.aoMode === 'analytic' ? 1 : 2;
     for (let pass = 0; pass < passes; pass++) {
       if (req.shouldCancel && req.shouldCancel()) {
         throw new DOMException('Cancelled', 'AbortError');
@@ -2053,6 +2052,7 @@ export class VoxelPTRenderer {
       gl.uniform1f(gl.getUniformLocation(this.progPathTrace, 'uMaxDomeDist'), settings.maxDomeDist);
       gl.uniform1f(gl.getUniformLocation(this.progPathTrace, 'uSunSoftness'), settings.softShadows ? settings.sunSoftness : 0);
       gl.uniform1f(gl.getUniformLocation(this.progPathTrace, 'uGiStrength'), settings.giStrength);
+      gl.uniform1f(gl.getUniformLocation(this.progPathTrace, 'uShadowDarkness'), settings.shadowDarkness ?? 1);
       gl.uniform1f(gl.getUniformLocation(this.progPathTrace, 'uSpecStrength'), settings.specularStrength);
       gl.uniform3f(gl.getUniformLocation(this.progPathTrace, 'uGroundColor'), groundBounceColor[0], groundBounceColor[1], groundBounceColor[2]);
       gl.uniform1f(gl.getUniformLocation(this.progPathTrace, 'uGroundReflectance'), PT_GROUND_REFLECTANCE);
@@ -2065,9 +2065,9 @@ export class VoxelPTRenderer {
       gl.uniform1i(gl.getUniformLocation(this.progPathTrace, 'uSamplesPerPass'), samplesThisPass);
       gl.uniform1i(gl.getUniformLocation(this.progPathTrace, 'uPassIndex'), pass);
       gl.uniform1i(gl.getUniformLocation(this.progPathTrace, 'uTotalSamples'), totalSamples);
-      gl.uniform1i(gl.getUniformLocation(this.progPathTrace, 'uAoMode'), aoModeInt);
-      gl.uniform1i(gl.getUniformLocation(this.progPathTrace, 'uShadowMode'), settings.shadowMode === 'sun' ? 1 : 0);
-      gl.uniform1i(gl.getUniformLocation(this.progPathTrace, 'uEmissiveGI'), settings.emissiveGI ? 1 : 0);
+      gl.uniform1i(gl.getUniformLocation(this.progPathTrace, 'uAoMode'), 2);
+      gl.uniform1i(gl.getUniformLocation(this.progPathTrace, 'uShadowMode'), 0);
+      gl.uniform1i(gl.getUniformLocation(this.progPathTrace, 'uEmissiveGI'), 1);
       gl.uniform1i(gl.getUniformLocation(this.progPathTrace, 'uLightCount'), volume.lightCount);
       gl.uniform1i(gl.getUniformLocation(this.progPathTrace, 'uShadowDataPass'), groundMode === 'shadowOnly' ? 1 : 0);
       gl.drawArrays(gl.TRIANGLES, 0, 3);
@@ -2080,15 +2080,12 @@ export class VoxelPTRenderer {
         await new Promise((resolve) => setTimeout(resolve, 0));
       }
     }
-    gl.finish();
     const traceMs = performance.now() - traceStart;
     const denoiseStart = performance.now();
-    const runFullDenoise = groundMode !== 'shadowOnly' && settings.denoise && settings.aoMode === 'ray';
+    const runFullDenoise = groundMode !== 'shadowOnly' && settings.denoise;
     const runGroundDenoise =
       groundMode !== 'none' &&
-      !runFullDenoise &&
-      (settings.denoise || settings.softShadows) &&
-      (settings.aoMode !== 'off' || groundMode === 'shadowOnly');
+      !runFullDenoise;
     if (runFullDenoise || runGroundDenoise) {
       const steps = runFullDenoise ? [1, 2, 4, 8] : [1, 2, 4];
       gl.useProgram(this.progDenoise);
@@ -2114,12 +2111,10 @@ export class VoxelPTRenderer {
         gl.drawArrays(gl.TRIANGLES, 0, 3);
         denoisedPingIdx = dstIdx;
       }
-      gl.finish();
     }
     const denoiseMs = performance.now() - denoiseStart;
     const postStart = performance.now();
     this.runPostPipeline(settings, denoisedPingIdx, wSS, hSS, w1x, h1x, groundMode === 'shadowOnly');
-    gl.finish();
     this.readbackToCanvas(this.fboOut1x, w1x, h1x, this.scratchCanvas1x, true);
     let ssReady = false;
     const getCanvasSS = () => {

@@ -1,8 +1,8 @@
 {
   "id": "kerajaan_namek",
   "name": "Kerajaan Namek",
-  "updatedAt": 1798419884496,
-  "assetsUpdatedAt": 1798387469276,
+  "updatedAt": 1798430591102,
+  "assetsUpdatedAt": 1798426494349,
   "entriesHash": "0c310f0659719e36786d0bf600c7b78869d90b85",
   "entries": [
     {
@@ -1032,14 +1032,14 @@
   "impactFx": {},
   "bakeSettings": {
     "sunIntensity": 1.05,
-    "ambientIntensity": 0.3,
-    "aoRays": 3,
+    "ambientIntensity": 0.5,
+    "aoRays": 8,
     "shareSkyVis": true,
     "maxSupersample": 2,
     "sharpen": true,
     "gamma": 1.05,
     "sunAzimuth": 345,
-    "sunElevation": 66,
+    "sunElevation": 55,
     "ruinHeightRatio": 0.38,
     "wallRuinHeightRatio": 0.5,
     "ruinSpread": 0.07,
@@ -1050,12 +1050,12 @@
     "ppvFlora": 1,
     "ppvCharacter": 1.5,
     "ppvShadow": 0.5,
-    "framesUnit": 6,
+    "framesUnit": 4,
     "framesStructure": 1,
     "framesFlora": 2,
     "phaseOffset": 0,
     "clipFrames": {
-      "char.melee:attack": 6
+      "char.melee:attack": 4
     }
   },
   "ptBakeSettings": {

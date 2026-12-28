@@ -232,6 +232,7 @@ uniform float uAmbientIntensity;
 uniform float uMaxDomeDist;
 uniform float uSunSoftness;
 uniform float uGiStrength;
+uniform float uShadowDarkness;
 uniform float uSpecStrength;
 uniform vec3 uGroundColor;
 uniform float uGroundReflectance;
@@ -443,20 +444,18 @@ float analyticAO(vec3 pos, vec3 n) {
 }
 
 vec3 evalSky(vec3 d) {
-  float h = clamp(d.y, 0.0, 1.0);
-  vec3 horizon = vec3(1.00, 0.94, 0.86);
-  vec3 zenith = vec3(0.68, 0.82, 0.98);
-  vec3 sky = mix(horizon, zenith, pow(max(1e-5, h), 0.58));
-  if (d.y < 0.0) {
-    sky = mix(horizon * 0.68, horizon, smoothstep(-0.55, 0.0, d.y));
-  }
-  float sunHalo = pow(max(1e-5, dot(d, uSunDir)), 10.0) * 0.22;
-  sky += vec3(1.0, 0.92, 0.74) * sunHalo;
-  return sky * (0.56 * uAmbientIntensity);
+  // Disetarakan penuh dengan V4 PT (src/standalone/v4PathTracer.ts skyColor)
+  float h = clamp(d.y * 0.5 + 0.5, 0.0, 1.0);
+  vec3 horizon = vec3(0.78, 0.80, 0.84);
+  vec3 zenith = vec3(0.56, 0.72, 0.96);
+  vec3 ground = vec3(0.32, 0.28, 0.24);
+  vec3 c = d.y >= 0.0 ? mix(horizon, zenith, pow(max(1e-5, d.y), 0.7)) : mix(horizon * 0.65, ground, clamp(-d.y * 2.0, 0.0, 1.0));
+  return c * uAmbientIntensity * (0.65 + 0.35 * h);
 }
 
 vec3 evalSunRadiance() {
-  return vec3(1.02, 0.97, 0.89) * (0.68 * uSunIntensity);
+  // Disetarakan penuh dengan V4 PT (sunCol = vec3(1.0, 0.96, 0.88) * uSunIntensity)
+  return vec3(1.0, 0.96, 0.88) * uSunIntensity;
 }
 
 vec3 findSafeOrigin(vec3 pos, vec3 n) {
@@ -541,6 +540,9 @@ vec3 evalGroundBounce(vec3 gp, float receiverY, vec3 throughput, vec2 uSun, vec2
 vec3 traceSurfacePath(vec3 pos, vec3 n, vec3 albedo, float specCoef, vec2 u0, inout uint rng) {
   vec3 ro = findSafeOrigin(pos, n);
   vec3 sunColor = evalSunRadiance();
+  // GI intensity mengali SEMUA indirect/ambient (sky + bounce + ground),
+  // dinormalisasi ke default 0.85 supaya setara dengan V4 PT.
+  float giScale = max(0.0, uGiStrength) / 0.85;
 
   if (uAoMode != 2) {
     float skyVis = (uAoMode == 1) ? analyticAO(pos, n) : 1.0;
@@ -551,51 +553,56 @@ vec3 traceSurfacePath(vec3 pos, vec3 n, vec3 albedo, float specCoef, vec2 u0, in
       float ht; vec3 hn; uint hp;
       if (traceVoxelRay(ro, sDir, 160.0, true, ht, hn, hp)) sunVis = 0.0;
     }
-    vec3 direct = sunColor * (nds * sunVis);
-    vec3 amb = evalSky(n) * (0.24 + 0.76 * skyVis);
-    vec3 lantern = sampleDirectLanterns(ro, n, rand2(rng));
+    vec3 direct = sunColor * (nds * sunVis * 0.92);
+    vec3 amb = evalSky(n) * (0.24 + 0.76 * skyVis) * (giScale * 0.88);
+    vec3 lantern = sampleDirectLanterns(ro, n, rand2(rng)) * (giScale * 0.88);
     return albedo * (direct + amb + lantern);
   }
 
-  vec3 radiance = vec3(0.0);
+  vec3 directRad = vec3(0.0);
+  vec3 giRad = vec3(0.0);
   vec3 throughput = albedo;
   vec3 curPos = ro;
   vec3 curN = n;
   float curSpec = specCoef * uSpecStrength;
   vec3 viewDir = normalize(uViewDirModel);
 
-  // Primary direct specular + diffuse sun NEE
+  // Primary direct specular + diffuse sun NEE + indirect GI (disetarakan dengan V4 PT)
   for (int b = 0; b < 3; b++) {
     if (b >= uBounces) break;
     vec2 uSun = (b == 0) ? u0 : rand2(rng);
     vec2 uLight = rand2(rng);
     vec2 uBounce = (b == 0) ? fract(u0 + vec2(0.37, 0.73)) : rand2(rng);
 
-    // 1. Direct Sun NEE
+    // 1. Direct Sun NEE (b=0 → 0.92, bounce → 0.6 persis V4 PT)
     vec3 sDir = sampleCone(uSunDir, uSunSoftness, uSun);
     float nds = max(0.0, dot(curN, sDir));
     if (nds > 0.005 && uSunIntensity > 0.01) {
       float ht; vec3 hn; uint hp;
       if (!traceVoxelRay(curPos, sDir, 160.0, true, ht, hn, hp)) {
         vec3 sunIrr = sunColor * nds;
-        radiance += throughput * sunIrr;
-        if (b == 0 && curSpec > 0.02) {
-          vec3 hv = sDir + viewDir;
-          float hLen = length(hv);
-          if (hLen > 1e-4) {
-            vec3 H = hv / hLen;
-            float ndh = max(0.0, dot(curN, H));
-            float oneMinusNdv = max(1e-5, 1.0 - clamp(dot(curN, viewDir), 0.0, 1.0));
-            float fresnel = 0.04 + 0.96 * pow(oneMinusNdv, 5.0);
-            float specVal = ggxD(ndh, mix(0.6, 0.22, curSpec)) * fresnel * curSpec * 0.22;
-            radiance += sunColor * (specVal * nds);
+        if (b == 0) {
+          directRad += throughput * sunIrr * 0.92;
+          if (curSpec > 0.02) {
+            vec3 hv = sDir + viewDir;
+            float hLen = length(hv);
+            if (hLen > 1e-4) {
+              vec3 H = hv / hLen;
+              float ndh = max(0.0, dot(curN, H));
+              float oneMinusNdv = max(1e-5, 1.0 - clamp(dot(curN, viewDir), 0.0, 1.0));
+              float fresnel = 0.04 + 0.96 * pow(oneMinusNdv, 5.0);
+              float specVal = ggxD(ndh, mix(0.6, 0.22, curSpec)) * fresnel * curSpec * 0.22;
+              directRad += sunColor * (specVal * nds);
+            }
           }
+        } else {
+          giRad += throughput * sunIrr * 0.6;
         }
       }
     }
 
     // 2. Direct Emissive Lantern NEE
-    radiance += throughput * sampleDirectLanterns(curPos, curN, uLight);
+    giRad += throughput * sampleDirectLanterns(curPos, curN, uLight);
 
     // 3. Indirect / Sky Hemisphere Bounce
     vec3 bounceDir = sampleCosineHemisphere(curN, uBounce);
@@ -615,21 +622,21 @@ vec3 traceSurfacePath(vec3 pos, vec3 n, vec3 albedo, float specCoef, vec2 u0, in
       }
     }
     if (!hit && !hitGround) {
-      radiance += throughput * evalSky(bounceDir);
+      giRad += throughput * evalSky(bounceDir);
       break;
     }
     if (hitGround) {
       vec3 gp = curPos + bounceDir * tGround;
-      radiance += evalGroundBounce(gp, curPos.y, throughput, rand2(rng), rand2(rng));
+      giRad += evalGroundBounce(gp, curPos.y, throughput, rand2(rng), rand2(rng));
       break;
     }
 
     vec4 hP0 = texelFetch(uPaletteTex, ivec2(int(hp), 0), 0);
     vec4 hP1 = texelFetch(uPaletteTex, ivec2(int(hp), 1), 0);
     if (hP1.z > 0.5) {
-      // Hit emissive voxel directly
+      // Hit emissive voxel directly (1.4 persis V4 PT)
       if (uEmissiveGI != 0) {
-        radiance += throughput * hP0.rgb * (hP1.y * 0.85);
+        giRad += throughput * hP0.rgb * (hP1.y * 1.4);
       }
       break;
     }
@@ -637,16 +644,16 @@ vec3 traceSurfacePath(vec3 pos, vec3 n, vec3 albedo, float specCoef, vec2 u0, in
     if (b + 1 >= uBounces) {
       // Fast final sky approximation at secondary hit for richer GI without extra bounce cost
       float approxVis = 0.35 + 0.35 * max(0.0, hn.y);
-      radiance += throughput * hP0.rgb * evalSky(hn) * (approxVis * uGiStrength);
+      giRad += throughput * hP0.rgb * evalSky(hn) * (approxVis * 0.85);
       break;
     }
 
-    throughput *= hP0.rgb * uGiStrength;
+    throughput *= hP0.rgb * 0.85; // skala GI diterapkan sekali di giScale akhir (persis V4 PT)
     curPos = curPos + bounceDir * ht + hn * 0.02;
     curN = hn;
   }
 
-  return clamp(radiance, vec3(0.0), vec3(4.5));
+  return clamp(directRad + min(giRad, vec3(4.5)) * (giScale * 0.88), vec3(0.0), vec3(6.0));
 }
 
 void main() {
@@ -698,8 +705,9 @@ void main() {
         }
       }
 
+      float giScale = max(0.0, uGiStrength) / 0.85;
       vec3 bDir = sampleCosineHemisphere(vec3(0.0, 1.0, 0.0), fract(u0 + vec2(0.41, 0.67)));
-      vec3 openSky = evalSky(bDir);
+      vec3 openSky = evalSky(bDir) * giScale;
       vec3 skyContrib = openSky;
       float aoTopH = 0.0;
       float aoHitH = 0.0;
@@ -709,9 +717,9 @@ void main() {
           vec4 hP0 = texelFetch(uPaletteTex, ivec2(int(hp), 0), 0);
           vec4 hP1 = texelFetch(uPaletteTex, ivec2(int(hp), 1), 0);
           if (hP1.z > 0.5 && uEmissiveGI != 0) {
-            skyContrib = hP0.rgb * (hP1.y * 0.45);
+            skyContrib = hP0.rgb * (hP1.y * 0.45 * giScale);
           } else {
-            skyContrib = hP0.rgb * evalSky(hn) * (0.28 * uGiStrength);
+            skyContrib = hP0.rgb * evalSky(hn) * (0.238 * giScale); // 0.28 * 0.85 * giScale (persis V4 PT)
           }
           if (uShadowDataPass == 1 && sunVis > 0.5) {
             vec3 hitP = ro + bDir * (ht + 0.04);
@@ -721,15 +729,15 @@ void main() {
           }
         }
       } else if (uShadowMode == 1) {
-        skyContrib = skyUp;
-        openSky = skyUp;
+        skyContrib = skyUp * giScale;
+        openSky = skyUp * giScale;
       }
 
       vec3 lantern = sampleDirectLanterns(ro, vec3(0.0, 1.0, 0.0), rand2(rng));
       float litRefLum = max(0.05, dot(sunColor * sunNdy + openSky, vec3(0.299, 0.587, 0.114)));
       vec3 totalGround = sunColor * (sunNdy * sunVis) + skyContrib + lantern * 0.35;
       float lum = dot(totalGround, vec3(0.299, 0.587, 0.114));
-      float alpha = clamp(1.0 - (lum / litRefLum), 0.0, 1.0);
+      float alpha = clamp((1.0 - (lum / litRefLum)) * uShadowDarkness, 0.0, 1.0);
       if (uShadowDataPass == 1) {
         float casterTop = (sunVis < 0.5) ? sunTopH : aoTopH;
         float hitElev = (sunVis < 0.5) ? sunHitH : aoHitH;
@@ -865,15 +873,16 @@ vec4 mapSample(ivec2 pix) {
     float a = clamp(c.a, 0.0, 1.0);
     if (a < 0.004) return vec4(0.0);
     if (uShadowDataPass == 1) {
-      // Unpremultiply casterTopH (G) & rayHitH (B) and keep A=1.0 inside shadow footprint
+      // Unpremultiply casterTopH (G) & rayHitH (B), apply gamma to shadow alpha (persis V4 PT)
       float topH = clamp(c.g / a, 0.0, 1.0);
       float hitH = clamp(c.b / a, 0.0, 1.0);
-      return vec4(clamp(c.r, 0.0, 1.0), topH, hitH, 1.0);
+      float ga = 1.0 - pow(1.0 - clamp(c.r, 0.0, 1.0), uInvGamma);
+      return vec4(ga, topH, hitH, 1.0);
     }
-    // Ground shadow premultiplied
+    // Ground shadow premultiplied (gamma pada alpha, RGB pass-through — persis V4 PT)
     vec3 straight = clamp(c.rgb / a, 0.0, 1.0);
-    straight = pow(straight, vec3(uInvGamma));
-    return vec4(straight * a, a);
+    float ga = 1.0 - pow(1.0 - a, uInvGamma);
+    return vec4(straight * ga, ga);
   }
   vec3 rgb = max(c.rgb, vec3(0.0));
   // Tone mapping tidak dipakai di bake (tone ada di game sebagai filter akhir).

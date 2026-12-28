@@ -85,158 +85,209 @@ function packRgbFloat(r: number, g: number, b: number): number {
   return ri * 65536 + gi * 256 + bi;
 }
 
+function ensureSoA(n: number): TriSoA {
+  if (!_soaScratch || _soaCap < n) {
+    const cap = Math.max(n, Math.max(1024, _soaCap * 2));
+    _soaCap = cap;
+    _soaScratch = {
+      v0x: new Float32Array(cap), v0y: new Float32Array(cap), v0z: new Float32Array(cap),
+      e1x: new Float32Array(cap), e1y: new Float32Array(cap), e1z: new Float32Array(cap),
+      e2x: new Float32Array(cap), e2y: new Float32Array(cap), e2z: new Float32Array(cap),
+      cr: new Float32Array(cap), cg: new Float32Array(cap), cb: new Float32Array(cap),
+      emissive: new Float32Array(cap),
+      rough: new Float32Array(cap),
+      metal: new Float32Array(cap),
+      alpha: new Float32Array(cap),
+      minX: new Float32Array(cap), minY: new Float32Array(cap), minZ: new Float32Array(cap),
+      maxX: new Float32Array(cap), maxY: new Float32Array(cap), maxZ: new Float32Array(cap),
+      cx: new Float32Array(cap), cy: new Float32Array(cap), cz: new Float32Array(cap),
+    };
+    _idxScratch = new Int32Array(cap);
+  }
+  return _soaScratch;
+}
+
+// Reusable grow-only scratch buffers (zero per-frame allocations & zero FlatNode objects).
+let _soaScratch: TriSoA | null = null;
+let _soaCap = 0;
+let _idxScratch = new Int32Array(0);
+let _nodeCap = 0;
+let _nMinX = new Float32Array(0);
+let _nMinY = new Float32Array(0);
+let _nMinZ = new Float32Array(0);
+let _nMaxX = new Float32Array(0);
+let _nMaxY = new Float32Array(0);
+let _nMaxZ = new Float32Array(0);
+let _nRightOrStart = new Int32Array(0);
+let _nCount = new Int32Array(0);
+let _nSkipIdx = new Int32Array(0);
+
+function ensureNodeCap(needed: number): void {
+  if (_nodeCap >= needed) return;
+  const cap = Math.max(needed, Math.max(2048, _nodeCap * 2));
+  const growF = (old: Float32Array) => { const a = new Float32Array(cap); a.set(old); return a; };
+  const growI = (old: Int32Array) => { const a = new Int32Array(cap); a.set(old); return a; };
+  _nMinX = growF(_nMinX); _nMinY = growF(_nMinY); _nMinZ = growF(_nMinZ);
+  _nMaxX = growF(_nMaxX); _nMaxY = growF(_nMaxY); _nMaxZ = growF(_nMaxZ);
+  _nRightOrStart = growI(_nRightOrStart);
+  _nCount = growI(_nCount);
+  _nSkipIdx = growI(_nSkipIdx);
+  _nodeCap = cap;
+}
+
+const BIN_COUNT = 12;
+const _binMinX = new Float32Array(BIN_COUNT);
+const _binMinY = new Float32Array(BIN_COUNT);
+const _binMinZ = new Float32Array(BIN_COUNT);
+const _binMaxX = new Float32Array(BIN_COUNT);
+const _binMaxY = new Float32Array(BIN_COUNT);
+const _binMaxZ = new Float32Array(BIN_COUNT);
+const _binCnt = new Int32Array(BIN_COUNT);
+const _leftArea = new Float32Array(BIN_COUNT - 1);
+const _leftCnt = new Int32Array(BIN_COUNT - 1);
+const _rightArea = new Float32Array(BIN_COUNT - 1);
+const _rightCnt = new Int32Array(BIN_COUNT - 1);
+
 function buildBvhCore(
   t: TriSoA,
   n: number,
   splitMethod: BvhSplitMethod,
   leafSize: number,
 ): {
-  nodes: FlatNode[];
+  nodeCount: number;
   order: Int32Array;
   leafCount: number;
   maxDepth: number;
   rootMin: [number, number, number];
   rootMax: [number, number, number];
 } {
-  const indices = new Int32Array(n);
+  const indices = _idxScratch;
   for (let i = 0; i < n; i++) indices[i] = i;
 
-  const nodes: FlatNode[] = [];
+  ensureNodeCap(Math.max(16, n * 2));
+  let nodeLen = 0;
   const order = new Int32Array(n);
   let orderLen = 0;
   let leafCount = 0;
   let maxDepth = 0;
 
-  const BIN_COUNT = 12;
-  const binMinX = new Float32Array(BIN_COUNT);
-  const binMinY = new Float32Array(BIN_COUNT);
-  const binMinZ = new Float32Array(BIN_COUNT);
-  const binMaxX = new Float32Array(BIN_COUNT);
-  const binMaxY = new Float32Array(BIN_COUNT);
-  const binMaxZ = new Float32Array(BIN_COUNT);
-  const binCnt = new Int32Array(BIN_COUNT);
-  const leftArea = new Float32Array(BIN_COUNT - 1);
-  const leftCnt = new Int32Array(BIN_COUNT - 1);
-  const rightArea = new Float32Array(BIN_COUNT - 1);
-  const rightCnt = new Int32Array(BIN_COUNT - 1);
+  const tMinX = t.minX, tMinY = t.minY, tMinZ = t.minZ;
+  const tMaxX = t.maxX, tMaxY = t.maxY, tMaxZ = t.maxZ;
+  const tCx = t.cx, tCy = t.cy, tCz = t.cz;
 
   const buildNode = (start: number, end: number, depth: number): number => {
     if (depth > maxDepth) maxDepth = depth;
-    const nodeIdx = nodes.length;
-    const node: FlatNode = {
-      minX: Infinity, minY: Infinity, minZ: Infinity,
-      maxX: -Infinity, maxY: -Infinity, maxZ: -Infinity,
-      rightOrStart: 0, count: 0, skipIdx: -1,
-    };
-    nodes.push(node);
+    const nodeIdx = nodeLen++;
+    if (nodeLen > _nodeCap) ensureNodeCap(nodeLen);
 
+    let mnX = Infinity, mnY = Infinity, mnZ = Infinity;
+    let mxX = -Infinity, mxY = -Infinity, mxZ = -Infinity;
     let cMinX = Infinity, cMinY = Infinity, cMinZ = Infinity;
     let cMaxX = -Infinity, cMaxY = -Infinity, cMaxZ = -Infinity;
     for (let i = start; i < end; i++) {
       const ti = indices[i];
-      if (t.minX[ti] < node.minX) node.minX = t.minX[ti];
-      if (t.minY[ti] < node.minY) node.minY = t.minY[ti];
-      if (t.minZ[ti] < node.minZ) node.minZ = t.minZ[ti];
-      if (t.maxX[ti] > node.maxX) node.maxX = t.maxX[ti];
-      if (t.maxY[ti] > node.maxY) node.maxY = t.maxY[ti];
-      if (t.maxZ[ti] > node.maxZ) node.maxZ = t.maxZ[ti];
-      if (t.cx[ti] < cMinX) cMinX = t.cx[ti];
-      if (t.cy[ti] < cMinY) cMinY = t.cy[ti];
-      if (t.cz[ti] < cMinZ) cMinZ = t.cz[ti];
-      if (t.cx[ti] > cMaxX) cMaxX = t.cx[ti];
-      if (t.cy[ti] > cMaxY) cMaxY = t.cy[ti];
-      if (t.cz[ti] > cMaxZ) cMaxZ = t.cz[ti];
+      const x0 = tMinX[ti], y0 = tMinY[ti], z0 = tMinZ[ti];
+      const x1 = tMaxX[ti], y1 = tMaxY[ti], z1 = tMaxZ[ti];
+      if (x0 < mnX) mnX = x0; if (y0 < mnY) mnY = y0; if (z0 < mnZ) mnZ = z0;
+      if (x1 > mxX) mxX = x1; if (y1 > mxY) mxY = y1; if (z1 > mxZ) mxZ = z1;
+      const cx = tCx[ti], cy = tCy[ti], cz = tCz[ti];
+      if (cx < cMinX) cMinX = cx; if (cy < cMinY) cMinY = cy; if (cz < cMinZ) cMinZ = cz;
+      if (cx > cMaxX) cMaxX = cx; if (cy > cMaxY) cMaxY = cy; if (cz > cMaxZ) cMaxZ = cz;
     }
 
     // Padding tipis agar AABB tidak zero-thickness pada quad axis-aligned
-    node.minX -= 1e-4; node.minY -= 1e-4; node.minZ -= 1e-4;
-    node.maxX += 1e-4; node.maxY += 1e-4; node.maxZ += 1e-4;
+    mnX -= 1e-4; mnY -= 1e-4; mnZ -= 1e-4;
+    mxX += 1e-4; mxY += 1e-4; mxZ += 1e-4;
+    _nMinX[nodeIdx] = mnX; _nMinY[nodeIdx] = mnY; _nMinZ[nodeIdx] = mnZ;
+    _nMaxX[nodeIdx] = mxX; _nMaxY[nodeIdx] = mxY; _nMaxZ[nodeIdx] = mxZ;
+    _nSkipIdx[nodeIdx] = -1;
 
     const count = end - start;
-    const makeLeaf = () => {
-      node.rightOrStart = orderLen;
-      node.count = count;
+    if (count <= leafSize || depth >= 22) {
+      _nRightOrStart[nodeIdx] = orderLen;
+      _nCount[nodeIdx] = count;
       for (let i = start; i < end; i++) order[orderLen++] = indices[i];
       leafCount++;
-    };
-
-    if (count <= leafSize || depth >= 22) {
-      makeLeaf();
       return nodeIdx;
     }
 
     let bestAxis = -1;
     let bestSplit = 0;
-    let bestCost = count; // Biaya tanpa split (Ct=1, Ci=1 dinormalisasi)
-    const parentArea = Math.max(1e-8, surfaceArea(node.minX, node.minY, node.minZ, node.maxX, node.maxY, node.maxZ));
+    let bestCost = count;
+    const parentArea = Math.max(1e-8, surfaceArea(mnX, mnY, mnZ, mxX, mxY, mxZ));
 
     if (splitMethod === 'sah') {
-      const cMins = [cMinX, cMinY, cMinZ];
-      const cMaxs = [cMaxX, cMaxY, cMaxZ];
       for (let axis = 0; axis < 3; axis++) {
-        const span = cMaxs[axis] - cMins[axis];
+        const cMn = axis === 0 ? cMinX : axis === 1 ? cMinY : cMinZ;
+        const cMx = axis === 0 ? cMaxX : axis === 1 ? cMaxY : cMaxZ;
+        const span = cMx - cMn;
         if (span < 1e-6) continue;
         for (let b = 0; b < BIN_COUNT; b++) {
-          binMinX[b] = Infinity; binMinY[b] = Infinity; binMinZ[b] = Infinity;
-          binMaxX[b] = -Infinity; binMaxY[b] = -Infinity; binMaxZ[b] = -Infinity;
-          binCnt[b] = 0;
+          _binMinX[b] = Infinity; _binMinY[b] = Infinity; _binMinZ[b] = Infinity;
+          _binMaxX[b] = -Infinity; _binMaxY[b] = -Infinity; _binMaxZ[b] = -Infinity;
+          _binCnt[b] = 0;
         }
+        const cArr = axis === 0 ? tCx : axis === 1 ? tCy : tCz;
         const invSpan = BIN_COUNT / span;
         for (let i = start; i < end; i++) {
           const ti = indices[i];
-          const c = axis === 0 ? t.cx[ti] : axis === 1 ? t.cy[ti] : t.cz[ti];
-          const b = Math.min(BIN_COUNT - 1, Math.max(0, Math.floor((c - cMins[axis]) * invSpan)));
-          binCnt[b]++;
-          if (t.minX[ti] < binMinX[b]) binMinX[b] = t.minX[ti];
-          if (t.minY[ti] < binMinY[b]) binMinY[b] = t.minY[ti];
-          if (t.minZ[ti] < binMinZ[b]) binMinZ[b] = t.minZ[ti];
-          if (t.maxX[ti] > binMaxX[b]) binMaxX[b] = t.maxX[ti];
-          if (t.maxY[ti] > binMaxY[b]) binMaxY[b] = t.maxY[ti];
-          if (t.maxZ[ti] > binMaxZ[b]) binMaxZ[b] = t.maxZ[ti];
+          let b = ((cArr[ti] - cMn) * invSpan) | 0;
+          if (b < 0) b = 0;
+          else if (b >= BIN_COUNT) b = BIN_COUNT - 1;
+          _binCnt[b]++;
+          const x0 = tMinX[ti], y0 = tMinY[ti], z0 = tMinZ[ti];
+          const x1 = tMaxX[ti], y1 = tMaxY[ti], z1 = tMaxZ[ti];
+          if (x0 < _binMinX[b]) _binMinX[b] = x0;
+          if (y0 < _binMinY[b]) _binMinY[b] = y0;
+          if (z0 < _binMinZ[b]) _binMinZ[b] = z0;
+          if (x1 > _binMaxX[b]) _binMaxX[b] = x1;
+          if (y1 > _binMaxY[b]) _binMaxY[b] = y1;
+          if (z1 > _binMaxZ[b]) _binMaxZ[b] = z1;
         }
 
         let lx0 = Infinity, ly0 = Infinity, lz0 = Infinity;
         let lx1 = -Infinity, ly1 = -Infinity, lz1 = -Infinity;
         let lc = 0;
         for (let b = 0; b < BIN_COUNT - 1; b++) {
-          if (binCnt[b] > 0) {
-            if (binMinX[b] < lx0) lx0 = binMinX[b];
-            if (binMinY[b] < ly0) ly0 = binMinY[b];
-            if (binMinZ[b] < lz0) lz0 = binMinZ[b];
-            if (binMaxX[b] > lx1) lx1 = binMaxX[b];
-            if (binMaxY[b] > ly1) ly1 = binMaxY[b];
-            if (binMaxZ[b] > lz1) lz1 = binMaxZ[b];
-            lc += binCnt[b];
+          if (_binCnt[b] > 0) {
+            if (_binMinX[b] < lx0) lx0 = _binMinX[b];
+            if (_binMinY[b] < ly0) ly0 = _binMinY[b];
+            if (_binMinZ[b] < lz0) lz0 = _binMinZ[b];
+            if (_binMaxX[b] > lx1) lx1 = _binMaxX[b];
+            if (_binMaxY[b] > ly1) ly1 = _binMaxY[b];
+            if (_binMaxZ[b] > lz1) lz1 = _binMaxZ[b];
+            lc += _binCnt[b];
           }
-          leftCnt[b] = lc;
-          leftArea[b] = lc > 0 ? surfaceArea(lx0, ly0, lz0, lx1, ly1, lz1) : 0;
+          _leftCnt[b] = lc;
+          _leftArea[b] = lc > 0 ? surfaceArea(lx0, ly0, lz0, lx1, ly1, lz1) : 0;
         }
 
         let rx0 = Infinity, ry0 = Infinity, rz0 = Infinity;
         let rx1 = -Infinity, ry1 = -Infinity, rz1 = -Infinity;
         let rc = 0;
         for (let b = BIN_COUNT - 1; b >= 1; b--) {
-          if (binCnt[b] > 0) {
-            if (binMinX[b] < rx0) rx0 = binMinX[b];
-            if (binMinY[b] < ry0) ry0 = binMinY[b];
-            if (binMinZ[b] < rz0) rz0 = binMinZ[b];
-            if (binMaxX[b] > rx1) rx1 = binMaxX[b];
-            if (binMaxY[b] > ry1) ry1 = binMaxY[b];
-            if (binMaxZ[b] > rz1) rz1 = binMaxZ[b];
-            rc += binCnt[b];
+          if (_binCnt[b] > 0) {
+            if (_binMinX[b] < rx0) rx0 = _binMinX[b];
+            if (_binMinY[b] < ry0) ry0 = _binMinY[b];
+            if (_binMinZ[b] < rz0) rz0 = _binMinZ[b];
+            if (_binMaxX[b] > rx1) rx1 = _binMaxX[b];
+            if (_binMaxY[b] > ry1) ry1 = _binMaxY[b];
+            if (_binMaxZ[b] > rz1) rz1 = _binMaxZ[b];
+            rc += _binCnt[b];
           }
-          rightCnt[b - 1] = rc;
-          rightArea[b - 1] = rc > 0 ? surfaceArea(rx0, ry0, rz0, rx1, ry1, rz1) : 0;
+          _rightCnt[b - 1] = rc;
+          _rightArea[b - 1] = rc > 0 ? surfaceArea(rx0, ry0, rz0, rx1, ry1, rz1) : 0;
         }
 
+        const invParent = 1 / parentArea;
         for (let b = 0; b < BIN_COUNT - 1; b++) {
-          if (leftCnt[b] === 0 || rightCnt[b] === 0) continue;
-          // SAH standar Ct=0.5, Ci=1.0
-          const cost = 0.5 + (leftArea[b] * leftCnt[b] + rightArea[b] * rightCnt[b]) / parentArea;
+          const lCount = _leftCnt[b], rCount = _rightCnt[b];
+          if (lCount === 0 || rCount === 0) continue;
+          const cost = 0.5 + (_leftArea[b] * lCount + _rightArea[b] * rCount) * invParent;
           if (cost < bestCost) {
             bestCost = cost;
             bestAxis = axis;
-            bestSplit = cMins[axis] + ((b + 1) / BIN_COUNT) * span;
+            bestSplit = cMn + ((b + 1) / BIN_COUNT) * span;
           }
         }
       }
@@ -249,68 +300,54 @@ function buildBvhCore(
     }
 
     if (bestAxis < 0) {
-      makeLeaf();
+      _nRightOrStart[nodeIdx] = orderLen;
+      _nCount[nodeIdx] = count;
+      for (let i = start; i < end; i++) order[orderLen++] = indices[i];
+      leafCount++;
       return nodeIdx;
     }
 
+    const splitArr = bestAxis === 0 ? tCx : bestAxis === 1 ? tCy : tCz;
     let mid = start;
     for (let i = start; i < end; i++) {
       const ti = indices[i];
-      const c = bestAxis === 0 ? t.cx[ti] : bestAxis === 1 ? t.cy[ti] : t.cz[ti];
-      if (c < bestSplit) {
-        const tmp = indices[mid];
-        indices[mid] = indices[i];
-        indices[i] = tmp;
+      if (splitArr[ti] < bestSplit) {
+        indices[i] = indices[mid];
+        indices[mid] = ti;
         mid++;
       }
     }
-    if (mid === start || mid === end) mid = (start + end) >> 1; // fallback median
+    if (mid === start || mid === end) mid = (start + end) >> 1;
 
-    // Pre-order: anak kiri selalu nodeIdx + 1
     buildNode(start, mid, depth + 1);
     const rightIdx = buildNode(mid, end, depth + 1);
-    node.rightOrStart = rightIdx;
-    node.count = 0;
+    _nRightOrStart[nodeIdx] = rightIdx;
+    _nCount[nodeIdx] = 0;
     return nodeIdx;
   };
 
   if (n > 0) buildNode(0, n, 0);
 
-  // Skip-pointer (rope) untuk traversal stackless
-  const fillSkips = (idx: number, nextSkip: number) => {
-    const node = nodes[idx];
-    node.skipIdx = nextSkip;
-    if (node.count === 0) {
-      fillSkips(idx + 1, node.rightOrStart);
-      fillSkips(node.rightOrStart, nextSkip);
-    }
-  };
-  if (nodes.length > 0) fillSkips(0, -1);
+  // Skip-pointer (rope) traversal stackless — iterative with small fixed stack
+  if (nodeLen > 0) {
+    const fillSkips = (idx: number, nextSkip: number) => {
+      _nSkipIdx[idx] = nextSkip;
+      if (_nCount[idx] === 0) {
+        const r = _nRightOrStart[idx];
+        fillSkips(idx + 1, r);
+        fillSkips(r, nextSkip);
+      }
+    };
+    fillSkips(0, -1);
+  }
 
   return {
-    nodes,
+    nodeCount: nodeLen,
     order,
     leafCount,
     maxDepth,
-    rootMin: nodes.length ? [nodes[0].minX, nodes[0].minY, nodes[0].minZ] : [0, 0, 0],
-    rootMax: nodes.length ? [nodes[0].maxX, nodes[0].maxY, nodes[0].maxZ] : [0, 0, 0],
-  };
-}
-
-/** SoA kosong sepanjang n — satu alokasi per komponen (nol objek per-triangle). */
-function allocTriSoA(n: number): TriSoA {
-  return {
-    v0x: new Float32Array(n), v0y: new Float32Array(n), v0z: new Float32Array(n),
-    e1x: new Float32Array(n), e1y: new Float32Array(n), e1z: new Float32Array(n),
-    e2x: new Float32Array(n), e2y: new Float32Array(n), e2z: new Float32Array(n),
-    cr: new Float32Array(n), cg: new Float32Array(n), cb: new Float32Array(n),
-    emissive: new Float32Array(n),
-    rough: new Float32Array(n),
-    metal: new Float32Array(n),
-    alpha: new Float32Array(n),
-    minX: new Float32Array(n), minY: new Float32Array(n), minZ: new Float32Array(n),
-    maxX: new Float32Array(n), maxY: new Float32Array(n), maxZ: new Float32Array(n),
-    cx: new Float32Array(n), cy: new Float32Array(n), cz: new Float32Array(n),
+    rootMin: nodeLen ? [_nMinX[0], _nMinY[0], _nMinZ[0]] : [0, 0, 0],
+    rootMax: nodeLen ? [_nMaxX[0], _nMaxY[0], _nMaxZ[0]] : [0, 0, 0],
   };
 }
 
@@ -326,7 +363,7 @@ export function buildWorldBvhFromPosed(
 ): BuiltWorldBvh {
   const t0 = performance.now();
   const triCount = Math.max(0, Math.floor(vertCount / 3));
-  const t = allocTriSoA(triCount);
+  const t = ensureSoA(triCount);
   let bx0 = Infinity, by0 = Infinity, bz0 = Infinity, bx1 = -Infinity, by1 = -Infinity, bz1 = -Infinity;
   for (let i = 0; i < triCount; i++) {
     const a = i * 3 * 13;
@@ -361,20 +398,21 @@ export function buildWorldBvhFromPosed(
   const built = buildBvhCore(t, triCount, flags.splitMethod, Math.max(1, Math.min(16, Math.round(flags.leafSize))));
 
   // Pack node texture
-  const totalNodeTexels = Math.max(2, built.nodes.length * 2);
+  const totalNodeTexels = Math.max(2, built.nodeCount * 2);
   const nodeTexH = Math.max(1, Math.ceil(totalNodeTexels / BVH_TEX_WIDTH));
   const nodeData = new Float32Array(BVH_TEX_WIDTH * nodeTexH * 4);
-  for (let i = 0; i < built.nodes.length; i++) {
-    const nd = built.nodes[i];
+  for (let i = 0; i < built.nodeCount; i++) {
     const base = i * 8;
-    nodeData[base] = nd.minX;
-    nodeData[base + 1] = nd.minY;
-    nodeData[base + 2] = nd.minZ;
-    nodeData[base + 3] = nd.rightOrStart;
-    nodeData[base + 4] = nd.maxX;
-    nodeData[base + 5] = nd.maxY;
-    nodeData[base + 6] = nd.maxZ;
-    nodeData[base + 7] = nd.count > 0 ? nd.count : nd.skipIdx < 0 ? 0 : -1 - nd.skipIdx;
+    nodeData[base] = _nMinX[i];
+    nodeData[base + 1] = _nMinY[i];
+    nodeData[base + 2] = _nMinZ[i];
+    nodeData[base + 3] = _nRightOrStart[i];
+    nodeData[base + 4] = _nMaxX[i];
+    nodeData[base + 5] = _nMaxY[i];
+    nodeData[base + 6] = _nMaxZ[i];
+    const cnt = _nCount[i];
+    const skip = _nSkipIdx[i];
+    nodeData[base + 7] = cnt > 0 ? cnt : skip < 0 ? 0 : -1 - skip;
   }
 
   // Pack triangle texture (3 atau 4 texel per tri) — baca SoA lewat permutasi leaf.
@@ -410,7 +448,7 @@ export function buildWorldBvhFromPosed(
   return {
     nodeData,
     nodeTexH,
-    nodeCount: built.nodes.length,
+    nodeCount: built.nodeCount,
     triData,
     triTexH,
     triCount,

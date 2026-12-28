@@ -750,9 +750,9 @@ export function VoxelGeneratorView({ lang, onBack, initialThemeId, initialTab, o
       return;
     }
     const v4Mode = ptSettings.v4RenderMode ?? (ptSettings.v4UsePT ? 'v4_pt' : 'v4_fast');
-    // PENJAGA mode v4 PT (Fase 1b): di mode v4 PT / v4_fast TIDAK PERNAH voxelize
-    // kecuali untuk keruntuhan (preview Hancur). v4_voxel saja yang memvoxelize utuh.
-    const needVoxel = showBreachedPreview || (v4Mode === 'v4_voxel' && ptSettings.v4GreedyMesh === false);
+    // PENJAGA mode v4 PT (Fase 1b): di mode v4 PT / v4_fast / greedy mesh TIDAK PERNAH voxelize
+    // kecuali untuk keruntuhan (preview Hancur). Greedy Meshing selalu ON.
+    const needVoxel = showBreachedPreview;
     if (!needVoxel) {
       setAsyncVoxelChar(null);
       setVoxelProgress(null);
@@ -787,29 +787,22 @@ export function VoxelGeneratorView({ lang, onBack, initialThemeId, initialTab, o
     return () => {
       cancelled = true;
     };
-  }, [current, showBreachedPreview, ptSettings.v4RenderMode, ptSettings.v4UsePT, ptSettings.v4GreedyMesh, bakeSettings.floraCropVox, bakeSettings.ruinVoxelPpv]);
+  }, [current, showBreachedPreview, ptSettings.v4RenderMode, ptSettings.v4UsePT, bakeSettings.floraCropVox, bakeSettings.ruinVoxelPpv]);
 
   const previewCharacter = useMemo(() => {
     const v4Src = (current as VoxelCharacter & { __v4?: Record<string, unknown> }).__v4;
     if (v4Src) {
-      const v4Mode = ptSettings.v4RenderMode ?? (ptSettings.v4UsePT ? 'v4_pt' : 'v4_fast');
       if (showBreachedPreview) {
         // Hasil voxelisasi Hancur dari effect async (ruin res + upsample 10cm);
         // selama loading, tampilkan current supaya preview tidak kosong.
         if (asyncVoxelChar) return collapseVoxelCharacter(asyncVoxelChar, { kind: collapseKind, bakeSettings });
-      } else if (v4Mode === 'v4_voxel') {
-        // Greedy Meshing (port voxelgenerator3 meshFromVoxel): render lewat mesh
-        // quad gabungan — kirim char ASAL (bawa __v4) agar bakeSpritesheetNativePT
-        // memakai jalur greedy mesh, bukan voxel per-voxel.
-        if (ptSettings.v4GreedyMesh !== false) return current;
-        if (asyncVoxelChar) return asyncVoxelChar;
       }
       return current;
     }
     return showBreachedPreview
       ? collapseVoxelCharacter(current, { kind: collapseKind, bakeSettings })
       : current;
-  }, [showBreachedPreview, current, collapseKind, bakeSettings, ptSettings.v4RenderMode, ptSettings.v4UsePT, ptSettings.v4GreedyMesh, asyncVoxelChar]);
+  }, [showBreachedPreview, current, collapseKind, bakeSettings, asyncVoxelChar]);
   const previewVoxelCount = useMemo(() => {
     let n = 0;
     for (const p of Object.values(previewCharacter.parts ?? {})) for (const layer of p.layers ?? []) for (const ch of layer) if (ch !== '0') n++;
@@ -3151,51 +3144,12 @@ export function VoxelGeneratorView({ lang, onBack, initialThemeId, initialTab, o
                     </div>
                   </label>
 
-                  <label
-                    className="flex items-center gap-1.5 pb-0.5 text-[#D6C5AA]"
-                    title={L(
-                      'Greedy Meshing (port voxelgenerator3): pada mode "V4 → Voxelized", face voxel se-warna se-plan digabung jadi quad besar lalu di-render/bake lewat Triangle PT V4 — primitif jauh lebih sedikit. OFF = jalur voxel per-voxel yang lama.',
-                      'Greedy Meshing (voxelgenerator3 port): in "V4 → Voxelized" mode, same-color coplanar voxel faces merge into large quads and render/bake through the V4 Triangle PT — far fewer primitives. OFF = legacy per-voxel path.',
-                    )}
-                  >
-                    <input
-                      type="checkbox"
-                      checked={ptSettings.v4GreedyMesh !== false}
-                      onChange={(e) => updatePTSetting('v4GreedyMesh', e.target.checked)}
-                      className="accent-[#D4A13E]"
-                    />
-                    {L('Greedy Meshing (V4 Voxel)', 'Greedy Meshing (V4 Voxel)')}
-                  </label>
-
                   <div className="flex items-end pb-0.5 text-[9px] text-[#8F7C62] font-mono-num">
-                    WebGL2 PT · Lanczos · AO Cache
+                    WebGL2 PT · Lanczos · AO Ray · Dome · Greedy · GI · Halus
                   </div>
                 </div>
 
                 <div className="flex items-center gap-x-2.5 gap-y-1 flex-wrap pt-1 border-t border-[var(--ui-border)]/50">
-                  <label className="flex items-center gap-1 text-[#D6C5AA]">
-                    <span>{L('AO:', 'AO:')}</span>
-                    <select
-                      value={ptSettings.aoMode}
-                      onChange={(e) => updatePTSetting('aoMode', e.target.value as VoxelPTBakeSettings['aoMode'])}
-                      className="imperial-inset px-1 py-0.5 text-[10px] rounded-sm font-mono-num"
-                    >
-                      <option value="ray">ray</option>
-                      <option value="analytic">analytic</option>
-                      <option value="off">off</option>
-                    </select>
-                  </label>
-                  <label className="flex items-center gap-1 text-[#D6C5AA]">
-                    <span>{L('Bayangan:', 'Shadow:')}</span>
-                    <select
-                      value={ptSettings.shadowMode}
-                      onChange={(e) => updatePTSetting('shadowMode', e.target.value as VoxelPTBakeSettings['shadowMode'])}
-                      className="imperial-inset px-1 py-0.5 text-[10px] rounded-sm font-mono-num"
-                    >
-                      <option value="dome">Dome</option>
-                      <option value="sun">{L('Matahari', 'Sun')}</option>
-                    </select>
-                  </label>
                   <label className="flex items-center gap-1 text-[#D6C5AA]">
                     <span>{L('SSAA:', 'SSAA:')}</span>
                     <select
@@ -3211,7 +3165,7 @@ export function VoxelGeneratorView({ lang, onBack, initialThemeId, initialTab, o
                   </label>
                   <label
                     className="flex items-center gap-1 text-[#D6C5AA] cursor-pointer"
-                    title={L('Denoise A-trous setelah pass path-trace (hanya mode ray).', 'A-trous denoise after the path-trace passes (ray mode only).')}
+                    title={L('Denoise A-trous setelah pass path-trace.', 'A-trous denoise after the path-trace passes.')}
                   >
                     <input
                       type="checkbox"
@@ -3220,24 +3174,6 @@ export function VoxelGeneratorView({ lang, onBack, initialThemeId, initialTab, o
                       className="accent-[#D4A13E]"
                     />
                     <span>Denoise</span>
-                  </label>
-                  <label className="flex items-center gap-1 text-[#D6C5AA] cursor-pointer">
-                    <input
-                      type="checkbox"
-                      checked={ptSettings.emissiveGI}
-                      onChange={(e) => updatePTSetting('emissiveGI', e.target.checked)}
-                      className="accent-[#D4A13E]"
-                    />
-                    <span>{L('Lentera GI', 'Lantern GI')}</span>
-                  </label>
-                  <label className="flex items-center gap-1 text-[#D6C5AA] cursor-pointer">
-                    <input
-                      type="checkbox"
-                      checked={ptSettings.softShadows}
-                      onChange={(e) => updatePTSetting('softShadows', e.target.checked)}
-                      className="accent-[#D4A13E]"
-                    />
-                    <span>{L('Bayangan Halus', 'Soft Shadows')}</span>
                   </label>
                   <label className="flex items-center gap-1 text-[#D6C5AA] cursor-pointer">
                     <input

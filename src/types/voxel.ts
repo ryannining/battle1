@@ -452,15 +452,15 @@ export function normalizeVoxelPTBakeSettings(raw?: Partial<VoxelPTBakeSettings> 
   const oneOf = <T extends string>(v: unknown, def: T, allowed: readonly T[]): T =>
     typeof v === 'string' && (allowed as readonly string[]).includes(v) ? (v as T) : def;
   return {
-    aoMode: oneOf(raw?.aoMode, d.aoMode, ['ray', 'analytic', 'off'] as const),
-    shadowMode: oneOf(raw?.shadowMode, d.shadowMode, ['dome', 'sun'] as const),
+    aoMode: 'ray',
+    shadowMode: 'dome',
     maxDomeDist: Math.round(clamp(raw?.maxDomeDist, d.maxDomeDist, 1, 64)),
-    softShadows: typeof raw?.softShadows === 'boolean' ? raw.softShadows : d.softShadows,
+    softShadows: true,
     sunSoftness: Math.round(clamp(raw?.sunSoftness, d.sunSoftness, 0, 0.2) * 1000) / 1000,
     giBounces: Math.round(clamp(raw?.giBounces, d.giBounces, 1, 3)),
     giStrength: Math.round(clamp(raw?.giStrength, d.giStrength, 0, 2) * 100) / 100,
     shadowDarkness: Math.round(clamp(raw?.shadowDarkness, d.shadowDarkness, 0.2, 3) * 100) / 100,
-    emissiveGI: typeof raw?.emissiveGI === 'boolean' ? raw.emissiveGI : d.emissiveGI,
+    emissiveGI: true,
     specularStrength: Math.round(clamp(raw?.specularStrength, d.specularStrength, 0, 1) * 100) / 100,
     groundBounceStrength: Math.round(clamp(raw?.groundBounceStrength, d.groundBounceStrength, 0, 100)),
     denoise: typeof raw?.denoise === 'boolean' ? raw.denoise : d.denoise,
@@ -474,7 +474,7 @@ export function normalizeVoxelPTBakeSettings(raw?: Partial<VoxelPTBakeSettings> 
       d.v4RenderMode ?? 'v4_fast',
       ['v4_fast', 'v4_pt', 'v4_voxel'] as const,
     ),
-    v4GreedyMesh: typeof raw?.v4GreedyMesh === 'boolean' ? raw.v4GreedyMesh : d.v4GreedyMesh,
+    v4GreedyMesh: true,
     ptBvhEnabled: typeof raw?.ptBvhEnabled === 'boolean' ? raw.ptBvhEnabled : d.ptBvhEnabled,
     ptBvhSplit: oneOf(raw?.ptBvhSplit, d.ptBvhSplit, ['sah', 'mid'] as const),
     ptBvhLeafSize: Math.round(clamp(raw?.ptBvhLeafSize, d.ptBvhLeafSize, 1, 8)),

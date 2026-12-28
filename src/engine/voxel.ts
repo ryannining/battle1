@@ -37,6 +37,7 @@ import { expandDustforgeToForgeV4, isDustforgeAsset } from '../standalone/svgCad
 import {
   forgeMeshV4ToVoxelAsset,
   forgeMeshV4ToVoxelAssetAsync,
+  greedyMeshFromVoxelAsset,
   groundV4Source,
   marsV4ToVoxelAsset,
   marsV4ToVoxelAssetAsync,
@@ -47,6 +48,7 @@ export type { VoxelProgress } from '../standalone/voxelSources';
 import {
   createPTRenderer,
   measurePTBakeBounds,
+  resolvePTGroundBounceColor,
   type PTFrame,
   type PTRenderSettings,
   type VoxelPTRenderer,
@@ -6441,7 +6443,7 @@ export function getOrVoxelizeV4(
   // meng-sample mesh dengan tessellation aktif, jadi hasil kualitas beda harus
   // voxelize ulang — dulu cache buta kualitas membuat 'Lowest' bisa menampilkan
   // mesh halus sisa bake 'Asli' sebelumnya.
-  const cropKey = `${crop}@${voxelCm}@q${getV4MeshTessBoost()}${opts.surfaceOnly ? '@surf' : ''}`;
+  const cropKey = `${crop}@${voxelCm}@q${getV4MeshTessBoost()}${opts.surfaceOnly ? '@surf' : ''}@ko`;
   let byCrop = _v4VoxelizedCache.get(v4Src);
   if (!byCrop) {
     byCrop = new Map();
@@ -6491,7 +6493,7 @@ export async function getOrVoxelizeV4Async(
 ): Promise<VoxelCharacter | null> {
   const crop = Math.max(0, Math.min(8, Math.round(Number.isFinite(opts.floraCropVox) ? (opts.floraCropVox as number) : 2)));
   const voxelCm = Math.max(1, Math.min(200, Number.isFinite(opts.voxelCm) ? (opts.voxelCm as number) : 10));
-  const cropKey = `${crop}@${voxelCm}@q${getV4MeshTessBoost()}${opts.surfaceOnly ? '@surf' : ''}`;
+  const cropKey = `${crop}@${voxelCm}@q${getV4MeshTessBoost()}${opts.surfaceOnly ? '@surf' : ''}@ko`;
   let byCrop = _v4VoxelizedCache.get(v4Src);
   if (!byCrop) {
     byCrop = new Map();
@@ -6573,7 +6575,7 @@ export function getOrGreedyMeshV4(
 ): VoxelCharacter | null {
   const crop = Math.max(0, Math.min(8, Math.round(Number.isFinite(opts.floraCropVox) ? (opts.floraCropVox as number) : 2)));
   const voxelCm = Math.max(1, Math.min(200, Number.isFinite(opts.voxelCm) ? (opts.voxelCm as number) : 10));
-  const cropKey = `${crop}@${voxelCm}@q${getV4MeshTessBoost()}${opts.surfaceOnly ? '@surf' : ''}`;
+  const cropKey = `${crop}@${voxelCm}@q${getV4MeshTessBoost()}${opts.surfaceOnly ? '@surf' : ''}@ko`;
   let byCrop = _v4GreedyMeshCache.get(v4Src);
   if (!byCrop) {
     byCrop = new Map();
@@ -6613,7 +6615,7 @@ export async function getOrGreedyMeshV4Async(
 ): Promise<VoxelCharacter | null> {
   const crop = Math.max(0, Math.min(8, Math.round(Number.isFinite(opts.floraCropVox) ? (opts.floraCropVox as number) : 2)));
   const voxelCm = Math.max(1, Math.min(200, Number.isFinite(opts.voxelCm) ? (opts.voxelCm as number) : 10));
-  const cropKey = `${crop}@${voxelCm}@q${getV4MeshTessBoost()}${opts.surfaceOnly ? '@surf' : ''}`;
+  const cropKey = `${crop}@${voxelCm}@q${getV4MeshTessBoost()}${opts.surfaceOnly ? '@surf' : ''}@ko`;
   let byCrop = _v4GreedyMeshCache.get(v4Src);
   if (!byCrop) {
     byCrop = new Map();
@@ -6658,7 +6660,7 @@ export async function getOrGreedyMeshV4Async(
 }
 
 let _sharedV4Renderer: V4MeshRenderer | null = null;
-let _lastV4SrcRef: Record<string, unknown> | null = null;
+let _lastV4SrcRef: object | null = null;
 /** True bila muatan terakhir di shared renderer adalah mesh GREEDY (bukan primitif). */
 let _lastV4SrcGreedy = false;
 /** Boost tessellation saat `loadAsset` terakhir. Guard reload shared renderer:
@@ -6679,6 +6681,7 @@ function getSharedV4Renderer(): V4MeshRenderer | null {
 
 // Cache layer bayangan ground hasil trace sprite utama (combined), dipakai ulang oleh
 // bake sheet gshadow (shadowOnly) — crop + skala ke ppv bayangan, TANPA ray tracing kedua.
+// Menyimpan buffer 1-byte/piksel hasil GPU downscale (zero canvas/getImageData).
 interface GroundShadowLayerEntry {
   yawDeg: number;
   anim: string;
@@ -6687,11 +6690,33 @@ interface GroundShadowLayerEntry {
   ppv: number;
   originX: number;
   originY: number;
-  canvas: HTMLCanvasElement;
-  /** Mask coverage ground (putih = ada sampel ground) untuk downscale gshadow. */
+  w: number;
+  h: number;
+  alpha: Uint8Array;
+  covered: Uint8Array;
+  canvas?: HTMLCanvasElement;
   mask?: HTMLCanvasElement;
 }
 const groundShadowLayerCache = new WeakMap<VoxelCharacter, GroundShadowLayerEntry[]>();
+const _greedyFromVoxelCache = new WeakMap<VoxelCharacter, GreedyMeshResult>();
+const _v4FastStaticCache = new WeakMap<Record<string, unknown>, VoxelCharacter>();
+
+// Reusable scratch buffer for writing rgb_z_v1 shadow cells directly onto sheet canvas
+let _shadowCellImg: ImageData | null = null;
+let _shadowCellU32: Uint32Array | null = null;
+let _ix0Scratch = new Int32Array(0);
+let _ix1Scratch = new Int32Array(0);
+const _IS_LE = new Uint8Array(new Uint32Array([1]).buffer)[0] === 1;
+
+function ensureShadowCellBuf(ctx: CanvasRenderingContext2D, w: number, h: number): { img: ImageData; u32: Uint32Array } {
+  if (!_shadowCellImg || _shadowCellImg.width !== w || _shadowCellImg.height !== h) {
+    _shadowCellImg = ctx.createImageData(w, h);
+    _shadowCellU32 = new Uint32Array(_shadowCellImg.data.buffer);
+  } else {
+    _shadowCellU32!.fill(0);
+  }
+  return { img: _shadowCellImg, u32: _shadowCellU32! };
+}
 
 function storeGroundShadowLayer(char: VoxelCharacter, entry: GroundShadowLayerEntry): void {
   let arr = groundShadowLayerCache.get(char);
@@ -6752,15 +6777,73 @@ export async function bakeSpritesheetNativePT(
     opts.groundShadowMode ?? (opts.groundShadow ? 'combined' : 'none');
   const v4Src = (char as VoxelCharacter & { __v4?: Record<string, unknown> }).__v4;
   const v4Mode = pt.v4RenderMode ?? (pt.v4UsePT ? 'v4_pt' : 'v4_fast');
-  // Bayangan ikut mode render: PCF (v4_fast) pakai shadow map, hanya v4_pt yang PT.
-  const gshadowPT = v4Mode === 'v4_pt' && pt.gshadowPT !== false;
-  // Sprite utama (gMode 'none') di v4_pt: trace SEKALI combined (mesh + ground catcher);
+  // V4 → Voxelized: alihkan ke jalur voxel murni (voxelizeV4AssetFast) SEBELUM
+  // pengukuran bounds — 100% identik dengan jalur V4 PT hancur (rubble), hanya
+  // tanpa applyVoxelRuinV4. Berlaku untuk semua aset tanpa motion maupun aset
+  // statis/bangunan/tembok/flora (walau punya animasi bendera/goyang daun kecil),
+  // karena jalur lama getOrGreedyMeshV4Async bisa menggeser grounding (mis.
+  // Gubuk Rumah terangkat +1.7 m karena voxel liar di part `flag`).
+  if (v4Src && v4Mode === 'v4_voxel') {
+    const v4Cat = String(v4Src.category ?? '').toLowerCase();
+    const v4Rig = String(v4Src.rigKind ?? '').toLowerCase();
+    const isNonRiggedV4 =
+      v4Cat === 'building' || v4Cat === 'structure' ||
+      v4Rig === 'prop_static' || v4Rig === 'vegetation';
+    const hasMotion = !isNonRiggedV4 && Object.values(char.animations ?? {}).some((clip) => {
+      if (!clip || (clip.duration ?? 0) <= 0.01) return false;
+      return Object.values(clip.tracks ?? {}).some((keys) => {
+        if (!keys.length) return false;
+        const firstVis = isVoxelKeyframeVisible(keys[0]);
+        return keys.some((k) =>
+          k[1]?.some((v) => Math.abs(v) > 0.01) ||
+          k[2]?.some((v) => Math.abs(v) > 0.01) ||
+          isVoxelKeyframeVisible(k) !== firstVis
+        );
+      });
+    });
+    if (!hasMotion) {
+      let fastVox = _v4FastStaticCache.get(v4Src);
+      if (!fastVox) {
+        try {
+          const v = voxelizeV4AssetFast(v4Src, { voxelCm: 10 });
+          let minY = Infinity;
+          for (const p of Object.values(v.parts ?? {})) {
+            if (p.offset[1] < minY) minY = p.offset[1];
+          }
+          if (Number.isFinite(minY) && minY > 0) {
+            for (const p of Object.values(v.parts ?? {})) {
+              p.offset[1] -= minY;
+              p.pivot[1] -= minY;
+            }
+          }
+          fastVox = v;
+          _v4FastStaticCache.set(v4Src, fastVox);
+        } catch {
+          fastVox = undefined;
+        }
+      }
+      if (fastVox) {
+        return bakeSpritesheetNativePT(fastVox, opts, ptRenderer);
+      }
+    }
+  }
+  // v4_pt dan v4_voxel keduanya memakai SATU renderer V4MeshRenderer + V4TrianglePathTracer
+  // (hanya tahap persiapannya yang berbeda: mesh asli vs greedy mesh hasil voxelisasi).
+  const useUnifiedPT = v4Mode === 'v4_pt' || v4Mode === 'v4_voxel';
+  // Bayangan ikut mode render: PCF (v4_fast) pakai shadow map; v4_pt & v4_voxel pakai PT.
+  const gshadowPT = useUnifiedPT && pt.gshadowPT !== false;
+  // Satukan pipeline V4 utuh, V4 → Voxelized, V4 hancur (rubble), dan aset voxel ke SATU renderer
+  // V4MeshRenderer + V4TrianglePathTracer lewat greedyMeshFromVoxelAsset (1× trace
+  // combined, lighting 100% identik, ground shadow ter-crop + siluet kontak identik).
+  const v4ForVoxel = !v4Src && useUnifiedPT && pt.ptBvhEnabled !== false ? getSharedV4Renderer() : null;
+  const useGreedyVoxelPT = !!(v4ForVoxel && v4ForVoxel.hasPT);
+  // Sprite utama (gMode 'none') di v4_pt / v4_voxel: trace SEKALI combined (mesh + ground catcher);
   // layer mesh jadi sprite, layer ground disimpan untuk sheet bayangan (crop + skala ppv).
   const captureGroundMain =
-    gMode === 'none' && !!v4Src && gshadowPT && v4Mode === 'v4_pt' && pt.ptBvhEnabled !== false;
+    gMode === 'none' && (!!v4Src || useGreedyVoxelPT) && gshadowPT && useUnifiedPT && pt.ptBvhEnabled !== false;
   const groundLayerSig = JSON.stringify([
     bs.sunAzimuth, bs.sunElevation, bs.sunIntensity, bs.ambientIntensity, bs.gamma, bs.sharpen,
-    pt.softShadows, pt.sunSoftness, pt.giBounces, pt.giStrength, pt.shadowDarkness ?? 1, pt.denoise, pt.toneMap, pt.maxDomeDist,
+    pt.sunSoftness, pt.giBounces, pt.giStrength, pt.shadowDarkness ?? 1, pt.groundBounceStrength ?? 100, pt.denoise, pt.toneMap, pt.maxDomeDist,
     pt.ptBvhEnabled, pt.ptBvhSplit, pt.ptBvhLeafSize, pt.ptPack3Texels, pt.ptProgressive, pt.ptSppPerPass,
     pt.ptQmcR2, pt.ptRussianRoulette, pt.ptAtrous, pt.ptShadowAnyHit, pt.ptMeshQuality,
     opts.terrainPalette ?? null,
@@ -6794,7 +6877,9 @@ export async function bakeSpritesheetNativePT(
 
   try {
     // Pass 1: union of CPU bounds + PT bounds across all jobs.
+    // Single pass also captures mesh-only bounds when captureGroundMain is active (cuts bound work in half).
     let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+    let mMinX = Infinity, mMaxX = -Infinity, mMinY = Infinity, mMaxY = -Infinity;
     let minDepth = Infinity, maxDepth = -Infinity;
     let gMinX = Infinity, gMaxX = -Infinity, gMinZ = Infinity, gMaxZ = -Infinity;
     for (const job of jobs) {
@@ -6809,6 +6894,16 @@ export async function bakeSpritesheetNativePT(
       minDepth = Math.min(minDepth, pb.minDepth); maxDepth = Math.max(maxDepth, pb.maxDepth);
       gMinX = Math.min(gMinX, pb.groundMinX); gMaxX = Math.max(gMaxX, pb.groundMaxX);
       gMinZ = Math.min(gMinZ, pb.groundMinZ); gMaxZ = Math.max(gMaxZ, pb.groundMaxZ);
+      if (captureGroundMain) {
+        const mb = measureFastBakeBounds(char, job.yawDeg, job.anim, job.timeSec, false, bs);
+        if (Number.isFinite(mb.minX)) {
+          mMinX = Math.min(mMinX, mb.minX); mMaxX = Math.max(mMaxX, mb.maxX);
+          mMinY = Math.min(mMinY, mb.minY); mMaxY = Math.max(mMaxY, mb.maxY);
+        }
+        const mpb = measurePTBakeBounds(char, job.yawDeg, job.anim, job.timeSec, false, renderSettings);
+        mMinX = Math.min(mMinX, mpb.minX); mMaxX = Math.max(mMaxX, mpb.maxX);
+        mMinY = Math.min(mMinY, mpb.minY); mMaxY = Math.max(mMaxY, mpb.maxY);
+      }
     }
     if (!Number.isFinite(minX)) { minX = 0; maxX = 1; minY = -1; maxY = 0; }
     if (!Number.isFinite(minDepth)) { minDepth = -1; maxDepth = 1; gMinX = 0; gMaxX = 1; gMinZ = 0; gMaxZ = 1; }
@@ -6819,25 +6914,11 @@ export async function bakeSpritesheetNativePT(
     const combOriginX = PAD - minX * ppv;
     const combOriginY = PAD - minY * ppv;
     let cellW = combCellW, cellH = combCellH, originX = combOriginX, originY = combOriginY;
-    if (captureGroundMain) {
-      // Sprite utama tetap pakai sel tight mesh (bounds tanpa bayangan).
-      let mMinX = Infinity, mMaxX = -Infinity, mMinY = Infinity, mMaxY = -Infinity;
-      for (const job of jobs) {
-        const b = measureFastBakeBounds(char, job.yawDeg, job.anim, job.timeSec, false, bs);
-        if (Number.isFinite(b.minX)) {
-          mMinX = Math.min(mMinX, b.minX); mMaxX = Math.max(mMaxX, b.maxX);
-          mMinY = Math.min(mMinY, b.minY); mMaxY = Math.max(mMaxY, b.maxY);
-        }
-        const pb = measurePTBakeBounds(char, job.yawDeg, job.anim, job.timeSec, false, renderSettings);
-        mMinX = Math.min(mMinX, pb.minX); mMaxX = Math.max(mMaxX, pb.maxX);
-        mMinY = Math.min(mMinY, pb.minY); mMaxY = Math.max(mMaxY, pb.maxY);
-      }
-      if (Number.isFinite(mMinX)) {
-        cellW = Math.max(1, Math.ceil((mMaxX - mMinX) * ppv) + PAD * 2);
-        cellH = Math.max(1, Math.ceil((mMaxY - mMinY) * ppv) + PAD * 2);
-        originX = PAD - mMinX * ppv;
-        originY = PAD - mMinY * ppv;
-      }
+    if (captureGroundMain && Number.isFinite(mMinX)) {
+      cellW = Math.max(1, Math.ceil((mMaxX - mMinX) * ppv) + PAD * 2);
+      cellH = Math.max(1, Math.ceil((mMaxY - mMinY) * ppv) + PAD * 2);
+      originX = PAD - mMinX * ppv;
+      originY = PAD - mMinY * ppv;
     }
     const anchorX = Math.round((originX / cellW) * 10000) / 10000;
     const anchorY = Math.round((originY / cellH) * 10000) / 10000;
@@ -6856,13 +6937,14 @@ export async function bakeSpritesheetNativePT(
     // voxelize, kecuali untuk keruntuhan (resolveRubble). Jangan pindahkan blok
     // ini keluar dari cabang v4_voxel.
     if (v4Src && v4Mode === 'v4_voxel') {
-      if (pt.v4GreedyMesh !== false) {
-        const v4 = getSharedV4Renderer();
-        const gmChar = v4 ? await getOrGreedyMeshV4Async(v4Src, { floraCropVox: bs.floraCropVox, surfaceOnly: true }) : null;
+      // Aset beranimasi (aset statis sudah dialihkan ke fastVox sebelum Pass 1 di atas).
+      const v4 = getSharedV4Renderer();
+      if (v4) {
+        const gmChar = await getOrGreedyMeshV4Async(v4Src, { floraCropVox: bs.floraCropVox, surfaceOnly: true });
         const gm = gmChar
           ? (gmChar as VoxelCharacter & { __greedyMesh?: GreedyMeshResult }).__greedyMesh
           : undefined;
-        if (v4 && gm && gm.parts.length) {
+        if (gm && gm.parts.length) {
           const groundedGmSrc = groundV4Source(v4Src);
           if (_lastV4SrcRef !== groundedGmSrc || !_lastV4SrcGreedy) {
             v4.loadGreedyMesh(gm, char.animations as Record<string, unknown> | undefined);
@@ -6879,15 +6961,35 @@ export async function bakeSpritesheetNativePT(
         }
       }
     }
-    if (v4Src) {
-      const v4 = getSharedV4Renderer();
+    if (useGreedyVoxelPT && v4ForVoxel) {
+      let gm = _greedyFromVoxelCache.get(char);
+      if (!gm) {
+        gm = greedyMeshFromVoxelAsset(
+          { ...char, id: char.name || 'voxel' } as unknown as Parameters<typeof greedyMeshFromVoxelAsset>[0],
+          { voxelCm: 10, keepOrigin: true },
+        );
+        _greedyFromVoxelCache.set(char, gm);
+      }
+      if (gm.parts.length) {
+        if (_lastV4SrcRef !== char || !_lastV4SrcGreedy) {
+          v4ForVoxel.loadGreedyMesh(gm, char.animations as Record<string, unknown> | undefined);
+          _lastV4SrcRef = char;
+          _lastV4SrcGreedy = true;
+        }
+        greedyMeshActive = true;
+      }
+    }
+    if (v4Src || (useGreedyVoxelPT && greedyMeshActive)) {
+      const v4 = v4Src ? getSharedV4Renderer() : v4ForVoxel;
       if (v4) {
-        const groundedV4Src = groundV4Source(v4Src);
-        if (_lastV4SrcRef !== groundedV4Src || (_lastV4SrcGreedy && !greedyMeshActive) || _lastV4LoadBoost !== getV4MeshTessBoost()) {
-          v4.loadAsset(groundedV4Src, char.animations as Record<string, unknown> | undefined);
-          _lastV4SrcRef = groundedV4Src;
-          _lastV4SrcGreedy = false;
-          _lastV4LoadBoost = getV4MeshTessBoost();
+        if (v4Src && !greedyMeshActive) {
+          const groundedV4Src = groundV4Source(v4Src);
+          if (_lastV4SrcRef !== groundedV4Src || _lastV4SrcGreedy || _lastV4LoadBoost !== getV4MeshTessBoost()) {
+            v4.loadAsset(groundedV4Src, char.animations as Record<string, unknown> | undefined);
+            _lastV4SrcRef = groundedV4Src;
+            _lastV4SrcGreedy = false;
+            _lastV4LoadBoost = getV4MeshTessBoost();
+          }
         }
         const sheet = document.createElement('canvas');
         sheet.width = maxCols * cellW;
@@ -6912,74 +7014,74 @@ export async function bakeSpritesheetNativePT(
           // Sheet bayangan: ambil layer ground dari trace sprite utama (cache), skala ke ppv bayangan.
           // Kecuali pose death: trace ground-only sendiri dengan frame death tertentu (caster).
           if (isShadowOnly && gshadowPT && job.anim !== 'death') {
-                          const hit = findGroundShadowLayer(char, job.yawDeg, job.anim, job.timeSec, groundLayerSig);
-              if (hit) {
-                const dx = job.f * cellW, dy = job.row * cellH;
-                // Downscale gshadow: ambil alpha MAKSIMUM dari texel sumber di footprint
-                // piksel tujuan. Texel kosong tidak menurunkan alpha (bayangan tidak
-                // tambah terang saat ppv bayangan lebih rendah dari ppv sprite).
-                const hctx = hit.canvas.getContext('2d', { willReadFrequently: true });
-                const cellCanvas = document.createElement('canvas');
-                cellCanvas.width = cellW; cellCanvas.height = cellH;
-                const cctx = cellCanvas.getContext('2d')!;
-                if (hctx) {
-                  const src = hctx.getImageData(0, 0, hit.canvas.width, hit.canvas.height).data;
-                  const sw = hit.canvas.width, sh = hit.canvas.height;
-                  let mSrc: Uint8ClampedArray | null = null;
-                  if (hit.mask) {
-                    mSrc = hit.mask.getContext('2d', { willReadFrequently: true })?.getImageData(0, 0, hit.mask.width, hit.mask.height).data ?? null;
+            const hit = findGroundShadowLayer(char, job.yawDeg, job.anim, job.timeSec, groundLayerSig);
+            if (hit) {
+              const dx = job.f * cellW, dy = job.row * cellH;
+              const sw = hit.w, sh = hit.h;
+              const srcA = hit.alpha, srcCov = hit.covered;
+              const { img, u32 } = ensureShadowCellBuf(sctx, cellW, cellH);
+              const invPpv = 1 / ppv;
+              const scaleRatio = hit.ppv * invPpv;
+              const offX = -originX * scaleRatio + hit.originX;
+              const offY = -originY * scaleRatio + hit.originY;
+              // Precompute source X ranges per output column (avoids repeating per row)
+              if (_ix0Scratch.length < cellW) {
+                _ix0Scratch = new Int32Array(cellW);
+                _ix1Scratch = new Int32Array(cellW);
+              }
+              const ix0Arr = _ix0Scratch, ix1Arr = _ix1Scratch;
+              for (let cx = 0; cx < cellW; cx++) {
+                const sx0 = cx * scaleRatio + offX;
+                const sx1 = sx0 + scaleRatio;
+                let ix0 = Math.floor(sx0), ix1 = Math.ceil(sx1);
+                if (ix1 <= ix0) { ix0 = Math.floor((sx0 + sx1) * 0.5); ix1 = ix0 + 1; }
+                ix0Arr[cx] = ix0 < 0 ? 0 : ix0;
+                ix1Arr[cx] = ix1 > sw ? sw : ix1;
+              }
+              const dd = img.data;
+              for (let cy = 0; cy < cellH; cy++) {
+                const sy0 = cy * scaleRatio + offY;
+                const sy1 = sy0 + scaleRatio;
+                let iy0 = Math.floor(sy0), iy1 = Math.ceil(sy1);
+                if (iy1 <= iy0) { iy0 = Math.floor((sy0 + sy1) * 0.5); iy1 = iy0 + 1; }
+                if (iy0 < 0) iy0 = 0;
+                if (iy1 > sh) iy1 = sh;
+                if (iy1 <= iy0) continue;
+                const outRow = cy * cellW;
+                for (let cx = 0; cx < cellW; cx++) {
+                  const ix0 = ix0Arr[cx], ix1 = ix1Arr[cx];
+                  if (ix1 <= ix0) continue;
+                  // Rata-rata alpha HANYA dari texel yang punya sampel ground (mask coverage).
+                  // Texel tertutup mesh/sprite dilewati -> penumbra tetap lembut, siluet tidak pudar.
+                  let sumA = 0, cnt = 0, miss = 0;
+                  for (let yy = iy0; yy < iy1; yy++) {
+                    const rowOff = yy * sw;
+                    for (let xx = ix0; xx < ix1; xx++) {
+                      const p = rowOff + xx;
+                      if (!srcCov[p]) { miss++; continue; }
+                      sumA += srcA[p];
+                      cnt++;
+                    }
                   }
-                  const img = cctx.createImageData(cellW, cellH);
-                  const dd = img.data;
-                  const invPpv = 1 / ppv;
-                  for (let cy = 0; cy < cellH; cy++) {
-                    const wy0 = (cy - originY) * invPpv;
-                    const sy0 = wy0 * hit.ppv + hit.originY;
-                    const sy1 = (wy0 + invPpv) * hit.ppv + hit.originY;
-                    let iy0 = Math.floor(sy0), iy1 = Math.ceil(sy1);
-                    if (iy1 <= iy0) { iy0 = Math.floor((sy0 + sy1) * 0.5); iy1 = iy0 + 1; }
-                    iy0 = Math.max(0, iy0); iy1 = Math.min(sh, iy1);
-                    if (iy1 <= iy0) continue;
-                    for (let cx = 0; cx < cellW; cx++) {
-                      const wx0 = (cx - originX) * invPpv;
-                      const sx0 = wx0 * hit.ppv + hit.originX;
-                      const sx1 = (wx0 + invPpv) * hit.ppv + hit.originX;
-                      let ix0 = Math.floor(sx0), ix1 = Math.ceil(sx1);
-                      if (ix1 <= ix0) { ix0 = Math.floor((sx0 + sx1) * 0.5); ix1 = ix0 + 1; }
-                      ix0 = Math.max(0, ix0); ix1 = Math.min(sw, ix1);
-                      if (ix1 <= ix0) continue;
-                      // Rata-rata alpha HANYA dari texel yang punya sampel ground
-                      // (mask coverage). Texel yang tertutup mesh/sprite (tidak di-crop
-                      // sprite) dilewati -> penumbra tetap lembut, siluet tidak pudar.
-                      let sumA = 0, cnt = 0, miss = 0;
-                      for (let yy = iy0; yy < iy1; yy++) {
-                        const row = yy * sw;
-                        for (let xx = ix0; xx < ix1; xx++) {
-                          const idx = (row + xx) * 4 + 3;
-                          const covered = mSrc ? mSrc[idx] > 0 : src[idx] > 8;
-                          if (!covered) { miss++; continue; }
-                          sumA += src[idx];
-                          cnt++;
-                        }
-                      }
-                      if (cnt > 0) {
-                        let a = Math.round(sumA / cnt);
-                        // Footprint campuran: ada sampel ground + ada bagian kosong
-                        // (sisa crop sprite) → gelapkan 2× untuk kontak/tepi siluet.
-                        if (miss > 0) a = Math.min(255, a * 2);
-                        if (a > 8) {
-                          const o = (cy * cellW + cx) * 4;
-                          dd[o] = a; dd[o + 1] = 0; dd[o + 2] = 0; dd[o + 3] = 255;
-                        }
+                  if (cnt > 0) {
+                    let a = Math.round(sumA / cnt);
+                    // Footprint campuran (sampel ground + bagian kosong sisa crop sprite) -> gelapkan 2× untuk siluet kontak.
+                    if (miss > 0) a = a * 2 > 255 ? 255 : a * 2;
+                    if (a > 8) {
+                      if (_IS_LE) {
+                        u32[outRow + cx] = 0xff000000 | a;
+                      } else {
+                        const o = (outRow + cx) * 4;
+                        dd[o] = a; dd[o + 3] = 255;
                       }
                     }
                   }
-                  cctx.putImageData(img, 0, 0);
                 }
-                sctx.drawImage(cellCanvas, dx, dy);
-                frames.push({ key: `${job.angleId}_${job.anim}_${fKey(job.f)}`, angle: job.gameAngle, angle8: job.angleId, anim: job.anim, frame: job.f, x: dx, y: dy, w: cellW, h: cellH, anchorX, anchorY });
-                continue;
               }
+              sctx.putImageData(img, dx, dy);
+              frames.push({ key: `${job.angleId}_${job.anim}_${fKey(job.f)}`, angle: job.gameAngle, angle8: job.angleId, anim: job.anim, frame: job.f, x: dx, y: dy, w: cellW, h: cellH, anchorX, anchorY });
+              continue;
+            }
           }
           // Trace combined + capture layer ground (presentLayer(2)) untuk SEMUA
           // shadowOnly PT — jalur groundAlphaOnly sendiri menghasilkan kosong di
@@ -6993,7 +7095,7 @@ export async function bakeSpritesheetNativePT(
             sunElevation: bs.sunElevation,
             sunIntensity: bs.sunIntensity,
             ambientIntensity: bs.ambientIntensity,
-            softShadows: pt.softShadows,
+            softShadows: true,
             sunSoftness: pt.sunSoftness,
             aaFilter: v4SS <= 1 ? 'box' : (isPreview ? 'lanczos' : 'bilinear'),
             sharpen: bs.sharpen,
@@ -7002,6 +7104,8 @@ export async function bakeSpritesheetNativePT(
             bounces: pt.giBounces,
             giStrength: pt.giStrength,
             shadowDarkness: pt.shadowDarkness ?? 1,
+            groundBounceStrength: Math.max(0, Math.min(100, pt.groundBounceStrength ?? 100)) / 100,
+            groundColor: resolvePTGroundBounceColor(opts.terrainPalette),
             denoise: pt.denoise,
             // BVH + optimasi path tracer (port voxelgenerator-v4-bvh) dari panel popup V4 renderer
             ptFlags: {
@@ -7016,14 +7120,16 @@ export async function bakeSpritesheetNativePT(
               atrousDenoise: pt.ptAtrous,
               shadowAnyHit: pt.ptShadowAnyHit,
             },
-            // ShadowOnly (gshadow): PT hanya di mode v4_pt + gshadowPT aktif.
-            // Mode v4_fast (PCF) memakai shadow map untuk bayangan juga.
-            usePT: isShadowOnly ? gshadowPT : (v4Mode === 'v4_pt'),
+            // ShadowOnly & main: PT dipakai untuk v4_pt & v4_voxel (satu jalur render V4 PT).
+            // Mode v4_fast (PCF) tetap memakai shadow map.
+            usePT: isShadowOnly ? gshadowPT : useUnifiedPT,
             groundAlphaOnly: isShadowOnly && gshadowPT && !deathDirectGround,
             captureGroundLayer: deathDirectGround ? true : (isShadowOnly ? false : captureMain),
             // Mayat pose akhir tenggelam di bawah y=0; angkat 0.8 m supaya jadi caster.
             liftY: deathDirectGround && job.anim === 'death' ? 0.8 : 0,
             keepCanvasSize: true,
+            skipCanvasSS: true,
+            reuseCanvas1x: !deathDirectGround,
             // Exact 1:1 atlas cell framing matching voxel.ts (zero fit<1 shrinking, exact anchor feet alignment)
             frameOverride: {
               wRaw: renderW,
@@ -7035,16 +7141,33 @@ export async function bakeSpritesheetNativePT(
               shadowOnly: deathDirectGround ? false : isShadowOnly,
             },
           });
-          if (captureMain && v4Res?.groundCanvas1x) {
+          if (captureMain && v4Res?.groundAlpha && v4Res.groundCovered && v4Res.groundW && v4Res.groundH) {
             storeGroundShadowLayer(char, {
               yawDeg: job.yawDeg, anim: job.anim, timeSec: job.timeSec, sig: groundLayerSig,
-              ppv, originX: renderCX, originY: renderCY, canvas: v4Res.groundCanvas1x,
-              ...(v4Res.groundMask1x ? { mask: v4Res.groundMask1x } : {}),
+              ppv, originX: renderCX, originY: renderCY,
+              w: v4Res.groundW, h: v4Res.groundH,
+              alpha: v4Res.groundAlpha, covered: v4Res.groundCovered,
             });
           }
           const dx = job.f * cellW, dy = job.row * cellH;
           if (deathDirectGround) {
-            if (v4Res?.groundCanvas1x) {
+            if (v4Res?.groundAlpha && v4Res.groundW === cellW && v4Res.groundH === cellH) {
+              const { img, u32 } = ensureShadowCellBuf(sctx, cellW, cellH);
+              const ga = v4Res.groundAlpha;
+              if (_IS_LE) {
+                for (let i = 0; i < ga.length; i++) {
+                  const a = ga[i];
+                  if (a > 8) u32[i] = 0xff000000 | a;
+                }
+              } else {
+                const dd = img.data;
+                for (let i = 0; i < ga.length; i++) {
+                  const a = ga[i];
+                  if (a > 8) { const o = i * 4; dd[o] = a; dd[o + 3] = 255; }
+                }
+              }
+              sctx.putImageData(img, dx, dy);
+            } else if (v4Res?.groundCanvas1x) {
               const gc = document.createElement('canvas');
               gc.width = cellW; gc.height = cellH;
               const gctx = gc.getContext('2d')!;
@@ -7397,9 +7520,9 @@ export function collapseVoxelCharacter(
   const ashId = ensurePalId(ashCh);
   const charWoodId = ensurePalId(charWoodCh);
 
-  const scorchScale = scorchIntensity / 0.35;
-  const nearBreakChance = Math.min(0.9, 0.55 * scorchScale);
-  const generalChance = Math.min(0.85, 0.3 * scorchScale);
+  const scorchScale = (scorchIntensity / 0.35) * 0.25; // 1/4 dari efek gosong lama
+  const nearBreakChance = Math.min(0.225, 0.55 * scorchScale);
+  const generalChance = Math.min(0.2125, 0.3 * scorchScale);
   const scorchIdFn = (x: number, y: number, z: number, origId: number, nearBreak: boolean): number => {
     if (scorchIntensity <= 0.001) return origId;
     const qx = Math.floor(x / 3);
@@ -8265,18 +8388,49 @@ export function trimCanvasFrameRect(
   ctx.imageSmoothingEnabled = false;
   ctx.drawImage(source, frame.x, frame.y, fw, fh, 0, 0, fw, fh);
   const data = ctx.getImageData(0, 0, fw, fh).data;
-  let minX = fw;
+  const u32 = _IS_LE ? new Uint32Array(data.buffer, data.byteOffset, data.byteLength >>> 2) : null;
   let minY = fh;
-  let maxX = -1;
   let maxY = -1;
-  for (let y = 0; y < fh; y++) {
-    const rowOff = y * fw * 4;
-    for (let x = 0; x < fw; x++) {
-      if (data[rowOff + x * 4 + 3] > alphaThreshold) {
-        if (x < minX) minX = x;
-        if (x > maxX) maxX = x;
-        if (y < minY) minY = y;
-        if (y > maxY) maxY = y;
+  let minX = fw;
+  let maxX = -1;
+  if (u32) {
+    // Scan from top for minY
+    outerTop: for (let y = 0; y < fh; y++) {
+      const rowOff = y * fw;
+      for (let x = 0; x < fw; x++) {
+        if ((u32[rowOff + x] >>> 24) > alphaThreshold) { minY = y; break outerTop; }
+      }
+    }
+    if (minY === fh) {
+      return { lx0: 0, ly0: 0, tw: 1, th: 1, anchorX: 0.5, anchorY: 0.5, empty: true };
+    }
+    // Scan from bottom for maxY
+    outerBot: for (let y = fh - 1; y >= minY; y--) {
+      const rowOff = y * fw;
+      for (let x = 0; x < fw; x++) {
+        if ((u32[rowOff + x] >>> 24) > alphaThreshold) { maxY = y; break outerBot; }
+      }
+    }
+    // Scan rows within [minY..maxY] shrinking [minX, maxX] monotonically
+    for (let y = minY; y <= maxY; y++) {
+      const rowOff = y * fw;
+      for (let x = 0; x < minX; x++) {
+        if ((u32[rowOff + x] >>> 24) > alphaThreshold) { minX = x; break; }
+      }
+      for (let x = fw - 1; x > maxX; x--) {
+        if ((u32[rowOff + x] >>> 24) > alphaThreshold) { maxX = x; break; }
+      }
+    }
+  } else {
+    for (let y = 0; y < fh; y++) {
+      const rowOff = y * fw * 4;
+      for (let x = 0; x < fw; x++) {
+        if (data[rowOff + x * 4 + 3] > alphaThreshold) {
+          if (x < minX) minX = x;
+          if (x > maxX) maxX = x;
+          if (y < minY) minY = y;
+          if (y > maxY) maxY = y;
+        }
       }
     }
   }
@@ -8388,10 +8542,9 @@ export async function bakeDefaultThemeAtlas(
     const char = rawChar;
     const resolveV4Voxel = async (): Promise<VoxelCharacter> =>
       rawV4 ? (await getOrVoxelizeV4Async(rawV4, { floraCropVox: bs.floraCropVox, surfaceOnly: true }) ?? rawChar) : rawChar;
-    // Greedy Meshing aktif: kirim char ASAL (bawa __v4) ke bakeSpritesheetNativePT
-    // supaya jalur greedy mesh di sana yang menangani render/bake (geometry quad
-    // gabungan), bukan voxelisasi per-voxel.
-    const greedyVoxelMode = rawV4 && v4Mode === 'v4_voxel' && pt.v4GreedyMesh !== false;
+    // Greedy Meshing selalu ON: kirim char ASAL (bawa __v4) ke bakeSpritesheetNativePT
+    // supaya jalur greedy mesh di sana yang menangani render/bake (geometry quad gabungan).
+    const greedyVoxelMode = rawV4 && v4Mode === 'v4_voxel';
     // PENJAGA mode v4 PT (Fase 1b): aset hidup di-voxelize HANYA di mode v4_voxel.
     // Di mode v4_pt / v4_fast, renderChar = char asal (mesh langsung). Voxelisasi
     // untuk keruntuhan ada di resolveRubble (di bawah) — itu satu-satunya pengecualian.
@@ -8643,9 +8796,8 @@ export async function bakeDefaultThemeAtlas(
     // sengaja tidak masuk tag supaya cache lama tetap valid.
     const floraCropTag =
       p.v4Mode === 'v4_voxel' && isFloraAsset && bs.floraCropVox !== 2 ? `|crop${bs.floraCropVox}` : '';
-    // Greedy meshing mengubah sumber render sheet (mesh quad vs voxel) — tag
-    // terpisah supaya sheet cache mode lama tidak dipakai ulang.
-    const greedyTag = p.v4Mode === 'v4_voxel' && pt.v4GreedyMesh !== false ? '|gm' : '';
+    // Greedy meshing selalu ON.
+    const greedyTag = p.v4Mode === 'v4_voxel' ? '|gm' : '';
     // Offset fase memengaruhi sampling 2 frame loop (fauna move) — masukkan ke
     // kunci cache supaya ubahan offset memaksa sheet 2-frame di-bake ulang.
     const phaseTag = p.framesPerClip === 2 && bs.phaseOffset ? `|po${bs.phaseOffset}` : '';
@@ -8676,7 +8828,7 @@ export async function bakeDefaultThemeAtlas(
   // rubble/breached lama OTOMATIS cache-miss dan di-bake ulang pada bake
   // inkremental berikutnya — tanpa menyentuh sheet aset utuh yang masih valid.
   // (Didefinisikan sebelum blok rencana bake inkremental yang memakainya.)
-  const ruinTag = `rv4|${bs.ruinHeightRatio},${bs.wallRuinHeightRatio},${bs.ruinSpread},${bs.ruinScorch},${bs.ruinVoxelPpv}`;
+  const ruinTag = `rv6|${bs.ruinHeightRatio},${bs.wallRuinHeightRatio},${bs.ruinSpread},${bs.ruinScorch},${bs.ruinVoxelPpv}`;
 
   // Bake inkremental: RENCANA dulu — sebelum satu sheet pun dibake, hitung aset
   // yang benar-benar cache-miss dan minta konfirmasi pemanggil. Semua asset yang
@@ -8719,7 +8871,7 @@ export async function bakeDefaultThemeAtlas(
           groundShadow: true,
           ppv: shadowPpv,
           cacheScope: opts?.cacheScope,
-          tag: (usePTForAtlas ? `${(v4ModeAtlas === 'v4_pt' && pt.gshadowPT !== false) ? 'pt|gshadow27' : 'pt|gshadow2'}|${paletteTag}` : 'gshadow2') + v4CacheTag(p),
+          tag: (usePTForAtlas ? `${((v4ModeAtlas === 'v4_pt' || v4ModeAtlas === 'v4_voxel') && pt.gshadowPT !== false) ? 'pt|gshadow27' : 'pt|gshadow2'}|${paletteTag}` : 'gshadow2') + v4CacheTag(p),
         }));
       }
       if (cached) cachedCount++;
@@ -8879,20 +9031,32 @@ export async function bakeDefaultThemeAtlas(
   // adanya; kalau perkiraan packing tidak muat, beri peringatan dan biarkan
   // packing nyata gagal jujur "Atlas tema penuh" — jangan diam-diam blur.
   const effectivePpv = requestedPpv;
-  const fitCheck = fitsBestShelf(effectivePpv);
-  if (!fitCheck.fits) {
-    console.warn(
-      `[bake] Perkiraan packing atlas TIDAK MUAT di ${SIZE}x${SIZE} dengan ppv Bangunan ${bs.ppvBuilding} / Flora ${bs.ppvFlora} / Karakter ${bs.ppvCharacter} / Bayangan ${bs.ppvShadow} ` +
-      `(luas ${(fitCheck.areaPct).toFixed(1)}%, shelf ${fitCheck.nextY}/${maxH}, ${fitCheck.placed}/${fitCheck.total} rect). ` +
-      `ppv TIDAK diturunkan — Full Bake akan gagal "Atlas tema penuh" kalau packing nyata tidak muat. Turunkan salah satu slider ppv lalu Full Bake ulang.`,
-    );
+  const isPreviewOnly = Boolean(opts?.previewOnly);
+  if (!isPreviewOnly) {
+    const fitCheck = fitsBestShelf(effectivePpv);
+    if (!fitCheck.fits) {
+      console.warn(
+        `[bake] Perkiraan packing atlas TIDAK MUAT di ${SIZE}x${SIZE} dengan ppv Bangunan ${bs.ppvBuilding} / Flora ${bs.ppvFlora} / Karakter ${bs.ppvCharacter} / Bayangan ${bs.ppvShadow} ` +
+        `(luas ${(fitCheck.areaPct).toFixed(1)}%, shelf ${fitCheck.nextY}/${maxH}, ${fitCheck.placed}/${fitCheck.total} rect). ` +
+        `ppv TIDAK diturunkan — Full Bake akan gagal "Atlas tema penuh" kalau packing nyata tidak muat. Turunkan salah satu slider ppv lalu Full Bake ulang.`,
+      );
+    }
   }
 
-  const canvas = document.createElement('canvas');
-  canvas.width = SIZE; canvas.height = SIZE;
-  const ctx = canvas.getContext('2d')!;
-  ctx.imageSmoothingEnabled = bs.maxSupersample > 1;
-  if (bs.maxSupersample > 1) ctx.imageSmoothingQuality = 'high';
+  let canvas: HTMLCanvasElement;
+  let ctx: CanvasRenderingContext2D;
+  if (!isPreviewOnly) {
+    canvas = document.createElement('canvas');
+    canvas.width = SIZE; canvas.height = SIZE;
+    ctx = canvas.getContext('2d')!;
+    ctx.imageSmoothingEnabled = bs.maxSupersample > 1;
+    if (bs.maxSupersample > 1) ctx.imageSmoothingQuality = 'high';
+  } else {
+    // Allocated tightly after shelf-packing below (avoids allocating a 64 MB 4096×4096 canvas per preview!)
+    canvas = document.createElement('canvas');
+    canvas.width = 1; canvas.height = 1;
+    ctx = canvas.getContext('2d')!;
+  }
 
   interface PackBlock {
     sheet: CanvasImageSource;
@@ -8912,6 +9076,9 @@ export async function bakeDefaultThemeAtlas(
 
   // Lighting/post settings are intentionally absent from the key: cached sheets
   // keep their old shading until a Full Bake (UI warns about the drift).
+  // Preview skips IDB PNG encoding completely (never read back with fullBake:true).
+  // Full/incremental bakes overlap PNG encoding with the next asset's GPU trace.
+  const pendingStores: Promise<void>[] = [];
   const loadOrBake = async (
     key: string,
     run: () => BakeResult | Promise<BakeResult>,
@@ -8925,7 +9092,9 @@ export async function bakeDefaultThemeAtlas(
     }
     const baked = await run();
     stats.baked++;
-    await storeBakeSheet(key, baked.canvas, baked.manifest.frames);
+    if (!isPreviewOnly) {
+      pendingStores.push(storeBakeSheet(key, baked.canvas, baked.manifest.frames));
+    }
     return { canvas: baked.canvas, frames: baked.manifest.frames };
   };
 
@@ -9017,7 +9186,7 @@ export async function bakeDefaultThemeAtlas(
           groundShadow: true,
           ppv: shPpv,
           cacheScope: opts?.cacheScope,
-          tag: (usePT ? `${(v4ModeAtlas === 'v4_pt' && pt.gshadowPT !== false) ? 'pt|gshadow27' : 'pt|gshadow2'}|q${pt.ptMeshQuality}|${paletteTag}` : `gshadow2|q${pt.ptMeshQuality}`) + v4CacheTag(p),
+          tag: (usePT ? `${((v4ModeAtlas === 'v4_pt' || v4ModeAtlas === 'v4_voxel') && pt.gshadowPT !== false) ? 'pt|gshadow27' : 'pt|gshadow2'}|q${pt.ptMeshQuality}|${paletteTag}` : `gshadow2|q${pt.ptMeshQuality}`) + v4CacheTag(p),
         }),
         async () => {
           const renderChar = await p.resolveRenderChar();
@@ -9064,7 +9233,7 @@ export async function bakeDefaultThemeAtlas(
             groundShadow: true,
             ppv: shPpv,
             cacheScope: opts?.cacheScope,
-            tag: (usePT ? `${(v4ModeAtlas === 'v4_pt' && pt.gshadowPT !== false) ? 'pt|gshadow27' : 'pt|gshadow3'}|death|q${pt.ptMeshQuality}|${paletteTag}` : `gshadow3|death|q${pt.ptMeshQuality}`) + v4CacheTag(p),
+            tag: (usePT ? `${((v4ModeAtlas === 'v4_pt' || v4ModeAtlas === 'v4_voxel') && pt.gshadowPT !== false) ? 'pt|gshadow27' : 'pt|gshadow3'}|death|q${pt.ptMeshQuality}|${paletteTag}` : `gshadow3|death|q${pt.ptMeshQuality}`) + v4CacheTag(p),
           }),
           async () => {
             const renderChar = await p.resolveRenderChar();
@@ -9107,8 +9276,10 @@ export async function bakeDefaultThemeAtlas(
             if (!ctx2) return true;
             const d2 = ctx2.getImageData(f.x, f.y, f.w, f.h).data;
             let n = 0;
-            for (let i = 3; i < d2.length; i += 4) if (d2[i] > 12) n++;
-            return n >= 12;
+            for (let i = 3; i < d2.length; i += 4) {
+              if (d2[i] > 12 && ++n >= 12) return true;
+            }
+            return false;
           } catch {
             return true;
           }
@@ -9252,7 +9423,10 @@ export async function bakeDefaultThemeAtlas(
   blocks.sort((a, b) => (b.dh - a.dh) || (b.dw - a.dw));
   const rects: ThemeAtlasManifest['rects'] = {};
   const shelves: { y: number; h: number; cx: number }[] = [];
+  const placements: { blk: PackBlock; px: number; py: number }[] = [];
   let nextY = PAD;
+  let usedW = 1;
+  let usedH = 1;
 
   for (const blk of blocks) {
     let best: { y: number; h: number; cx: number } | null = null;
@@ -9276,6 +9450,22 @@ export async function bakeDefaultThemeAtlas(
       shelves.push({ y: nextY, h: blk.dh, cx: PAD + blk.dw + PAD });
       nextY += blk.dh + PAD;
     }
+    if (px + blk.dw + PAD > usedW) usedW = px + blk.dw + PAD;
+    if (py + blk.dh + PAD > usedH) usedH = py + blk.dh + PAD;
+    placements.push({ blk, px, py });
+    for (const dk of blk.destKeys) {
+      rects[dk] = { x: px, y: py, w: blk.dw, h: blk.dh, anchorX: blk.ax, anchorY: blk.ay, ppv: blk.ppv };
+    }
+  }
+
+  if (isPreviewOnly) {
+    canvas.width = usedW;
+    canvas.height = usedH;
+    ctx = canvas.getContext('2d')!;
+    ctx.imageSmoothingEnabled = bs.maxSupersample > 1;
+    if (bs.maxSupersample > 1) ctx.imageSmoothingQuality = 'high';
+  }
+  for (const { blk, px, py } of placements) {
     if (blk.flipX) {
       ctx.save();
       ctx.translate(px + blk.dw, py);
@@ -9285,9 +9475,9 @@ export async function bakeDefaultThemeAtlas(
     } else {
       ctx.drawImage(blk.sheet, blk.frame.x, blk.frame.y, blk.frame.w, blk.frame.h, px, py, blk.dw, blk.dh);
     }
-    for (const dk of blk.destKeys) {
-      rects[dk] = { x: px, y: py, w: blk.dw, h: blk.dh, anchorX: blk.ax, anchorY: blk.ay, ppv: blk.ppv };
-    }
+  }
+  if (pendingStores.length > 0) {
+    await Promise.all(pendingStores);
   }
 
   onProgress?.(preps.length, preps.length, 'done');
@@ -9299,7 +9489,7 @@ export async function bakeDefaultThemeAtlas(
     manifest: {
       schemaVersion: 10,
       shadowHeightEncoding: 'rgb_z_v1',
-      size: SIZE,
+      size: isPreviewOnly ? Math.max(usedW, usedH) : SIZE,
       ppv: effectivePpv,
       ...(typeof themeUpdatedAt === 'number' ? { themeUpdatedAt } : {}),
       bakeSettings: bs,

@@ -1,0 +1,2291 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>VoxelTree · Battle2 Tree Speed Generator (PT BVH)</title>
+<style>
+  :root {
+    --bg: #0f1115;
+    --panel: #151820;
+    --panel2: #11141a;
+    --border: #252a37;
+    --text: #eae6dd;
+    --muted: #8d96aa;
+    --gold: #d4a13e;
+    --gold2: #f0c670;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; background: var(--bg); color: var(--text); font: 12px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; overflow: hidden; }
+  .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-variant-numeric: tabular-nums; }
+  .app { display: flex; flex-direction: column; height: 100vh; }
+  header { height: 48px; flex-shrink: 0; display: flex; align-items: center; justify-content: space-between; padding: 0 14px; background: #13161e; border-bottom: 1px solid var(--border); gap: 12px; }
+  .brand { display: flex; align-items: center; gap: 8px; font-weight: 600; font-size: 13px; white-space: nowrap; }
+  .brand-tag { color: var(--muted); font-weight: 400; font-size: 12px; }
+  .hdr-actions { display: flex; align-items: center; gap: 8px; }
+  button, select, input, textarea { font: inherit; color: inherit; }
+  .btn { padding: 6px 11px; border-radius: 6px; border: 1px solid #303749; background: #191d28; color: var(--text); cursor: pointer; font-weight: 500; white-space: nowrap; }
+  .btn:hover { border-color: rgba(212,161,62,0.6); color: var(--gold2); }
+  .btn-gold { background: var(--gold); border-color: var(--gold); color: #141008; font-weight: 700; }
+  .btn-gold:hover { background: #e3b24e; color: #141008; }
+  .main { flex: 1; min-height: 0; display: flex; overflow: hidden; }
+  aside { width: 288px; flex-shrink: 0; background: var(--panel); border-right: 1px solid var(--border); overflow-y: auto; padding: 12px; display: flex; flex-direction: column; gap: 12px; }
+  aside.right { width: 290px; border-right: none; border-left: 1px solid var(--border); }
+  .sec-title { font-size: 10px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.08em; color: var(--muted); margin: 0 0 8px; display: flex; justify-content: space-between; align-items: center; }
+  .sep { border-top: 1px solid #222734; }
+  .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
+  .grid3 { display: grid; grid-template-columns: repeat(3, 1fr); gap: 5px; }
+  .seg { padding: 5px 6px; border-radius: 5px; border: 1px solid var(--border); background: var(--panel2); color: #a7b0c2; cursor: pointer; text-align: center; font-size: 11px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .seg.on { background: rgba(212,161,62,0.16); border-color: rgba(212,161,62,0.55); color: var(--gold2); font-weight: 600; }
+  .card-opt { width: 100%; text-align: left; padding: 7px 9px; border-radius: 6px; border: 1px solid var(--border); background: var(--panel2); cursor: pointer; margin-bottom: 6px; }
+  .card-opt.on { background: rgba(212,161,62,0.14); border-color: rgba(212,161,62,0.55); color: var(--gold2); }
+  .card-opt small { display: block; color: #7d8699; font-size: 11px; margin-top: 2px; }
+  .box { border: 1px solid #2c3345; background: var(--panel2); border-radius: 6px; padding: 8px; display: flex; flex-direction: column; gap: 6px; }
+  .row { display: flex; align-items: center; gap: 6px; }
+  .ctl { display: flex; flex-direction: column; gap: 3px; margin-bottom: 6px; }
+  .ctl-top { display: flex; justify-content: space-between; font-size: 11px; color: #b5bdd0; }
+  .ctl-top .val { color: var(--gold2); }
+  input[type=range] { width: 100%; accent-color: var(--gold); cursor: pointer; }
+  input[type=color] { width: 32px; height: 22px; padding: 0; border: 1px solid var(--border); border-radius: 4px; background: #0c0e13; cursor: pointer; }
+  input[type=number] { width: 78px; background: #0c0e13; border: 1px solid var(--border); border-radius: 5px; padding: 3px 6px; font-size: 11px; outline: none; }
+  label.chk { display: flex; align-items: center; justify-content: space-between; gap: 8px; color: #b5bdd0; cursor: pointer; font-size: 11.5px; margin-bottom: 6px; }
+  label.chk input { accent-color: var(--gold); }
+  select, input[type=text] { background: #0c0e13; border: 1px solid var(--border); border-radius: 5px; padding: 4px 7px; font-size: 11px; outline: none; }
+  select:focus, input[type=text]:focus, input[type=number]:focus { border-color: rgba(212,161,62,0.6); }
+  .center { flex: 1; min-width: 0; display: flex; flex-direction: column; overflow: hidden; }
+  .toolbar { height: 38px; flex-shrink: 0; display: flex; align-items: center; justify-content: space-between; padding: 0 12px; background: #12151c; border-bottom: 1px solid #222734; gap: 8px; }
+  .stage { flex: 1; min-height: 0; position: relative; background: #11141a; cursor: grab; overflow: hidden; }
+  .stage:active { cursor: grabbing; }
+  .stage.light { background: #ece6d9; }
+  .stage.cream { background: #e8dec6; }
+  .stage.alpha { background-color: #161922; background-image: linear-gradient(45deg,#212633 25%,transparent 25%),linear-gradient(-45deg,#212633 25%,transparent 25%),linear-gradient(45deg,transparent 75%,#212633 75%),linear-gradient(-45deg,transparent 75%,#212633 75%); background-size: 16px 16px; background-position: 0 0,0 8px,8px -8px,-8px 0; }
+  #viewCv { width: 100%; height: 100%; display: block; }
+  .transport { height: 46px; flex-shrink: 0; display: flex; align-items: center; justify-content: space-between; padding: 0 12px; background: #13161e; border-top: 1px solid var(--border); gap: 8px; overflow-x: auto; }
+  .stat-row { display: flex; justify-content: space-between; padding: 4px 0; border-bottom: 1px solid #1e2330; font-size: 11px; }
+  .stat-row span:first-child { color: var(--muted); }
+  .notice { border-radius: 5px; padding: 6px 8px; font-size: 11px; border: 1px solid #2e4c40; background: #1b2622; color: #b6e6cf; word-break: break-word; }
+  .notice.warn { border-color: #6b5322; background: #2c2414; color: #f6d58a; }
+  .color-row { display: flex; align-items: center; justify-content: space-between; font-size: 11px; color: #b5bdd0; }
+  .preset-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 4px; max-height: 172px; overflow-y: auto; padding-right: 2px; margin-bottom: 8px; }
+  .preset-chip { display: flex; align-items: center; gap: 5px; padding: 4px 6px; border-radius: 5px; border: 1px solid var(--border); background: var(--panel2); color: #b5bdd0; cursor: pointer; font-size: 10.5px; text-align: left; white-space: nowrap; overflow: hidden; }
+  .preset-chip:hover { border-color: rgba(212,161,62,0.5); color: var(--text); }
+  .preset-chip.on { background: rgba(212,161,62,0.16); border-color: rgba(212,161,62,0.6); color: var(--gold2); font-weight: 600; }
+  .preset-dot { width: 8px; height: 8px; border-radius: 2px; flex-shrink: 0; border: 1px solid rgba(255,255,255,0.2); }
+  .preset-chip span.nm { overflow: hidden; text-overflow: ellipsis; }
+  @media (max-width: 960px) { aside, aside.right { width: 240px; } }
+</style>
+</head>
+<body>
+<div class="app">
+  <header>
+    <div class="brand">
+      <span>VoxelTree</span>
+      <span class="brand-tag">· ProcThreeTree Essence → Battle2 Voxel PT</span>
+    </div>
+    <div class="hdr-actions">
+      <button class="btn" id="rndSeedTopBtn">Acak Seed</button>
+      <button class="btn" id="copyEntryBtn">Copy Entry JSON</button>
+      <button class="btn btn-gold" id="dlVoxJsonBtn">Unduh Voxel JSON</button>
+    </div>
+  </header>
+
+  <div class="main">
+    <aside>
+      <div>
+        <div class="sec-title">
+          <span>Sample Vegetasi (24)</span>
+          <span class="mono" id="voxCountLbl" style="color:var(--gold2)">-</span>
+        </div>
+        <div class="row" style="margin-bottom:6px">
+          <select id="presetSel" style="flex:1; min-width:0"></select>
+          <button class="btn" id="resetPresetBtn" style="padding:3px 7px; font-size:10.5px" title="Kembalikan parameter preset ini">Reset</button>
+        </div>
+        <div class="preset-grid" id="presetGrid"></div>
+        <div class="row" style="justify-content:space-between; margin-bottom:6px">
+          <span style="color:#b5bdd0; font-size:11px">Seed</span>
+          <div class="row">
+            <input type="number" id="seedInput" class="mono" min="1" max="999999" value="334">
+            <button class="btn" id="rndSeedBtn" style="padding:3px 8px; font-size:11px">Acak</button>
+          </div>
+        </div>
+        <div class="grid2" id="groveRow" style="margin-bottom:6px">
+          <button class="seg on" data-grove="0">1 Pohon</button>
+          <button class="seg" data-grove="1">Rumpun (3)</button>
+        </div>
+        <div id="voxNotice" class="notice" style="display:none"></div>
+      </div>
+
+      <div class="sep"></div>
+
+      <div>
+        <div class="sec-title"><span>Batang &amp; Bentuk Tajuk</span></div>
+        <div class="row" style="justify-content:space-between; margin-bottom:8px">
+          <span style="color:#b5bdd0; font-size:11px">Crown Shape</span>
+          <select id="shapeSel" style="width:136px">
+            <option value="oak">Oak (Broadleaf)</option>
+            <option value="conical">Conical (Spruce)</option>
+            <option value="pine">Pine (Tiered)</option>
+            <option value="oval">Oval (Birch)</option>
+            <option value="umbrella">Umbrella (Acacia)</option>
+            <option value="willow">Willow (Weeping)</option>
+            <option value="palm">Palm (Fronds)</option>
+            <option value="bamboo">Bamboo / Stalks</option>
+            <option value="shrub">Shrub / Bush</option>
+            <option value="columnar">Columnar</option>
+          </select>
+        </div>
+        <div class="ctl"><div class="ctl-top"><span>Tinggi (m)</span><span class="mono val" id="tHVal">6.4 m</span></div><input type="range" id="tHRange" min="2.5" max="11.0" step="0.1" value="6.4"></div>
+        <div class="ctl"><div class="ctl-top"><span>Radius Batang</span><span class="mono val" id="tRadVal">0.34 m</span></div><input type="range" id="tRadRange" min="0.10" max="0.75" step="0.01" value="0.34"></div>
+        <div class="ctl"><div class="ctl-top"><span>Akar / Flare</span><span class="mono val" id="tFlareVal">0.65</span></div><input type="range" id="tFlareRange" min="0" max="1.5" step="0.05" value="0.65"></div>
+        <div class="ctl"><div class="ctl-top"><span>Lengkung Batang</span><span class="mono val" id="tBendVal">0.46</span></div><input type="range" id="tBendRange" min="0" max="1.5" step="0.02" value="0.46"></div>
+        <div class="ctl"><div class="ctl-top"><span>Condong (Lean)</span><span class="mono val" id="tLeanVal">0.00</span></div><input type="range" id="tLeanRange" min="-0.45" max="0.45" step="0.01" value="0"></div>
+      </div>
+
+      <div class="sep"></div>
+
+      <div>
+        <div class="sec-title"><span>Percabangan &amp; Ranting</span></div>
+        <div class="ctl"><div class="ctl-top"><span>Cabang Utama (L1)</span><span class="mono val" id="tBrVal">17</span></div><input type="range" id="tBrRange" min="4" max="48" step="1" value="17"></div>
+        <div class="ctl"><div class="ctl-top"><span>Mulai Cabang</span><span class="mono val" id="tStartVal">0.27</span></div><input type="range" id="tStartRange" min="0.06" max="0.80" step="0.01" value="0.27"></div>
+        <div class="ctl"><div class="ctl-top"><span>Sebaran (Spread)</span><span class="mono val" id="tSprVal">0.51</span></div><input type="range" id="tSprRange" min="0.10" max="1.00" step="0.01" value="0.51"></div>
+        <div class="ctl"><div class="ctl-top"><span>Angkat (Lift)</span><span class="mono val" id="tLiftVal">0.43</span></div><input type="range" id="tLiftRange" min="0.05" max="1.00" step="0.01" value="0.43"></div>
+        <div class="ctl"><div class="ctl-top"><span>Lilitan (Twist)</span><span class="mono val" id="tTwVal">0.54</span></div><input type="range" id="tTwRange" min="0" max="1.40" step="0.02" value="0.54"></div>
+        <div class="ctl"><div class="ctl-top"><span>Garis Cabang (L2 Forks)</span><span class="mono val" id="tFkVal">7</span></div><input type="range" id="tFkRange" min="1" max="12" step="1" value="7"></div>
+        <div class="ctl"><div class="ctl-top"><span>Ranting (L3 Shoots)</span><span class="mono val" id="tShVal">4</span></div><input type="range" id="tShRange" min="0" max="8" step="1" value="4"></div>
+        <div class="ctl"><div class="ctl-top"><span>Juntai (Droop)</span><span class="mono val" id="tDrpVal">0.12</span></div><input type="range" id="tDrpRange" min="0" max="1.20" step="0.02" value="0.12"></div>
+      </div>
+
+      <div class="sep"></div>
+
+      <div>
+        <div class="sec-title"><span>Dedaunan &amp; Voxelisasi</span></div>
+        <div class="ctl"><div class="ctl-top"><span>Kepadatan Daun</span><span class="mono val" id="tDenVal">1.00</span></div><input type="range" id="tDenRange" min="0" max="2.0" step="0.05" value="1.0"></div>
+        <div class="ctl"><div class="ctl-top"><span>Ukuran Klaster Daun</span><span class="mono val" id="tLszVal">0.22</span></div><input type="range" id="tLszRange" min="0.08" max="0.55" step="0.01" value="0.22"></div>
+        <div class="ctl"><div class="ctl-top"><span>Gerigi Tajuk</span><span class="mono val" id="tJagVal">0.45</span></div><input type="range" id="tJagRange" min="0" max="1.0" step="0.05" value="0.45"></div>
+        <div class="ctl"><div class="ctl-top"><span>Ukuran Voxel</span><span class="mono val" id="voxCmVal">10.0 cm</span></div><input type="range" id="voxCmRange" min="5" max="20" step="1" value="10"></div>
+        <div class="box">
+          <div class="color-row"><span>Kulit Kayu (Bark)</span><input type="color" id="colBark" value="#796955"></div>
+          <div class="color-row"><span>Daun Utama (Leaf)</span><input type="color" id="colLeaf" value="#4e752d"></div>
+          <div class="color-row"><span>Pucuk / Bunga (Tips)</span><input type="color" id="colTips" value="#bdda58"></div>
+        </div>
+      </div>
+
+      <div class="sep"></div>
+
+      <div>
+        <div class="sec-title"><span>Kontrak Battle2</span></div>
+        <select id="slotSel" style="width:100%; margin-bottom:8px">
+          <option value="prop.flora.tall|0">prop.flora.tall (tree:0)</option>
+          <option value="prop.flora.bloom|1">prop.flora.bloom (tree:1)</option>
+          <option value="prop.flora.canopy|2">prop.flora.canopy (tree:2)</option>
+          <option value="prop.flora.dry|3">prop.flora.dry (tree:3)</option>
+          <option value="prop.flora.spreading|4">prop.flora.spreading (tree:4)</option>
+          <option value="prop.flora.stalks|5">prop.flora.stalks (tree:5)</option>
+        </select>
+        <div class="box mono" style="font-size:10.5px; color:var(--muted)">
+          <div class="row" style="justify-content:space-between"><span>Grid Total</span><span id="voxGridLbl" style="color:var(--text)">-</span></div>
+          <div class="row" style="justify-content:space-between"><span>Palet</span><span id="voxPalLbl" style="color:var(--text)">-</span></div>
+          <div class="row" style="justify-content:space-between"><span>Permukaan</span><span id="voxSaveLbl" style="color:#81b29a">-</span></div>
+          <div class="row" style="justify-content:space-between"><span>Build Time</span><span id="genMsLbl" style="color:var(--gold2)">-</span></div>
+        </div>
+      </div>
+    </aside>
+
+    <section class="center">
+      <div class="toolbar">
+        <div class="row" id="layerRow">
+          <button class="seg" data-layer="komposit">Komposit</button>
+          <button class="seg" data-layer="aset">Aset</button>
+          <button class="seg" data-layer="gshadow">GShadow</button>
+          <button class="seg on" data-layer="3panel">3-Panel (In-Game)</button>
+        </div>
+        <div class="mono" id="renderMeta" style="font-size:11px; color:var(--gold2)">Menyiapkan WebGL2 In-Game PT...</div>
+      </div>
+
+      <div class="stage cream" id="stageWrap">
+        <canvas id="viewCv"></canvas>
+      </div>
+
+      <div class="transport">
+        <div class="row" id="dirRow"></div>
+        <div class="row">
+          <span class="mono" style="font-size:11px; color:var(--muted)">rest (sway)</span>
+          <button class="btn" id="playBtn" style="padding:4px 9px">Play</button>
+          <span class="mono" id="frameLbl" style="font-size:11px; color:var(--muted)">F1/2</span>
+          <input type="range" id="frameRange" min="0" max="1" step="1" value="0" style="width:52px">
+        </div>
+        <div class="row" id="bgRow">
+          <button class="seg on" data-bg="cream">Krem</button>
+          <button class="seg" data-bg="light">Terang</button>
+          <button class="seg" data-bg="dark">Gelap</button>
+          <button class="seg" data-bg="alpha">Alpha</button>
+          <span class="mono" id="zoomLbl" style="font-size:11px; color:var(--muted); margin-left:4px">100%</span>
+          <button class="btn" id="resetCamBtn" style="padding:3px 8px">Reset</button>
+        </div>
+      </div>
+    </section>
+
+    <aside class="right">
+      <div>
+        <div class="sec-title"><span>Path Tracing &amp; Cahaya (In-Game)</span></div>
+        <div class="ctl"><div class="ctl-top"><span>Matahari</span><span class="mono val" id="sunVal">1.35×</span></div><input type="range" id="sunRange" min="0" max="2" step="0.05" value="1.35"></div>
+        <div class="ctl"><div class="ctl-top"><span>Ambient</span><span class="mono val" id="ambVal">0.95×</span></div><input type="range" id="ambRange" min="0" max="2" step="0.05" value="0.95"></div>
+        <div class="ctl"><div class="ctl-top"><span>Ray AO</span><span class="mono val" id="aoVal">8</span></div><input type="range" id="aoRange" min="1" max="32" step="1" value="8"></div>
+        <div class="ctl"><div class="ctl-top"><span>Gamma</span><span class="mono val" id="gamVal">1.15</span></div><input type="range" id="gamRange" min="0.5" max="2.2" step="0.05" value="1.15"></div>
+        <div class="ctl"><div class="ctl-top"><span>Azimuth</span><span class="mono val" id="azVal">345°</span></div><input type="range" id="azRange" min="0" max="360" step="5" value="345"></div>
+        <div class="ctl"><div class="ctl-top"><span>Elevasi</span><span class="mono val" id="elVal">55°</span></div><input type="range" id="elRange" min="15" max="85" step="1" value="55"></div>
+        <div class="ctl"><div class="ctl-top"><span>Pantulan GI</span><span class="mono val" id="bncVal">2</span></div><input type="range" id="bncRange" min="1" max="3" step="1" value="2"></div>
+        <div class="ctl"><div class="ctl-top"><span>Intensitas GI</span><span class="mono val" id="giVal">0.85×</span></div><input type="range" id="giRange" min="0" max="2" step="0.05" value="0.85"></div>
+        <div class="ctl"><div class="ctl-top"><span>Kegelapan Bayangan</span><span class="mono val" id="shdVal">1.00×</span></div><input type="range" id="shdRange" min="0.2" max="3" step="0.05" value="1.0"></div>
+        <div class="ctl"><div class="ctl-top"><span>Pantulan Terrain</span><span class="mono val" id="gbVal">100%</span></div><input type="range" id="gbRange" min="0" max="100" step="5" value="100"></div>
+        <div class="ctl"><div class="ctl-top"><span>MaxDist Ray</span><span class="mono val" id="mdVal">18</span></div><input type="range" id="mdRange" min="1" max="64" step="1" value="18"></div>
+        <div class="ctl"><div class="ctl-top"><span>Penumbra</span><span class="mono val" id="penVal">0.045</span></div><input type="range" id="penRange" min="0" max="0.2" step="0.005" value="0.045"></div>
+        <div class="ctl"><div class="ctl-top"><span>SSAA</span><span class="mono val" id="ssVal">2×</span></div><input type="range" id="ssRange" min="1" max="4" step="1" value="2"></div>
+        <div class="row" style="justify-content:space-between; margin-bottom:8px">
+          <span style="color:#b5bdd0; font-size:11px">Filter SSAA</span>
+          <select id="filterSel">
+            <option value="lanczos">Lanczos-2</option>
+            <option value="box">Box</option>
+            <option value="bilinear">Bilinear</option>
+          </select>
+        </div>
+        <label class="chk"><span>Denoise</span><input type="checkbox" id="chkDenoise" checked></label>
+        <label class="chk"><span>Sharpen</span><input type="checkbox" id="chkSharp" checked></label>
+        <label class="chk"><span>Mode 1:1 (1 voxel = 1 px)</span><input type="checkbox" id="chkMode11"></label>
+      </div>
+
+      <div class="sep"></div>
+
+      <div>
+        <div class="sec-title"><span>Resolusi Bake (ppv)</span></div>
+        <div class="ctl"><div class="ctl-top"><span>Flora Fauna</span><span class="mono val" id="ppvFVal">1.00×</span></div><input type="range" id="ppvFRange" min="0.5" max="2.0" step="0.05" value="1.0"></div>
+        <div class="ctl"><div class="ctl-top"><span>Bayangan (GShadow)</span><span class="mono val" id="ppvSVal">0.50×</span></div><input type="range" id="ppvSRange" min="0.2" max="1.0" step="0.05" value="0.5"></div>
+      </div>
+
+      <div class="sep"></div>
+
+      <div>
+        <div class="sec-title"><span>Telemetri In-Game PT</span></div>
+        <div id="gpuLabel" class="mono" style="font-size:10.5px; color:#cfd6e6; background:#11141a; border:1px solid var(--border); border-radius:5px; padding:6px; margin-bottom:6px; word-break:break-word">Battle2 VoxelPTRenderer (3D Brick-Grid DDA)</div>
+        <div id="telemetryRows" class="mono"></div>
+      </div>
+    </aside>
+  </div>
+</div>
+
+<script>
+(()=>{var u0=`#version 300 es
+precision highp float;
+precision highp int;
+
+layout(location = 0) in uvec2 aFace;
+
+uniform highp sampler2D uPartMatTex;
+uniform mat3 uYawMat;
+uniform vec3 uViewVec;
+uniform vec2 uBufSize;
+uniform vec2 uDepthRange;
+uniform float uOriginX;
+uniform float uGroundY;
+uniform float uSc;
+uniform float uSS;
+uniform float uMargin;
+
+out vec3 vModelPos;
+out vec3 vModelNorm;
+out float vDepth;
+flat out uint vPalId;
+
+const vec3 FACE_N[6] = vec3[6](
+  vec3(0.0, 1.0, 0.0),
+  vec3(0.0, 0.0, 1.0),
+  vec3(0.0, 0.0, -1.0),
+  vec3(1.0, 0.0, 0.0),
+  vec3(-1.0, 0.0, 0.0),
+  vec3(0.0, -1.0, 0.0)
+);
+
+const vec3 FACE_C0[6] = vec3[6](
+  vec3(-0.5, 0.5, -0.5),
+  vec3(-0.5, -0.5, 0.5),
+  vec3(0.5, -0.5, -0.5),
+  vec3(0.5, -0.5, 0.5),
+  vec3(-0.5, -0.5, -0.5),
+  vec3(-0.5, -0.5, 0.5)
+);
+const vec3 FACE_C1[6] = vec3[6](
+  vec3(0.5, 0.5, -0.5),
+  vec3(0.5, -0.5, 0.5),
+  vec3(-0.5, -0.5, -0.5),
+  vec3(0.5, -0.5, -0.5),
+  vec3(-0.5, -0.5, 0.5),
+  vec3(0.5, -0.5, 0.5)
+);
+const vec3 FACE_C2[6] = vec3[6](
+  vec3(0.5, 0.5, 0.5),
+  vec3(0.5, 0.5, 0.5),
+  vec3(-0.5, 0.5, -0.5),
+  vec3(0.5, 0.5, -0.5),
+  vec3(-0.5, 0.5, 0.5),
+  vec3(0.5, -0.5, -0.5)
+);
+const vec3 FACE_C3[6] = vec3[6](
+  vec3(-0.5, 0.5, 0.5),
+  vec3(-0.5, 0.5, 0.5),
+  vec3(0.5, 0.5, -0.5),
+  vec3(0.5, 0.5, 0.5),
+  vec3(-0.5, 0.5, -0.5),
+  vec3(-0.5, -0.5, -0.5)
+);
+
+void main() {
+  uint x = aFace.x & 1023u;
+  uint y = (aFace.x >> 10u) & 1023u;
+  uint z = (aFace.x >> 20u) & 1023u;
+  uint palId = aFace.y & 4095u;
+  uint faceIdx = (aFace.y >> 12u) & 7u;
+  uint partIdx = (aFace.y >> 15u) & 4095u;
+
+  vec4 r0 = texelFetch(uPartMatTex, ivec2(0, int(partIdx)), 0);
+  vec4 r1 = texelFetch(uPartMatTex, ivec2(1, int(partIdx)), 0);
+  vec4 r2 = texelFetch(uPartMatTex, ivec2(2, int(partIdx)), 0);
+  vec4 off = texelFetch(uPartMatTex, ivec2(3, int(partIdx)), 0);
+
+  mat3 M = mat3(
+    r0.x, r1.x, r2.x,
+    r0.y, r1.y, r2.y,
+    r0.z, r1.z, r2.z
+  );
+  vec3 T = vec3(r0.w, r1.w, r2.w);
+
+  vec3 ln = FACE_N[faceIdx];
+  vec3 modelNorm = normalize(M * ln);
+  vec3 worldNorm = uYawMat * modelNorm;
+  if (dot(worldNorm, uViewVec) <= 0.002) {
+    gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+    return;
+  }
+
+  int cid = (gl_VertexID == 0) ? 0 : (gl_VertexID == 1) ? 1 : (gl_VertexID == 2) ? 3 : 2;
+  vec3 lc = (cid == 0) ? FACE_C0[faceIdx] : (cid == 1) ? FACE_C1[faceIdx] : (cid == 2) ? FACE_C2[faceIdx] : FACE_C3[faceIdx];
+  vec3 localPos = off.xyz + vec3(float(x), float(y), float(z)) + lc;
+  vec3 modelPos = M * localPos + T;
+  vec3 worldPos = uYawMat * modelPos;
+
+  float px = worldPos.x - worldPos.z;
+  float py = (worldPos.x + worldPos.z) * 0.5 - worldPos.y;
+  float sx = uOriginX * uSS + uMargin + px * uSc;
+  float sy = uGroundY * uSS + uMargin + py * uSc;
+
+  float depth = dot(worldPos, uViewVec);
+  float ndcX = (sx / uBufSize.x) * 2.0 - 1.0;
+  float ndcY = 1.0 - (sy / uBufSize.y) * 2.0;
+  float ndcZ = 1.0 - 2.0 * clamp((depth - uDepthRange.x) / max(0.001, uDepthRange.y - uDepthRange.x), 0.0, 1.0);
+
+  vModelPos = modelPos;
+  vModelNorm = modelNorm;
+  vDepth = depth;
+  vPalId = palId;
+  gl_Position = vec4(ndcX, ndcY, clamp(ndcZ, -0.999, 0.999), 1.0);
+}
+`,R0=`#version 300 es
+precision highp float;
+
+uniform highp sampler2D uPaletteTex;
+
+in vec3 vModelPos;
+in vec3 vModelNorm;
+in float vDepth;
+flat in uint vPalId;
+
+layout(location = 0) out vec4 oPos;
+layout(location = 1) out vec4 oNorm;
+layout(location = 2) out vec4 oAlbedo;
+
+void main() {
+  vec4 p0 = texelFetch(uPaletteTex, ivec2(int(vPalId), 0), 0);
+  vec4 p1 = texelFetch(uPaletteTex, ivec2(int(vPalId), 1), 0);
+  float isLight = p1.z;
+  float glow = p1.y;
+  float spec = p1.x;
+  float encodedMat = (isLight > 0.5) ? clamp(0.5 + glow * 0.1, 0.52, 1.0) : clamp(spec * 0.45, 0.0, 0.45);
+  oPos = vec4(vModelPos, 1.0);
+  oNorm = vec4(normalize(vModelNorm), vDepth);
+  oAlbedo = vec4(p0.rgb, encodedMat);
+}
+`,v0=`#version 300 es
+precision highp float;
+
+uniform mat3 uInvYawMat;
+uniform vec3 uViewVec;
+uniform vec4 uGroundRect; // minX, maxX, minZ, maxZ
+uniform vec2 uBufSize;
+uniform vec2 uDepthRange;
+uniform float uOriginX;
+uniform float uGroundY;
+uniform float uSc;
+uniform float uSS;
+uniform float uMargin;
+
+out vec3 vModelPos;
+out float vDepth;
+
+void main() {
+  int cid = gl_VertexID;
+  float wx = (cid == 0 || cid == 2) ? uGroundRect.x : uGroundRect.y;
+  float wz = (cid == 0 || cid == 1) ? uGroundRect.z : uGroundRect.w;
+  vec3 worldPos = vec3(wx, -0.002, wz);
+  vModelPos = uInvYawMat * worldPos;
+  float px = worldPos.x - worldPos.z;
+  float py = (worldPos.x + worldPos.z) * 0.5 - worldPos.y;
+  float sx = uOriginX * uSS + uMargin + px * uSc;
+  float sy = uGroundY * uSS + uMargin + py * uSc;
+  float depth = dot(worldPos, uViewVec);
+  float ndcX = (sx / uBufSize.x) * 2.0 - 1.0;
+  float ndcY = 1.0 - (sy / uBufSize.y) * 2.0;
+  float ndcZ = 1.0 - 2.0 * clamp((depth - uDepthRange.x) / max(0.001, uDepthRange.y - uDepthRange.x), 0.0, 1.0);
+  vDepth = depth;
+  gl_Position = vec4(ndcX, ndcY, clamp(ndcZ, -0.999, 0.999), 1.0);
+}
+`,P0=`#version 300 es
+precision highp float;
+
+in vec3 vModelPos;
+in float vDepth;
+
+layout(location = 0) out vec4 oPos;
+layout(location = 1) out vec4 oNorm;
+layout(location = 2) out vec4 oAlbedo;
+
+void main() {
+  oPos = vec4(vModelPos, 2.0);
+  oNorm = vec4(0.0, 1.0, 0.0, vDepth);
+  oAlbedo = vec4(1.0, 1.0, 1.0, 0.0);
+}
+`,C0=`#version 300 es
+precision highp float;
+out vec2 vUv;
+void main() {
+  float x = float((gl_VertexID & 1) << 2) - 1.0;
+  float y = float((gl_VertexID & 2) << 1) - 1.0;
+  vUv = vec2(x, y) * 0.5 + 0.5;
+  gl_Position = vec4(x, y, 0.0, 1.0);
+}
+`,S0=`#version 300 es
+precision highp float;
+precision highp int;
+precision highp usampler3D;
+
+uniform highp sampler2D uPosTex;
+uniform highp sampler2D uNormTex;
+uniform highp sampler2D uAlbedoTex;
+uniform highp sampler2D uAccumTex;
+uniform usampler3D uVoxelTex;
+uniform usampler3D uBrickTex;
+uniform highp sampler2D uPaletteTex;
+uniform highp sampler2D uLightTex;
+
+uniform ivec3 uGridMin;
+uniform ivec3 uGridSize;
+uniform ivec3 uBrickSize;
+uniform vec3 uSunDir;
+uniform vec3 uViewDirModel;
+uniform float uSunIntensity;
+uniform float uAmbientIntensity;
+uniform float uMaxDomeDist;
+uniform float uSunSoftness;
+uniform float uGiStrength;
+uniform float uShadowDarkness;
+uniform float uSpecStrength;
+uniform vec3 uGroundColor;
+uniform float uGroundReflectance;
+// Ground bounce only lights the asset's lowest band: surfaces up to
+// uGroundBounceRange voxels above the ground plane, scaled by
+// uGroundBounceStrength (0..1, from the Terrain Bounce % slider).
+uniform float uGroundBounceRange;
+uniform float uGroundBounceStrength;
+uniform int uBounces;
+uniform int uSamplesPerPass;
+uniform int uPassIndex;
+uniform int uTotalSamples;
+uniform int uAoMode;       // 0=off, 1=analytic, 2=ray/path
+uniform int uShadowMode;   // 0=dome+sun, 1=sun only
+uniform int uEmissiveGI;
+uniform int uLightCount;
+uniform int uShadowDataPass; // 1 = encode R:shadowAlpha, G:casterTopH, B:rayHitH, A:mask
+
+out vec4 oColor;
+
+// PCG hash for clean spatial jitter
+uint hash3(uvec3 v) {
+  v = v * 1664525u + 1013904223u;
+  v.x += v.y * v.z;
+  v.y += v.z * v.x;
+  v.z += v.x * v.y;
+  v ^= v >> 16u;
+  v.x += v.y * v.z;
+  v.y += v.z * v.x;
+  v.z += v.x * v.y;
+  return v.x;
+}
+
+vec2 rand2(inout uint state) {
+  state = state * 747796405u + 2891336453u;
+  uint word1 = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
+  word1 = (word1 >> 22u) ^ word1;
+  state = state * 747796405u + 2891336453u;
+  uint word2 = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
+  word2 = (word2 >> 22u) ^ word2;
+  return vec2(float(word1) / 4294967296.0, float(word2) / 4294967296.0);
+}
+
+// Low-discrepancy R2 sequence combined with Cranley-Patterson rotation
+vec2 r2Sample(int idx, vec2 jitter) {
+  float n = float(idx + 1);
+  return fract(vec2(0.7548776662466927 * n, 0.5698402909980532 * n) + jitter);
+}
+
+void buildBasis(vec3 n, out vec3 t, out vec3 b) {
+  vec3 up = abs(n.y) < 0.999 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0);
+  t = normalize(cross(up, n));
+  b = cross(n, t);
+}
+
+vec3 sampleCosineHemisphere(vec3 n, vec2 u) {
+  float r = sqrt(u.x);
+  float phi = 6.28318530718 * u.y;
+  vec3 t, b;
+  buildBasis(n, t, b);
+  return normalize(t * (r * cos(phi)) + b * (r * sin(phi)) + n * sqrt(max(0.0, 1.0 - u.x)));
+}
+
+vec3 sampleCone(vec3 dir, float angleRad, vec2 u) {
+  if (angleRad <= 1e-4) return dir;
+  float cosMax = cos(angleRad);
+  float cosTheta = mix(1.0, cosMax, u.x);
+  float sinTheta = sqrt(max(0.0, 1.0 - cosTheta * cosTheta));
+  float phi = 6.28318530718 * u.y;
+  vec3 t, b;
+  buildBasis(dir, t, b);
+  return normalize(t * (sinTheta * cos(phi)) + b * (sinTheta * sin(phi)) + dir * cosTheta);
+}
+
+bool occAt(ivec3 c) {
+  if (any(lessThan(c, ivec3(0))) || any(greaterThanEqual(c, uGridSize))) return false;
+  return texelFetch(uVoxelTex, c, 0).r > 0u;
+}
+
+// Find highest solid voxel Y (world voxel units above ground y=0) in the column at/above hitCell
+float columnTopY(ivec3 c) {
+  if (any(lessThan(c.xz, ivec2(0))) || any(greaterThanEqual(c.xz, uGridSize.xz))) return 0.0;
+  int bx = c.x >> 2;
+  int bz = c.z >> 2;
+  int minBy = max(0, c.y >> 2);
+  for (int by = uBrickSize.y - 1; by >= minBy; by--) {
+    if (texelFetch(uBrickTex, ivec3(bx, by, bz), 0).r == 0u) continue;
+    int yEnd = min(3, uGridSize.y - 1 - (by << 2));
+    int yStart = (by == minBy) ? max(0, c.y - (by << 2)) : 0;
+    for (int ly = yEnd; ly >= yStart; ly--) {
+      int gy = (by << 2) + ly;
+      if (texelFetch(uVoxelTex, ivec3(c.x, gy, c.z), 0).r > 0u) {
+        return max(0.0, float(uGridMin.y + gy + 1));
+      }
+    }
+  }
+  return max(0.0, float(uGridMin.y + c.y + 1));
+}
+
+// 3D Brick-Accelerated Voxel DDA
+bool traceVoxelRay(
+  vec3 ro, vec3 rd, float maxDist, bool shadowOnly,
+  out float hitT, out vec3 hitNorm, out uint hitPal
+) {
+  hitT = maxDist;
+  hitNorm = vec3(0.0, 1.0, 0.0);
+  hitPal = 0u;
+
+  vec3 s = ro - vec3(uGridMin);
+  vec3 safeRd = vec3(
+    abs(rd.x) > 1e-6 ? rd.x : (rd.x >= 0.0 ? 1e-6 : -1e-6),
+    abs(rd.y) > 1e-6 ? rd.y : (rd.y >= 0.0 ? 1e-6 : -1e-6),
+    abs(rd.z) > 1e-6 ? rd.z : (rd.z >= 0.0 ? 1e-6 : -1e-6)
+  );
+  vec3 invRd = 1.0 / safeRd;
+  vec3 absInv = abs(invRd);
+  ivec3 stepDir = ivec3(safeRd.x >= 0.0 ? 1 : -1, safeRd.y >= 0.0 ? 1 : -1, safeRd.z >= 0.0 ? 1 : -1);
+  vec3 step01 = vec3(safeRd.x >= 0.0 ? 1.0 : 0.0, safeRd.y >= 0.0 ? 1.0 : 0.0, safeRd.z >= 0.0 ? 1.0 : 0.0);
+
+  ivec3 cell = ivec3(floor(s));
+  float t = 0.0;
+  int lastAxis = 1;
+
+  // Clip ray to grid AABB if starting outside
+  if (any(lessThan(cell, ivec3(0))) || any(greaterThanEqual(cell, uGridSize))) {
+    vec3 t0 = (vec3(0.0) - s) * invRd;
+    vec3 t1 = (vec3(uGridSize) - s) * invRd;
+    vec3 tMin = min(t0, t1);
+    vec3 tMaxB = max(t0, t1);
+    float tEnter = max(0.0, max(tMin.x, max(tMin.y, tMin.z)));
+    float tExit = min(tMaxB.x, min(tMaxB.y, tMaxB.z));
+    if (tEnter > tExit || tEnter > maxDist) return false;
+    if (tMin.x >= tMin.y && tMin.x >= tMin.z) lastAxis = 0;
+    else if (tMin.y >= tMin.z) lastAxis = 1;
+    else lastAxis = 2;
+    t = tEnter + 1e-3;
+    cell = ivec3(floor(s + safeRd * t));
+  }
+
+  vec3 tMax = (vec3(cell) + step01 - s) * invRd;
+
+  for (int iter = 0; iter < 256; iter++) {
+    if (t > maxDist) return false;
+    if (any(lessThan(cell, ivec3(0))) || any(greaterThanEqual(cell, uGridSize))) return false;
+
+    ivec3 bCell = cell >> 2;
+    uint brick = texelFetch(uBrickTex, bCell, 0).r;
+    if (brick == 0u) {
+      vec3 bBound = vec3((bCell + ivec3(step01)) << 2);
+      vec3 bExit = (bBound - s) * invRd;
+      float tNext = min(bExit.x, min(bExit.y, bExit.z)) + 1e-3;
+      if (bExit.x <= bExit.y && bExit.x <= bExit.z) lastAxis = 0;
+      else if (bExit.y <= bExit.z) lastAxis = 1;
+      else lastAxis = 2;
+      if (tNext > maxDist) return false;
+      t = max(t + 1e-3, tNext);
+      cell = ivec3(floor(s + safeRd * t));
+      tMax = (vec3(cell) + step01 - s) * invRd;
+      continue;
+    }
+
+    uint v = texelFetch(uVoxelTex, cell, 0).r;
+    if (v > 0u) {
+      if (shadowOnly) return true;
+      hitT = t;
+      hitPal = v - 1u;
+      if (lastAxis == 0) hitNorm = vec3(-float(stepDir.x), 0.0, 0.0);
+      else if (lastAxis == 1) hitNorm = vec3(0.0, -float(stepDir.y), 0.0);
+      else hitNorm = vec3(0.0, 0.0, -float(stepDir.z));
+      return true;
+    }
+
+    if (tMax.x < tMax.y) {
+      if (tMax.x < tMax.z) {
+        t = tMax.x; cell.x += stepDir.x; tMax.x += absInv.x; lastAxis = 0;
+      } else {
+        t = tMax.z; cell.z += stepDir.z; tMax.z += absInv.z; lastAxis = 2;
+      }
+    } else {
+      if (tMax.y < tMax.z) {
+        t = tMax.y; cell.y += stepDir.y; tMax.y += absInv.y; lastAxis = 1;
+      } else {
+        t = tMax.z; cell.z += stepDir.z; tMax.z += absInv.z; lastAxis = 2;
+      }
+    }
+  }
+  return false;
+}
+
+float analyticAO(vec3 pos, vec3 n) {
+  vec3 u = abs(n.x) > 0.5 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0);
+  vec3 v = normalize(cross(n, u));
+  u = cross(v, n);
+  vec3 o = pos + n * 0.55 - vec3(uGridMin);
+  int uN = occAt(ivec3(floor(o - u))) ? 1 : 0;
+  int uP = occAt(ivec3(floor(o + u))) ? 1 : 0;
+  int vN = occAt(ivec3(floor(o - v))) ? 1 : 0;
+  int vP = occAt(ivec3(floor(o + v))) ? 1 : 0;
+  int cNN = occAt(ivec3(floor(o - u - v))) ? 1 : 0;
+  int cNP = occAt(ivec3(floor(o - u + v))) ? 1 : 0;
+  int cPN = occAt(ivec3(floor(o + u - v))) ? 1 : 0;
+  int cPP = occAt(ivec3(floor(o + u + v))) ? 1 : 0;
+  float curve[4] = float[4](1.0, 0.75, 0.55, 0.45);
+  float a0 = ((uN & vN) != 0) ? 0.45 : curve[uN + vN + cNN];
+  float a1 = ((uN & vP) != 0) ? 0.45 : curve[uN + vP + cNP];
+  float a2 = ((uP & vN) != 0) ? 0.45 : curve[uP + vN + cPN];
+  float a3 = ((uP & vP) != 0) ? 0.45 : curve[uP + vP + cPP];
+  return (a0 + a1 + a2 + a3) * 0.25;
+}
+
+vec3 evalSky(vec3 d) {
+  // Disetarakan penuh dengan V4 PT (src/standalone/v4PathTracer.ts skyColor)
+  float h = clamp(d.y * 0.5 + 0.5, 0.0, 1.0);
+  vec3 horizon = vec3(0.78, 0.80, 0.84);
+  vec3 zenith = vec3(0.56, 0.72, 0.96);
+  vec3 ground = vec3(0.32, 0.28, 0.24);
+  vec3 c = d.y >= 0.0 ? mix(horizon, zenith, pow(max(1e-5, d.y), 0.7)) : mix(horizon * 0.65, ground, clamp(-d.y * 2.0, 0.0, 1.0));
+  return c * uAmbientIntensity * (0.65 + 0.35 * h);
+}
+
+vec3 evalSunRadiance() {
+  // Disetarakan penuh dengan V4 PT (sunCol = vec3(1.0, 0.96, 0.88) * uSunIntensity)
+  return vec3(1.0, 0.96, 0.88) * uSunIntensity;
+}
+
+vec3 findSafeOrigin(vec3 pos, vec3 n) {
+  vec3 ro = pos + n * 0.025;
+  if (!occAt(ivec3(floor(ro - vec3(uGridMin))))) return ro;
+  const float offsets[5] = float[5](0.24, 0.46, 0.64, 0.82, 0.98);
+  for (int i = 0; i < 5; i++) {
+    vec3 cand = pos + n * offsets[i];
+    if (!occAt(ivec3(floor(cand - vec3(uGridMin))))) return cand;
+  }
+  return ro;
+}
+
+vec3 sampleDirectLanterns(vec3 p, vec3 n, vec2 u) {
+  if (uEmissiveGI == 0 || uLightCount <= 0) return vec3(0.0);
+  int idx = min(uLightCount - 1, int(u.x * float(uLightCount)));
+  vec4 lPos = texelFetch(uLightTex, ivec2(idx, 0), 0);
+  vec4 lCol = texelFetch(uLightTex, ivec2(idx, 1), 0);
+  if (lCol.a < 0.5) return vec3(0.0);
+
+  vec3 toL = lPos.xyz - p;
+  float dist2 = dot(toL, toL);
+  if (dist2 > 576.0 || dist2 < 0.05) return vec3(0.0);
+  float dist = sqrt(dist2);
+  vec3 L = toL / dist;
+  float ndl = dot(n, L);
+  if (ndl <= 0.02) return vec3(0.0);
+
+  float ht; vec3 hn; uint hp;
+  if (traceVoxelRay(p, L, max(0.1, dist - 0.65), true, ht, hn, hp)) {
+    return vec3(0.0);
+  }
+  float atten = 1.0 / (1.0 + 0.14 * dist + 0.06 * dist2);
+  // Boost gently with firefly clamp
+  vec3 contrib = lCol.rgb * (ndl * atten * min(float(uLightCount), 28.0) * 0.42);
+  return min(contrib, vec3(1.8));
+}
+
+float ggxD(float ndh, float r) {
+  float a = r * r;
+  float a2 = a * a;
+  float d = (ndh * ndh) * (a2 - 1.0) + 1.0;
+  return a2 / (3.14159265 * d * d + 1e-5);
+}
+
+// Diffuse bounce from the ground plane (model-space y = 0). The ground takes
+// the theme terrain colour scaled by uGroundReflectance (0.30) and reflects
+// sun + sky + lantern light back onto the surface that sampled this ray.
+// Restricted to the receiving surface's height: only surfaces within
+// uGroundBounceRange voxels of the ground are lit.
+// Strength curve: the slider has its own gain (100% ≈ 2.2× the pre-slider
+// bounce, ~45% ≈ the old look, 0% = off) and is deliberately NOT scaled by
+// uGiStrength — it is its own control. A small ambient floor keeps the bounce
+// visible on shadowed ground and with low Ambient themes; the sky term is a
+// fixed upward sample so re-bakes stay deterministic (no extra noise).
+vec3 evalGroundBounce(vec3 gp, float receiverY, vec3 throughput, vec2 uSun, vec2 uLamp) {
+  if (uGroundBounceStrength <= 0.001 || receiverY >= uGroundBounceRange) return vec3(0.0);
+  float heightMask = 1.0 - smoothstep(uGroundBounceRange * 0.5, uGroundBounceRange, receiverY);
+  vec3 gN = vec3(0.0, 1.0, 0.0);
+  vec3 gOrigin = gp + vec3(0.0, 0.02, 0.0);
+
+  vec3 gSun = vec3(0.0);
+  if (uSunIntensity > 0.01 && uSunDir.y > 0.005) {
+    vec3 sDir = sampleCone(uSunDir, uSunSoftness, uSun);
+    float nds = max(0.0, sDir.y);
+    if (nds > 0.001) {
+      float sht; vec3 shn; uint shp;
+      if (!traceVoxelRay(gOrigin, sDir, 520.0, true, sht, shn, shp)) {
+        gSun = evalSunRadiance() * nds;
+      }
+    }
+  }
+
+  vec3 gLamp = sampleDirectLanterns(gOrigin, gN, uLamp);
+  vec3 irr = gSun + evalSky(gN) + vec3(0.22) + gLamp * 0.5;
+  float gain = uGroundBounceStrength * 2.2;
+  vec3 groundAlbedo = uGroundColor * uGroundReflectance;
+  return throughput * groundAlbedo * irr * (gain * heightMask);
+}
+
+// Resolves primary ray origin outside quantized 3D voxel cell (handles 0.5-voxel offsets and rotated parts)
+vec3 traceSurfacePath(vec3 pos, vec3 n, vec3 albedo, float specCoef, vec2 u0, inout uint rng) {
+  vec3 ro = findSafeOrigin(pos, n);
+  vec3 sunColor = evalSunRadiance();
+  // GI intensity mengali SEMUA indirect/ambient (sky + bounce + ground),
+  // dinormalisasi ke default 0.85 supaya setara dengan V4 PT.
+  float giScale = max(0.0, uGiStrength) / 0.85;
+
+  if (uAoMode != 2) {
+    float skyVis = (uAoMode == 1) ? analyticAO(pos, n) : 1.0;
+    float nds = max(0.0, dot(n, uSunDir));
+    float sunVis = 1.0;
+    if (nds > 0.01 && uSunIntensity > 0.01) {
+      vec3 sDir = sampleCone(uSunDir, uSunSoftness, u0);
+      float ht; vec3 hn; uint hp;
+      if (traceVoxelRay(ro, sDir, 160.0, true, ht, hn, hp)) sunVis = 0.0;
+    }
+    vec3 direct = sunColor * (nds * sunVis * 0.92);
+    vec3 amb = evalSky(n) * (0.24 + 0.76 * skyVis) * (giScale * 0.88);
+    vec3 lantern = sampleDirectLanterns(ro, n, rand2(rng)) * (giScale * 0.88);
+    return albedo * (direct + amb + lantern);
+  }
+
+  vec3 directRad = vec3(0.0);
+  vec3 giRad = vec3(0.0);
+  vec3 throughput = albedo;
+  vec3 curPos = ro;
+  vec3 curN = n;
+  float curSpec = specCoef * uSpecStrength;
+  vec3 viewDir = normalize(uViewDirModel);
+
+  // Primary direct specular + diffuse sun NEE + indirect GI (disetarakan dengan V4 PT)
+  for (int b = 0; b < 3; b++) {
+    if (b >= uBounces) break;
+    vec2 uSun = (b == 0) ? u0 : rand2(rng);
+    vec2 uLight = rand2(rng);
+    vec2 uBounce = (b == 0) ? fract(u0 + vec2(0.37, 0.73)) : rand2(rng);
+
+    // 1. Direct Sun NEE (b=0 → 0.92, bounce → 0.6 persis V4 PT)
+    vec3 sDir = sampleCone(uSunDir, uSunSoftness, uSun);
+    float nds = max(0.0, dot(curN, sDir));
+    if (nds > 0.005 && uSunIntensity > 0.01) {
+      float ht; vec3 hn; uint hp;
+      if (!traceVoxelRay(curPos, sDir, 160.0, true, ht, hn, hp)) {
+        vec3 sunIrr = sunColor * nds;
+        if (b == 0) {
+          directRad += throughput * sunIrr * 0.92;
+          if (curSpec > 0.02) {
+            vec3 hv = sDir + viewDir;
+            float hLen = length(hv);
+            if (hLen > 1e-4) {
+              vec3 H = hv / hLen;
+              float ndh = max(0.0, dot(curN, H));
+              float oneMinusNdv = max(1e-5, 1.0 - clamp(dot(curN, viewDir), 0.0, 1.0));
+              float fresnel = 0.04 + 0.96 * pow(oneMinusNdv, 5.0);
+              float specVal = ggxD(ndh, mix(0.6, 0.22, curSpec)) * fresnel * curSpec * 0.22;
+              directRad += sunColor * (specVal * nds);
+            }
+          }
+        } else {
+          giRad += throughput * sunIrr * 0.6;
+        }
+      }
+    }
+
+    // 2. Direct Emissive Lantern NEE
+    giRad += throughput * sampleDirectLanterns(curPos, curN, uLight);
+
+    // 3. Indirect / Sky Hemisphere Bounce
+    vec3 bounceDir = sampleCosineHemisphere(curN, uBounce);
+    float maxD = (b == 0) ? uMaxDomeDist : min(uMaxDomeDist, 14.0);
+    float ht; vec3 hn; uint hp;
+    bool hit = traceVoxelRay(curPos, bounceDir, maxD, false, ht, hn, hp);
+
+    // Ground plane intersection at model y = 0. The G-buffer ground sits at
+    // world y = -0.002 and yaw only rotates around Y, so model y = 0 matches.
+    float tGround = 1e9;
+    bool hitGround = false;
+    if (bounceDir.y < -1e-4) {
+      float tg = -curPos.y / bounceDir.y;
+      if (tg > 0.002 && tg < maxD && (!hit || tg < ht)) {
+        tGround = tg;
+        hitGround = true;
+      }
+    }
+    if (!hit && !hitGround) {
+      giRad += throughput * evalSky(bounceDir);
+      break;
+    }
+    if (hitGround) {
+      vec3 gp = curPos + bounceDir * tGround;
+      giRad += evalGroundBounce(gp, curPos.y, throughput, rand2(rng), rand2(rng));
+      break;
+    }
+
+    vec4 hP0 = texelFetch(uPaletteTex, ivec2(int(hp), 0), 0);
+    vec4 hP1 = texelFetch(uPaletteTex, ivec2(int(hp), 1), 0);
+    if (hP1.z > 0.5) {
+      // Hit emissive voxel directly (1.4 persis V4 PT)
+      if (uEmissiveGI != 0) {
+        giRad += throughput * hP0.rgb * (hP1.y * 1.4);
+      }
+      break;
+    }
+
+    if (b + 1 >= uBounces) {
+      // Fast final sky approximation at secondary hit for richer GI without extra bounce cost
+      float approxVis = 0.35 + 0.35 * max(0.0, hn.y);
+      giRad += throughput * hP0.rgb * evalSky(hn) * (approxVis * 0.85);
+      break;
+    }
+
+    throughput *= hP0.rgb * 0.85; // skala GI diterapkan sekali di giScale akhir (persis V4 PT)
+    curPos = curPos + bounceDir * ht + hn * 0.02;
+    curN = hn;
+  }
+
+  return clamp(directRad + min(giRad, vec3(4.5)) * (giScale * 0.88), vec3(0.0), vec3(6.0));
+}
+
+void main() {
+  ivec2 pix = ivec2(gl_FragCoord.xy);
+  vec4 posData = texelFetch(uPosTex, pix, 0);
+  float surfType = posData.w;
+  if (surfType < 0.5) {
+    oColor = vec4(0.0);
+    return;
+  }
+
+  vec4 normData = texelFetch(uNormTex, pix, 0);
+  vec4 albData = texelFetch(uAlbedoTex, pix, 0);
+  vec3 pos = posData.xyz;
+  vec3 n = normalize(normData.xyz);
+
+  uint rng = hash3(uvec3(uint(pix.x), uint(pix.y), uint(uPassIndex * 97 + 13)));
+  vec2 jitter = rand2(rng);
+
+  vec4 sampleAccum = vec4(0.0);
+  int usedSamples = uSamplesPerPass;
+
+  if (surfType > 1.5) {
+    // Ground Shadow Catcher (y = 0)
+    vec3 ro = vec3(pos.x, 0.04, pos.z);
+    vec3 sunColor = evalSunRadiance();
+    vec3 skyUp = evalSky(vec3(0.0, 1.0, 0.0));
+    float sunNdy = max(0.0, uSunDir.y);
+    int groundSamples = (uAoMode != 2 && uSunSoftness > 0.001) ? max(uSamplesPerPass, 4) : uSamplesPerPass;
+    usedSamples = groundSamples;
+
+    for (int s = 0; s < 32; s++) {
+      if (s >= groundSamples) break;
+      vec2 u0 = r2Sample(uPassIndex * groundSamples + s, jitter);
+      float sunVis = 1.0;
+      float sunTopH = 0.0;
+      float sunHitH = 0.0;
+      if (uSunIntensity > 0.01) {
+        vec3 sDir = sampleCone(uSunDir, uSunSoftness, u0);
+        float ht; vec3 hn; uint hp;
+        if (traceVoxelRay(ro, sDir, 520.0, uShadowDataPass == 0, ht, hn, hp)) {
+          sunVis = 0.0;
+          if (uShadowDataPass == 1) {
+            vec3 hitP = ro + sDir * (ht + 0.04);
+            ivec3 hCell = clamp(ivec3(floor(hitP - vec3(uGridMin))), ivec3(0), uGridSize - 1);
+            sunTopH = clamp(columnTopY(hCell), 0.0, 255.0);
+            sunHitH = clamp(ro.y + sDir.y * ht, 0.0, 255.0);
+          }
+        }
+      }
+
+      float giScale = max(0.0, uGiStrength) / 0.85;
+      vec3 bDir = sampleCosineHemisphere(vec3(0.0, 1.0, 0.0), fract(u0 + vec2(0.41, 0.67)));
+      vec3 openSky = evalSky(bDir) * giScale;
+      vec3 skyContrib = openSky;
+      float aoTopH = 0.0;
+      float aoHitH = 0.0;
+      if (uShadowMode == 0 && uAoMode == 2) {
+        float ht; vec3 hn; uint hp;
+        if (traceVoxelRay(ro, bDir, uMaxDomeDist, false, ht, hn, hp)) {
+          vec4 hP0 = texelFetch(uPaletteTex, ivec2(int(hp), 0), 0);
+          vec4 hP1 = texelFetch(uPaletteTex, ivec2(int(hp), 1), 0);
+          if (hP1.z > 0.5 && uEmissiveGI != 0) {
+            skyContrib = hP0.rgb * (hP1.y * 0.45 * giScale);
+          } else {
+            skyContrib = hP0.rgb * evalSky(hn) * (0.238 * giScale); // 0.28 * 0.85 * giScale (persis V4 PT)
+          }
+          if (uShadowDataPass == 1 && sunVis > 0.5) {
+            vec3 hitP = ro + bDir * (ht + 0.04);
+            ivec3 hCell = clamp(ivec3(floor(hitP - vec3(uGridMin))), ivec3(0), uGridSize - 1);
+            aoTopH = clamp(columnTopY(hCell), 0.0, 255.0);
+            aoHitH = clamp(ro.y + bDir.y * ht, 0.0, 255.0);
+          }
+        }
+      } else if (uShadowMode == 1) {
+        skyContrib = skyUp * giScale;
+        openSky = skyUp * giScale;
+      }
+
+      vec3 lantern = sampleDirectLanterns(ro, vec3(0.0, 1.0, 0.0), rand2(rng));
+      float litRefLum = max(0.05, dot(sunColor * sunNdy + openSky, vec3(0.299, 0.587, 0.114)));
+      vec3 totalGround = sunColor * (sunNdy * sunVis) + skyContrib + lantern * 0.35;
+      float lum = dot(totalGround, vec3(0.299, 0.587, 0.114));
+      float alpha = clamp((1.0 - (lum / litRefLum)) * uShadowDarkness, 0.0, 1.0);
+      if (uShadowDataPass == 1) {
+        float casterTop = (sunVis < 0.5) ? sunTopH : aoTopH;
+        float hitElev = (sunVis < 0.5) ? sunHitH : aoHitH;
+        sampleAccum += vec4(alpha, (casterTop / 255.0) * alpha, (hitElev / 255.0) * alpha, alpha);
+      } else {
+        vec3 baseShadow = vec3(0.075, 0.090, 0.130) + lantern * 0.06;
+        sampleAccum += vec4(baseShadow * alpha, alpha);
+      }
+    }
+  } else if (albData.a >= 0.5) {
+    // Self-illuminated Emissive Voxel (lanterns / torches)
+    float glow = (albData.a - 0.5) * 10.0;
+    vec3 emitRgb = albData.rgb * glow;
+    sampleAccum = vec4(emitRgb, 1.0) * float(uSamplesPerPass);
+  } else {
+    float specCoef = albData.a / 0.45;
+    for (int s = 0; s < 32; s++) {
+      if (s >= uSamplesPerPass) break;
+      vec2 u0 = r2Sample(uPassIndex * uSamplesPerPass + s, jitter);
+      vec3 rad = traceSurfacePath(pos, n, albData.rgb, specCoef, u0, rng);
+      if (any(isnan(rad)) || any(isinf(rad))) rad = vec3(0.0);
+      sampleAccum += vec4(rad, 1.0);
+    }
+  }
+
+  vec4 curAvg = sampleAccum / float(max(1, usedSamples));
+  if (uPassIndex > 0) {
+    vec4 prev = texelFetch(uAccumTex, pix, 0);
+    float prevCount = float(uPassIndex * uSamplesPerPass);
+    float newCount = prevCount + float(uSamplesPerPass);
+    oColor = mix(prev, curAvg, float(uSamplesPerPass) / newCount);
+  } else {
+    oColor = curAvg;
+  }
+}
+`,T0=`#version 300 es
+precision highp float;
+
+uniform highp sampler2D uColorTex;
+uniform highp sampler2D uPosTex;
+uniform highp sampler2D uNormTex;
+uniform highp sampler2D uAlbedoTex;
+uniform int uStepSize;
+uniform int uGroundOnly;
+
+out vec4 oColor;
+
+const float KERNEL[3] = float[3](0.375, 0.25, 0.0625);
+
+void main() {
+  ivec2 pix = ivec2(gl_FragCoord.xy);
+  ivec2 size = textureSize(uColorTex, 0);
+
+  vec4 pCol = texelFetch(uColorTex, pix, 0);
+  if (any(isnan(pCol)) || any(isinf(pCol))) pCol = vec4(0.0);
+  vec4 pPos = texelFetch(uPosTex, pix, 0);
+  float pType = pPos.w;
+  if (pType < 0.5 || (uGroundOnly == 1 && pType < 1.5)) {
+    oColor = pCol;
+    return;
+  }
+  vec4 pAlb = texelFetch(uAlbedoTex, pix, 0);
+  // Keep emissive lanterns razor sharp
+  if (pType < 1.5 && pAlb.a >= 0.5) {
+    oColor = pCol;
+    return;
+  }
+
+  vec4 pNorm = texelFetch(uNormTex, pix, 0);
+  vec3 nP = pNorm.xyz;
+  float lumP = dot(pCol.rgb, vec3(0.299, 0.587, 0.114));
+
+  vec4 sum = vec4(0.0);
+  float wSum = 0.0;
+
+  for (int dy = -2; dy <= 2; dy++) {
+    float ky = KERNEL[abs(dy)];
+    for (int dx = -2; dx <= 2; dx++) {
+      ivec2 qPix = clamp(pix + ivec2(dx, dy) * uStepSize, ivec2(0), size - 1);
+      vec4 qPos = texelFetch(uPosTex, qPix, 0);
+      if (abs(qPos.w - pType) > 0.25) continue;
+
+      vec4 qCol = texelFetch(uColorTex, qPix, 0);
+      if (any(isnan(qCol)) || any(isinf(qCol))) continue;
+      vec4 qNorm = texelFetch(uNormTex, qPix, 0);
+
+      float wN = (pType > 1.5) ? 1.0 : pow(max(1e-5, dot(nP, qNorm.xyz)), 32.0);
+      float planeDist = (pType > 1.5) ? 0.0 : abs(dot(qPos.xyz - pPos.xyz, nP));
+      float wD = exp(-planeDist * 3.0);
+      float wA = 1.0;
+      float wL = 1.0;
+      if (pType < 1.5) {
+        vec4 qAlb = texelFetch(uAlbedoTex, qPix, 0);
+        if (qAlb.a >= 0.5) continue;
+        vec3 da = pAlb.rgb - qAlb.rgb;
+        wA = exp(-dot(da, da) * 42.0);
+        float lumQ = dot(qCol.rgb, vec3(0.299, 0.587, 0.114));
+        wL = exp(-abs(lumP - lumQ) / (0.32 + 0.15 * lumP));
+      } else {
+        wL = exp(-abs(pCol.a - qCol.a) / 0.28);
+      }
+
+      float w = ky * KERNEL[abs(dx)] * wN * wD * wA * wL;
+      sum += qCol * w;
+      wSum += w;
+    }
+  }
+
+  oColor = wSum > 1e-5 ? (sum / wSum) : pCol;
+}
+`,z0=`#version 300 es
+precision highp float;
+
+uniform highp sampler2D uColorTex;
+uniform highp sampler2D uPosTex;
+uniform float uInvGamma;
+uniform int uToneMap; // 0=classic, 1=aces
+uniform int uSharpen;
+uniform float uSharpAmount;
+uniform int uShadowDataPass;
+
+out vec4 oColor;
+
+vec4 mapSample(ivec2 pix) {
+  vec4 c = texelFetch(uColorTex, pix, 0);
+  vec4 p = texelFetch(uPosTex, pix, 0);
+  if (p.w < 0.5) return vec4(0.0);
+  if (p.w > 1.5) {
+    float a = clamp(c.a, 0.0, 1.0);
+    if (a < 0.004) return vec4(0.0);
+    if (uShadowDataPass == 1) {
+      // Unpremultiply casterTopH (G) & rayHitH (B), apply gamma to shadow alpha (persis V4 PT)
+      float topH = clamp(c.g / a, 0.0, 1.0);
+      float hitH = clamp(c.b / a, 0.0, 1.0);
+      float ga = 1.0 - pow(1.0 - clamp(c.r, 0.0, 1.0), uInvGamma);
+      return vec4(ga, topH, hitH, 1.0);
+    }
+    // Ground shadow premultiplied (gamma pada alpha, RGB pass-through — persis V4 PT)
+    vec3 straight = clamp(c.rgb / a, 0.0, 1.0);
+    float ga = 1.0 - pow(1.0 - a, uInvGamma);
+    return vec4(straight * ga, ga);
+  }
+  vec3 rgb = max(c.rgb, vec3(0.0));
+  // Tone mapping tidak dipakai di bake (tone ada di game sebagai filter akhir).
+  rgb = clamp(rgb, 0.0, 1.0);
+  rgb = pow(rgb, vec3(uInvGamma));
+  return vec4(rgb, 1.0);
+}
+
+void main() {
+  ivec2 pix = ivec2(gl_FragCoord.xy);
+  ivec2 size = textureSize(uColorTex, 0);
+  vec4 center = mapSample(pix);
+  vec4 pCenter = texelFetch(uPosTex, pix, 0);
+  if (uSharpen == 0 || center.a <= 0.06 || pCenter.w > 1.5) {
+    oColor = center;
+    return;
+  }
+
+  vec4 c0 = mapSample(clamp(pix + ivec2(0, -1), ivec2(0), size - 1));
+  vec4 c1 = mapSample(clamp(pix + ivec2(-1, 0), ivec2(0), size - 1));
+  vec4 c2 = mapSample(clamp(pix + ivec2(1, 0), ivec2(0), size - 1));
+  vec4 c3 = mapSample(clamp(pix + ivec2(0, 1), ivec2(0), size - 1));
+  vec3 avg = (
+    (c0.a > 0.25 ? c0.rgb : center.rgb) +
+    (c1.a > 0.25 ? c1.rgb : center.rgb) +
+    (c2.a > 0.25 ? c2.rgb : center.rgb) +
+    (c3.a > 0.25 ? c3.rgb : center.rgb)
+  ) * 0.25;
+  vec3 sharp = clamp(center.rgb + (center.rgb - avg) * uSharpAmount, 0.0, center.a);
+  oColor = vec4(sharp, center.a);
+}
+`,k0=`#version 300 es
+precision highp float;
+
+uniform highp sampler2D uSrcTex;
+uniform ivec2 uSrcSize;
+uniform ivec2 uDstSize;
+uniform int uAxis;      // 0 = horizontal, 1 = vertical
+uniform int uFilter;    // 0 = lanczos, 1 = box, 2 = bilinear
+uniform float uSS;
+uniform int uUnpremul;
+uniform int uShadowDataPass;
+
+out vec4 oColor;
+
+float lanczos2(float x) {
+  x = abs(x);
+  if (x < 1e-5) return 1.0;
+  if (x >= 2.0) return 0.0;
+  float px = 3.14159265 * x;
+  return (sin(px) / px) * (sin(px * 0.5) / (px * 0.5));
+}
+
+void main() {
+  ivec2 dstPix = ivec2(gl_FragCoord.xy);
+  float scale = float(uAxis == 0 ? uSrcSize.x : uSrcSize.y) / float(uAxis == 0 ? uDstSize.x : uDstSize.y);
+  float center = (float(uAxis == 0 ? dstPix.x : dstPix.y) + 0.5) * scale - 0.5;
+  int maxIdx = (uAxis == 0 ? uSrcSize.x : uSrcSize.y) - 1;
+
+  vec4 result = vec4(0.0);
+
+  if (uFilter == 2 || scale <= 1.01) {
+    // Bilinear
+    int i0 = clamp(int(floor(center)), 0, maxIdx);
+    int i1 = clamp(i0 + 1, 0, maxIdx);
+    float f = fract(max(0.0, center));
+    ivec2 p0 = (uAxis == 0) ? ivec2(i0, dstPix.y) : ivec2(dstPix.x, i0);
+    ivec2 p1 = (uAxis == 0) ? ivec2(i1, dstPix.y) : ivec2(dstPix.x, i1);
+    result = mix(texelFetch(uSrcTex, p0, 0), texelFetch(uSrcTex, p1, 0), f);
+  } else if (uFilter == 1) {
+    // Box SSAA
+    float halfW = 0.5 * scale;
+    int s0 = max(0, int(floor(center - halfW)));
+    int s1 = min(maxIdx, int(ceil(center + halfW)));
+    float wSum = 0.0;
+    for (int i = s0; i <= s1; i++) {
+      float lo = max(float(i) - 0.5, center - halfW);
+      float hi = min(float(i) + 0.5, center + halfW);
+      float w = max(0.0, hi - lo);
+      if (w > 0.0) {
+        ivec2 p = (uAxis == 0) ? ivec2(i, dstPix.y) : ivec2(dstPix.x, i);
+        result += texelFetch(uSrcTex, p, 0) * w;
+        wSum += w;
+      }
+    }
+    if (wSum > 0.0) result /= wSum;
+  } else {
+    // Clamped Lanczos-2 (anti-ringing)
+    float radius = 2.0 * scale;
+    int s0 = max(0, int(floor(center - radius)));
+    int s1 = min(maxIdx, int(ceil(center + radius)));
+    vec4 minC = vec4(1e9);
+    vec4 maxC = vec4(-1e9);
+    float wSum = 0.0;
+    for (int i = s0; i <= s1; i++) {
+      float d = (float(i) - center) / scale;
+      float w = lanczos2(d);
+      ivec2 p = (uAxis == 0) ? ivec2(i, dstPix.y) : ivec2(dstPix.x, i);
+      vec4 c = texelFetch(uSrcTex, p, 0);
+      if (abs(d) < 1.0) {
+        minC = min(minC, c);
+        maxC = max(maxC, c);
+      }
+      result += c * w;
+      wSum += w;
+    }
+    if (wSum > 1e-5) result /= wSum;
+    result = clamp(result, minC, maxC);
+  }
+
+  result.a = clamp(result.a, 0.0, 1.0);
+  result.rgb = clamp(result.rgb, 0.0, result.a);
+
+  if (uShadowDataPass == 1) {
+    if (uUnpremul == 1) {
+      if (result.r > 0.004 && result.a > 0.004) {
+        float invCov = 1.0 / max(result.a, 0.05);
+        result = vec4(
+          clamp(result.r, 0.0, 1.0),
+          clamp(result.g * invCov, 0.0, 1.0),
+          clamp(result.b * invCov, 0.0, 1.0),
+          1.0
+        );
+      } else {
+        result = vec4(0.0);
+      }
+    }
+  } else if (uUnpremul == 1) {
+    if (result.a > 1e-4) {
+      result.rgb = clamp(result.rgb / result.a, 0.0, 1.0);
+    } else {
+      result = vec4(0.0);
+    }
+  }
+  oColor = result;
+}
+`;var r0="123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ".split(""),I3=r0.length;var M0=[{key:"soilDry",labelId:"Tanah Kering",labelEn:"Dry Soil",defaultValue:"#A98B5E"},{key:"soilRich",labelId:"Tanah Subur",labelEn:"Rich Soil",defaultValue:"#8C6B43"},{key:"grassPrimary",labelId:"Rumput Utama",labelEn:"Grass Primary",defaultValue:"#6E7A48"},{key:"grassSecondary",labelId:"Rumput Sekunder",labelEn:"Grass Secondary",defaultValue:"#8A9558"},{key:"roadDirt",labelId:"Jalan Tanah",labelEn:"Dirt Road",defaultValue:"#9C7B52"},{key:"stonePaver",labelId:"Batu Perkerasan",labelEn:"Stone Paver",defaultValue:"#8C7A5E"},{key:"cliffStone",labelId:"Batu Tebing",labelEn:"Cliff Stone",defaultValue:"#6E5A40"},{key:"waterShallow",labelId:"Air Dangkal",labelEn:"Shallow Water",defaultValue:"#5F8C86"},{key:"waterDeep",labelId:"Air Dalam",labelEn:"Deep Water",defaultValue:"#2F5A5A"},{key:"hazeDay",labelId:"Kabut Siang",labelEn:"Day Haze",defaultValue:"#D8C08A"}],a0={...Object.fromEntries(M0.map(($)=>[$.key,$.defaultValue])),detailContrast:1},s0=/^#[0-9a-f]{6}$/i;function b0($){let D={...a0};if(!$||typeof $!=="object")return D;for(let f of M0){let G=$[f.key];if(typeof G==="string"&&s0.test(G.trim()))D[f.key]=G.trim().toLowerCase()}let U=$.detailContrast;return D.detailContrast=typeof U==="number"&&Number.isFinite(U)?Math.min(2,Math.max(0,U)):1,D}var p0={background:"#1d1712",panel:"#35261b",panelDeep:"#241911",inset:"#1a120c",border:"#7a5c38",accent:"#b8822c",accentText:"#1a120c",text:"#ede0c8",textDim:"#b6a489"},O3=[{id:"mahogany_bronze",name:"Mahoni Perunggu",enName:"Mahogany Bronze",theme:{...p0}},{id:"obsidian_gold",name:"Obsidian Emas",enName:"Obsidian Gold",theme:{background:"#0d0e12",panel:"#1d1f26",panelDeep:"#14151b",inset:"#090a0d",border:"#63532d",accent:"#d4a13e",accentText:"#120f08",text:"#f2e8cf",textDim:"#a89f8d"}},{id:"midnight_navy",name:"Biru Malam",enName:"Midnight Navy",theme:{background:"#0d1726",panel:"#1a2b45",panelDeep:"#121f33",inset:"#09111d",border:"#3e5e8a",accent:"#5ca3e6",accentText:"#081321",text:"#e6effa",textDim:"#9ab3d1"}},{id:"cobalt_royal",name:"Kobalt Kerajaan",enName:"Cobalt Royal",theme:{background:"#111936",panel:"#202c59",panelDeep:"#161f42",inset:"#0c1229",border:"#4d61a6",accent:"#e0b341",accentText:"#171104",text:"#eef1fc",textDim:"#a5b0d6"}},{id:"imperial_jade",name:"Giok Kekaisaran",enName:"Imperial Jade",theme:{background:"#0c1f17",panel:"#193b2c",panelDeep:"#112a1f",inset:"#081610",border:"#3b7559",accent:"#59c48a",accentText:"#061a0f",text:"#e3f5eb",textDim:"#96bfa8"}},{id:"woodland_moss",name:"Lumut Rimba",enName:"Woodland Moss",theme:{background:"#161f12",panel:"#283820",panelDeep:"#1c2816",inset:"#10170d",border:"#577344",accent:"#a9c95b",accentText:"#131a06",text:"#ebf2df",textDim:"#a8b895"}},{id:"bamboo_tea",name:"Teh Bambu",enName:"Bamboo Tea",theme:{background:"#1f2318",panel:"#363b28",panelDeep:"#262b1c",inset:"#161910",border:"#72784d",accent:"#d4b44a",accentText:"#1a1505",text:"#f0efe2",textDim:"#b4b59c"}},{id:"abyssal_teal",name:"Teal Samudra",enName:"Abyssal Teal",theme:{background:"#0b2024",panel:"#163a40",panelDeep:"#0f2b30",inset:"#07171a",border:"#32727c",accent:"#48c7cf",accentText:"#041a1c",text:"#e2f6f7",textDim:"#8fbec2"}},{id:"peacock_petrol",name:"Biru Merak",enName:"Peacock Petrol",theme:{background:"#0f222e",panel:"#1d3b4d",panelDeep:"#142b38",inset:"#0a1821",border:"#3f7491",accent:"#e3a842",accentText:"#1c1203",text:"#e6f2f8",textDim:"#9ab6c7"}},{id:"crimson_lacquer",name:"Pernis Merah",enName:"Crimson Lacquer",theme:{background:"#240e12",panel:"#421a21",panelDeep:"#2e1217",inset:"#19090c",border:"#8c3b46",accent:"#e39649",accentText:"#1f0e03",text:"#fae8ea",textDim:"#cc9fa5"}},{id:"blood_burgundy",name:"Anggur Gelap",enName:"Blood Burgundy",theme:{background:"#24101d",panel:"#401d33",panelDeep:"#2d1424",inset:"#190a14",border:"#82416a",accent:"#df7aa5",accentText:"#210714",text:"#f7e6f0",textDim:"#c49cb4"}},{id:"mars_regolith",name:"Pasir Mars",enName:"Mars Regolith",theme:{background:"#26140f",panel:"#45241b",panelDeep:"#301912",inset:"#1b0d09",border:"#8f4c36",accent:"#eb7d3c",accentText:"#210c03",text:"#faece6",textDim:"#cc9f91"}},{id:"terracotta_dune",name:"Gurun Terakota",enName:"Terracotta Dune",theme:{background:"#291c14",panel:"#473224",panelDeep:"#332319",inset:"#1c120d",border:"#8f6749",accent:"#e6b15c",accentText:"#211404",text:"#f7ecdf",textDim:"#c4ab93"}},{id:"smoked_amber",name:"Kuning Asap",enName:"Smoked Amber",theme:{background:"#241d0f",panel:"#3d311a",panelDeep:"#2b2212",inset:"#191409",border:"#856b34",accent:"#eab844",accentText:"#1c1403",text:"#f5eedb",textDim:"#bfb291"}},{id:"volcanic_ash",name:"Abu Vulkanik",enName:"Volcanic Basalt",theme:{background:"#1a1817",panel:"#2e2a28",panelDeep:"#211e1c",inset:"#12100f",border:"#635952",accent:"#e87638",accentText:"#1f0b03",text:"#efeae6",textDim:"#ada39c"}},{id:"iron_forge",name:"Baja Tempa",enName:"Iron Forge",theme:{background:"#161a21",panel:"#272f3b",panelDeep:"#1c222b",inset:"#0f1217",border:"#505e73",accent:"#d99f4c",accentText:"#1c1204",text:"#e8edf5",textDim:"#9eaab8"}},{id:"arctic_slate",name:"Batu Arktik",enName:"Arctic Slate",theme:{background:"#16212b",panel:"#263847",panelDeep:"#1b2833",inset:"#0f171f",border:"#4f718c",accent:"#78c9eb",accentText:"#071a24",text:"#e8f3fa",textDim:"#9db7c9"}},{id:"royal_amethyst",name:"Kecubung Ungu",enName:"Royal Amethyst",theme:{background:"#1a1229",panel:"#2f214a",panelDeep:"#211636",inset:"#120b1f",border:"#654b96",accent:"#c28ef2",accentText:"#180926",text:"#f0eafc",textDim:"#ae9ec9"}},{id:"sakura_dusk",name:"Senja Sakura",enName:"Sakura Dusk",theme:{background:"#241623",panel:"#3d253b",panelDeep:"#2b1a2a",inset:"#180e17",border:"#7d4d79",accent:"#eb8db8",accentText:"#240815",text:"#faeaf2",textDim:"#c29eb0"}},{id:"cyber_indigo",name:"Indigo Siber",enName:"Cyber Indigo",theme:{background:"#0e1026",panel:"#1a1f45",panelDeep:"#121530",inset:"#08091a",border:"#3d4899",accent:"#3ad4e8",accentText:"#041c21",text:"#e6ecff",textDim:"#949fd1"}}];var p=[0.6325,0.4472,0.6325],_0=[{id:"se",label:"SE",yawDeg:90},{id:"s",label:"S",yawDeg:45},{id:"sw",label:"SW",yawDeg:0},{id:"w",label:"W",yawDeg:-45},{id:"nw",label:"NW",yawDeg:-90},{id:"n",label:"N",yawDeg:-135},{id:"ne",label:"NE",yawDeg:180},{id:"e",label:"E",yawDeg:135}],f3=0.3,G3=3,D3=[["soilDry",0.28],["soilRich",0.16],["grassPrimary",0.22],["grassSecondary",0.13],["roadDirt",0.09],["stonePaver",0.08],["cliffStone",0.04]];function L0($){let D=b0($),U=0,f=0,G=0;for(let[Q,J]of D3){let j=D[Q].replace("#",""),H=parseInt(j,16);U+=(H>>16&255)*(J/255),f+=(H>>8&255)*(J/255),G+=(H&255)*(J/255)}return[U,f,G]}function h0($,D,U){return Math.max(D,Math.min(U,$))}function I0($,D){let U=[,,,,,,,,,];for(let f=0;f<3;f++)for(let G=0;G<3;G++){let Q=0;for(let J=0;J<3;J++)Q+=$[f*3+J]*D[J*3+G];U[f*3+G]=Q}return U}function H0($){let[D,U,f]=$.map((C)=>C*Math.PI/180),G=Math.cos(D),Q=Math.sin(D),J=Math.cos(U),j=Math.sin(U),H=Math.cos(f),F=Math.sin(f);return[J*H,-J*F,j,G*F+Q*j*H,G*H-Q*j*F,-Q*J,Q*F-G*j*H,Q*H+G*j*F,G*J]}function Q0($,D){return[$[0]*D[0]+$[1]*D[1]+$[2]*D[2],$[3]*D[0]+$[4]*D[1]+$[5]*D[2],$[6]*D[0]+$[7]*D[1]+$[8]*D[2]]}function $3($){return[$[0],$[3],$[6],$[1],$[4],$[7],$[2],$[5],$[8]]}function A0($,D){return[$[0]-D[0],$[1]-D[1],$[2]-D[2]]}function Z0($,D){return[$[0]+D[0],$[1]+D[1],$[2]+D[2]]}function c0($){return[$[0]-$[2],($[0]+$[2])*0.5-$[1]]}function B0($,D){let U=$*Math.PI/180,f=D*Math.PI/180,G=Math.cos(f);return[G*Math.cos(U),Math.sin(f),G*Math.sin(U)]}function Q3($,D,U,f){if(f)return{spec:0,rough:1};let G=$/255,Q=D/255,J=U/255,j=Math.max(G,Q,J),H=Math.min(G,Q,J),F=j>0.0001?(j-H)/j:0;return G>0.72&&Q>0.5&&J<0.55&&F>0.35?{spec:0.75,rough:0.24}:Q>0.35&&F>0.25||J>0.42&&F>0.2||G>0.55&&Q<0.25&&J<0.25?{spec:0.38,rough:0.38}:{spec:0.08,rough:0.85}}var j3={pelvis:["horseBody"],torso:["pelvis","horseBody"],neck:["torso","body"],head:["torso","neck","body"],flag:["torso","horseBody"],armL:["torso","body"],armR:["torso","body"]};function J3($,D){let U=D[$];if(!U)return;if(U.parent!==void 0){let G=String(U.parent).trim();if(!G||G==="none"||G==="root")return;return G!==$&&D[G]?G:void 0}let f=j3[$];if(f){for(let G of f)if(G!==$&&D[G])return G}return}var y0=new WeakMap;function X0($){let D=y0.get($);if(D)return D;let U=new Int16Array(65536).fill(-1),f=[],G=[],Q=[],J=[],j=[],H=[],F=[],C=[],q=[],O=$.lights||{};for(let[B,I]of Object.entries($.palette||{})){if(B==="0"||!/^#[0-9a-fA-F]{6}$/.test(I))continue;let K=B.charCodeAt(0),L=f.length;U[K]=L;let A=parseInt(I.slice(1),16),T=A>>16&255,h=A>>8&255,Y=A&255;f.push(T),G.push(h),Q.push(Y);let z=O[B];if(z)J.push(1),j.push(z.glow||1.5),H.push(z.blink?z.blink[0]:1),F.push(z.blink?z.blink[1]:0),C.push(0),q.push(1);else{J.push(0),j.push(0),H.push(1),F.push(0);let{spec:x,rough:c}=Q3(T,h,Y,!1);C.push(x),q.push(c)}}let V=$.parts||{},N=new Map;for(let B of Object.keys(V))N.set(B,J3(B,V));let X=Object.values($.animations||{}),E=(B)=>{for(let I of X){let K=I.tracks&&I.tracks[B];if(!K||!K.length)continue;for(let L of K){let A=L[1],T=L[2];if(A&&(A[0]!==0||A[1]!==0||A[2]!==0)||T&&(T[0]!==0||T[1]!==0||T[2]!==0))return!0}}return!1},W=(B)=>{let I=B,K=new Set;while(I&&!K.has(I)){if(E(I))return!1;K.add(I),I=N.get(I)}return!0},_=[],Z={},u=0,R=0,S=!1;for(let B of Object.keys(V)){let I=V[B],K=I.size[0],L=I.size[1],A=I.size[2];if(K<=0||L<=0||A<=0)continue;let T=I.layers||[],h=K*L*A,Y=new Int16Array(h).fill(-1),z=0;for(let k=0;k<L;k++){let d=T[k]||"";if(!d)continue;let i=k*A*K;for(let g=0;g<A;g++){let l=g*K,s=i+l,$0=Math.min(K,d.length-l);for(let n=0;n<$0;n++){let D0=U[d.charCodeAt(l+n)];if(D0>=0)Y[s+n]=D0,z++}}}let x=W(B);if(!x)S=!0;let c=new Uint16Array(z),w=new Uint16Array(z),y=new Uint16Array(z),e=new Uint16Array(z),t=[],f0=[],G0=[],m=[],r=[],o=0,a=K*A;for(let k=0;k<L;k++){let d=k*a;for(let i=0;i<A;i++){let g=d+i*K;for(let l=0;l<K;l++){let s=g+l,$0=Y[s];if($0<0)continue;c[o]=l,w[o]=k,y[o]=i,e[o]=$0,o++;let n=0;if(k===L-1||Y[s+a]<0)n|=1;if(i===A-1||Y[s+K]<0)n|=2;if(i===0||Y[s-K]<0)n|=4;if(l===K-1||Y[s+1]<0)n|=8;if(l===0||Y[s-1]<0)n|=16;if(!x&&(k===0||Y[s-a]<0))n|=32;if(n!==0){t.push(l),f0.push(k),G0.push(i),m.push($0),r.push(n);let D0=n;while(D0)u+=D0&1,D0>>>=1}}}}R+=z;let P={index:_.length,name:B,part:I,sx:K,sy:L,sz:A,solidCount:z,solidX:c,solidY:w,solidZ:y,solidPal:e,surfCount:t.length,surfX:Uint16Array.from(t),surfY:Uint16Array.from(f0),surfZ:Uint16Array.from(G0),surfPal:Uint16Array.from(m),surfMask:Uint8Array.from(r),isStatic:x,ox0:I.offset[0]+0.5,oy0:I.offset[1]+0.5,oz0:I.offset[2]+0.5};_.push(P),Z[B]=P}let v=new Uint32Array(u*2),M=0;for(let B=0;B<_.length;B++){let I=_[B],K=(B&4095)<<15;for(let L=0;L<I.surfCount;L++){let A=I.surfMask[L],T=(I.surfX[L]&1023|(I.surfY[L]&1023)<<10|(I.surfZ[L]&1023)<<20)>>>0,h=I.surfPal[L]&4095;for(let Y=0;Y<6;Y++)if(A&1<<Y)v[M]=T,v[M+1]=(h|Y<<12|K)>>>0,M+=2}}let b={asset:$,palCount:f.length,palR:Uint8Array.from(f),palG:Uint8Array.from(G),palB:Uint8Array.from(Q),palIsLight:Uint8Array.from(J),palGlow:Float32Array.from(j),palBlinkOn:Uint16Array.from(H),palBlinkOff:Uint16Array.from(F),palSpecular:Float32Array.from(C),palRoughness:Float32Array.from(q),partList:_,partsByName:Z,parentOf:N,totalSurfFaces:u,totalSolidVoxels:R,packedFaces:v,faceCount:M>>>1,hasDynamicParts:S,animNames:Object.keys($.animations||{})};return y0.set($,b),b}function H3($){if(!Array.isArray($)||$.length<4)return!0;let D=$[3];if(D===!1)return!1;if(D&&typeof D==="object"&&D.visible===!1)return!1;return!0}function U3($,D,U){let f=new Map,G=$.animations?.[D];if(!G)return f;let Q=Math.max(0.01,G.duration||1),J=U/Q;J=G.loop?(J%1+1)%1:h0(J,0,1);for(let j of Object.keys(G.tracks||{})){let H=G.tracks[j];if(!H||!H.length)continue;let F=H.length>1?[...H].sort((E,W)=>E[0]-W[0]):H,C=F[0],q=F[F.length-1];for(let E=0;E<F.length-1;E++)if(J>=F[E][0]&&J<=F[E+1][0]){C=F[E],q=F[E+1];break}let O=q[0]-C[0],V=O>0.000001?h0((J-C[0])/O,0,1):0,N=(E,W)=>{let _=E||[0,0,0],Z=W||[0,0,0];return[_[0]+(Z[0]-_[0])*V,_[1]+(Z[1]-_[1])*V,_[2]+(Z[2]-_[2])*V]},X=V>=0.5?q:C;f.set(j,{rot:N(C[1],q[1]),pos:N(C[2],q[2]),visible:H3(X)})}return f}function q0($,D,U,f){let{asset:G,partList:Q,parentOf:J}=$,j=G.parts||{},H=U3(G,D,U),F=H0([0,f,0]),C=G.rig==="fk"||Object.values(j).some((W)=>W.parent!==void 0),q=new Map,O=new Set,V=new Map,N=(W)=>{let _=V.get(W);if(_!==void 0)return _;if(H.get(W)?.visible===!1)return V.set(W,!1),!1;let Z=J.get(W),u=Z&&Z!==W?N(Z):!0;return V.set(W,u),u},X=(W)=>{let _=q.get(W);if(_)return _;let Z=j[W];if(!Z||O.has(W))return{R:[1,0,0,0,1,0,0,0,1],t:[0,0,0]};O.add(W);let u=J.get(W),R=u&&u!==W?X(u):void 0;O.delete(W);let S=H.get(W)||{rot:[0,0,0],pos:[0,0,0],visible:!0},v=Z.pivot,M;if(R)if(C){let b=H0(S.rot),B=A0(Z0(v,S.pos),Q0(b,v));M={R:I0(R.R,b),t:Z0(Q0(R.R,B),R.t)}}else if(!G.animations?.[D]?.tracks?.[W]?.length)M=R;else{let b=H0(S.rot),B=I0($3(R.R),b),I=A0(Z0(v,S.pos),Q0(B,v));M={R:I0(R.R,B),t:Z0(Q0(R.R,I),R.t)}}else{let b=H0(S.rot);M={R:b,t:A0(Z0(v,S.pos),Q0(b,v))}}return q.set(W,M),M},E=[];for(let W of Q){if(!N(W.name))continue;let _=X(W.name),Z=f===0?_.R:I0(F,_.R),u=f===0?_.t:Q0(F,_.t),R=Math.abs(Math.abs(Z[0])+Math.abs(Z[1])+Math.abs(Z[2])-1)<0.0001&&Math.abs(Math.abs(Z[3])+Math.abs(Z[4])+Math.abs(Z[5])-1)<0.0001&&Math.abs(Math.abs(Z[6])+Math.abs(Z[7])+Math.abs(Z[8])-1)<0.0001&&(Math.abs(Z[0])<0.0001||Math.abs(Math.abs(Z[0])-1)<0.0001)&&(Math.abs(Z[1])<0.0001||Math.abs(Math.abs(Z[1])-1)<0.0001)&&(Math.abs(Z[3])<0.0001||Math.abs(Math.abs(Z[3])-1)<0.0001)&&(Math.abs(Z[4])<0.0001||Math.abs(Math.abs(Z[4])-1)<0.0001);E.push({cp:W,M:Z,T:u,isExactAxis:R})}return E}function w0($){let D=1/0,U=-1/0,f=1/0,G=-1/0,Q=1/0,J=-1/0;for(let{cp:j,M:H,T:F}of $)for(let C of[0,j.sx-1])for(let q of[0,j.sy-1])for(let O of[0,j.sz-1]){let V=j.ox0+C,N=j.oy0+q,X=j.oz0+O,E=H[0]*V+H[1]*N+H[2]*X+F[0],W=H[3]*V+H[4]*N+H[5]*X+F[1],_=H[6]*V+H[7]*N+H[8]*X+F[2];if(E<D)D=E;if(E>U)U=E;if(W<f)f=W;if(W>G)G=W;if(_<Q)Q=_;if(_>J)J=_}return{wMinX:D,wMaxX:U,wMinY:f,wMaxY:G,wMinZ:Q,wMaxZ:J}}function n0($,D,U,f,G,Q,J,j,H,F,C,q,O){let{cp:V,M:N,T:X}=$,{solidCount:E,solidX:W,solidY:_,solidZ:Z,solidPal:u,ox0:R,oy0:S,oz0:v}=V,M=j,b=j*H,B=C,I=C*q,K=N[0],L=N[1],A=N[2],T=X[0],h=N[3],Y=N[4],z=N[5],x=X[1],c=N[6],w=N[7],y=N[8],e=X[2];if($.isExactAxis){let m=Math.round(K),r=Math.round(L),o=Math.round(A),a=Math.round(h),P=Math.round(Y),k=Math.round(z),d=Math.round(c),i=Math.round(w),g=Math.round(y),l=Math.floor(K*R+L*S+A*v+T)-G,s=Math.floor(h*R+Y*S+z*v+x)-Q,$0=Math.floor(c*R+w*S+y*v+e)-J;for(let n=0;n<E;n++){let D0=W[n],N0=_[n],O0=Z[n],U0=l+m*D0+r*N0+o*O0,W0=s+a*D0+P*N0+k*O0,F0=$0+d*D0+i*N0+g*O0;if(U0>=0&&U0<j&&W0>=0&&W0<H&&F0>=0&&F0<F){let K0=u[n],g0=F0*b+W0*M+U0;if(U[g0]=K0+1&255,f[(F0>>>2)*I+(W0>>>2)*B+(U0>>>2)]=1,D[K0])O.push(G+U0+0.5,Q+W0+0.5,J+F0+0.5,K0)}}return}let t=K*R+L*S+A*v+T,f0=h*R+Y*S+z*v+x,G0=c*R+w*S+y*v+e;for(let m=0;m<E;m++){let r=W[m],o=_[m],a=Z[m],P=t+K*r+L*o+A*a,k=f0+h*r+Y*o+z*a,d=G0+c*r+w*o+y*a,i=Math.floor(P)-G,g=Math.floor(k)-Q,l=Math.floor(d)-J;if(i>=0&&i<j&&g>=0&&g<H&&l>=0&&l<F){let s=u[m],$0=l*b+g*M+i;if(U[$0]=s+1&255,f[(l>>>2)*I+(g>>>2)*B+(i>>>2)]=1,D[s])O.push(P,k,d,s)}}}var x0=new WeakMap;function W3($,D,U,f=2048){let G=q0($,D,U,0),Q=x0.get($);if(!Q){let W=w0(G),_=10,Z=Math.floor(W.wMinX)-10,u=Math.floor(W.wMinY)-10,R=Math.floor(W.wMinZ)-10,S=Math.min(f,Math.max(8,Math.ceil(W.wMaxX)-Z+10+2)),v=Math.min(f,Math.max(8,Math.ceil(W.wMaxY)-u+10+2)),M=Math.min(f,Math.max(8,Math.ceil(W.wMaxZ)-R+10+2)),b=S+3>>>2,B=v+3>>>2,I=M+3>>>2,K=new Uint8Array(S*v*M),L=new Uint8Array(b*B*I),A=[];for(let w of G)if(w.cp.isStatic)n0(w,$.palIsLight,K,L,Z,u,R,S,v,M,b,B,A);let T=A.length>>>2,h=256,Y=T>h?Math.ceil(T/h):1,z=Math.min(h,Math.ceil(T/Y)),x=new Float32Array(h*4),c=0;for(let w=0;w<T&&c<z;w+=Y){let y=w*4,e=c*4;x[e]=A[y],x[e+1]=A[y+1],x[e+2]=A[y+2],x[e+3]=A[y+3],c++}Q={bMinX:Z,bMinY:u,bMinZ:R,gSx:S,gSy:v,gSz:M,bSx:b,bSy:B,bSz:I,wMinX:W.wMinX,wMaxX:W.wMaxX,wMinY:W.wMinY,wMaxY:W.wMaxY,wMinZ:W.wMinZ,wMaxZ:W.wMaxZ,staticVoxelPal:K,staticBrickOcc:L,staticLights:A,staticLightPositions:x,staticLightCount:c},x0.set($,Q)}let J=$.hasDynamicParts?w0(G):Q;if(!$.hasDynamicParts)return{preparedZero:G,volume:{bMinX:Q.bMinX,bMinY:Q.bMinY,bMinZ:Q.bMinZ,gSx:Q.gSx,gSy:Q.gSy,gSz:Q.gSz,bSx:Q.bSx,bSy:Q.bSy,bSz:Q.bSz,wMinX:J.wMinX,wMaxX:J.wMaxX,wMinY:J.wMinY,wMaxY:J.wMaxY,wMinZ:J.wMinZ,wMaxZ:J.wMaxZ,voxelPal:Q.staticVoxelPal,brickOcc:Q.staticBrickOcc,lightPositions:Q.staticLightPositions,lightCount:Q.staticLightCount,versionKey:"static"}};if(!Q.dynVoxelPal)Q.dynVoxelPal=new Uint8Array(Q.staticVoxelPal.length),Q.dynBrickOcc=new Uint8Array(Q.staticBrickOcc.length),Q.dynLights=[],Q.dynLightPositions=new Float32Array(1024);let{dynVoxelPal:j,dynBrickOcc:H}=Q;j.set(Q.staticVoxelPal),H.set(Q.staticBrickOcc);let F=Q.dynLights;F.length=0;let C=Q.staticLights;for(let W=0;W<C.length;W++)F.push(C[W]);for(let W of G)if(!W.cp.isStatic)n0(W,$.palIsLight,j,H,Q.bMinX,Q.bMinY,Q.bMinZ,Q.gSx,Q.gSy,Q.gSz,Q.bSx,Q.bSy,F);let q=F.length>>>2,O=256,V=q>O?Math.ceil(q/O):1,N=Math.min(O,Math.ceil(q/V)),X=Q.dynLightPositions,E=0;for(let W=0;W<q&&E<N;W+=V){let _=W*4,Z=E*4;X[Z]=F[_],X[Z+1]=F[_+1],X[Z+2]=F[_+2],X[Z+3]=F[_+3],E++}return{preparedZero:G,volume:{bMinX:Q.bMinX,bMinY:Q.bMinY,bMinZ:Q.bMinZ,gSx:Q.gSx,gSy:Q.gSy,gSz:Q.gSz,bSx:Q.bSx,bSy:Q.bSy,bSz:Q.bSz,wMinX:J.wMinX,wMaxX:J.wMaxX,wMinY:J.wMinY,wMaxY:J.wMaxY,wMinZ:J.wMinZ,wMaxZ:J.wMaxZ,voxelPal:j,brickOcc:H,lightPositions:X,lightCount:E,versionKey:`${D}:${U.toFixed(4)}`}}}function Y0($,D,U,f,G=!0){let Q=1/0,J=-1/0,j=1/0,H=-1/0,F=1/0,C=-1/0,q=1/0,O=-1/0,V=1/0,N=-1/0,X=Math.max(0.16,D[1]),E=Math.max(0.14,D[1]-f*0.7),W=D[0]/X,_=D[2]/X,Z=520*E,u=Math.min(0.16,f*1.35);for(let{cp:B,M:I,T:K}of $){let L=B.part.offset[0],A=L+B.sx,T=B.part.offset[1],h=T+B.sy,Y=B.part.offset[2],z=Y+B.sz;for(let x of[L,A])for(let c of[T,h])for(let w of[Y,z]){let y=I[0]*x+I[1]*c+I[2]*w+K[0],e=I[3]*x+I[4]*c+I[5]*w+K[1],t=I[6]*x+I[7]*c+I[8]*w+K[2];if(y<q)q=y;if(y>O)O=y;if(t<V)V=t;if(t>N)N=t;if(G){let r=Math.min(Math.max(0,e),Z);if(r>0){let o=y-W*r,a=t-_*r,P=r*u;if(o-P<q)q=o-P;if(o+P>O)O=o+P;if(a-P<V)V=a-P;if(a+P>N)N=a+P}}let[f0,G0]=c0([y,e,t]),m=y*p[0]+e*p[1]+t*p[2];if(f0<Q)Q=f0;if(f0>J)J=f0;if(G0<j)j=G0;if(G0>H)H=G0;if(m<F)F=m;if(m>C)C=m}}let R=Math.min(18,Math.ceil(U*0.65)+4),S=Math.floor(q-R),v=Math.ceil(O+R),M=Math.floor(V-R),b=Math.ceil(N+R);if(G)for(let B of[S,v])for(let I of[M,b]){let[K,L]=c0([B,0,I]),A=B*p[0]+I*p[2];if(K<Q)Q=K;if(K>J)J=K;if(L<j)j=L;if(L>H)H=L;if(A<F)F=A;if(A>C)C=A}return{minX:Q,maxX:J,minY:j,maxY:H,minDepth:Number.isFinite(F)?F:0,maxDepth:Number.isFinite(C)?C:1,groundMinX:S,groundMaxX:v,groundMinZ:M,groundMaxZ:b}}function E0($,D,U,f=1){let G=Math.max(1,$.maxX-$.minX),Q=Math.max(1,$.maxY-$.minY),J;if(f>0)J=f;else{let j=Math.max(2,Math.min(D,U)*0.04);J=Math.max(1,Math.min((D-j*2)/G,(U-j*2)/Q))}return{fitScale:J,originX:-$.minX*J,groundY:-$.minY*J,baseW:Math.max(4,Math.ceil(G*J)+4),baseH:Math.max(4,Math.ceil(Q*J)+4)}}function i0($){let D=$.getContext("2d");if(!D)return;let U=D.getImageData(0,0,$.width,$.height),f=U.data;for(let G=0;G<f.length;G+=4){let Q=f[G+3];if(Q===0||Q===255)continue;let J=255/Q;f[G]=Math.min(255,Math.round(f[G]*J)),f[G+1]=Math.min(255,Math.round(f[G+1]*J)),f[G+2]=Math.min(255,Math.round(f[G+2]*J))}D.putImageData(U,0,0)}function o0($,D,U){let f=$.createShader(D);if(!f)throw Error("PT: createShader failed");if($.shaderSource(f,U),$.compileShader(f),!$.getShaderParameter(f,$.COMPILE_STATUS)){let G=$.getShaderInfoLog(f)||"Shader compile error";throw $.deleteShader(f),Error(G)}return f}function J0($,D,U){let f=o0($,$.VERTEX_SHADER,D),G=o0($,$.FRAGMENT_SHADER,U),Q=$.createProgram();if(!Q)throw Error("PT: createProgram failed");if($.attachShader(Q,f),$.attachShader(Q,G),$.linkProgram(Q),$.deleteShader(f),$.deleteShader(G),!$.getProgramParameter(Q,$.LINK_STATUS)){let J=$.getProgramInfoLog(Q)||"Program link error";throw $.deleteProgram(Q),Error(J)}return Q}function j0($,D,U,f,G,Q){let J=$.createTexture();if(!J)throw Error("PT: createTexture failed");return $.bindTexture($.TEXTURE_2D,J),$.texParameteri($.TEXTURE_2D,$.TEXTURE_MIN_FILTER,$.NEAREST),$.texParameteri($.TEXTURE_2D,$.TEXTURE_MAG_FILTER,$.NEAREST),$.texParameteri($.TEXTURE_2D,$.TEXTURE_WRAP_S,$.CLAMP_TO_EDGE),$.texParameteri($.TEXTURE_2D,$.TEXTURE_WRAP_T,$.CLAMP_TO_EDGE),$.texImage2D($.TEXTURE_2D,0,f,D,U,0,G,Q,null),J}class V0{gl;hasFloatRT;hasFloat32RT;max3DSize;maxTex2DSize;contextLost=!1;uploadedAsset=null;uploadedVolumeKey="";uploadedPaletteKey="";lightTexScratch=null;partMatScratch=null;paletteScratch=null;rtW=0;rtH=0;rtW1x=0;rtH1x=0;texPos=null;texNorm=null;texAlbedo=null;rboDepth=null;texPing=[null,null];texPostSS=null;texDownH=null;texOut1x=null;pixelBuf1x=null;pixelBufSS=null;progGBufVoxel;progGBufGround;progPathTrace;progDenoise;progPostTone;progDownsample;emptyVao;faceVao;faceVbo;texPartMat;texPalette;texLight;texVoxel3D;texBrick3D;fboGBuf;fboPing=[null,null];fboPostSS;fboDownH;fboOut1x;scratchCanvas1x;scratchCanvasSS;constructor(){let $=document.createElement("canvas"),D=$.getContext("webgl2",{alpha:!0,antialias:!1,depth:!0,preserveDrawingBuffer:!0,powerPreference:"high-performance"});if(!D)throw Error("WebGL2 tidak didukung oleh browser ini.");this.gl=D;let U=D.getExtension("EXT_color_buffer_float"),f=D.getExtension("EXT_color_buffer_half_float");if(this.hasFloat32RT=!!U,this.hasFloatRT=!!(U||f),!this.hasFloatRT)throw Error("Ekstensi EXT_color_buffer_float tidak tersedia untuk WebGL2 Path Tracer.");this.max3DSize=D.getParameter(D.MAX_3D_TEXTURE_SIZE)||256,this.maxTex2DSize=D.getParameter(D.MAX_TEXTURE_SIZE)||4096,this.progGBufVoxel=J0(D,u0,R0),this.progGBufGround=J0(D,v0,P0),this.progPathTrace=J0(D,C0,S0),this.progDenoise=J0(D,C0,T0),this.progPostTone=J0(D,C0,z0),this.progDownsample=J0(D,C0,k0),this.emptyVao=D.createVertexArray(),this.faceVao=D.createVertexArray(),this.faceVbo=D.createBuffer(),this.texPartMat=D.createTexture(),this.texPalette=D.createTexture(),this.texLight=D.createTexture(),this.texVoxel3D=D.createTexture(),this.texBrick3D=D.createTexture(),this.fboGBuf=D.createFramebuffer(),this.fboPing=[D.createFramebuffer(),D.createFramebuffer()],this.fboPostSS=D.createFramebuffer(),this.fboDownH=D.createFramebuffer(),this.fboOut1x=D.createFramebuffer(),this.scratchCanvas1x=document.createElement("canvas"),this.scratchCanvasSS=document.createElement("canvas"),$.addEventListener("webglcontextlost",(G)=>{G.preventDefault(),this.contextLost=!0}),$.addEventListener("webglcontextrestored",()=>{this.contextLost=!1,this.uploadedAsset=null,this.uploadedVolumeKey=""})}get isContextLost(){return this.contextLost}ensureRenderTargets($,D,U,f){let G=this.gl;if(this.rtW===$&&this.rtH===D&&this.rtW1x===U&&this.rtH1x===f)return;let Q=(J)=>J&&G.deleteTexture(J);if(Q(this.texPos),Q(this.texNorm),Q(this.texAlbedo),Q(this.texPing[0]),Q(this.texPing[1]),Q(this.texPostSS),Q(this.texDownH),Q(this.texOut1x),this.rboDepth)G.deleteRenderbuffer(this.rboDepth);this.rtW=$,this.rtH=D,this.rtW1x=U,this.rtH1x=f,this.texPos=j0(G,$,D,G.RGBA32F,G.RGBA,G.FLOAT),this.texNorm=j0(G,$,D,G.RGBA16F,G.RGBA,G.HALF_FLOAT),this.texAlbedo=j0(G,$,D,G.RGBA8,G.RGBA,G.UNSIGNED_BYTE),this.rboDepth=G.createRenderbuffer(),G.bindRenderbuffer(G.RENDERBUFFER,this.rboDepth),G.renderbufferStorage(G.RENDERBUFFER,G.DEPTH_COMPONENT24,$,D),G.bindFramebuffer(G.FRAMEBUFFER,this.fboGBuf),G.framebufferTexture2D(G.FRAMEBUFFER,G.COLOR_ATTACHMENT0,G.TEXTURE_2D,this.texPos,0),G.framebufferTexture2D(G.FRAMEBUFFER,G.COLOR_ATTACHMENT1,G.TEXTURE_2D,this.texNorm,0),G.framebufferTexture2D(G.FRAMEBUFFER,G.COLOR_ATTACHMENT2,G.TEXTURE_2D,this.texAlbedo,0),G.framebufferRenderbuffer(G.FRAMEBUFFER,G.DEPTH_ATTACHMENT,G.RENDERBUFFER,this.rboDepth),G.drawBuffers([G.COLOR_ATTACHMENT0,G.COLOR_ATTACHMENT1,G.COLOR_ATTACHMENT2]);for(let J=0;J<2;J++)this.texPing[J]=j0(G,$,D,G.RGBA16F,G.RGBA,G.HALF_FLOAT),G.bindFramebuffer(G.FRAMEBUFFER,this.fboPing[J]),G.framebufferTexture2D(G.FRAMEBUFFER,G.COLOR_ATTACHMENT0,G.TEXTURE_2D,this.texPing[J],0),G.drawBuffers([G.COLOR_ATTACHMENT0]);this.texPostSS=j0(G,$,D,G.RGBA8,G.RGBA,G.UNSIGNED_BYTE),G.bindFramebuffer(G.FRAMEBUFFER,this.fboPostSS),G.framebufferTexture2D(G.FRAMEBUFFER,G.COLOR_ATTACHMENT0,G.TEXTURE_2D,this.texPostSS,0),G.drawBuffers([G.COLOR_ATTACHMENT0]),this.texDownH=j0(G,U,D,G.RGBA8,G.RGBA,G.UNSIGNED_BYTE),G.bindFramebuffer(G.FRAMEBUFFER,this.fboDownH),G.framebufferTexture2D(G.FRAMEBUFFER,G.COLOR_ATTACHMENT0,G.TEXTURE_2D,this.texDownH,0),G.drawBuffers([G.COLOR_ATTACHMENT0]),this.texOut1x=j0(G,U,f,G.RGBA8,G.RGBA,G.UNSIGNED_BYTE),G.bindFramebuffer(G.FRAMEBUFFER,this.fboOut1x),G.framebufferTexture2D(G.FRAMEBUFFER,G.COLOR_ATTACHMENT0,G.TEXTURE_2D,this.texOut1x,0),G.drawBuffers([G.COLOR_ATTACHMENT0]),G.bindFramebuffer(G.FRAMEBUFFER,null)}uploadAssetGeometry($){if(this.uploadedAsset===$)return;let D=this.gl;D.bindVertexArray(this.faceVao),D.bindBuffer(D.ARRAY_BUFFER,this.faceVbo),D.bufferData(D.ARRAY_BUFFER,$.packedFaces,D.STATIC_DRAW),D.enableVertexAttribArray(0),D.vertexAttribIPointer(0,2,D.UNSIGNED_INT,8,0),D.vertexAttribDivisor(0,1),D.bindVertexArray(null),this.uploadedAsset=$,this.uploadedVolumeKey="",this.uploadedPaletteKey=""}uploadPalette($,D){let U=`${$.palCount}:${D}`;if(this.uploadedPaletteKey===U&&this.uploadedAsset===$)return;let f=this.gl,G=this.paletteScratch??(this.paletteScratch=new Float32Array(2048));for(let Q=0;Q<$.palCount&&Q<256;Q++){let J=$.palR[Q]/255,j=$.palG[Q]/255,H=$.palB[Q]/255,F=$.palIsLight[Q],C=$.palGlow[Q];if(F){let V=$.palBlinkOn[Q],N=$.palBlinkOff[Q];if(!(N===0||D%(V+N)<V))J*=0.22,j*=0.22,H*=0.22,C=0.35}let q=Q*4;G[q]=J,G[q+1]=j,G[q+2]=H,G[q+3]=$.palRoughness[Q];let O=(256+Q)*4;G[O]=$.palSpecular[Q],G[O+1]=C,G[O+2]=F,G[O+3]=1}f.bindTexture(f.TEXTURE_2D,this.texPalette),f.texParameteri(f.TEXTURE_2D,f.TEXTURE_MIN_FILTER,f.NEAREST),f.texParameteri(f.TEXTURE_2D,f.TEXTURE_MAG_FILTER,f.NEAREST),f.texParameteri(f.TEXTURE_2D,f.TEXTURE_WRAP_S,f.CLAMP_TO_EDGE),f.texParameteri(f.TEXTURE_2D,f.TEXTURE_WRAP_T,f.CLAMP_TO_EDGE),f.texImage2D(f.TEXTURE_2D,0,f.RGBA32F,256,2,0,f.RGBA,f.FLOAT,G),this.uploadedPaletteKey=U}uploadVolume($,D,U){let f=this.gl;if(this.uploadedVolumeKey!==D.versionKey)f.pixelStorei(f.UNPACK_ALIGNMENT,1),f.bindTexture(f.TEXTURE_3D,this.texVoxel3D),f.texParameteri(f.TEXTURE_3D,f.TEXTURE_MIN_FILTER,f.NEAREST),f.texParameteri(f.TEXTURE_3D,f.TEXTURE_MAG_FILTER,f.NEAREST),f.texParameteri(f.TEXTURE_3D,f.TEXTURE_WRAP_S,f.CLAMP_TO_EDGE),f.texParameteri(f.TEXTURE_3D,f.TEXTURE_WRAP_T,f.CLAMP_TO_EDGE),f.texParameteri(f.TEXTURE_3D,f.TEXTURE_WRAP_R,f.CLAMP_TO_EDGE),f.texImage3D(f.TEXTURE_3D,0,f.R8UI,D.gSx,D.gSy,D.gSz,0,f.RED_INTEGER,f.UNSIGNED_BYTE,D.voxelPal),f.bindTexture(f.TEXTURE_3D,this.texBrick3D),f.texParameteri(f.TEXTURE_3D,f.TEXTURE_MIN_FILTER,f.NEAREST),f.texParameteri(f.TEXTURE_3D,f.TEXTURE_MAG_FILTER,f.NEAREST),f.texParameteri(f.TEXTURE_3D,f.TEXTURE_WRAP_S,f.CLAMP_TO_EDGE),f.texParameteri(f.TEXTURE_3D,f.TEXTURE_WRAP_T,f.CLAMP_TO_EDGE),f.texParameteri(f.TEXTURE_3D,f.TEXTURE_WRAP_R,f.CLAMP_TO_EDGE),f.texImage3D(f.TEXTURE_3D,0,f.R8UI,D.bSx,D.bSy,D.bSz,0,f.RED_INTEGER,f.UNSIGNED_BYTE,D.brickOcc),f.pixelStorei(f.UNPACK_ALIGNMENT,4),this.uploadedVolumeKey=D.versionKey;if(D.lightCount>0){let G=this.lightTexScratch??(this.lightTexScratch=new Float32Array(2048));for(let Q=0;Q<D.lightCount;Q++){let J=Q*4,j=Math.round(D.lightPositions[J+3]);G[J]=D.lightPositions[J],G[J+1]=D.lightPositions[J+1],G[J+2]=D.lightPositions[J+2],G[J+3]=1;let H=$.palBlinkOn[j]||1,F=$.palBlinkOff[j]||0,C=F===0||U%(H+F)<H,q=C?$.palGlow[j]||1.5:0,O=(256+Q)*4;G[O]=$.palR[j]/255*q,G[O+1]=$.palG[j]/255*q,G[O+2]=$.palB[j]/255*q,G[O+3]=C?1:0}f.bindTexture(f.TEXTURE_2D,this.texLight),f.texParameteri(f.TEXTURE_2D,f.TEXTURE_MIN_FILTER,f.NEAREST),f.texParameteri(f.TEXTURE_2D,f.TEXTURE_MAG_FILTER,f.NEAREST),f.texParameteri(f.TEXTURE_2D,f.TEXTURE_WRAP_S,f.CLAMP_TO_EDGE),f.texParameteri(f.TEXTURE_2D,f.TEXTURE_WRAP_T,f.CLAMP_TO_EDGE),f.texImage2D(f.TEXTURE_2D,0,f.RGBA32F,256,2,0,f.RGBA,f.FLOAT,G)}}uploadPartMatrices($){let D=this.gl,U=Math.max(1,$.length);if(!this.partMatScratch||this.partMatScratch.length<4*U*4)this.partMatScratch=new Float32Array(4*U*4);let f=this.partMatScratch;for(let G=0;G<$.length;G++){let{cp:Q,M:J,T:j}=$[G],H=G*16;f[H+0]=J[0],f[H+1]=J[1],f[H+2]=J[2],f[H+3]=j[0],f[H+4]=J[3],f[H+5]=J[4],f[H+6]=J[5],f[H+7]=j[1],f[H+8]=J[6],f[H+9]=J[7],f[H+10]=J[8],f[H+11]=j[2],f[H+12]=Q.ox0,f[H+13]=Q.oy0,f[H+14]=Q.oz0,f[H+15]=0}D.bindTexture(D.TEXTURE_2D,this.texPartMat),D.texParameteri(D.TEXTURE_2D,D.TEXTURE_MIN_FILTER,D.NEAREST),D.texParameteri(D.TEXTURE_2D,D.TEXTURE_MAG_FILTER,D.NEAREST),D.texParameteri(D.TEXTURE_2D,D.TEXTURE_WRAP_S,D.CLAMP_TO_EDGE),D.texParameteri(D.TEXTURE_2D,D.TEXTURE_WRAP_T,D.CLAMP_TO_EDGE),D.texImage2D(D.TEXTURE_2D,0,D.RGBA32F,4,U,0,D.RGBA,D.FLOAT,f)}readbackToCanvas($,D,U,f,G){let Q=this.gl,J=D*U*4,j=G?this.pixelBuf1x:this.pixelBufSS;if(!j||j.length!==J)if(j=new Uint8Array(J),G)this.pixelBuf1x=j;else this.pixelBufSS=j;Q.bindFramebuffer(Q.FRAMEBUFFER,$),Q.readPixels(0,0,D,U,Q.RGBA,Q.UNSIGNED_BYTE,j),Q.bindFramebuffer(Q.FRAMEBUFFER,null),f.width=D,f.height=U;let H=f.getContext("2d");if(!H)return;let F=H.createImageData(D,U),C=F.data,q=D*4;for(let O=0;O<U;O++){let V=(U-1-O)*q,N=O*q;C.set(j.subarray(V,V+q),N)}H.putImageData(F,0,0)}runPostOnly($,D,U,f=!1){let G=performance.now(),Q=this.gl;this.runPostPipeline($,U,D.wSS,D.hSS,D.w1x,D.h1x,f),Q.finish(),this.readbackToCanvas(this.fboOut1x,D.w1x,D.h1x,this.scratchCanvas1x,!0);let J=!1,j=()=>{if(!J)this.readbackToCanvas(this.fboPostSS,D.wSS,D.hSS,this.scratchCanvasSS,!1),i0(this.scratchCanvasSS),J=!0;return this.scratchCanvasSS},H=performance.now()-G;return{...D,canvas1x:this.scratchCanvas1x,getCanvasSS:j,stats:{...D.stats,postMs:H}}}runPostPipeline($,D,U,f,G,Q,J=!1){let j=this.gl,H=this.texPing[D],F=J?1:0;j.bindFramebuffer(j.FRAMEBUFFER,this.fboPostSS),j.viewport(0,0,U,f),j.useProgram(this.progPostTone),j.bindVertexArray(this.emptyVao),j.activeTexture(j.TEXTURE0),j.bindTexture(j.TEXTURE_2D,H),j.uniform1i(j.getUniformLocation(this.progPostTone,"uColorTex"),0),j.activeTexture(j.TEXTURE1),j.bindTexture(j.TEXTURE_2D,this.texPos),j.uniform1i(j.getUniformLocation(this.progPostTone,"uPosTex"),1);let C=Math.abs($.gamma-1)>=0.005?1/Math.max(0.5,Math.min(2.2,$.gamma)):1;j.uniform1f(j.getUniformLocation(this.progPostTone,"uInvGamma"),C),j.uniform1i(j.getUniformLocation(this.progPostTone,"uToneMap"),$.toneMap==="aces"?1:0),j.uniform1i(j.getUniformLocation(this.progPostTone,"uSharpen"),$.sharpen?1:0),j.uniform1f(j.getUniformLocation(this.progPostTone,"uSharpAmount"),0.42),j.uniform1i(j.getUniformLocation(this.progPostTone,"uShadowDataPass"),F),j.drawArrays(j.TRIANGLES,0,3);let q=$.aaFilter==="lanczos"?0:$.aaFilter==="box"?1:2;j.bindFramebuffer(j.FRAMEBUFFER,this.fboDownH),j.viewport(0,0,G,f),j.useProgram(this.progDownsample),j.activeTexture(j.TEXTURE0),j.bindTexture(j.TEXTURE_2D,this.texPostSS),j.uniform1i(j.getUniformLocation(this.progDownsample,"uSrcTex"),0),j.uniform2i(j.getUniformLocation(this.progDownsample,"uSrcSize"),U,f),j.uniform2i(j.getUniformLocation(this.progDownsample,"uDstSize"),G,f),j.uniform1i(j.getUniformLocation(this.progDownsample,"uAxis"),0),j.uniform1i(j.getUniformLocation(this.progDownsample,"uFilter"),q),j.uniform1f(j.getUniformLocation(this.progDownsample,"uSS"),$.maxSupersample),j.uniform1i(j.getUniformLocation(this.progDownsample,"uUnpremul"),0),j.uniform1i(j.getUniformLocation(this.progDownsample,"uShadowDataPass"),F),j.drawArrays(j.TRIANGLES,0,3),j.bindFramebuffer(j.FRAMEBUFFER,this.fboOut1x),j.viewport(0,0,G,Q),j.activeTexture(j.TEXTURE0),j.bindTexture(j.TEXTURE_2D,this.texDownH),j.uniform2i(j.getUniformLocation(this.progDownsample,"uSrcSize"),G,f),j.uniform2i(j.getUniformLocation(this.progDownsample,"uDstSize"),G,Q),j.uniform1i(j.getUniformLocation(this.progDownsample,"uAxis"),1),j.uniform1i(j.getUniformLocation(this.progDownsample,"uUnpremul"),1),j.drawArrays(j.TRIANGLES,0,3)}async bake($,D){let U=performance.now(),f=this.gl,G=D.settings,Q=$.animations?.[D.animName],J=D.timeSec??(Q?D.frame/4*(Q.duration||3.6):0),j=X0($);this.uploadAssetGeometry(j),this.uploadPalette(j,D.frame);let{volume:H,preparedZero:F}=W3(j,D.animName,J,this.max3DSize);this.uploadVolume(j,H,D.frame),this.uploadPartMatrices(F);let C;if(D.frameOverride)C=D.frameOverride;else{let P=$.flipFacing180?D.yawDeg+180:D.yawDeg,k=P===0?F:q0(j,D.animName,J,P),d=B0(G.sunAzimuth,G.sunElevation),i=G.softShadows?G.sunSoftness:0,g=Y0(k,d,G.maxDomeDist,i,!0);C={...g,...E0(g,D.viewW,D.viewH,G.voxelScale??1),margin:2}}let{baseW:q,baseH:O}=C,V=Math.max(1,Math.min(4,Math.round(G.maxSupersample)));for(;V>1&&(q*V>this.maxTex2DSize||O*V>this.maxTex2DSize);)V--;let N=q*V,X=O*V,E=C.margin*V,W=C.fitScale*V;this.ensureRenderTargets(N,X,q,O);let _=performance.now(),Z=H0([0,$.flipFacing180?D.yawDeg+180:D.yawDeg,0]),u=H0([0,$.flipFacing180?-(D.yawDeg+180):-D.yawDeg,0]),R=new Float32Array([Z[0],Z[3],Z[6],Z[1],Z[4],Z[7],Z[2],Z[5],Z[8]]),S=new Float32Array([u[0],u[3],u[6],u[1],u[4],u[7],u[2],u[5],u[8]]);f.bindFramebuffer(f.FRAMEBUFFER,this.fboGBuf),f.viewport(0,0,N,X),f.disable(f.BLEND),f.disable(f.CULL_FACE),f.enable(f.DEPTH_TEST),f.depthFunc(f.LESS),f.depthMask(!0),f.clearBufferfv(f.COLOR,0,new Float32Array([0,0,0,0])),f.clearBufferfv(f.COLOR,1,new Float32Array([0,1,0,0])),f.clearBufferfv(f.COLOR,2,new Float32Array([0,0,0,0])),f.clearBufferfi(f.DEPTH_STENCIL,0,1,0);let v=D.groundShadowMode??"combined";if(v!=="shadowOnly")f.useProgram(this.progGBufVoxel),f.bindVertexArray(this.faceVao),f.activeTexture(f.TEXTURE0),f.bindTexture(f.TEXTURE_2D,this.texPartMat),f.uniform1i(f.getUniformLocation(this.progGBufVoxel,"uPartMatTex"),0),f.activeTexture(f.TEXTURE1),f.bindTexture(f.TEXTURE_2D,this.texPalette),f.uniform1i(f.getUniformLocation(this.progGBufVoxel,"uPaletteTex"),1),f.uniformMatrix3fv(f.getUniformLocation(this.progGBufVoxel,"uYawMat"),!1,R),f.uniform3f(f.getUniformLocation(this.progGBufVoxel,"uViewVec"),p[0],p[1],p[2]),f.uniform2f(f.getUniformLocation(this.progGBufVoxel,"uBufSize"),N,X),f.uniform2f(f.getUniformLocation(this.progGBufVoxel,"uDepthRange"),C.minDepth-2,C.maxDepth+2),f.uniform1f(f.getUniformLocation(this.progGBufVoxel,"uOriginX"),C.originX),f.uniform1f(f.getUniformLocation(this.progGBufVoxel,"uGroundY"),C.groundY),f.uniform1f(f.getUniformLocation(this.progGBufVoxel,"uSc"),W),f.uniform1f(f.getUniformLocation(this.progGBufVoxel,"uSS"),V),f.uniform1f(f.getUniformLocation(this.progGBufVoxel,"uMargin"),E),f.drawArraysInstanced(f.TRIANGLE_STRIP,0,4,j.faceCount);if(v!=="none")f.useProgram(this.progGBufGround),f.bindVertexArray(this.emptyVao),f.uniformMatrix3fv(f.getUniformLocation(this.progGBufGround,"uInvYawMat"),!1,S),f.uniform3f(f.getUniformLocation(this.progGBufGround,"uViewVec"),p[0],p[1],p[2]),f.uniform4f(f.getUniformLocation(this.progGBufGround,"uGroundRect"),C.groundMinX,C.groundMaxX,C.groundMinZ,C.groundMaxZ),f.uniform2f(f.getUniformLocation(this.progGBufGround,"uBufSize"),N,X),f.uniform2f(f.getUniformLocation(this.progGBufGround,"uDepthRange"),C.minDepth-2,C.maxDepth+2),f.uniform1f(f.getUniformLocation(this.progGBufGround,"uOriginX"),C.originX),f.uniform1f(f.getUniformLocation(this.progGBufGround,"uGroundY"),C.groundY),f.uniform1f(f.getUniformLocation(this.progGBufGround,"uSc"),W),f.uniform1f(f.getUniformLocation(this.progGBufGround,"uSS"),V),f.uniform1f(f.getUniformLocation(this.progGBufGround,"uMargin"),E),f.drawArrays(f.TRIANGLE_STRIP,0,4);f.disable(f.DEPTH_TEST),f.finish();let M=performance.now()-_,b=performance.now(),B=G.aoMode==="ray"?Math.max(1,Math.min(128,Math.round(G.aoRays||16))):1,I=B<=16?B:8,K=Math.ceil(B/I),L=B0(G.sunAzimuth,G.sunElevation),A=Q0(u,L),T=Q0(u,p),h=L0(G.terrainPalette),Y=0;for(let P=0;P<K;P++){if(D.shouldCancel&&D.shouldCancel())throw new DOMException("Cancelled","AbortError");let k=P%2,d=1-k,i=P===K-1?B-P*I:I;if(f.bindFramebuffer(f.FRAMEBUFFER,this.fboPing[k]),f.viewport(0,0,N,X),f.useProgram(this.progPathTrace),f.bindVertexArray(this.emptyVao),f.activeTexture(f.TEXTURE0),f.bindTexture(f.TEXTURE_2D,this.texPos),f.uniform1i(f.getUniformLocation(this.progPathTrace,"uPosTex"),0),f.activeTexture(f.TEXTURE1),f.bindTexture(f.TEXTURE_2D,this.texNorm),f.uniform1i(f.getUniformLocation(this.progPathTrace,"uNormTex"),1),f.activeTexture(f.TEXTURE2),f.bindTexture(f.TEXTURE_2D,this.texAlbedo),f.uniform1i(f.getUniformLocation(this.progPathTrace,"uAlbedoTex"),2),f.activeTexture(f.TEXTURE3),f.bindTexture(f.TEXTURE_2D,this.texPing[d]),f.uniform1i(f.getUniformLocation(this.progPathTrace,"uAccumTex"),3),f.activeTexture(f.TEXTURE4),f.bindTexture(f.TEXTURE_3D,this.texVoxel3D),f.uniform1i(f.getUniformLocation(this.progPathTrace,"uVoxelTex"),4),f.activeTexture(f.TEXTURE5),f.bindTexture(f.TEXTURE_3D,this.texBrick3D),f.uniform1i(f.getUniformLocation(this.progPathTrace,"uBrickTex"),5),f.activeTexture(f.TEXTURE6),f.bindTexture(f.TEXTURE_2D,this.texPalette),f.uniform1i(f.getUniformLocation(this.progPathTrace,"uPaletteTex"),6),f.activeTexture(f.TEXTURE7),f.bindTexture(f.TEXTURE_2D,this.texLight),f.uniform1i(f.getUniformLocation(this.progPathTrace,"uLightTex"),7),f.uniform3i(f.getUniformLocation(this.progPathTrace,"uGridMin"),H.bMinX,H.bMinY,H.bMinZ),f.uniform3i(f.getUniformLocation(this.progPathTrace,"uGridSize"),H.gSx,H.gSy,H.gSz),f.uniform3i(f.getUniformLocation(this.progPathTrace,"uBrickSize"),H.bSx,H.bSy,H.bSz),f.uniform3f(f.getUniformLocation(this.progPathTrace,"uSunDir"),A[0],A[1],A[2]),f.uniform3f(f.getUniformLocation(this.progPathTrace,"uViewDirModel"),T[0],T[1],T[2]),f.uniform1f(f.getUniformLocation(this.progPathTrace,"uSunIntensity"),G.sunIntensity),f.uniform1f(f.getUniformLocation(this.progPathTrace,"uAmbientIntensity"),G.ambientIntensity),f.uniform1f(f.getUniformLocation(this.progPathTrace,"uMaxDomeDist"),G.maxDomeDist),f.uniform1f(f.getUniformLocation(this.progPathTrace,"uSunSoftness"),G.softShadows?G.sunSoftness:0),f.uniform1f(f.getUniformLocation(this.progPathTrace,"uGiStrength"),G.giStrength),f.uniform1f(f.getUniformLocation(this.progPathTrace,"uShadowDarkness"),G.shadowDarkness??1),f.uniform1f(f.getUniformLocation(this.progPathTrace,"uSpecStrength"),G.specularStrength),f.uniform3f(f.getUniformLocation(this.progPathTrace,"uGroundColor"),h[0],h[1],h[2]),f.uniform1f(f.getUniformLocation(this.progPathTrace,"uGroundReflectance"),f3),f.uniform1f(f.getUniformLocation(this.progPathTrace,"uGroundBounceRange"),G3),f.uniform1f(f.getUniformLocation(this.progPathTrace,"uGroundBounceStrength"),Math.max(0,Math.min(100,G.groundBounceStrength??100))/100),f.uniform1i(f.getUniformLocation(this.progPathTrace,"uBounces"),Math.max(1,Math.min(3,G.giBounces))),f.uniform1i(f.getUniformLocation(this.progPathTrace,"uSamplesPerPass"),i),f.uniform1i(f.getUniformLocation(this.progPathTrace,"uPassIndex"),P),f.uniform1i(f.getUniformLocation(this.progPathTrace,"uTotalSamples"),B),f.uniform1i(f.getUniformLocation(this.progPathTrace,"uAoMode"),2),f.uniform1i(f.getUniformLocation(this.progPathTrace,"uShadowMode"),0),f.uniform1i(f.getUniformLocation(this.progPathTrace,"uEmissiveGI"),1),f.uniform1i(f.getUniformLocation(this.progPathTrace,"uLightCount"),H.lightCount),f.uniform1i(f.getUniformLocation(this.progPathTrace,"uShadowDataPass"),v==="shadowOnly"?1:0),f.drawArrays(f.TRIANGLES,0,3),Y=k,P<K-1){if(f.flush(),D.onProgress)D.onProgress(Math.min(B,(P+1)*I),B);await new Promise((g)=>setTimeout(g,0))}}let z=performance.now()-b,x=performance.now(),c=v!=="shadowOnly"&&G.denoise,w=v!=="none"&&!c;if(c||w){let P=c?[1,2,4,8]:[1,2,4];f.useProgram(this.progDenoise),f.bindVertexArray(this.emptyVao),f.activeTexture(f.TEXTURE1),f.bindTexture(f.TEXTURE_2D,this.texPos),f.uniform1i(f.getUniformLocation(this.progDenoise,"uPosTex"),1),f.activeTexture(f.TEXTURE2),f.bindTexture(f.TEXTURE_2D,this.texNorm),f.uniform1i(f.getUniformLocation(this.progDenoise,"uNormTex"),2),f.activeTexture(f.TEXTURE3),f.bindTexture(f.TEXTURE_2D,this.texAlbedo),f.uniform1i(f.getUniformLocation(this.progDenoise,"uAlbedoTex"),3),f.uniform1i(f.getUniformLocation(this.progDenoise,"uGroundOnly"),w?1:0);for(let k of P){let d=1-Y;f.bindFramebuffer(f.FRAMEBUFFER,this.fboPing[d]),f.viewport(0,0,N,X),f.activeTexture(f.TEXTURE0),f.bindTexture(f.TEXTURE_2D,this.texPing[Y]),f.uniform1i(f.getUniformLocation(this.progDenoise,"uColorTex"),0),f.uniform1i(f.getUniformLocation(this.progDenoise,"uStepSize"),k),f.drawArrays(f.TRIANGLES,0,3),Y=d}}let y=performance.now()-x,e=performance.now();this.runPostPipeline(G,Y,N,X,q,O,v==="shadowOnly"),this.readbackToCanvas(this.fboOut1x,q,O,this.scratchCanvas1x,!0);let t=!1,f0=()=>{if(!t)this.readbackToCanvas(this.fboPostSS,N,X,this.scratchCanvasSS,!1),i0(this.scratchCanvasSS),t=!0;return this.scratchCanvasSS},G0=performance.now()-e,m=performance.now()-U,r=Math.round(N*X*0.55),o=G.aoMode==="ray"?G.giBounces:1;return{output:{canvas1x:this.scratchCanvas1x,getCanvasSS:f0,w1x:q,h1x:O,wSS:N,hSS:X,ss:V,fitScale:C.fitScale,stats:{bakeMs:m,gbufferMs:M,traceMs:z,denoiseMs:y,postMs:G0,faces:j.faceCount,spp:B,bounces:o,rayCountEst:r*B*(1+o),lightCount:H.lightCount,spriteW:q,spriteH:O,ss:V,renderer:"webgl2",cacheHit:D.yawDeg!==_0[0].yawDeg?1:0,cacheMiss:0}},denoisedPingIdx:Y}}dispose(){let $=this.gl;$.deleteProgram(this.progGBufVoxel),$.deleteProgram(this.progGBufGround),$.deleteProgram(this.progPathTrace),$.deleteProgram(this.progDenoise),$.deleteProgram(this.progPostTone),$.deleteProgram(this.progDownsample)}}function m0(){try{return new V0}catch($){return console.warn("VoxelPTRenderer unavailable, using CPU bake:",$),null}}var l0={sunIntensity:1.35,ambientIntensity:0.95,aoRays:16,shareSkyVis:!0,maxSupersample:3,sharpen:!0,gamma:1.15,sunAzimuth:180,sunElevation:30,ruinHeightRatio:0.34,wallRuinHeightRatio:0.22,ruinSpread:0.16,ruinScorch:0.35,floraCropVox:2,ruinVoxelPpv:0.3,ppvBuilding:1,ppvFlora:1,ppvCharacter:2,ppvShadow:0.5,framesUnit:4,framesStructure:2,framesFlora:4,phaseOffset:0};var d0={aoMode:"ray",shadowMode:"dome",maxDomeDist:18,softShadows:!0,sunSoftness:0.045,giBounces:2,giStrength:0.85,shadowDarkness:1,emissiveGI:!0,specularStrength:0.35,groundBounceStrength:100,denoise:!0,toneMap:"aces",aaFilter:"lanczos",renderer:"webgl2",voxelScale:1,v4UsePT:!1,v4RenderMode:"v4_fast",v4GreedyMesh:!0,ptBvhEnabled:!0,ptBvhSplit:"sah",ptBvhLeafSize:2,ptPack3Texels:!0,ptProgressive:!0,ptSppPerPass:4,ptQmcR2:!0,ptRussianRoulette:!0,ptAtrous:!0,ptShadowAnyHit:!0,ptMeshQuality:"full",gshadowPT:!0};globalThis.Battle2PT={createPTRenderer:m0,VoxelPTRenderer:V0,preparePTAsset:X0,computePTPose:q0,sunVectorFromAzEl:B0,computePTFrameBounds:Y0,fitPTFrame:E0,resolvePTGroundBounceColor:L0,PT_8_ANGLES:_0,DEFAULT_VOXEL_BAKE_SETTINGS:l0,DEFAULT_VOXEL_PT_BAKE_SETTINGS:d0};})();
+</script>
+<script>
+(() => {
+  const {
+    createPTRenderer,
+    preparePTAsset,
+    computePTPose,
+    sunVectorFromAzEl,
+    computePTFrameBounds,
+    fitPTFrame,
+    PT_8_ANGLES,
+    DEFAULT_VOXEL_BAKE_SETTINGS,
+    DEFAULT_VOXEL_PT_BAKE_SETTINGS,
+  } = window.Battle2PT;
+
+  const cross3 = (a,b) => [a[1]*b[2]-a[2]*b[1], a[2]*b[0]-a[0]*b[2], a[0]*b[1]-a[1]*b[0]];
+  const norm3 = (v) => { const l = Math.hypot(v[0],v[1],v[2]) || 1; return [v[0]/l, v[1]/l, v[2]/l]; };
+  function hexToRgb(hex, fb="#888888") {
+    const s = (typeof hex === "string" ? hex : "").trim();
+    const m = /^#([0-9a-fA-F]{6})$/.exec(s);
+    const v = parseInt(m ? m[1] : fb.replace("#",""), 16);
+    return [((v>>16)&255)/255, ((v>>8)&255)/255, (v&255)/255];
+  }
+  function shadeHex(hex, mul, add=0) {
+    const [r,g,b] = hexToRgb(hex);
+    return "#" + [r,g,b].map(c => Math.max(0, Math.min(255, Math.round((c*mul + add)*255))).toString(16).padStart(2,"0")).join("");
+  }
+  function mixHex(h1, h2, t) {
+    const a = hexToRgb(h1), b = hexToRgb(h2);
+    return "#" + [0,1,2].map(i => Math.max(0, Math.min(255, Math.round((a[i]*(1-t)+b[i]*t)*255))).toString(16).padStart(2,"0")).join("");
+  }
+  function mulberry32(seed) {
+    let t = seed >>> 0;
+    return () => {
+      t += 0x6d2b79f5;
+      let r = Math.imul(t ^ (t >>> 15), 1 | t);
+      r ^= r + Math.imul(r ^ (r >>> 7), 61 | r);
+      return ((r ^ (r >>> 14)) >>> 0) / 4294967296;
+    };
+  }
+  function hash3i(x, y, z, seed) {
+    let h = (x * 374761393 + y * 668265263 + z * 2147483647 + seed * 1597334677) | 0;
+    h = Math.imul(h ^ (h >>> 13), 1274126177);
+    return ((h ^ (h >>> 16)) >>> 0) / 4294967296;
+  }
+
+  // --- 24 Vegetation Sample Presets (Distilled from ProcThreeTree rules.js) ---
+  const TREE_PRESETS = {
+    'English Oak': {
+      slot: 'prop.flora.canopy|2', shape: 'oak', seed: 334, height: 6.4, radius: 0.36, flare: 0.72,
+      bend: 0.65, lean: 0.0, branches: 21, start: 0.24, spread: 0.62, lift: 0.52, twist: 0.75,
+      forks: 8, shoots: 4, droop: 0.12, density: 1.30, leafSize: 0.22, jagged: 0.45,
+      bark: '#796955', leaf: '#4e752d', tips: '#bdda58', grove: false
+    },
+    'Ancient Banyan': {
+      slot: 'prop.flora.spreading|4', shape: 'oak', seed: 842, height: 6.0, radius: 0.52, flare: 1.15,
+      bend: 0.52, lean: 0.02, branches: 18, start: 0.18, spread: 0.85, lift: 0.42, twist: 0.80,
+      forks: 9, shoots: 4, droop: 0.35, density: 1.35, leafSize: 0.24, jagged: 0.40,
+      bark: '#6e5c4a', leaf: '#3d6928', tips: '#96bf49', grove: false
+    },
+    'Blue Spruce': {
+      slot: 'prop.flora.tall|0', shape: 'conical', seed: 755, height: 7.2, radius: 0.28, flare: 0.55,
+      bend: 0.08, lean: 0.0, branches: 38, start: 0.10, spread: 0.28, lift: 0.16, twist: 0.35,
+      forks: 6, shoots: 4, droop: 0.28, density: 1.25, leafSize: 0.24, jagged: 0.35,
+      bark: '#6b5342', leaf: '#3f6e62', tips: '#9bc4aa', grove: false
+    },
+    'Siberian Fir': {
+      slot: 'prop.flora.tall|0', shape: 'conical', seed: 412, height: 7.8, radius: 0.24, flare: 0.45,
+      bend: 0.05, lean: 0.0, branches: 42, start: 0.12, spread: 0.22, lift: 0.14, twist: 0.25,
+      forks: 5, shoots: 4, droop: 0.38, density: 1.30, leafSize: 0.21, jagged: 0.30,
+      bark: '#5c493e', leaf: '#284d3e', tips: '#628f6c', grove: false
+    },
+    'Scots Pine': {
+      slot: 'prop.flora.tall|0', shape: 'pine', seed: 98, height: 7.0, radius: 0.31, flare: 0.55,
+      bend: 0.26, lean: 0.04, branches: 24, start: 0.42, spread: 0.46, lift: 0.26, twist: 0.55,
+      forks: 7, shoots: 4, droop: 0.10, density: 1.10, leafSize: 0.22, jagged: 0.40,
+      bark: '#9e623d', leaf: '#446a48', tips: '#93ab6c', grove: false
+    },
+    'Japanese Black Pine': {
+      slot: 'prop.flora.tall|0', shape: 'pine', seed: 1204, height: 5.4, radius: 0.34, flare: 0.70,
+      bend: 0.78, lean: 0.22, branches: 16, start: 0.32, spread: 0.64, lift: 0.24, twist: 0.85,
+      forks: 6, shoots: 4, droop: 0.08, density: 1.15, leafSize: 0.23, jagged: 0.45,
+      bark: '#59483f', leaf: '#2f5938', tips: '#6da358', grove: false
+    },
+    'Silver Birch': {
+      slot: 'prop.flora.tall|0', shape: 'oval', seed: 6132, height: 6.8, radius: 0.20, flare: 0.40,
+      bend: 0.24, lean: 0.05, branches: 19, start: 0.21, spread: 0.32, lift: 0.52, twist: 0.50,
+      forks: 7, shoots: 5, droop: 0.72, density: 1.20, leafSize: 0.16, jagged: 0.50,
+      bark: '#d5cdbc', leaf: '#6d9e38', tips: '#d4e866', grove: false
+    },
+    'Lombardy Poplar': {
+      slot: 'prop.flora.tall|0', shape: 'columnar', seed: 382, height: 7.6, radius: 0.24, flare: 0.45,
+      bend: 0.10, lean: 0.0, branches: 28, start: 0.12, spread: 0.16, lift: 0.86, twist: 0.28,
+      forks: 6, shoots: 4, droop: 0.04, density: 1.25, leafSize: 0.18, jagged: 0.35,
+      bark: '#6e6559', leaf: '#5c7d2e', tips: '#b8cf47', grove: false
+    },
+    'Weeping Willow': {
+      slot: 'prop.flora.spreading|4', shape: 'willow', seed: 137, height: 6.4, radius: 0.38, flare: 0.65,
+      bend: 0.45, lean: 0.0, branches: 18, start: 0.22, spread: 0.58, lift: 0.62, twist: 0.55,
+      forks: 7, shoots: 5, droop: 0.92, density: 1.25, leafSize: 0.20, jagged: 0.35,
+      bark: '#735741', leaf: '#5c7c32', tips: '#c7d46d', grove: false
+    },
+    'Cypress Swamp': {
+      slot: 'prop.flora.tall|0', shape: 'columnar', seed: 644, height: 7.2, radius: 0.44, flare: 1.35,
+      bend: 0.14, lean: 0.03, branches: 24, start: 0.28, spread: 0.36, lift: 0.38, twist: 0.45,
+      forks: 6, shoots: 4, droop: 0.34, density: 1.10, leafSize: 0.20, jagged: 0.45,
+      bark: '#635347', leaf: '#4b6b3a', tips: '#8ca65b', grove: false
+    },
+    'Flat-top Acacia': {
+      slot: 'prop.flora.canopy|2', shape: 'umbrella', seed: 365, height: 5.6, radius: 0.32, flare: 0.60,
+      bend: 0.62, lean: 0.04, branches: 14, start: 0.37, spread: 0.78, lift: 0.56, twist: 0.62,
+      forks: 8, shoots: 4, droop: 0.04, density: 0.95, leafSize: 0.24, jagged: 0.40,
+      bark: '#66513d', leaf: '#54742b', tips: '#bdcb4c', grove: false
+    },
+    'African Baobab': {
+      slot: 'prop.flora.canopy|2', shape: 'umbrella', seed: 901, height: 6.2, radius: 0.68, flare: 0.85,
+      bend: 0.18, lean: 0.0, branches: 12, start: 0.68, spread: 0.56, lift: 0.65, twist: 0.55,
+      forks: 7, shoots: 3, droop: 0.05, density: 0.90, leafSize: 0.22, jagged: 0.45,
+      bark: '#8a7362', leaf: '#5c7834', tips: '#a4bd53', grove: false
+    },
+    'Cherry Bloom': {
+      slot: 'prop.flora.bloom|1', shape: 'oak', seed: 984, height: 5.2, radius: 0.28, flare: 0.55,
+      bend: 0.58, lean: 0.03, branches: 16, start: 0.24, spread: 0.60, lift: 0.45, twist: 0.65,
+      forks: 7, shoots: 4, droop: 0.16, density: 1.20, leafSize: 0.23, jagged: 0.42,
+      bark: '#59463d', leaf: '#d46b8e', tips: '#ffc2d6', grove: false
+    },
+    'Jacaranda': {
+      slot: 'prop.flora.bloom|1', shape: 'oak', seed: 122, height: 5.8, radius: 0.31, flare: 0.55,
+      bend: 0.72, lean: 0.04, branches: 17, start: 0.26, spread: 0.66, lift: 0.48, twist: 0.70,
+      forks: 7, shoots: 4, droop: 0.14, density: 1.18, leafSize: 0.22, jagged: 0.45,
+      bark: '#6b5e54', leaf: '#6d4fa8', tips: '#b894ff', grove: false
+    },
+    'Golden Cassia': {
+      slot: 'prop.flora.bloom|1', shape: 'umbrella', seed: 477, height: 5.2, radius: 0.27, flare: 0.50,
+      bend: 0.48, lean: 0.05, branches: 15, start: 0.30, spread: 0.64, lift: 0.50, twist: 0.55,
+      forks: 7, shoots: 4, droop: 0.22, density: 1.25, leafSize: 0.23, jagged: 0.38,
+      bark: '#6e5c4a', leaf: '#c78c18', tips: '#ffe047', grove: false
+    },
+    'Japanese Maple': {
+      slot: 'prop.flora.bloom|1', shape: 'oak', seed: 261, height: 4.6, radius: 0.20, flare: 0.45,
+      bend: 0.72, lean: 0.04, branches: 15, start: 0.14, spread: 0.68, lift: 0.38, twist: 0.92,
+      forks: 7, shoots: 4, droop: 0.18, density: 1.15, leafSize: 0.22, jagged: 0.48,
+      bark: '#897065', leaf: '#9c2238', tips: '#fa5238', grove: false
+    },
+    'Ginkgo Autumn': {
+      slot: 'prop.flora.bloom|1', shape: 'oval', seed: 551, height: 6.0, radius: 0.28, flare: 0.50,
+      bend: 0.32, lean: 0.02, branches: 18, start: 0.22, spread: 0.44, lift: 0.58, twist: 0.48,
+      forks: 7, shoots: 4, droop: 0.08, density: 1.20, leafSize: 0.21, jagged: 0.42,
+      bark: '#7a6c5d', leaf: '#d49a1c', tips: '#ffdf4d', grove: false
+    },
+    'Coconut Palm': {
+      slot: 'prop.flora.bloom|1', shape: 'palm', seed: 784, height: 6.8, radius: 0.24, flare: 0.32,
+      bend: 0.72, lean: 0.18, branches: 16, start: 0.88, spread: 0.46, lift: 0.48, twist: 0.30,
+      forks: 2, shoots: 3, droop: 0.55, density: 1.10, leafSize: 0.26, jagged: 0.25,
+      bark: '#9c8061', leaf: '#477727', tips: '#b5cc48', grove: false
+    },
+    'Desert Date Palm': {
+      slot: 'prop.flora.bloom|1', shape: 'palm', seed: 309, height: 6.2, radius: 0.28, flare: 0.42,
+      bend: 0.22, lean: 0.04, branches: 20, start: 0.86, spread: 0.42, lift: 0.55, twist: 0.25,
+      forks: 2, shoots: 3, droop: 0.42, density: 1.20, leafSize: 0.24, jagged: 0.30,
+      bark: '#856b4d', leaf: '#537a38', tips: '#9fc265', grove: false
+    },
+    'Bamboo Grove': {
+      slot: 'prop.flora.stalks|5', shape: 'bamboo', seed: 711, height: 6.2, radius: 0.13, flare: 0.15,
+      bend: 0.42, lean: 0.08, branches: 21, start: 0.55, spread: 0.38, lift: 0.45, twist: 0.30,
+      forks: 4, shoots: 3, droop: 0.24, density: 1.05, leafSize: 0.18, jagged: 0.45,
+      bark: '#628c3e', leaf: '#4a7a2c', tips: '#a6d154', grove: false
+    },
+    'Desert Saguaro': {
+      slot: 'prop.flora.stalks|5', shape: 'bamboo', seed: 229, height: 5.4, radius: 0.25, flare: 0.20,
+      bend: 0.16, lean: 0.02, branches: 12, start: 0.45, spread: 0.25, lift: 0.70, twist: 0.15,
+      forks: 2, shoots: 0, droop: 0.0, density: 0.0, leafSize: 0.16, jagged: 0.20,
+      bark: '#4e7d3b', leaf: '#5e8f48', tips: '#9bc474', grove: false
+    },
+    'Flowering Shrub': {
+      slot: 'prop.flora.spreading|4', shape: 'shrub', seed: 188, height: 3.0, radius: 0.16, flare: 0.30,
+      bend: 0.55, lean: 0.0, branches: 16, start: 0.08, spread: 0.82, lift: 0.52, twist: 0.75,
+      forks: 6, shoots: 4, droop: 0.18, density: 1.35, leafSize: 0.22, jagged: 0.45,
+      bark: '#665242', leaf: '#497a32', tips: '#ff7aa8', grove: false
+    },
+    'Dead / Dry Snag': {
+      slot: 'prop.flora.dry|3', shape: 'oak', seed: 519, height: 5.8, radius: 0.32, flare: 0.75,
+      bend: 0.85, lean: 0.08, branches: 14, start: 0.26, spread: 0.56, lift: 0.48, twist: 1.05,
+      forks: 6, shoots: 3, droop: 0.10, density: 0.0, leafSize: 0.18, jagged: 0.50,
+      bark: '#6b6058', leaf: '#5c6142', tips: '#8f8964', grove: false
+    },
+    'Charred Burned Tree': {
+      slot: 'prop.flora.dry|3', shape: 'oak', seed: 993, height: 5.4, radius: 0.30, flare: 0.68,
+      bend: 0.65, lean: 0.10, branches: 11, start: 0.32, spread: 0.45, lift: 0.58, twist: 0.90,
+      forks: 5, shoots: 2, droop: 0.05, density: 0.0, leafSize: 0.15, jagged: 0.50,
+      bark: '#2e2a28', leaf: '#3d3733', tips: '#594e47', grove: false
+    }
+  };
+
+  // --- Voxel Tree Generator (ProcThreeTree Essence -> Battle2 Voxel Grid) ---
+  function generateVoxelTree(tp) {
+    const t0 = performance.now();
+    const stepM = tp.voxCm / 100; // default 0.10 m = 10 cm = 1 voxel
+    const maxVox = 180; // safely below Battle2 200-voxel prop limit
+
+    // Sparse voxel map: key = "x,y,z" -> { part: 'trunk'|'canopy', tone: '1'..'6' }
+    // Palette keys:
+    // '1': bark dark (crevices/base/roots), '2': bark mid, '3': bark light (upper/twigs)
+    // '4': leaf dark (underside/inner AO), '5': leaf mid, '6': leaf tips/highlight
+    const voxMap = new Map();
+    const setVox = (vx, vy, vz, part, tone) => {
+      if (vy < 0 || vy >= maxVox || Math.abs(vx) > 95 || Math.abs(vz) > 95) return;
+      const k = vx + ',' + vy + ',' + vz;
+      const prev = voxMap.get(k);
+      // Wood takes priority over canopy if overlapping at branch tips
+      if (prev && prev.part === 'trunk' && part === 'canopy') return;
+      voxMap.set(k, { vx, vy, vz, part, tone });
+    };
+
+    const stampSphere = (cx, cy, cz, rM, part, toneFn) => {
+      const rV = rM / stepM;
+      if (rV < 0.45) {
+        const vx = Math.round(cx / stepM), vy = Math.round(cy / stepM), vz = Math.round(cz / stepM);
+        setVox(vx, vy, vz, part, toneFn(vx, vy, vz, 0));
+        return;
+      }
+      const ir = Math.ceil(rV);
+      const gx0 = Math.round(cx / stepM), gy0 = Math.round(cy / stepM), gz0 = Math.round(cz / stepM);
+      const r2 = (rV + 0.35) * (rV + 0.35);
+      for (let dy = -ir; dy <= ir; dy++) {
+        const yy = gy0 + dy;
+        if (yy < 0) continue;
+        for (let dz = -ir; dz <= ir; dz++) {
+          for (let dx = -ir; dx <= ir; dx++) {
+            const d2 = dx * dx + dy * dy + dz * dz;
+            if (d2 <= r2) {
+              const vx = gx0 + dx, vz = gz0 + dz;
+              setVox(vx, yy, vz, part, toneFn(vx, yy, vz, Math.sqrt(d2) / Math.max(0.5, rV)));
+            }
+          }
+        }
+      }
+    };
+
+    const rasterTube = (pts, r0, r1, isTrunk, seed) => {
+      for (let s = 0; s < pts.length - 1; s++) {
+        const a = pts[s], b = pts[s + 1];
+        const segLen = Math.hypot(b[0]-a[0], b[1]-a[1], b[2]-a[2]);
+        const steps = Math.max(1, Math.ceil((segLen / stepM) * 1.6));
+        for (let k = 0; k <= steps; k++) {
+          const u = k / steps;
+          const tGlobal = (s + u) / (pts.length - 1);
+          const x = a[0] + (b[0] - a[0]) * u;
+          const y = a[1] + (b[1] - a[1]) * u;
+          const z = a[2] + (b[2] - a[2]) * u;
+          let rad = r0 + (r1 - r0) * tGlobal;
+          if (isTrunk && tGlobal < 0.25) {
+            rad *= 1 + tp.flare * 0.65 * Math.exp(-tGlobal * 18);
+          }
+          stampSphere(x, y, z, rad, 'trunk', (vx, vy, vz) => {
+            if (isTrunk && tGlobal < 0.18) return '1';
+            const n = hash3i(vx, vy, vz, seed);
+            if (tGlobal > 0.65 || !isTrunk) return n > 0.4 ? '3' : '2';
+            return n < 0.28 ? '1' : '2';
+          });
+        }
+      }
+    };
+
+    // Crown shape profile from ProcThreeTree grow.js
+    const crownProfile = (u, shape) => {
+      if (shape === 'conical') return Math.pow(1 - u, 0.82);
+      if (shape === 'pine') return Math.pow(1 - u, 0.42) * (0.72 + 0.30 * Math.sin(Math.PI * u));
+      if (shape === 'oval') return Math.pow(1 - u, 0.52) * (0.57 + 0.36 * Math.sin(Math.PI * u));
+      if (shape === 'columnar') return (0.45 + 0.30 * Math.sin(Math.PI * u)) * Math.pow(1 - u, 0.35);
+      if (shape === 'umbrella') return 1.0 - 0.47 * u;
+      if (shape === 'willow') return 1.0 - 0.58 * u;
+      if (shape === 'palm') return 0.9 + 0.2 * u;
+      // oak default
+      return Math.pow(1 - u, 0.43) * (0.99 + 0.195 * Math.sin(Math.PI * u));
+    };
+
+    const samplePoly = (pts, t) => {
+      const x = Math.max(0, Math.min(1, t)) * (pts.length - 1);
+      const i = Math.min(pts.length - 2, Math.floor(x));
+      const f = x - i;
+      return [
+        pts[i][0] + (pts[i+1][0] - pts[i][0]) * f,
+        pts[i][1] + (pts[i+1][1] - pts[i][1]) * f,
+        pts[i][2] + (pts[i+1][2] - pts[i][2]) * f,
+      ];
+    };
+
+    const buildLimbPoints = (origin, delta, segs, level, arch, droopAmt, rng) => {
+      const len = Math.hypot(delta[0], delta[1], delta[2]) || 0.01;
+      const phase = rng() * Math.PI * 2;
+      const rough = tp.twist * (level === 0 ? 0.025 : 0.085);
+      const dir = [delta[0]/len, delta[1]/len, delta[2]/len];
+      let lat = cross3(dir, [0, 1, 0]);
+      if (Math.hypot(lat[0], lat[1], lat[2]) < 1e-4) lat = [1, 0, 0];
+      else lat = norm3(lat);
+
+      const pts = [origin.slice()];
+      for (let i = 1; i <= segs; i++) {
+        const t = i / segs;
+        const pt = [origin[0] + delta[0]*t, origin[1] + delta[1]*t, origin[2] + delta[2]*t];
+        pt[1] += len * arch * Math.sin(t * Math.PI) - len * droopAmt * t * t;
+        const sway = len * rough * (Math.sin(5 * t + phase) - Math.sin(phase)) * 0.65;
+        pt[0] += lat[0] * sway; pt[1] += lat[1] * sway; pt[2] += lat[2] * sway;
+        if (level === 0) {
+          const b = len * tp.bend * 0.098 * t;
+          pt[0] += Math.cos(phase + 6 * t) * b;
+          pt[2] += Math.sin(phase + 6 * t) * b;
+        }
+        const jit = (level ? 1 : tp.bend) * len * rough * 0.30;
+        pt[0] += (rng()*2 - 1) * jit;
+        pt[1] += (rng()*2 - 1) * jit * 0.45;
+        pt[2] += (rng()*2 - 1) * jit;
+        pts.push(pt);
+      }
+      // Laplacian smooth (ProcThreeTree pathSmooth)
+      const prev = pts.map(p => p.slice());
+      for (let i = 1; i < segs; i++) {
+        pts[i][0] = prev[i][0]*0.5 + (prev[i-1][0] + prev[i+1][0])*0.25;
+        pts[i][1] = prev[i][1]*0.5 + (prev[i-1][1] + prev[i+1][1])*0.25;
+        pts[i][2] = prev[i][2]*0.5 + (prev[i-1][2] + prev[i+1][2])*0.25;
+      }
+      return pts;
+    };
+
+    // Place a jagged voxel foliage cluster (NO smooth lollipop spheres!)
+    const placeFoliageCluster = (cx, cy, cz, radiusM, seed, isWillow, isPalm) => {
+      if (tp.density <= 0.01) return;
+      const rV = Math.max(1.2, (radiusM * (0.75 + 0.35 * Math.sqrt(tp.density))) / stepM);
+      const rx = isPalm ? rV * 1.4 : isWillow ? rV * 0.72 : rV * 1.25;
+      const ry = isPalm ? rV * 0.42 : isWillow ? rV * 1.55 : rV * 0.68;
+      const rz = isPalm ? rV * 1.4 : isWillow ? rV * 0.72 : rV * 1.25;
+      const irx = Math.ceil(rx), iry = Math.ceil(ry), irz = Math.ceil(rz);
+      const gx0 = Math.round(cx / stepM), gy0 = Math.round(cy / stepM), gz0 = Math.round(cz / stepM);
+
+      for (let dy = -iry; dy <= iry; dy++) {
+        const yy = gy0 + dy;
+        if (yy < 1) continue;
+        for (let dz = -irz; dz <= irz; dz++) {
+          for (let dx = -irx; dx <= irx; dx++) {
+            const nx = dx / rx, ny = dy / ry, nz = dz / rz;
+            const dist = nx*nx + ny*ny + nz*nz;
+            const n = hash3i(gx0 + dx, yy, gz0 + dz, seed);
+            // Jagged shell: outer voxels eroded by noise
+            const edgeCut = 1.05 - tp.jagged * 0.45 * n;
+            if (dist > edgeCut) continue;
+            if (dist > 0.55 && n < tp.jagged * 0.32) continue;
+            const tone = ny > 0.28 || (n > 0.78 && ny >= 0) ? '6' : (ny < -0.25 || dist < 0.35) ? '4' : '5';
+            setVox(gx0 + dx, yy, gz0 + dz, 'canopy', tone);
+          }
+        }
+      }
+    };
+
+    const growSingleTree = (ox, oz, scaleH, seedOffset) => {
+      const rng = mulberry32(tp.seed + seedOffset);
+      const leafRng = mulberry32(tp.seed + seedOffset + 893);
+      const r = () => rng() * 2 - 1;
+      const h = tp.height * scaleH;
+      const rad0 = tp.radius * Math.pow(scaleH, 0.85);
+      const isSpruce = tp.shape === 'conical';
+      const isPine = tp.shape === 'pine';
+      const isWillow = tp.shape === 'willow';
+      const isUmbrella = tp.shape === 'umbrella';
+      const isPalm = tp.shape === 'palm';
+      const isBamboo = tp.shape === 'bamboo';
+      const isShrub = tp.shape === 'shrub';
+
+      if (isBamboo) {
+        const nStalks = Math.max(3, Math.round(tp.branches / 3));
+        const hasLeaves = tp.density > 0.01;
+        for (let s = 0; s < nStalks; s++) {
+          const ang = s * 2.39996 + r() * 0.4;
+          const dist = s === 0 ? 0 : rad0 * (1.8 + 4.5 * rng());
+          const sx = ox + Math.cos(ang) * dist, sz = oz + Math.sin(ang) * dist;
+          const sh = h * (0.72 + 0.35 * rng());
+          const sRad = Math.max(stepM * 0.45, rad0 * (0.75 + 0.35 * rng()));
+          const sDelta = [Math.cos(ang) * sh * tp.spread * 0.25 + sh * tp.lean, sh, Math.sin(ang) * sh * tp.spread * 0.25];
+          const sPts = buildLimbPoints([sx, 0, sz], sDelta, 14, 0, 0.06 * tp.bend, 0, rng);
+          rasterTube(sPts, sRad, sRad * (hasLeaves ? 0.45 : 0.82), true, tp.seed + seedOffset + s * 29);
+          if (hasLeaves) {
+            const nTwigs = Math.max(2, tp.forks);
+            for (let k = 0; k < nTwigs; k++) {
+              const tNode = 0.58 + 0.40 * (k / Math.max(1, nTwigs - 1));
+              const node = samplePoly(sPts, tNode);
+              const tAng = ang + (k % 2 ? 1 : -1) * (0.9 + r() * 0.6);
+              const tLen = sh * 0.14 * (0.7 + 0.4 * rng());
+              const tPts = buildLimbPoints(node, [Math.cos(tAng) * tLen, tLen * 0.4, Math.sin(tAng) * tLen], 3, 2, 0.08, tp.droop * 0.4, rng);
+              rasterTube(tPts, stepM * 0.35, stepM * 0.25, true, tp.seed + s * 97 + k);
+              const tip = tPts[tPts.length - 1];
+              placeFoliageCluster(tip[0], tip[1], tip[2], tp.leafSize * scaleH * 1.15, tp.seed + s * 503 + k, false, false);
+            }
+          } else if (s % 2 === 0) {
+            // Cactus-style upward arms
+            for (const side of [-1, 1]) {
+              if (rng() < 0.35) continue;
+              const armBase = samplePoly(sPts, 0.42 + 0.22 * rng());
+              const armAng = ang + side * 1.4;
+              const armReach = sh * 0.18;
+              const mid = [armBase[0] + Math.cos(armAng) * armReach, armBase[1] + armReach * 0.3, armBase[2] + Math.sin(armAng) * armReach];
+              const top = [mid[0], mid[1] + sh * (0.18 + 0.14 * rng()), mid[2]];
+              rasterTube([armBase, mid, top], sRad * 0.72, sRad * 0.65, true, tp.seed + s * 41 + side);
+            }
+          }
+        }
+        return;
+      }
+
+      // 1. Trunk (Level 0)
+      const trunkDelta = [h * tp.lean, h * (isPalm ? 0.94 : isShrub ? 0.55 : 0.96), h * tp.lean * 0.35];
+      const trunkPts = buildLimbPoints([ox, 0, oz], trunkDelta, 18, 0, isPalm ? 0.14 : 0, 0, rng);
+      const trunkTipRad = isPalm ? rad0 * 0.48 : Math.max(stepM * 0.45, rad0 * 0.08);
+      rasterTube(trunkPts, rad0, trunkTipRad, true, tp.seed + seedOffset);
+
+      // 2. Root Spurs (Level 1 at base)
+      const rootCount = isPalm ? 0 : Math.max(4, Math.round(5 + tp.flare * 3));
+      for (let a = 0; a < rootCount; a++) {
+        const ang = ((a + 0.18 * r()) * Math.PI * 2) / rootCount;
+        const rLen = rad0 * (1.8 + tp.flare * 1.1 + r() * 0.35);
+        const rBase = samplePoly(trunkPts, 0.02 + 0.02 * rng());
+        const rDelta = [Math.cos(ang) * rLen, -rad0 * 0.55, Math.sin(ang) * rLen];
+        const rPts = buildLimbPoints(rBase, rDelta, 5, 1, -0.05, 0, rng);
+        rasterTube(rPts, rad0 * (0.28 + tp.flare * 0.18), stepM * 0.4, true, tp.seed + a * 17);
+      }
+
+      // 3. Primary Branches (Level 1)
+      const phase0 = rng() * Math.PI * 2;
+      const nBranches = Math.max(3, Math.round(tp.branches * (scaleH < 0.85 ? 0.8 : 1)));
+      for (let i = 0; i < nBranches; i++) {
+        const u = nBranches > 1 ? i / (nBranches - 1) : 1;
+        const a = phase0 + i * 2.39996 + r() * 0.28 * tp.twist;
+
+        if (isPalm) {
+          // Palm fronds radiate from crown apex
+          const base = samplePoly(trunkPts, 0.90 + 0.08 * u);
+          const tier = i % 3;
+          const reach = h * tp.spread * (0.72 + 0.22 * rng());
+          const rise = h * (0.18 - tier * 0.11 + 0.08 * r());
+          const frondDelta = [Math.cos(a) * reach, rise, Math.sin(a) * reach];
+          const frondPts = buildLimbPoints(base, frondDelta, 9, 1, 0.26, tp.droop * 0.65, rng);
+          rasterTube(frondPts, rad0 * 0.18, stepM * 0.35, true, tp.seed + i * 31);
+          if (tp.density > 0.01) {
+            for (let k = 2; k < frondPts.length; k++) {
+              const p = frondPts[k];
+              placeFoliageCluster(p[0], p[1] - stepM * 0.5, p[2], tp.leafSize * scaleH * 1.15, tp.seed + i * 100 + k, false, true);
+            }
+          }
+          continue;
+        }
+
+        const tier = isPine ? (Math.floor(u * 5) + 0.45 + 0.15 * r()) / 5 : u;
+        const tAttach = tp.start + (0.97 - tp.start) * (isPine ? u + (tier - u) * 0.3 : u);
+        const base = samplePoly(trunkPts, tAttach);
+        const prof = crownProfile(u, tp.shape);
+        let reach = h * tp.spread * prof * (0.85 + 0.28 * r());
+        if (isSpruce) reach = Math.min(reach, 0.02 * h + 0.55 * (h - base[1]));
+        let rise = isSpruce
+          ? h * (0.02 + (tp.lift - 0.14) * 0.18 + 0.025 * r())
+          : isUmbrella
+            ? (h * 0.88 - base[1]) * (0.75 + 0.2 * tp.lift + 0.1 * r())
+            : (h - base[1]) * (tp.lift * (0.62 + 0.32 * u) + 0.12 * u + 0.11 * r());
+
+        const bDelta = [Math.cos(a) * reach * (isUmbrella ? 0.95 : 0.78), rise * (isUmbrella ? 0.95 : 0.82), Math.sin(a) * reach * (isUmbrella ? 0.95 : 0.78)];
+        const bLen = Math.hypot(bDelta[0], bDelta[1], bDelta[2]);
+        const bRad = Math.max(stepM * 0.42, rad0 * (0.46 - 0.38 * u) * (isSpruce ? 0.5 : 1));
+        const bArch = isWillow ? 0.22 : isUmbrella ? 0.11 : isSpruce ? -0.08 : 0.05 + 0.06 * r();
+        const bPts = buildLimbPoints(base, bDelta, 8, 1, bArch, isSpruce ? tp.droop * 0.3 : 0, rng);
+        rasterTube(bPts, bRad, Math.max(stepM * 0.35, bRad * 0.18), true, tp.seed + i * 43);
+
+        // 4. Secondary Forks (Level 2)
+        const nForks = Math.max(1, tp.forks);
+        for (let f = 0; f < nForks; f++) {
+          const v = (f + 0.5 + r() * 0.25) / nForks;
+          const tFork = 0.28 + 0.70 * v;
+          const anchor = samplePoly(bPts, tFork);
+          const phi = a + (f % 2 === 0 ? -1 : 1) * (f === nForks - 1 ? 0.15 : 0.45 + (1 - v) * 0.95 + r() * 0.25);
+          const ext = Math.max(h * 0.06, bLen * (0.24 + 0.18 * (1 - v))) * (0.9 + 0.25 * r());
+          let fRise = isSpruce ? ext * (0.12 + 0.16 * r()) : isUmbrella ? (h * 0.92 - anchor[1]) * 0.65 : ext * (0.35 + tp.lift * 0.55 + 0.3 * r());
+          if (isWillow) fRise = ext * (0.28 + 0.35 * r());
+
+          const fDelta = [Math.cos(phi) * ext * 0.85, fRise, Math.sin(phi) * ext * 0.85];
+          const fRad = Math.max(stepM * 0.35, bRad * (0.48 - 0.24 * v));
+          const fPts = buildLimbPoints(anchor, fDelta, 5, 2, isWillow ? 0.18 : 0.02, 0, rng);
+          rasterTube(fPts, fRad, Math.max(stepM * 0.3, fRad * 0.35), true, tp.seed + i * 97 + f);
+
+          // 5. Terminal Shoots (Level 3) + Foliage Clusters
+          const nShoots = Math.max(0, tp.shoots);
+          if (nShoots === 0) {
+            const tip = fPts[fPts.length - 1];
+            placeFoliageCluster(tip[0], tip[1], tip[2], tp.leafSize * scaleH * 1.4, tp.seed + i * 1000 + f, isWillow, false);
+          } else {
+            for (let m = 0; m < nShoots; m++) {
+              const q = (m + 0.6 + r() * 0.2) / nShoots;
+              const sOrig = samplePoly(fPts, 0.3 + 0.7 * q);
+              const sAng = phi + (m % 2 ? -1 : 1) * (0.85 + r() * 0.65);
+              const sLen = Math.max(h * 0.05, ext * 0.42) * (0.85 + 0.35 * r());
+              let sY = isWillow
+                ? -Math.min(sOrig[1] * 0.75, h * tp.droop * (0.14 + 0.24 * leafRng()))
+                : sLen * (0.35 + 0.5 * r() - tp.droop * 1.2);
+              const sDelta = [Math.cos(sAng) * sLen * (isWillow ? 0.48 : 0.85), sY, Math.sin(sAng) * sLen * (isWillow ? 0.48 : 0.85)];
+              const sPts = buildLimbPoints(sOrig, sDelta, 3, 3, isWillow ? 0.04 : 0.12, isWillow ? 0.2 : 0, rng);
+              rasterTube(sPts, Math.max(stepM * 0.3, fRad * 0.35), stepM * 0.28, true, tp.seed + i * 313 + f * 17 + m);
+
+              const tip = sPts[sPts.length - 1];
+              placeFoliageCluster(tip[0], tip[1], tip[2], tp.leafSize * scaleH * (1.15 + 0.35 * leafRng()), tp.seed + i * 1009 + f * 41 + m, isWillow, false);
+            }
+          }
+        }
+      }
+    };
+
+    if (tp.grove) {
+      growSingleTree(0, 0, 1.0, 0);
+      const rG = mulberry32(tp.seed + 777);
+      const d1 = tp.height * 0.26, a1 = rG() * Math.PI * 2;
+      growSingleTree(Math.cos(a1) * d1, Math.sin(a1) * d1, 0.74, 101);
+      const d2 = tp.height * 0.28, a2 = a1 + 2.2 + rG() * 0.8;
+      growSingleTree(Math.cos(a2) * d2, Math.sin(a2) * d2, 0.64, 202);
+    } else {
+      growSingleTree(0, 0, 1.0, 0);
+    }
+
+    // Build Battle2 Palette (no '0' key!)
+    const palette = {
+      '1': shadeHex(tp.bark, 0.70),
+      '2': tp.bark,
+      '3': shadeHex(tp.bark, 1.18, 0.03),
+      '4': shadeHex(tp.leaf, 0.66),
+      '5': tp.leaf,
+      '6': mixHex(tp.leaf, tp.tips, 0.68),
+    };
+
+    // Split into Battle2 parts: 'trunk' and 'canopy'
+    const packPart = (name, parentName, list, customPivot) => {
+      if (!list.length) return null;
+      let mnX=Infinity, mxX=-Infinity, mnY=Infinity, mxY=-Infinity, mnZ=Infinity, mxZ=-Infinity;
+      for (const v of list) {
+        if(v.vx<mnX)mnX=v.vx; if(v.vx>mxX)mxX=v.vx;
+        if(v.vy<mnY)mnY=v.vy; if(v.vy>mxY)mxY=v.vy;
+        if(v.vz<mnZ)mnZ=v.vz; if(v.vz>mxZ)mxZ=v.vz;
+      }
+      const sx = mxX - mnX + 1, sy = mxY - mnY + 1, sz = mxZ - mnZ + 1;
+      const grid = new Array(sy).fill(null).map(() => new Array(sz * sx).fill('0'));
+      for (const v of list) {
+        grid[v.vy - mnY][(v.vz - mnZ) * sx + (v.vx - mnX)] = v.tone;
+      }
+      const layers = grid.map(row => row.join(''));
+      const pivot = customPivot || [Math.round((mnX + mxX) * 0.5), mnY, Math.round((mnZ + mxZ) * 0.5)];
+      return { size: [sx, sy, sz], pivot, offset: [mnX, mnY, mnZ], parent: parentName, layers };
+    };
+
+    const trunkList = [], canopyList = [];
+    for (const v of voxMap.values()) {
+      if (v.part === 'trunk') trunkList.push(v);
+      else canopyList.push(v);
+    }
+
+    const parts = {};
+    const trunkPart = packPart('trunk', '', trunkList, [0, 0, 0]);
+    if (trunkPart) parts.trunk = trunkPart;
+    const canopyPart = packPart('canopy', trunkPart ? 'trunk' : '', canopyList, null);
+    if (canopyPart) parts.canopy = canopyPart;
+
+    // 2-frame basic wind sway ('rest') tailored per tree archetype
+    const swayPart = parts.canopy ? 'canopy' : 'trunk';
+    const swayTracks = (() => {
+      if (tp.density <= 0.01) return [[0,[0,0,0]], [0.5,[0.3,0,0.8]], [1,[0,0,0]]];
+      if (tp.shape === 'conical' || tp.shape === 'pine' || tp.shape === 'columnar')
+        return [[0,[0,0,0]], [0.5,[0.5,0.2,1.6]], [1,[0,0,0]]];
+      if (tp.shape === 'willow' || tp.shape === 'oval')
+        return [[0,[0,0,0]], [0.5,[1.2,0.6,3.0]], [1,[0,0,0]]];
+      if (tp.shape === 'palm')
+        return [[0,[0,0,0]], [0.5,[1.8,0.5,2.8]], [1,[0,0,0]]];
+      if (tp.shape === 'bamboo')
+        return [[0,[0,0,0]], [0.5,[1.4,0.3,3.2]], [1,[0,0,0]]];
+      if (tp.shape === 'shrub')
+        return [[0,[0,0,0]], [0.5,[0.6,0.6,1.6]], [1,[0,0,0]]];
+      return [[0,[0,0,0]], [0.5,[0.7,0.4,2.0]], [1,[0,0,0]]];
+    })();
+    const animations = {
+      rest: {
+        duration: 2.4,
+        loop: true,
+        tracks: { [swayPart]: swayTracks }
+      }
+    };
+
+    const elapsedMs = performance.now() - t0;
+    return {
+      name: 'proc_tree_' + tp.seed,
+      rig: 'fk',
+      voxelCm: tp.voxCm,
+      voxelCount: voxMap.size,
+      genMs: elapsedMs,
+      palette,
+      parts,
+      animations
+    };
+  }
+
+
+
+  function getVoxBounds(vox) {
+    let mnX=Infinity,mxX=-Infinity,mnY=Infinity,mxY=-Infinity,mnZ=Infinity,mxZ=-Infinity;
+    for (const p of Object.values(vox.parts||{})) {
+      const [sx,sy,sz]=p.size,[ox,oy,oz]=p.offset;
+      if(sx<=0||sy<=0||sz<=0) continue;
+      if(ox<mnX)mnX=ox; if(ox+sx-1>mxX)mxX=ox+sx-1;
+      if(oy<mnY)mnY=oy; if(oy+sy-1>mxY)mxY=oy+sy-1;
+      if(oz<mnZ)mnZ=oz; if(oz+sz-1>mxZ)mxZ=oz+sz-1;
+    }
+    return { mnX,mxX,mnY,mxY,mnZ,mxZ,valid:Number.isFinite(mnX) };
+  }
+
+  const $ = (id) => document.getElementById(id);
+  const PREFS_KEY = "voxeltree_ingame_pt_prefs_v2";
+  const loadPrefs = () => { try { const r=localStorage.getItem(PREFS_KEY); return r?JSON.parse(r):{}; } catch { return {}; } };
+  const P = loadPrefs() || {};
+
+  const DEFAULT_SETTINGS = Object.assign({}, DEFAULT_VOXEL_BAKE_SETTINGS, DEFAULT_VOXEL_PT_BAKE_SETTINGS, {
+    sunAzimuth: 345,
+    sunElevation: 55,
+    aoRays: 8,
+    maxSupersample: 2,
+    ppvFlora: 1.0,
+    ppvShadow: 0.5,
+    renderLayer: "3panel",
+    mode11: false,
+  });
+
+  const state = {
+    presetName: P.presetName && TREE_PRESETS[P.presetName] ? P.presetName : "English Oak",
+    tree: Object.assign({}, TREE_PRESETS["English Oak"], { voxCm: 10 }, P.tree || {}),
+    settings: Object.assign({}, DEFAULT_SETTINGS, P.settings || {}),
+    angleIdx: typeof P.angleIdx === "number" ? Math.max(0, Math.min(PT_8_ANGLES.length - 1, Math.round(P.angleIdx))) : 0,
+    frameIdx: 0,
+    playing: false,
+    bg: P.bg && ["cream","light","dark","alpha"].includes(P.bg) ? P.bg : "cream",
+    zoom: 1,
+    pan: { x: 0, y: 0 },
+    voxelAsset: null,
+    spriteCv: null,
+    panelCvs: null,
+    gen: 0,
+  };
+  const savePrefs = () => {
+    try {
+      localStorage.setItem(PREFS_KEY, JSON.stringify({
+        presetName: state.presetName, tree: state.tree, settings: state.settings, angleIdx: state.angleIdx, bg: state.bg
+      }));
+    } catch {}
+  };
+
+  const ptRenderer = createPTRenderer();
+  if (!ptRenderer) {
+    $("renderMeta").textContent = "WebGL2 tidak tersedia untuk VoxelPTRenderer.";
+  }
+
+  function syncTreeInputs() {
+    const t = state.tree;
+    $("presetSel").value = state.presetName;
+    $("seedInput").value = t.seed;
+    $("shapeSel").value = t.shape;
+    $("slotSel").value = t.slot || "prop.flora.canopy|2";
+    document.querySelectorAll("#groveRow button").forEach(b => b.classList.toggle("on", (b.dataset.grove === "1") === !!t.grove));
+
+    const setR = (id, vid, val, fmt) => { $(id).value = val; $(vid).textContent = fmt(val); };
+    setR("tHRange", "tHVal", t.height, v => v.toFixed(1) + " m");
+    setR("tRadRange", "tRadVal", t.radius, v => v.toFixed(2) + " m");
+    setR("tFlareRange", "tFlareVal", t.flare, v => v.toFixed(2));
+    setR("tBendRange", "tBendVal", t.bend, v => v.toFixed(2));
+    setR("tLeanRange", "tLeanVal", t.lean, v => v.toFixed(2));
+    setR("tBrRange", "tBrVal", t.branches, v => String(v));
+    setR("tStartRange", "tStartVal", t.start, v => v.toFixed(2));
+    setR("tSprRange", "tSprVal", t.spread, v => v.toFixed(2));
+    setR("tLiftRange", "tLiftVal", t.lift, v => v.toFixed(2));
+    setR("tTwRange", "tTwVal", t.twist, v => v.toFixed(2));
+    setR("tFkRange", "tFkVal", t.forks, v => String(v));
+    setR("tShRange", "tShVal", t.shoots, v => String(v));
+    setR("tDrpRange", "tDrpVal", t.droop, v => v.toFixed(2));
+    setR("tDenRange", "tDenVal", t.density, v => v.toFixed(2));
+    setR("tLszRange", "tLszVal", t.leafSize, v => v.toFixed(2));
+    setR("tJagRange", "tJagVal", t.jagged, v => v.toFixed(2));
+    setR("voxCmRange", "voxCmVal", t.voxCm, v => v.toFixed(1) + " cm");
+    $("colBark").value = t.bark;
+    $("colLeaf").value = t.leaf;
+    $("colTips").value = t.tips;
+  }
+
+  function rebuildTree() {
+    const vox = generateVoxelTree(state.tree);
+    state.voxelAsset = vox;
+    const b = getVoxBounds(vox);
+    const gx = b.valid ? (b.mxX - b.mnX + 1) : 0;
+    const gy = b.valid ? (b.mxY - b.mnY + 1) : 0;
+    const gz = b.valid ? (b.mxZ - b.mnZ + 1) : 0;
+    $("voxCountLbl").textContent = vox.voxelCount.toLocaleString("id-ID") + " vox";
+    $("voxGridLbl").textContent = gx + "×" + gy + "×" + gz + " (H " + gy + "/96)";
+    $("voxPalLbl").textContent = Object.keys(vox.palette).length + " warna";
+    $("voxSaveLbl").textContent = Object.keys(vox.parts).length + " part (trunk+canopy)";
+    $("genMsLbl").textContent = vox.genMs.toFixed(1) + " ms";
+
+    const nt = $("voxNotice");
+    if (gy > 96) {
+      nt.textContent = "Peringatan Battle2: Tinggi " + gy + " vox > maxHeight 96 (boleh untuk pohon raksasa, atau turunkan Tinggi/naikkan cm).";
+      nt.className = "notice warn";
+      nt.style.display = "block";
+    } else {
+      nt.style.display = "none";
+    }
+  }
+
+  function cloneCanvas(src) {
+    const c = document.createElement("canvas");
+    c.width = src.width; c.height = src.height;
+    c.getContext("2d").drawImage(src, 0, 0);
+    return c;
+  }
+
+  function drawView() {
+    const cv = $("viewCv"), rect = cv.getBoundingClientRect(), dpr = Math.min(2, window.devicePixelRatio || 1);
+    const w = Math.max(100, Math.round(rect.width * dpr)), h = Math.max(100, Math.round(rect.height * dpr));
+    if (cv.width !== w || cv.height !== h) { cv.width = w; cv.height = h; }
+    const ctx = cv.getContext("2d"); ctx.clearRect(0,0,w,h);
+    ctx.save(); ctx.imageSmoothingEnabled = state.settings.mode11 ? false : true; ctx.imageSmoothingQuality = "high";
+    if (state.settings.renderLayer === "3panel" && state.panelCvs) {
+      const { aset, gshadow, komposit } = state.panelCvs;
+      const items = [["ASET", aset], ["GSHADOW", gshadow], ["KOMPOSIT", komposit]];
+      const cellW = w / 3;
+      const refH = Math.max(1, komposit ? komposit.height : 100);
+      const sc = (Math.min(cellW * 0.85, h * 0.68) / refH) * state.zoom;
+      ctx.font = Math.round(11 * dpr) + "px ui-monospace, monospace";
+      ctx.textAlign = "center";
+      ctx.fillStyle = state.bg === "dark" ? "#9aa3b5" : "#6c6354";
+      items.forEach(([lbl, src], idx) => {
+        if (!src) return;
+        const cx = cellW * (idx + 0.5) + state.pan.x * dpr;
+        const cy = h * 0.5 + state.pan.y * dpr;
+        const dw = komposit.width * sc, dh = komposit.height * sc;
+        ctx.fillText(lbl, cx, cy - dh * 0.5 - 10 * dpr);
+        ctx.drawImage(src, cx - dw * 0.5, cy - dh * 0.5, dw, dh);
+      });
+    } else {
+      const src = state.spriteCv; if (!src) { ctx.restore(); return; }
+      const sc = (Math.min(w,h)*0.76 / Math.max(1,src.height)) * state.zoom;
+      const dw = src.width*sc, dh = src.height*sc, dx = w*0.5 - dw*0.5 + state.pan.x*dpr, dy = h*0.5 - dh*0.5 + state.pan.y*dpr;
+      ctx.imageSmoothingEnabled = state.settings.mode11 ? false : (sc < 1.3);
+      ctx.drawImage(src, dx, dy, dw, dh);
+    }
+    ctx.restore();
+  }
+
+  function cropShadowFromCombined(komCv, asetCv) {
+    const w = komCv.width, h = komCv.height;
+    const c = document.createElement("canvas"); c.width = w; c.height = h;
+    const ctx = c.getContext("2d");
+    ctx.drawImage(komCv, 0, 0);
+    // Cut out the asset silhouette from the combined PT render (same as in-game bake)
+    ctx.globalCompositeOperation = "destination-out";
+    ctx.drawImage(asetCv, 0, 0);
+    ctx.globalCompositeOperation = "source-over";
+    return c;
+  }
+
+  let renderTimer = 0;
+  function scheduleRender(immediate=false) {
+    window.clearTimeout(renderTimer);
+    renderTimer = window.setTimeout(async () => {
+      if (!ptRenderer || !state.voxelAsset) return;
+      const g = ++state.gen;
+      const yawDeg = PT_8_ANGLES[state.angleIdx].yawDeg;
+      const dur = (state.voxelAsset.animations.rest && state.voxelAsset.animations.rest.duration) || 2.4;
+      const timeSec = (state.frameIdx / 2) * dur;
+      const floraScale = state.settings.mode11 ? 1 : (state.settings.ppvFlora || 1);
+      const baseSettings = Object.assign({}, state.settings, { voxelScale: floraScale });
+      const layer = state.settings.renderLayer || "3panel";
+
+      try {
+        let outRes;
+        if (layer === "3panel" || layer === "gshadow") {
+          const prepared = preparePTAsset(state.voxelAsset);
+          const posed = computePTPose(prepared, "rest", timeSec, yawDeg);
+          const sunVec = sunVectorFromAzEl(baseSettings.sunAzimuth, baseSettings.sunElevation);
+          const bounds = computePTFrameBounds(posed, sunVec, baseSettings.maxDomeDist, baseSettings.sunSoftness, true);
+          const sharedFrame = Object.assign({}, bounds, fitPTFrame(bounds, 768, 768, floraScale), { margin: 2 });
+
+          const rA = await ptRenderer.bake(state.voxelAsset, { yawDeg, frame: state.frameIdx, animName: "rest", viewW: 768, viewH: 768, timeSec, frameOverride: sharedFrame, settings: baseSettings, groundShadowMode: "none", shouldCancel: () => state.gen !== g });
+          if (state.gen !== g) return;
+          const asetCv = cloneCanvas(rA.output.canvas1x);
+
+          const rK = await ptRenderer.bake(state.voxelAsset, { yawDeg, frame: state.frameIdx, animName: "rest", viewW: 768, viewH: 768, timeSec, frameOverride: sharedFrame, settings: baseSettings, groundShadowMode: "combined", shouldCancel: () => state.gen !== g });
+          if (state.gen !== g) return;
+          const komCv = cloneCanvas(rK.output.canvas1x);
+          const shCv = cropShadowFromCombined(komCv, asetCv);
+
+          if (layer === "3panel") {
+            state.panelCvs = { aset: asetCv, gshadow: shCv, komposit: komCv };
+            state.spriteCv = komCv;
+          } else {
+            state.panelCvs = null;
+            state.spriteCv = shCv;
+          }
+          outRes = rK.output;
+        } else {
+          const mode = layer === "aset" ? "none" : "combined";
+          const r = await ptRenderer.bake(state.voxelAsset, { yawDeg, frame: state.frameIdx, animName: "rest", viewW: 768, viewH: 768, timeSec, settings: baseSettings, groundShadowMode: mode, shouldCancel: () => state.gen !== g });
+          if (state.gen !== g) return;
+          state.panelCvs = null;
+          state.spriteCv = cloneCanvas(r.output.canvas1x);
+          outRes = r.output;
+        }
+        drawView();
+        const st = outRes.stats;
+        $("renderMeta").textContent = "In-Game VoxelPT · " + st.bakeMs.toFixed(1) + " ms · trace " + st.traceMs.toFixed(1) + " ms · " + outRes.w1x + "×" + outRes.h1x + " px";
+        const rows = [
+          ["Output 1×", outRes.w1x + "×" + outRes.h1x + " px"],
+          ["Buffer SS", outRes.ss + "× (" + outRes.wSS + "×" + outRes.hSS + ")"],
+          ["Fit Scale", outRes.fitScale.toFixed(2) + "×"],
+          ["Surface Faces", st.faces.toLocaleString("id-ID")],
+          ["Ray AO (SPP)", String(st.spp)],
+          ["GI Bounces", String(st.bounces)],
+          ["GBuffer", st.gbufferMs.toFixed(1) + " ms"],
+          ["Path Trace", st.traceMs.toFixed(1) + " ms"],
+          ["Denoise", st.denoiseMs.toFixed(1) + " ms"],
+          ["Post/SSAA", st.postMs.toFixed(1) + " ms"],
+        ];
+        $("telemetryRows").innerHTML = rows.map(([k,v]) => "<div class=\"stat-row\"><span>"+k+"</span><span>"+v+"</span></div>").join("");
+      } catch (e) {
+        $("renderMeta").textContent = e.message || String(e);
+      }
+    }, immediate ? 0 : 45);
+  }
+
+  // Populate Presets & Directions
+  const applyPreset = (name) => {
+    state.presetName = name;
+    state.tree = Object.assign({}, TREE_PRESETS[name], { voxCm: state.tree.voxCm, grove: state.tree.grove });
+    syncTreeInputs();
+    document.querySelectorAll("#presetGrid button").forEach(b => b.classList.toggle("on", b.dataset.preset === name));
+    savePrefs(); rebuildTree(); scheduleRender();
+  };
+  Object.entries(TREE_PRESETS).forEach(([name, p]) => {
+    const opt = document.createElement("option"); opt.value = name; opt.textContent = name; $("presetSel").appendChild(opt);
+    const chip = document.createElement("button");
+    chip.className = "preset-chip" + (name === state.presetName ? " on" : "");
+    chip.dataset.preset = name;
+    const dotCol = p.density > 0 ? p.tips : p.bark;
+    chip.innerHTML = "<span class=\"preset-dot\" style=\"background:" + dotCol + "\"></span><span class=\"nm\">" + name + "</span>";
+    chip.title = name + " (" + p.slot.split("|")[0] + ")";
+    chip.onclick = () => applyPreset(name);
+    $("presetGrid").appendChild(chip);
+  });
+  PT_8_ANGLES.forEach((a, i) => {
+    const b = document.createElement("button");
+    b.className = "seg" + (i === state.angleIdx ? " on" : "");
+    b.textContent = a.label;
+    b.onclick = () => { state.angleIdx = i; [...$("dirRow").children].forEach((c,j)=>c.classList.toggle("on",j===i)); savePrefs(); scheduleRender(); };
+    $("dirRow").appendChild(b);
+  });
+
+  // Wire Tree Generator Controls
+  const onTreeChange = () => { savePrefs(); rebuildTree(); scheduleRender(); };
+  const bindTreeRange = (id, vid, key, fmt) => { $(id).oninput = (e) => { const v=Number(e.target.value); $(vid).textContent=fmt(v); state.tree[key]=v; onTreeChange(); }; };
+  bindTreeRange("tHRange", "tHVal", "height", v => v.toFixed(1) + " m");
+  bindTreeRange("tRadRange", "tRadVal", "radius", v => v.toFixed(2) + " m");
+  bindTreeRange("tFlareRange", "tFlareVal", "flare", v => v.toFixed(2));
+  bindTreeRange("tBendRange", "tBendVal", "bend", v => v.toFixed(2));
+  bindTreeRange("tLeanRange", "tLeanVal", "lean", v => v.toFixed(2));
+  bindTreeRange("tBrRange", "tBrVal", "branches", v => String(v));
+  bindTreeRange("tStartRange", "tStartVal", "start", v => v.toFixed(2));
+  bindTreeRange("tSprRange", "tSprVal", "spread", v => v.toFixed(2));
+  bindTreeRange("tLiftRange", "tLiftVal", "lift", v => v.toFixed(2));
+  bindTreeRange("tTwRange", "tTwVal", "twist", v => v.toFixed(2));
+  bindTreeRange("tFkRange", "tFkVal", "forks", v => String(v));
+  bindTreeRange("tShRange", "tShVal", "shoots", v => String(v));
+  bindTreeRange("tDrpRange", "tDrpVal", "droop", v => v.toFixed(2));
+  bindTreeRange("tDenRange", "tDenVal", "density", v => v.toFixed(2));
+  bindTreeRange("tLszRange", "tLszVal", "leafSize", v => v.toFixed(2));
+  bindTreeRange("tJagRange", "tJagVal", "jagged", v => v.toFixed(2));
+  bindTreeRange("voxCmRange", "voxCmVal", "voxCm", v => v.toFixed(1) + " cm");
+
+  $("presetSel").onchange = (e) => applyPreset(e.target.value);
+  $("resetPresetBtn").onclick = () => applyPreset(state.presetName);
+  $("shapeSel").onchange = (e) => { state.tree.shape = e.target.value; onTreeChange(); };
+  $("slotSel").onchange = (e) => { state.tree.slot = e.target.value; savePrefs(); };
+  $("seedInput").onchange = (e) => { state.tree.seed = Math.max(1, Math.round(Number(e.target.value) || 1)); onTreeChange(); };
+  const doRndSeed = () => { state.tree.seed = Math.floor(Math.random() * 99999) + 1; $("seedInput").value = state.tree.seed; onTreeChange(); };
+  $("rndSeedBtn").onclick = doRndSeed; $("rndSeedTopBtn").onclick = doRndSeed;
+  document.querySelectorAll("#groveRow button").forEach(b => b.onclick = () => {
+    state.tree.grove = b.dataset.grove === "1";
+    document.querySelectorAll("#groveRow button").forEach(x => x.classList.toggle("on", x === b));
+    onTreeChange();
+  });
+  $("colBark").oninput = (e) => { state.tree.bark = e.target.value; onTreeChange(); };
+  $("colLeaf").oninput = (e) => { state.tree.leaf = e.target.value; onTreeChange(); };
+  $("colTips").oninput = (e) => { state.tree.tips = e.target.value; onTreeChange(); };
+
+  // Wire In-Game PT Settings
+  $("sunRange").value=state.settings.sunIntensity; $("sunVal").textContent=state.settings.sunIntensity.toFixed(2)+"×";
+  $("ambRange").value=state.settings.ambientIntensity; $("ambVal").textContent=state.settings.ambientIntensity.toFixed(2)+"×";
+  $("aoRange").value=state.settings.aoRays; $("aoVal").textContent=state.settings.aoRays;
+  $("gamRange").value=state.settings.gamma; $("gamVal").textContent=state.settings.gamma.toFixed(2);
+  $("azRange").value=state.settings.sunAzimuth; $("azVal").textContent=state.settings.sunAzimuth+"°";
+  $("elRange").value=state.settings.sunElevation; $("elVal").textContent=state.settings.sunElevation+"°";
+  $("bncRange").value=state.settings.giBounces; $("bncVal").textContent=state.settings.giBounces;
+  $("giRange").value=state.settings.giStrength; $("giVal").textContent=state.settings.giStrength.toFixed(2)+"×";
+  $("shdRange").value=state.settings.shadowDarkness; $("shdVal").textContent=state.settings.shadowDarkness.toFixed(2)+"×";
+  $("gbRange").value=state.settings.groundBounceStrength; $("gbVal").textContent=state.settings.groundBounceStrength+"%";
+  $("mdRange").value=state.settings.maxDomeDist; $("mdVal").textContent=state.settings.maxDomeDist;
+  $("penRange").value=state.settings.sunSoftness; $("penVal").textContent=state.settings.sunSoftness.toFixed(3);
+  $("ssRange").value=state.settings.maxSupersample; $("ssVal").textContent=state.settings.maxSupersample+"×";
+  $("ppvFRange").value=state.settings.ppvFlora; $("ppvFVal").textContent=state.settings.ppvFlora.toFixed(2)+"×";
+  $("ppvSRange").value=state.settings.ppvShadow; $("ppvSVal").textContent=state.settings.ppvShadow.toFixed(2)+"×";
+  $("chkDenoise").checked=!!state.settings.denoise; $("chkSharp").checked=!!state.settings.sharpen; $("chkMode11").checked=!!state.settings.mode11;
+  $("filterSel").value=state.settings.aaFilter;
+  $("stageWrap").className="stage"+(state.bg==="cream"?" cream":state.bg==="light"?" light":state.bg==="alpha"?" alpha":"");
+  document.querySelectorAll("[data-layer]").forEach(x=>x.classList.toggle("on",x.dataset.layer===(state.settings.renderLayer||"3panel")));
+  document.querySelectorAll("[data-bg]").forEach(x=>x.classList.toggle("on",x.dataset.bg===state.bg));
+
+  const bindPtRange = (id, vid, fmt, fn) => { $(id).oninput = (e) => { const v=Number(e.target.value); $(vid).textContent=fmt(v); fn(v); savePrefs(); scheduleRender(); }; };
+  bindPtRange("sunRange","sunVal",v=>v.toFixed(2)+"×",v=>state.settings.sunIntensity=v);
+  bindPtRange("ambRange","ambVal",v=>v.toFixed(2)+"×",v=>state.settings.ambientIntensity=v);
+  bindPtRange("aoRange","aoVal",v=>v,v=>state.settings.aoRays=v);
+  bindPtRange("gamRange","gamVal",v=>v.toFixed(2),v=>state.settings.gamma=v);
+  bindPtRange("azRange","azVal",v=>v+"°",v=>state.settings.sunAzimuth=v);
+  bindPtRange("elRange","elVal",v=>v+"°",v=>state.settings.sunElevation=v);
+  bindPtRange("bncRange","bncVal",v=>v,v=>state.settings.giBounces=v);
+  bindPtRange("giRange","giVal",v=>v.toFixed(2)+"×",v=>state.settings.giStrength=v);
+  bindPtRange("shdRange","shdVal",v=>v.toFixed(2)+"×",v=>state.settings.shadowDarkness=v);
+  bindPtRange("gbRange","gbVal",v=>v+"%",v=>state.settings.groundBounceStrength=v);
+  bindPtRange("mdRange","mdVal",v=>v,v=>state.settings.maxDomeDist=v);
+  bindPtRange("penRange","penVal",v=>v.toFixed(3),v=>state.settings.sunSoftness=v);
+  bindPtRange("ssRange","ssVal",v=>v+"×",v=>state.settings.maxSupersample=v);
+  bindPtRange("ppvFRange","ppvFVal",v=>v.toFixed(2)+"×",v=>state.settings.ppvFlora=v);
+  bindPtRange("ppvSRange","ppvSVal",v=>v.toFixed(2)+"×",v=>state.settings.ppvShadow=v);
+
+  const bindChk = (id, fn) => { $(id).onchange = (e) => { fn(e.target.checked); savePrefs(); scheduleRender(); }; };
+  bindChk("chkDenoise", v=>state.settings.denoise=v);
+  bindChk("chkSharp", v=>state.settings.sharpen=v);
+  bindChk("chkMode11", v=>state.settings.mode11=v);
+  $("filterSel").onchange = (e) => { state.settings.aaFilter=e.target.value; savePrefs(); scheduleRender(); };
+
+  document.querySelectorAll("[data-layer]").forEach(b => b.onclick = () => { state.settings.renderLayer=b.dataset.layer; document.querySelectorAll("[data-layer]").forEach(x=>x.classList.toggle("on",x===b)); savePrefs(); scheduleRender(); });
+  document.querySelectorAll("[data-bg]").forEach(b => b.onclick = () => { state.bg=b.dataset.bg; document.querySelectorAll("[data-bg]").forEach(x=>x.classList.toggle("on",x===b)); $("stageWrap").className="stage"+(state.bg==="cream"?" cream":state.bg==="light"?" light":state.bg==="alpha"?" alpha":""); savePrefs(); drawView(); });
+
+  // Export Actions
+  $("dlVoxJsonBtn").onclick = () => {
+    if (!state.voxelAsset) return;
+    const out = { name: state.voxelAsset.name, rig: "fk", palette: state.voxelAsset.palette, parts: state.voxelAsset.parts, animations: state.voxelAsset.animations };
+    const blob = new Blob([JSON.stringify(out, null, 2)], { type: "application/json;charset=utf-8" });
+    const url = URL.createObjectURL(blob), a = document.createElement("a");
+    a.href = url; a.download = state.voxelAsset.name + ".voxel.json";
+    document.body.appendChild(a); a.click(); a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  };
+  $("copyEntryBtn").onclick = async () => {
+    if (!state.voxelAsset) return;
+    const [registryId, variantStr] = (state.tree.slot || "prop.flora.canopy|2").split("|");
+    const entry = {
+      id: "tree_" + registryId.replace(/\./g, "_"),
+      name: state.presetName + " (" + registryId + ")",
+      at: Date.now(),
+      character: { name: registryId, rig: "fk", palette: state.voxelAsset.palette, parts: state.voxelAsset.parts, animations: state.voxelAsset.animations },
+      assetKind: "prop",
+      registryId,
+      gameSlot: { kind: "tree", variant: Number(variantStr) || 0 }
+    };
+    try {
+      await navigator.clipboard.writeText(JSON.stringify(entry));
+      const old = $("copyEntryBtn").textContent;
+      $("copyEntryBtn").textContent = "Tersalin!";
+      setTimeout(() => $("copyEntryBtn").textContent = old, 1400);
+    } catch {}
+  };
+
+  // Animation Transport (2-frame basic sway)
+  let playTimer = 0;
+  $("frameRange").oninput = (e) => { state.frameIdx = Number(e.target.value); $("frameLbl").textContent = "F" + (state.frameIdx + 1) + "/2"; scheduleRender(true); };
+  $("playBtn").onclick = () => {
+    state.playing = !state.playing;
+    $("playBtn").textContent = state.playing ? "Pause" : "Play";
+    window.clearInterval(playTimer);
+    if (state.playing) {
+      playTimer = window.setInterval(() => {
+        state.frameIdx = (state.frameIdx + 1) % 2;
+        $("frameRange").value = String(state.frameIdx);
+        $("frameLbl").textContent = "F" + (state.frameIdx + 1) + "/2";
+        scheduleRender(true);
+      }, 520);
+    }
+  };
+
+  // Pan / Zoom
+  const stg = $("stageWrap");
+  stg.addEventListener("wheel", (e) => { e.preventDefault(); state.zoom = Math.max(0.45, Math.min(4, Math.round(state.zoom*(e.deltaY<0?1.12:1/1.12)*100)/100)); $("zoomLbl").textContent=Math.round(state.zoom*100)+"%"; drawView(); }, { passive:false });
+  let drag={on:false,sx:0,sy:0,px:0,py:0};
+  stg.onmousedown = (e) => { drag={on:true,sx:e.clientX,sy:e.clientY,px:state.pan.x,py:state.pan.y}; };
+  window.addEventListener("mousemove", (e) => { if(!drag.on) return; state.pan={x:drag.px+(e.clientX-drag.sx),y:drag.py+(e.clientY-drag.sy)}; drawView(); });
+  window.addEventListener("mouseup", () => drag.on = false);
+  const resetCam = () => { state.zoom=1; state.pan={x:0,y:0}; $("zoomLbl").textContent="100%"; drawView(); };
+  stg.ondblclick = resetCam; $("resetCamBtn").onclick = resetCam;
+  window.addEventListener("resize", drawView);
+
+  syncTreeInputs();
+  rebuildTree();
+  scheduleRender(true);
+})();
+</script>
+</body>
+</html>

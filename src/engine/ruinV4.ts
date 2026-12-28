@@ -860,7 +860,7 @@ export function applyVoxelRuinV4(
   const pKO = pk.palKeys.slice();
   const pHO = pk.palHex.slice();
   const pRO = pk.palRgb.slice();
-  const bSc = sc > 0.03 ? 0.10 : 0;
+  const bSc = sc > 0.03 ? 0.025 : 0; // 1/4 dari tint dasar lama (0.10)
   const usedG = new Set<string>(pKO);
   const emberKeys: string[] = Array.from(new Set((vox as VoxelCharacter & { emissiveKeys?: string[] }).emissiveKeys ?? []));
   const emberGlow = new Map<string, number>();
@@ -983,6 +983,9 @@ export function applyVoxelRuinV4(
             (z + 1 < sz && carved[i + sx]);
           if (adj && tr < 1) tr = 1;
           if (tr === 0) continue;
+          // Kurangi efek gosong jadi 1/4 dari jumlah sebelumnya (hash independen).
+          const qKeep = hashRand(seed + ((i * 2246822519) >>> 0) + 17);
+          if (qKeep < 0.75) continue;
           const nH = fbm3D(x * 0.48, y * 0.48, z * 0.48, seed + 919);
           const rn = hashRand(seed + (((x * 73856093) ^ (y * 19349663) ^ (z * 83492791)) & 0x7fffffff));
           const heat = nH * 0.56 + rn * 0.44 + (adj ? 0.14 : 0) + (tr === 2 ? 0.06 : 0);

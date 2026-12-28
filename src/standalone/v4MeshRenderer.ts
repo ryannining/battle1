@@ -1066,6 +1066,25 @@ export class V4MeshRenderer {
   /** Konvensi cermin X dari sumber terakhir yang dimuat (resolveV4MirrorX). */
   private srcMirrorX = true;
   public isReady = false;
+  get hasPT(): boolean { return !!this.pt?.supported; }
+  /** Grow-only scratch buffer untuk vertex ter-posed (zero per-frame Float32Array alloc). */
+  private posedScratch = new Float32Array(0);
+  /** Cache uniform location per WebGLProgram (zero string lookup di hot loop). */
+  private uniCache = new Map<WebGLProgram, Record<string, WebGLUniformLocation | null>>();
+
+  private uni(prog: WebGLProgram, name: string): WebGLUniformLocation | null {
+    let m = this.uniCache.get(prog);
+    if (!m) {
+      m = Object.create(null) as Record<string, WebGLUniformLocation | null>;
+      this.uniCache.set(prog, m);
+    }
+    let loc = m[name];
+    if (loc === undefined) {
+      loc = this.gl!.getUniformLocation(prog, name);
+      m[name] = loc;
+    }
+    return loc;
+  }
 
   constructor(canvas: HTMLCanvasElement) {
     this.canvas = canvas;
@@ -1643,6 +1662,8 @@ export class V4MeshRenderer {
       bounces?: number;
       giStrength?: number;
       shadowDarkness?: number;
+      groundBounceStrength?: number;
+      groundColor?: [number, number, number];
       denoise?: boolean;
       usePT?: boolean;
       /** BVH/optimasi path tracer (port voxelgenerator-v4-bvh) — diteruskan ke renderPT. */
@@ -1656,6 +1677,10 @@ export class V4MeshRenderer {
       captureGroundLayer?: boolean;
       /** Angkat mesh sebesar ini (meter) — bayangan mayat supaya caster di atas y=0. */
       liftY?: number;
+      /** Lewati pembuatan/readback canvasSS (pakai GPU downsample langsung ke 1×). */
+      skipCanvasSS?: boolean;
+      /** Kembalikan canvas internal langsung sebagai canvas1x (hanya aman bila caller langsung drawImage). */
+      reuseCanvas1x?: boolean;
       /** Exact atlas cell framing matching voxel.ts (eliminates fit<1 shrinking & clipping). */
       frameOverride?: {
         wRaw: number;
@@ -1685,6 +1710,11 @@ export class V4MeshRenderer {
     groundCanvas1x?: HTMLCanvasElement;
     /** Mask coverage ground (putih = ada sampel ground) untuk downscale gshadow. */
     groundMask1x?: HTMLCanvasElement;
+    /** Raw 1-byte/piksel top-down alpha & coverage dari GPU ground downscale (zero canvas/getImageData). */
+    groundAlpha?: Uint8Array;
+    groundCovered?: Uint8Array;
+    groundW?: number;
+    groundH?: number;
   } | null {
     if (!this.isReady || !this.gl || !this.prog) return null;
     const t0 = performance.now();
@@ -1776,28 +1806,51 @@ export class V4MeshRenderer {
         visibleParts.push(part);
         totalVerts += part.vertCount;
       }
-      const posed = new Float32Array(totalVerts * 13);
+      const neededFloats = totalVerts * 13;
+      if (this.posedScratch.length < neededFloats) {
+        this.posedScratch = new Float32Array(Math.max(neededFloats, Math.max(4096, this.posedScratch.length * 2)));
+      }
+      const posed = this.posedScratch.subarray(0, neededFloats);
       let cursor = 0;
       let mnX = Infinity, mnY = Infinity, mnZ = Infinity;
       let mxX = -Infinity, mxY = -Infinity, mxZ = -Infinity;
+      const y00 = yawMat[0], y01 = yawMat[1], y02 = yawMat[2];
+      const y10 = yawMat[3], y11 = yawMat[4], y12 = yawMat[5];
+      const y20 = yawMat[6], y21 = yawMat[7], y22 = yawMat[8];
       for (const part of visibleParts) {
         const { R, t } = computeBone(part.name);
-        for (let i = 0; i < part.vertCount; i++) {
+        const r00 = R[0], r01 = R[1], r02 = R[2];
+        const r10 = R[3], r11 = R[4], r12 = R[5];
+        const r20 = R[6], r21 = R[7], r22 = R[8];
+        const tx = t[0], ty = t[1], tz = t[2];
+        const pPos = part.pos, pNorm = part.norm, pCol = part.col, pMat = part.mat;
+        const vCount = part.vertCount;
+        for (let i = 0; i < vCount; i++) {
           const i3 = i * 3, i4 = i * 4;
-          const sx = part.pos[i3] * mirrorX, sy = part.pos[i3 + 1], sz = part.pos[i3 + 2];
-          const mp = add3(applyMat3(R, [sx, sy, sz]), t);
-          const wp = applyMat3(yawMat, mp);
-          if (liftY) wp[1] += liftY;
-          const mn = applyMat3(R, [part.norm[i3] * mirrorX, part.norm[i3 + 1], part.norm[i3 + 2]]);
-          const wn = norm3(applyMat3(yawMat, mn));
-          if (wp[0] < mnX) mnX = wp[0]; if (wp[0] > mxX) mxX = wp[0];
-          if (wp[1] < mnY) mnY = wp[1]; if (wp[1] > mxY) mxY = wp[1];
-          if (wp[2] < mnZ) mnZ = wp[2]; if (wp[2] > mxZ) mxZ = wp[2];
+          const sx = pPos[i3] * mirrorX, sy = pPos[i3 + 1], sz = pPos[i3 + 2];
+          const mpx = r00 * sx + r01 * sy + r02 * sz + tx;
+          const mpy = r10 * sx + r11 * sy + r12 * sz + ty;
+          const mpz = r20 * sx + r21 * sy + r22 * sz + tz;
+          const wpx = y00 * mpx + y01 * mpy + y02 * mpz;
+          const wpy = y10 * mpx + y11 * mpy + y12 * mpz + liftY;
+          const wpz = y20 * mpx + y21 * mpy + y22 * mpz;
+          const nsx = pNorm[i3] * mirrorX, nsy = pNorm[i3 + 1], nsz = pNorm[i3 + 2];
+          const mnx = r00 * nsx + r01 * nsy + r02 * nsz;
+          const mny = r10 * nsx + r11 * nsy + r12 * nsz;
+          const mnz = r20 * nsx + r21 * nsy + r22 * nsz;
+          let wnx = y00 * mnx + y01 * mny + y02 * mnz;
+          let wny = y10 * mnx + y11 * mny + y12 * mnz;
+          let wnz = y20 * mnx + y21 * mny + y22 * mnz;
+          const nLen = Math.hypot(wnx, wny, wnz);
+          if (nLen > 1e-8) { const inv = 1 / nLen; wnx *= inv; wny *= inv; wnz *= inv; }
+          if (wpx < mnX) mnX = wpx; if (wpx > mxX) mxX = wpx;
+          if (wpy < mnY) mnY = wpy; if (wpy > mxY) mxY = wpy;
+          if (wpz < mnZ) mnZ = wpz; if (wpz > mxZ) mxZ = wpz;
           const o = cursor * 13;
-          posed[o] = wp[0]; posed[o + 1] = wp[1]; posed[o + 2] = wp[2];
-          posed[o + 3] = wn[0]; posed[o + 4] = wn[1]; posed[o + 5] = wn[2];
-          posed[o + 6] = part.col[i3]; posed[o + 7] = part.col[i3 + 1]; posed[o + 8] = part.col[i3 + 2];
-          posed[o + 9] = part.mat[i4]; posed[o + 10] = part.mat[i4 + 1]; posed[o + 11] = part.mat[i4 + 2]; posed[o + 12] = part.mat[i4 + 3];
+          posed[o] = wpx; posed[o + 1] = wpy; posed[o + 2] = wpz;
+          posed[o + 3] = wnx; posed[o + 4] = wny; posed[o + 5] = wnz;
+          posed[o + 6] = pCol[i3]; posed[o + 7] = pCol[i3 + 1]; posed[o + 8] = pCol[i3 + 2];
+          posed[o + 9] = pMat[i4]; posed[o + 10] = pMat[i4 + 1]; posed[o + 11] = pMat[i4 + 2]; posed[o + 12] = pMat[i4 + 3];
           cursor++;
         }
       }
@@ -1805,7 +1858,13 @@ export class V4MeshRenderer {
         mnX = -0.1; mnY = 0; mnZ = -0.1;
         mxX = 0.1; mxY = 0.2; mxZ = 0.1;
       }
-      if (this.canvas.width !== wSS || this.canvas.height !== hSS) {
+      const useGpuPost = !!opts.skipCanvasSS && (opts.ptFlags ? opts.ptFlags.bvhEnabled : true) && totalVerts >= 3;
+      if (useGpuPost) {
+        if (this.canvas.width !== wRaw || this.canvas.height !== hRaw) {
+          this.canvas.width = wRaw;
+          this.canvas.height = hRaw;
+        }
+      } else if (this.canvas.width !== wSS || this.canvas.height !== hSS) {
         this.canvas.width = wSS;
         this.canvas.height = hSS;
       }
@@ -1826,18 +1885,64 @@ export class V4MeshRenderer {
           bounces: Math.max(1, Math.min(3, opts.bounces ?? 2)),
           giStrength: opts.giStrength ?? 0.85,
           shadowDarkness: opts.shadowDarkness ?? 1,
+          groundBounceStrength: opts.groundBounceStrength ?? 1,
+          groundColor: opts.groundColor,
           denoise: opts.denoise !== false,
-          softShadows: opts.softShadows !== false,
+          softShadows: true,
           gamma: opts.gamma ?? 1.15,
           toneMap: opts.toneMap ?? 'aces',
           noGroundShadow: opts.captureGroundLayer ? false : fo?.noGroundShadow,
           groundAlphaOnly: opts.groundAlphaOnly,
           captureGroundLayer: splitGroundLayer,
+          skipFinalPost: useGpuPost,
           bvhFlags: opts.ptFlags,
           // Ryan 23 Des: sel bolong kanopi = ½ voxel (5 cm @ ppv 10 cm)
           voxelCm: Math.max(0.005, (opts.voxelCm || 10) / 200),
         }
       );
+
+      // Fast path: 100% GPU post + Lanczos-2/box/bilinear downsample + sharpen + compact 1× ground readback
+      if (useGpuPost) {
+        this.pt.presentDownsampled1x(
+          wRaw,
+          hRaw,
+          ss,
+          opts.aaFilter ?? 'lanczos',
+          opts.sharpen ?? false,
+          splitGroundLayer ? 1 : 0,
+        );
+        let canvas1x: HTMLCanvasElement;
+        if (opts.reuseCanvas1x && !(opts.groundAlphaOnly && fo?.shadowOnly)) {
+          canvas1x = this.canvas;
+        } else {
+          canvas1x = document.createElement('canvas');
+          canvas1x.width = wRaw;
+          canvas1x.height = hRaw;
+          canvas1x.getContext('2d')!.drawImage(this.canvas, 0, 0);
+        }
+        let groundAlpha: Uint8Array | undefined;
+        let groundCovered: Uint8Array | undefined;
+        if (splitGroundLayer) {
+          const g = this.pt.readGroundLayer1x(wRaw, hRaw, ss);
+          if (g) {
+            groundAlpha = g.alpha;
+            groundCovered = g.covered;
+          }
+        }
+        if (!opts.keepCanvasSize) {
+          this.canvas.width = origW;
+          this.canvas.height = origH;
+        }
+        if (opts.groundAlphaOnly && fo?.shadowOnly) encodeGroundShadowRgbZ(canvas1x);
+        return {
+          canvas1x,
+          canvasSS: canvas1x,
+          w1x: wRaw, h1x: hRaw, wSS, hSS, ss, fitScale,
+          anchorX: wRaw * 0.5, anchorY: hRaw * 0.72,
+          bakeMs: performance.now() - t0, faces: this.triCount,
+          ...(groundAlpha && groundCovered ? { groundAlpha, groundCovered, groundW: wRaw, groundH: hRaw } : {}),
+        };
+      }
       const canvasSS = document.createElement('canvas');
       canvasSS.width = wSS; canvasSS.height = hSS;
       const ssCtx = canvasSS.getContext('2d')!;
@@ -1952,7 +2057,7 @@ export class V4MeshRenderer {
     ]);
     const lightCenter: Vec3 = [0, this.bounds.height * 0.5, 0];
     const lightRadius = Math.max(1.2, this.bounds.radius * 1.9);
-    const sunSoft = opts.softShadows === false ? 0 : (opts.sunSoftness ?? 0.045);
+    const sunSoft = opts.sunSoftness ?? 0.045;
 
     // Pass 1: Real orthographic shadow map (512×512 depth buffer) from sunDir
     const useShadow = !fo?.noGroundShadow && !!(this.shadowProg && this.groundProg && this.shadowFbo && this.shadowTex);
@@ -1964,14 +2069,15 @@ export class V4MeshRenderer {
       gl.disable(gl.BLEND);
       gl.disable(gl.CULL_FACE);
       gl.clear(gl.DEPTH_BUFFER_BIT);
-      gl.useProgram(this.shadowProg!);
-      gl.uniformMatrix3fv(gl.getUniformLocation(this.shadowProg!, 'uYawMat'), false, yawMatCM);
-      gl.uniform1f(gl.getUniformLocation(this.shadowProg!, 'uMirrorX'), mirrorX);
-      gl.uniformMatrix3fv(gl.getUniformLocation(this.shadowProg!, 'uLightBasis'), false, lightBasisCM);
-      gl.uniform3f(gl.getUniformLocation(this.shadowProg!, 'uLightCenter'), lightCenter[0], lightCenter[1], lightCenter[2]);
-      gl.uniform1f(gl.getUniformLocation(this.shadowProg!, 'uLightRadius'), lightRadius);
-      const suBoneRot = gl.getUniformLocation(this.shadowProg!, 'uBoneRot');
-      const suBoneTrans = gl.getUniformLocation(this.shadowProg!, 'uBoneTrans');
+      const sp = this.shadowProg!;
+      gl.useProgram(sp);
+      gl.uniformMatrix3fv(this.uni(sp, 'uYawMat'), false, yawMatCM);
+      gl.uniform1f(this.uni(sp, 'uMirrorX'), mirrorX);
+      gl.uniformMatrix3fv(this.uni(sp, 'uLightBasis'), false, lightBasisCM);
+      gl.uniform3f(this.uni(sp, 'uLightCenter'), lightCenter[0], lightCenter[1], lightCenter[2]);
+      gl.uniform1f(this.uni(sp, 'uLightRadius'), lightRadius);
+      const suBoneRot = this.uni(sp, 'uBoneRot');
+      const suBoneTrans = this.uni(sp, 'uBoneTrans');
       for (const part of this.parts) {
         if (!part.vao || !this.isPartHierarchyVisible(part.name, trackPose)) continue;
         const { R, t } = computeBone(part.name);
@@ -1985,8 +2091,10 @@ export class V4MeshRenderer {
     }
 
     // Resize main canvas temporarily for supersampled RGBA bake
-    this.canvas.width = wSS;
-    this.canvas.height = hSS;
+    if (this.canvas.width !== wSS || this.canvas.height !== hSS) {
+      this.canvas.width = wSS;
+      this.canvas.height = hSS;
+    }
     gl.viewport(0, 0, wSS, hSS);
     gl.clearColor(0, 0, 0, 0);
     gl.enable(gl.DEPTH_TEST);
@@ -2001,49 +2109,50 @@ export class V4MeshRenderer {
       gl.bindTexture(gl.TEXTURE_2D, this.shadowTex);
       // Pass 2: Exact silhouette ground shadow cast onto y = 0 plane via PCF
       gl.depthMask(false);
-      gl.useProgram(this.groundProg!);
-      gl.uniform2f(gl.getUniformLocation(this.groundProg!, 'uViewport'), wSS, hSS);
-      gl.uniform1f(gl.getUniformLocation(this.groundProg!, 'uScale'), scaleSS);
-      gl.uniform2f(gl.getUniformLocation(this.groundProg!, 'uCenter'), centerSS[0], centerSS[1]);
-      gl.uniform1f(gl.getUniformLocation(this.groundProg!, 'uRadius'), lightRadius * 1.4);
-      gl.uniformMatrix3fv(gl.getUniformLocation(this.groundProg!, 'uLightBasis'), false, lightBasisCM);
-      gl.uniform3f(gl.getUniformLocation(this.groundProg!, 'uLightCenter'), lightCenter[0], lightCenter[1], lightCenter[2]);
-      gl.uniform1f(gl.getUniformLocation(this.groundProg!, 'uLightRadius'), lightRadius);
-      gl.uniform1f(gl.getUniformLocation(this.groundProg!, 'uShadowSoft'), sunSoft);
-      gl.uniform1i(gl.getUniformLocation(this.groundProg!, 'uShadowTex'), 0);
-      gl.uniform1i(gl.getUniformLocation(this.groundProg!, 'uShadowDataV2'), fo?.shadowOnly ? 1 : 0);
+      const gp = this.groundProg!;
+      gl.useProgram(gp);
+      gl.uniform2f(this.uni(gp, 'uViewport'), wSS, hSS);
+      gl.uniform1f(this.uni(gp, 'uScale'), scaleSS);
+      gl.uniform2f(this.uni(gp, 'uCenter'), centerSS[0], centerSS[1]);
+      gl.uniform1f(this.uni(gp, 'uRadius'), lightRadius * 1.4);
+      gl.uniformMatrix3fv(this.uni(gp, 'uLightBasis'), false, lightBasisCM);
+      gl.uniform3f(this.uni(gp, 'uLightCenter'), lightCenter[0], lightCenter[1], lightCenter[2]);
+      gl.uniform1f(this.uni(gp, 'uLightRadius'), lightRadius);
+      gl.uniform1f(this.uni(gp, 'uShadowSoft'), sunSoft);
+      gl.uniform1i(this.uni(gp, 'uShadowTex'), 0);
+      gl.uniform1i(this.uni(gp, 'uShadowDataV2'), fo?.shadowOnly ? 1 : 0);
       gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
       gl.depthMask(true);
     }
 
     // Pass 3: Supersampled V4 mesh with self-shadowing PCF (skipped for shadowOnly gshadow_* sheets)
     if (!fo?.shadowOnly) {
-      gl.useProgram(this.prog);
-      gl.uniformMatrix3fv(gl.getUniformLocation(this.prog, 'uYawMat'), false, yawMatCM);
-      gl.uniform1f(gl.getUniformLocation(this.prog, 'uMirrorX'), mirrorX);
-      gl.uniform2f(gl.getUniformLocation(this.prog, 'uViewport'), wSS, hSS);
-      gl.uniform1f(gl.getUniformLocation(this.prog, 'uScale'), scaleSS);
-      gl.uniform2f(gl.getUniformLocation(this.prog, 'uCenter'), centerSS[0], centerSS[1]);
-      gl.uniform2f(gl.getUniformLocation(this.prog, 'uPan'), 0, 0);
-      gl.uniform1f(gl.getUniformLocation(this.prog, 'uDepthScale'), depthScale);
-      gl.uniform1f(gl.getUniformLocation(this.prog, 'uDepthBias'), 0.0);
-      gl.uniform3f(gl.getUniformLocation(this.prog, 'uSunDir'), sunDir[0], sunDir[1], sunDir[2]);
-      gl.uniform1f(gl.getUniformLocation(this.prog, 'uSunIntensity'), opts.sunIntensity);
-      gl.uniform1f(gl.getUniformLocation(this.prog, 'uAmbientIntensity'), opts.ambientIntensity);
-      gl.uniform1i(gl.getUniformLocation(this.prog, 'uUseShadow'), 0);
-      gl.uniform1i(gl.getUniformLocation(this.prog, 'uUseShadow'), useShadow ? 1 : 0);
+      const mp = this.prog;
+      gl.useProgram(mp);
+      gl.uniformMatrix3fv(this.uni(mp, 'uYawMat'), false, yawMatCM);
+      gl.uniform1f(this.uni(mp, 'uMirrorX'), mirrorX);
+      gl.uniform2f(this.uni(mp, 'uViewport'), wSS, hSS);
+      gl.uniform1f(this.uni(mp, 'uScale'), scaleSS);
+      gl.uniform2f(this.uni(mp, 'uCenter'), centerSS[0], centerSS[1]);
+      gl.uniform2f(this.uni(mp, 'uPan'), 0, 0);
+      gl.uniform1f(this.uni(mp, 'uDepthScale'), depthScale);
+      gl.uniform1f(this.uni(mp, 'uDepthBias'), 0.0);
+      gl.uniform3f(this.uni(mp, 'uSunDir'), sunDir[0], sunDir[1], sunDir[2]);
+      gl.uniform1f(this.uni(mp, 'uSunIntensity'), opts.sunIntensity);
+      gl.uniform1f(this.uni(mp, 'uAmbientIntensity'), opts.ambientIntensity);
+      gl.uniform1i(this.uni(mp, 'uUseShadow'), useShadow ? 1 : 0);
       // Ryan 23 Des: sel bolong kanopi = ½ voxel (5 cm @ ppv 10 cm)
-      gl.uniform1f(gl.getUniformLocation(this.prog, 'uVoxelCm'), Math.max(0.005, (opts.voxelCm || 10) / 200));
-      gl.uniformMatrix3fv(gl.getUniformLocation(this.prog, 'uLightBasis'), false, lightBasisCM);
-      gl.uniform3f(gl.getUniformLocation(this.prog, 'uLightCenter'), lightCenter[0], lightCenter[1], lightCenter[2]);
-      gl.uniform1f(gl.getUniformLocation(this.prog, 'uLightRadius'), lightRadius);
-      gl.uniform1f(gl.getUniformLocation(this.prog, 'uShadowSoft'), sunSoft);
-      gl.uniform1i(gl.getUniformLocation(this.prog, 'uShadowTex'), 0);
-      gl.uniform1f(gl.getUniformLocation(this.prog, 'uGamma'), opts.gamma ?? 1.08);
-      gl.uniform1i(gl.getUniformLocation(this.prog, 'uToneMap'), opts.toneMap === 'classic' ? 1 : 0);
+      gl.uniform1f(this.uni(mp, 'uVoxelCm'), Math.max(0.005, (opts.voxelCm || 10) / 200));
+      gl.uniformMatrix3fv(this.uni(mp, 'uLightBasis'), false, lightBasisCM);
+      gl.uniform3f(this.uni(mp, 'uLightCenter'), lightCenter[0], lightCenter[1], lightCenter[2]);
+      gl.uniform1f(this.uni(mp, 'uLightRadius'), lightRadius);
+      gl.uniform1f(this.uni(mp, 'uShadowSoft'), sunSoft);
+      gl.uniform1i(this.uni(mp, 'uShadowTex'), 0);
+      gl.uniform1f(this.uni(mp, 'uGamma'), opts.gamma ?? 1.08);
+      gl.uniform1i(this.uni(mp, 'uToneMap'), opts.toneMap === 'classic' ? 1 : 0);
 
-      const uBoneRot = gl.getUniformLocation(this.prog, 'uBoneRot');
-      const uBoneTrans = gl.getUniformLocation(this.prog, 'uBoneTrans');
+      const uBoneRot = this.uni(mp, 'uBoneRot');
+      const uBoneTrans = this.uni(mp, 'uBoneTrans');
       for (const part of this.parts) {
         if (!part.vao || !this.isPartHierarchyVisible(part.name, trackPose)) continue;
         const { R, t } = computeBone(part.name);
@@ -2057,26 +2166,32 @@ export class V4MeshRenderer {
     }
     if (useShadow) gl.bindTexture(gl.TEXTURE_2D, null);
 
-    // Snapshot supersampled render
-    const canvasSS = document.createElement('canvas');
-    canvasSS.width = wSS;
-    canvasSS.height = hSS;
-    const ssCtx = canvasSS.getContext('2d')!;
-    ssCtx.drawImage(this.canvas, 0, 0);
-
-    // Restore live preview canvas dimensions
-    this.canvas.width = origW;
-    this.canvas.height = origH;
-
-    // High-quality SSAA downsample onto 1× sprite
+    // Direct downsample from WebGL canvas when skipCanvasSS is set (avoids extra full-res copy)
     const canvas1x = resolveV4SpriteSSAA(
-      canvasSS,
+      opts.skipCanvasSS ? this.canvas : (() => {
+        const c = document.createElement('canvas');
+        c.width = wSS; c.height = hSS;
+        c.getContext('2d')!.drawImage(this.canvas, 0, 0);
+        return c;
+      })(),
       wRaw,
       hRaw,
       ss,
       opts.aaFilter ?? 'lanczos',
       opts.sharpen ?? false
     );
+    const canvasSS = opts.skipCanvasSS ? canvas1x : (() => {
+      const c = document.createElement('canvas');
+      c.width = wSS; c.height = hSS;
+      c.getContext('2d')!.drawImage(this.canvas, 0, 0);
+      return c;
+    })();
+
+    // Restore live preview canvas dimensions unless batch bake keeps size
+    if (!opts.keepCanvasSize) {
+      this.canvas.width = origW;
+      this.canvas.height = origH;
+    }
     const anchorX = wRaw * 0.5;
     const anchorY = hRaw * 0.72;
 
@@ -2108,22 +2223,52 @@ function sinc(x: number): number {
  * Downsample supersampled RGBA canvas (`wRaw*ss × hRaw*ss`) to `1×` (`wRaw × hRaw`)
  * using exact clamped Lanczos-2, Box SSAA, or Bilinear, plus optional 3×3 unsharp mask.
  */
+const IS_LITTLE_ENDIAN = new Uint8Array(new Uint32Array([1]).buffer)[0] === 1;
+
 /** Encode alpha bayangan PT (straight canvas) ke format rgb_z_v1 yang dibaca SHADOW_FS:
  *  R = shadowAmt (alpha), G/B = tinggi caster (0 dulu), A = coverage (1 di dalam bayangan). */
 export function encodeGroundShadowRgbZ(canvas: HTMLCanvasElement): void {
   const ctx = canvas.getContext('2d', { willReadFrequently: true });
   if (!ctx) return;
   const img = ctx.getImageData(0, 0, canvas.width, canvas.height);
-  const d = img.data;
-  for (let i = 0; i < d.length; i += 4) {
-    const a = d[i + 3];
-    if (a <= 8) {
-      d[i] = 0; d[i + 1] = 0; d[i + 2] = 0; d[i + 3] = 0;
-      continue;
+  if (IS_LITTLE_ENDIAN) {
+    const u32 = new Uint32Array(img.data.buffer, img.data.byteOffset, img.data.byteLength >>> 2);
+    for (let i = 0; i < u32.length; i++) {
+      const a = u32[i] >>> 24;
+      u32[i] = a <= 8 ? 0 : (0xff000000 | a);
     }
-    d[i] = a; d[i + 1] = 0; d[i + 2] = 0; d[i + 3] = 255;
+  } else {
+    const d = img.data;
+    for (let i = 0; i < d.length; i += 4) {
+      const a = d[i + 3];
+      if (a <= 8) {
+        d[i] = 0; d[i + 1] = 0; d[i + 2] = 0; d[i + 3] = 0;
+        continue;
+      }
+      d[i] = a; d[i + 1] = 0; d[i + 2] = 0; d[i + 3] = 255;
+    }
   }
   ctx.putImageData(img, 0, 0);
+}
+
+let _lanczos2Cache = new Map<number, { rad: number; weights: Float32Array }>();
+let _sharpenScratch = new Uint8ClampedArray(0);
+let _ssaaScratchCanvas: HTMLCanvasElement | null = null;
+let _ssaaScratchCtx: CanvasRenderingContext2D | null = null;
+
+function getCpuLanczosWeights(ss: number): { rad: number; weights: Float32Array } {
+  let hit = _lanczos2Cache.get(ss);
+  if (hit) return hit;
+  const a = 2;
+  const rad = Math.ceil(a * ss);
+  const weights = new Float32Array(rad * 2 + 1);
+  for (let k = -rad; k <= rad; k++) {
+    const t = k / ss;
+    weights[k + rad] = Math.abs(t) < a ? sinc(t) * sinc(t / a) : 0;
+  }
+  hit = { rad, weights };
+  _lanczos2Cache.set(ss, hit);
+  return hit;
 }
 
 export function resolveV4SpriteSSAA(
@@ -2149,85 +2294,152 @@ export function resolveV4SpriteSSAA(
   } else {
     const wSS = canvasSS.width;
     const hSS = canvasSS.height;
-    const sctx = canvasSS.getContext('2d', { willReadFrequently: true })!;
+    let sctx = canvasSS.getContext('2d', { willReadFrequently: true });
+    if (!sctx) {
+      // Source is a WebGL canvas — blit once to reusable 2D scratch canvas
+      if (!_ssaaScratchCanvas || !_ssaaScratchCtx) {
+        _ssaaScratchCanvas = document.createElement('canvas');
+        _ssaaScratchCtx = _ssaaScratchCanvas.getContext('2d', { willReadFrequently: true })!;
+      }
+      if (_ssaaScratchCanvas.width < wSS) _ssaaScratchCanvas.width = wSS;
+      if (_ssaaScratchCanvas.height < hSS) _ssaaScratchCanvas.height = hSS;
+      _ssaaScratchCtx.clearRect(0, 0, wSS, hSS);
+      _ssaaScratchCtx.drawImage(canvasSS, 0, 0);
+      sctx = _ssaaScratchCtx;
+    }
     const src = sctx.getImageData(0, 0, wSS, hSS).data;
+    const srcU32 = IS_LITTLE_ENDIAN ? new Uint32Array(src.buffer, src.byteOffset, src.byteLength >>> 2) : null;
     const dstImg = octx.createImageData(wRaw, hRaw);
     const dst = dstImg.data;
 
+    // Precompute active X bounds per source row — skips empty transparent tiles in O(1)
+    const rowMinX = new Int32Array(hSS);
+    const rowMaxX = new Int32Array(hSS);
+    if (srcU32) {
+      for (let y = 0; y < hSS; y++) {
+        const row = y * wSS;
+        let mn = wSS, mx = -1;
+        for (let x = 0; x < wSS; x++) {
+          if ((srcU32[row + x] >>> 24) !== 0) {
+            if (x < mn) mn = x;
+            mx = x;
+          }
+        }
+        rowMinX[y] = mn;
+        rowMaxX[y] = mx;
+      }
+    } else {
+      for (let y = 0; y < hSS; y++) { rowMinX[y] = 0; rowMaxX[y] = wSS - 1; }
+    }
+
     if (aaFilter === 'box') {
       const inv = 1 / (ss * ss);
+      const inv255 = 1 / 255;
       for (let y = 0; y < hRaw; y++) {
         const sy0 = y * ss;
-        for (let x = 0; x < wRaw; x++) {
+        let rMn = wSS, rMx = -1;
+        for (let dy = 0; dy < ss; dy++) {
+          const ry = sy0 + dy;
+          if (rowMinX[ry] < rMn) rMn = rowMinX[ry];
+          if (rowMaxX[ry] > rMx) rMx = rowMaxX[ry];
+        }
+        if (rMx < rMn) continue;
+        const xStart = Math.max(0, Math.floor(rMn / ss));
+        const xEnd = Math.min(wRaw - 1, Math.floor(rMx / ss));
+        for (let x = xStart; x <= xEnd; x++) {
           const sx0 = x * ss;
           let r = 0, g = 0, b = 0, a = 0;
           for (let dy = 0; dy < ss; dy++) {
             const row = (sy0 + dy) * wSS;
             for (let dx = 0; dx < ss; dx++) {
-              const i = (row + sx0 + dx) * 4;
-              const al = src[i + 3] / 255;
-              r += src[i] * al; g += src[i + 1] * al; b += src[i + 2] * al; a += src[i + 3];
+              const p = row + sx0 + dx;
+              if (srcU32 && (srcU32[p] >>> 24) === 0) continue;
+              const i = p * 4;
+              const sa = src[i + 3];
+              const al = sa * inv255;
+              r += src[i] * al; g += src[i + 1] * al; b += src[i + 2] * al; a += sa;
             }
           }
-          const di = (y * wRaw + x) * 4;
           const fa = a * inv;
           if (fa > 0.5) {
-            const pa = fa / 255;
-            dst[di] = Math.min(255, Math.max(0, Math.round((r * inv) / pa)));
-            dst[di + 1] = Math.min(255, Math.max(0, Math.round((g * inv) / pa)));
-            dst[di + 2] = Math.min(255, Math.max(0, Math.round((b * inv) / pa)));
+            const di = (y * wRaw + x) * 4;
+            const pa = 255 / fa;
+            dst[di] = Math.min(255, Math.max(0, Math.round(r * inv * pa)));
+            dst[di + 1] = Math.min(255, Math.max(0, Math.round(g * inv * pa)));
+            dst[di + 2] = Math.min(255, Math.max(0, Math.round(b * inv * pa)));
             dst[di + 3] = Math.min(255, Math.max(0, Math.round(fa)));
           }
         }
       }
     } else {
-      // Clamped Lanczos-2 (a = 2) with premultiplied alpha to avoid dark halos
-      const a = 2;
-      const rad = Math.ceil(a * ss);
-      const weights = new Float32Array(rad * 2 + 1);
-      for (let k = -rad; k <= rad; k++) {
-        const t = k / ss;
-        weights[k + rad] = Math.abs(t) < a ? sinc(t) * sinc(t / a) : 0;
-      }
+      // Clamped Lanczos-2 (a = 2) with premultiplied alpha + row-active early-out
+      const { rad, weights } = getCpuLanczosWeights(ss);
+      const maxK = rad * 2;
+      const inv255 = 1 / 255;
       for (let y = 0; y < hRaw; y++) {
         const cy = (y + 0.5) * ss - 0.5;
         const iy0 = Math.max(0, Math.floor(cy) - rad);
         const iy1 = Math.min(hSS - 1, Math.floor(cy) + rad);
-        for (let x = 0; x < wRaw; x++) {
+        let rMn = wSS, rMx = -1;
+        for (let sy = iy0; sy <= iy1; sy++) {
+          if (rowMinX[sy] < rMn) rMn = rowMinX[sy];
+          if (rowMaxX[sy] > rMx) rMx = rowMaxX[sy];
+        }
+        if (rMx < rMn) continue;
+        // Precompute Y weights for this output row
+        const wyArr = new Float32Array(iy1 - iy0 + 1);
+        for (let sy = iy0; sy <= iy1; sy++) {
+          const ki = Math.round(sy - cy) + rad;
+          wyArr[sy - iy0] = weights[ki < 0 ? 0 : ki > maxK ? maxK : ki];
+        }
+        const xStart = Math.max(0, Math.floor((rMn - rad) / ss));
+        const xEnd = Math.min(wRaw - 1, Math.ceil((rMx + rad) / ss));
+        for (let x = xStart; x <= xEnd; x++) {
           const cx = (x + 0.5) * ss - 0.5;
           const ix0 = Math.max(0, Math.floor(cx) - rad);
           const ix1 = Math.min(wSS - 1, Math.floor(cx) + rad);
+          if (ix1 < rMn || ix0 > rMx) continue;
+          const xLen = ix1 - ix0 + 1;
+          // Precompute X weights once per output pixel (not per row)
+          const wxOff = Math.round(ix0 - cx) + rad;
           let r = 0, g = 0, b = 0, al = 0, wSum = 0;
           let mnR = 255, mxR = 0, mnG = 255, mxG = 0, mnB = 255, mxB = 0;
           for (let sy = iy0; sy <= iy1; sy++) {
-            const wy = weights[Math.min(rad * 2, Math.max(0, Math.round(sy - cy) + rad))];
+            const wy = wyArr[sy - iy0];
             if (wy === 0) continue;
+            const sMn = rowMinX[sy], sMx = rowMaxX[sy];
             const row = sy * wSS;
-            for (let sx = ix0; sx <= ix1; sx++) {
-              const wx = weights[Math.min(rad * 2, Math.max(0, Math.round(sx - cx) + rad))];
+            for (let dx = 0; dx < xLen; dx++) {
+              const ki = wxOff + dx;
+              const wx = weights[ki < 0 ? 0 : ki > maxK ? maxK : ki];
               if (wx === 0) continue;
               const w = wx * wy;
-              const i = (row + sx) * 4;
-              const sa = src[i + 3] / 255;
-              const sr = src[i] * sa, sg = src[i + 1] * sa, sb = src[i + 2] * sa;
-              r += sr * w; g += sg * w; b += sb * w; al += sa * w; wSum += w;
-              if (sa > 0.05) {
-                if (src[i] < mnR) mnR = src[i]; if (src[i] > mxR) mxR = src[i];
-                if (src[i + 1] < mnG) mnG = src[i + 1]; if (src[i + 1] > mxG) mxG = src[i + 1];
-                if (src[i + 2] < mnB) mnB = src[i + 2]; if (src[i + 2] > mxB) mxB = src[i + 2];
+              wSum += w;
+              const sx = ix0 + dx;
+              if (sx < sMn || sx > sMx) continue;
+              const p = row + sx;
+              if (srcU32 && (srcU32[p] >>> 24) === 0) continue;
+              const i = p * 4;
+              const saByte = src[i + 3];
+              const sa = saByte * inv255;
+              const saw = sa * w;
+              const sr = src[i], sg = src[i + 1], sb = src[i + 2];
+              r += sr * saw; g += sg * saw; b += sb * saw; al += saw;
+              if (saByte > 12) {
+                if (sr < mnR) mnR = sr; if (sr > mxR) mxR = sr;
+                if (sg < mnG) mnG = sg; if (sg > mxG) mxG = sg;
+                if (sb < mnB) mnB = sb; if (sb > mxB) mxB = sb;
               }
             }
           }
-          const di = (y * wRaw + x) * 4;
           if (wSum > 1e-5) {
             const fa = Math.max(0, Math.min(1, al / wSum));
             if (fa > 0.004) {
-              const rr = (r / wSum) / fa;
-              const gg = (g / wSum) / fa;
-              const bb = (b / wSum) / fa;
-              dst[di] = Math.min(mxR, Math.max(mnR, Math.round(rr)));
-              dst[di + 1] = Math.min(mxG, Math.max(mnG, Math.round(gg)));
-              dst[di + 2] = Math.min(mxB, Math.max(mnB, Math.round(bb)));
+              const di = (y * wRaw + x) * 4;
+              const inv = 1 / (wSum * fa);
+              dst[di] = Math.min(mxR, Math.max(mnR, Math.round(r * inv)));
+              dst[di + 1] = Math.min(mxG, Math.max(mnG, Math.round(g * inv)));
+              dst[di + 2] = Math.min(mxB, Math.max(mnB, Math.round(b * inv)));
               dst[di + 3] = Math.min(255, Math.max(0, Math.round(fa * 255)));
             }
           }
@@ -2239,18 +2451,20 @@ export function resolveV4SpriteSSAA(
 
   if (sharpen) {
     const img = octx.getImageData(0, 0, wRaw, hRaw);
-    const s = new Uint8ClampedArray(img.data);
     const d = img.data;
+    if (_sharpenScratch.length < d.length) _sharpenScratch = new Uint8ClampedArray(d.length);
+    const s = _sharpenScratch.subarray(0, d.length);
+    s.set(d);
     const amt = 0.45;
+    const rowStride = wRaw * 4;
     for (let y = 1; y < hRaw - 1; y++) {
-      for (let x = 1; x < wRaw - 1; x++) {
-        const i = (y * wRaw + x) * 4;
+      let i = y * rowStride + 4;
+      for (let x = 1; x < wRaw - 1; x++, i += 4) {
         if (s[i + 3] < 20) continue;
-        const l = i - 4, r = i + 4, u = i - wRaw * 4, dn = i + wRaw * 4;
-        for (let c = 0; c < 3; c++) {
-          const avg = (s[l + c] + s[r + c] + s[u + c] + s[dn + c]) * 0.25;
-          d[i + c] = Math.max(0, Math.min(255, Math.round(s[i + c] + (s[i + c] - avg) * amt)));
-        }
+        const l = i - 4, r = i + 4, u = i - rowStride, dn = i + rowStride;
+        d[i] = Math.max(0, Math.min(255, Math.round(s[i] + (s[i] - (s[l] + s[r] + s[u] + s[dn]) * 0.25) * amt)));
+        d[i + 1] = Math.max(0, Math.min(255, Math.round(s[i + 1] + (s[i + 1] - (s[l + 1] + s[r + 1] + s[u + 1] + s[dn + 1]) * 0.25) * amt)));
+        d[i + 2] = Math.max(0, Math.min(255, Math.round(s[i + 2] + (s[i + 2] - (s[l + 2] + s[r + 2] + s[u + 2] + s[dn + 2]) * 0.25) * amt)));
       }
     }
     octx.putImageData(img, 0, 0);

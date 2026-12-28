@@ -36,6 +36,10 @@ export interface V4PTParams {
   giStrength: number;
   /** Pengali kegelapan ground shadow (default 1). */
   shadowDarkness?: number;
+  /** Kekuatan pantulan cahaya dari tanah y=0 (0..1, default 1). */
+  groundBounceStrength?: number;
+  /** Warna rata-rata terrain tema dalam 0..1 untuk pantulan tanah. */
+  groundColor?: [number, number, number];
   denoise: boolean;
   softShadows: boolean;
   gamma?: number;
@@ -46,8 +50,10 @@ export interface V4PTParams {
    *  tetap ada di BVH/triTex sebagai caster bayangan). Dipakai shadowOnly PT. */
   groundAlphaOnly?: boolean;
   /** Trace sekali (BVH), tapi JANGAN langsung present. Caller memanggil presentLayer()
-   *  untuk mengambil layer mesh dan layer ground terpisah dari hasil trace yang sama. */
+   *  atau presentDownsampled1x()/readGroundLayer1x() untuk mengambil layer mesh & ground. */
   captureGroundLayer?: boolean;
+  /** Lewati pass post final di renderPT() — caller memanggil presentDownsampled1x() langsung. */
+  skipFinalPost?: boolean;
   /** Ryan 23 Des: ukuran sel bolong kanopi dalam METER (½ voxel/ppv → 0.05 @ voxel 10 cm). */
   voxelCm?: number;
   /** Optimasi BVH/PT (port voxelgenerator-v4-bvh). Tidak di-set = jalur legacy. */
@@ -264,6 +270,8 @@ uniform float uAmbientIntensity;
 uniform float uSunSoft;
 uniform float uGiStrength;
 uniform float uShadowDarkness;
+uniform vec3 uGroundColor;
+uniform float uGroundBounceStrength;
 uniform int uSpp;
 uniform int uBounces;
 uniform float uGamma;
@@ -352,7 +360,7 @@ bool traceScene(vec3 ro, vec3 rd, float maxT, bool anyHit, out float outT, out v
     if (tg > 0.002 && tg < outT) {
       outT = tg;
       outN = vec3(0.0, 1.0, 0.0);
-      outCol = vec3(0.55, 0.50, 0.44);
+      outCol = uGroundColor * uGroundBounceStrength;
       outEmissive = 0.0;
       hit = true;
       if (anyHit) return true;
@@ -569,6 +577,8 @@ uniform float uAmbientIntensity;
 uniform float uSunSoft;
 uniform float uGiStrength;
 uniform float uShadowDarkness;
+uniform vec3 uGroundColor;
+uniform float uGroundBounceStrength;
 uniform vec3 uTriMin;
 uniform vec3 uTriMax;
 /** Ryan 23 Des: ukuran sel noise kanopi (meter). */
@@ -713,7 +723,7 @@ bool traceGlobalSkipBvh(vec3 ro, vec3 rd, float maxT, bool anyHit, out float out
     if (tg > 0.002 && tg < outT) {
       outT = tg;
       outN = vec3(0.0, 1.0, 0.0);
-      outCol = vec3(0.55, 0.50, 0.44);
+      outCol = uGroundColor * uGroundBounceStrength;
       outEmissive = 0.0;
       hit = true;
       if (anyHit) return true;
@@ -1011,6 +1021,192 @@ void main() {
   oColor = vec4(col, c.a);
 }`;
 
+// GPU SSAA downsample (exact clamped Lanczos-2 / box / bilinear) — menggantikan
+// readback canvasSS penuh + loop JS 17×17 di CPU.
+const DOWNSAMPLE_FS = `#version 300 es
+precision highp float;
+precision highp int;
+uniform highp sampler2D uSrcTex;
+uniform ivec2 uSrcSize;
+uniform ivec2 uOutSize;
+uniform int uSS;
+uniform int uFilter; // 0=lanczos, 1=box, 2=bilinear
+uniform int uRad;
+uniform float uWeights[17];
+out vec4 oColor;
+void main() {
+  ivec2 op = ivec2(gl_FragCoord.xy);
+  if (uSS <= 1) {
+    oColor = texelFetch(uSrcTex, op, 0);
+    return;
+  }
+  if (uFilter == 2) {
+    if (uSS == 2) {
+      oColor = texture(uSrcTex, gl_FragCoord.xy / vec2(uOutSize));
+      return;
+    }
+    // High-quality tent/box filter across full uSS×uSS footprint (matches Canvas2D imageSmoothingQuality='high')
+    ivec2 base = op * uSS;
+    vec3 rgbSum = vec3(0.0);
+    float alSum = 0.0;
+    float wSum = 0.0;
+    float center = (float(uSS) - 1.0) * 0.5;
+    float invSpan = 1.0 / max(1.0, float(uSS) * 0.5);
+    for (int dy = 0; dy < 4; dy++) {
+      if (dy >= uSS) break;
+      float wy = max(0.25, 1.0 - abs(float(dy) - center) * invSpan * 0.75);
+      for (int dx = 0; dx < 4; dx++) {
+        if (dx >= uSS) break;
+        float wx = max(0.25, 1.0 - abs(float(dx) - center) * invSpan * 0.75);
+        float w = wx * wy;
+        vec4 s = texelFetch(uSrcTex, base + ivec2(dx, dy), 0);
+        rgbSum += s.rgb * (s.a * w);
+        alSum += s.a * w;
+        wSum += w;
+      }
+    }
+    float fa = wSum > 0.0 ? (alSum / wSum) : 0.0;
+    if (fa > (0.5 / 255.0)) {
+      oColor = vec4(clamp((rgbSum / wSum) / fa, 0.0, 1.0), clamp(fa, 0.0, 1.0));
+    } else {
+      oColor = vec4(0.0);
+    }
+    return;
+  }
+  if (uFilter == 1) {
+    ivec2 base = op * uSS;
+    vec3 rgbSum = vec3(0.0);
+    float alSum = 0.0;
+    for (int dy = 0; dy < 4; dy++) {
+      if (dy >= uSS) break;
+      for (int dx = 0; dx < 4; dx++) {
+        if (dx >= uSS) break;
+        vec4 s = texelFetch(uSrcTex, base + ivec2(dx, dy), 0);
+        rgbSum += s.rgb * s.a;
+        alSum += s.a;
+      }
+    }
+    float inv = 1.0 / float(uSS * uSS);
+    float fa = alSum * inv;
+    if (fa > (0.5 / 255.0)) {
+      oColor = vec4(clamp((rgbSum * inv) / fa, 0.0, 1.0), clamp(fa, 0.0, 1.0));
+    } else {
+      oColor = vec4(0.0);
+    }
+    return;
+  }
+  // Exact clamped Lanczos-2 (a = 2) with premultiplied alpha & anti-ringing clamp
+  float cy = (float(op.y) + 0.5) * float(uSS) - 0.5;
+  float cx = (float(op.x) + 0.5) * float(uSS) - 0.5;
+  int iy0 = max(0, int(floor(cy)) - uRad);
+  int iy1 = min(uSrcSize.y - 1, int(floor(cy)) + uRad);
+  int ix0 = max(0, int(floor(cx)) - uRad);
+  int ix1 = min(uSrcSize.x - 1, int(floor(cx)) + uRad);
+  vec3 rgbSum = vec3(0.0);
+  float alSum = 0.0;
+  float wSum = 0.0;
+  vec3 mn = vec3(1.0);
+  vec3 mx = vec3(0.0);
+  bool hasAny = false;
+  int maxK = uRad * 2;
+  for (int sy = 0; sy < 17; sy++) {
+    int psy = iy0 + sy;
+    if (psy > iy1) break;
+    int kyi = clamp(int(floor(float(psy) - cy + 0.5)) + uRad, 0, maxK);
+    float wy = uWeights[kyi];
+    if (wy == 0.0) continue;
+    for (int sx = 0; sx < 17; sx++) {
+      int psx = ix0 + sx;
+      if (psx > ix1) break;
+      int kxi = clamp(int(floor(float(psx) - cx + 0.5)) + uRad, 0, maxK);
+      float wx = uWeights[kxi];
+      if (wx == 0.0) continue;
+      float w = wx * wy;
+      vec4 s = texelFetch(uSrcTex, ivec2(psx, psy), 0);
+      float sa = s.a;
+      rgbSum += s.rgb * (sa * w);
+      alSum += sa * w;
+      wSum += w;
+      if (sa > 0.05) {
+        mn = min(mn, s.rgb);
+        mx = max(mx, s.rgb);
+        hasAny = true;
+      }
+    }
+  }
+  if (wSum > 1e-5) {
+    float fa = clamp(alSum / wSum, 0.0, 1.0);
+    if (fa > 0.004) {
+      vec3 rr = hasAny ? clamp((rgbSum / wSum) / fa, mn, mx) : vec3(0.0);
+      oColor = vec4(rr, fa);
+      return;
+    }
+  }
+  oColor = vec4(0.0);
+}`;
+
+// GPU 3×3 unsharp mask — identik dengan resolveV4SpriteSSAA (amt = 0.45, skip a < 20).
+const SHARPEN_FS = `#version 300 es
+precision highp float;
+precision highp int;
+uniform highp sampler2D uSrcTex;
+uniform ivec2 uSize;
+out vec4 oColor;
+void main() {
+  ivec2 p = ivec2(gl_FragCoord.xy);
+  vec4 c = texelFetch(uSrcTex, p, 0);
+  if (p.x <= 0 || p.x >= uSize.x - 1 || p.y <= 0 || p.y >= uSize.y - 1 || c.a < (19.5 / 255.0)) {
+    oColor = c;
+    return;
+  }
+  vec3 l = texelFetch(uSrcTex, p + ivec2(-1, 0), 0).rgb;
+  vec3 r = texelFetch(uSrcTex, p + ivec2(1, 0), 0).rgb;
+  vec3 u = texelFetch(uSrcTex, p + ivec2(0, 1), 0).rgb;
+  vec3 d = texelFetch(uSrcTex, p + ivec2(0, -1), 0).rgb;
+  vec3 avg = (l + r + u + d) * 0.25;
+  oColor = vec4(clamp(c.rgb + (c.rgb - avg) * 0.45, 0.0, 1.0), c.a);
+}`;
+
+// GPU masked ground-shadow downscale: rata-rata alpha HANYA dari subpixel ground
+// (p.w > 1.5). Output RGBA8 ukuran 1×: R = alpha, G = covered (0/255), B = 0, A = 255.
+const GROUND_DOWNSCALE_FS = `#version 300 es
+precision highp float;
+precision highp int;
+uniform highp sampler2D uColTex;
+uniform highp sampler2D uPosTex;
+uniform int uSS;
+uniform float uGamma;
+out vec4 oColor;
+void main() {
+  ivec2 op = ivec2(gl_FragCoord.xy);
+  ivec2 base = op * uSS;
+  float invGamma = 1.0 / max(0.2, uGamma);
+  float sumA = 0.0;
+  int cnt = 0;
+  bool covered = false;
+  for (int dy = 0; dy < 4; dy++) {
+    if (dy >= uSS) break;
+    for (int dx = 0; dx < 4; dx++) {
+      if (dx >= uSS) break;
+      ivec2 sp = base + ivec2(dx, dy);
+      vec4 p = texelFetch(uPosTex, sp, 0);
+      if (p.w <= 1.5) continue;
+      covered = true;
+      vec4 c = texelFetch(uColTex, sp, 0);
+      float ga = 1.0 - pow(1.0 - clamp(c.a, 0.0, 1.0), invGamma);
+      sumA += ga;
+      cnt++;
+    }
+  }
+  if (!covered) {
+    oColor = vec4(0.0, 0.0, 0.0, 1.0);
+    return;
+  }
+  float avgA = cnt > 0 ? (sumA / float(cnt)) : 0.0;
+  float outA = (uSS > 1 && avgA <= (8.5 / 255.0)) ? 0.0 : avgA;
+  oColor = vec4(clamp(outA, 0.0, 1.0), 1.0, 0.0, 1.0);
+}`;
+
 const DENOISE_FS = `#version 300 es
 precision highp float;
 in vec2 vUv;
@@ -1089,15 +1285,22 @@ export class V4TrianglePathTracer {
   private atrousProg: WebGLProgram;
   private postProg: WebGLProgram;
   private denoiseProg: WebGLProgram;
+  private downsampleProg: WebGLProgram;
+  private sharpenProg: WebGLProgram;
+  private groundDownProg: WebGLProgram;
   private hasFloatRT: boolean;
   private gFbo: WebGLFramebuffer;
   private ptFbo: WebGLFramebuffer;
+  private out1xFbo: WebGLFramebuffer;
+  private groundOut1xFbo: WebGLFramebuffer;
   private pingFbo: [WebGLFramebuffer, WebGLFramebuffer];
   private posTex: WebGLTexture | null = null;
   private normTex: WebGLTexture | null = null;
   private albTex: WebGLTexture | null = null;
   private depthRb: WebGLRenderbuffer | null = null;
   private ptColTex: WebGLTexture | null = null;
+  private out1xTex: WebGLTexture | null = null;
+  private groundOut1xTex: WebGLTexture | null = null;
   private pingTex: [WebGLTexture | null, WebGLTexture | null] = [null, null];
   private triTex: WebGLTexture | null = null;
   private bvhNodeTex: WebGLTexture | null = null;
@@ -1105,6 +1308,11 @@ export class V4TrianglePathTracer {
   private dynVbo: WebGLBuffer;
   private lastW = 0;
   private lastH = 0;
+  private lastOut1xW = 0;
+  private lastOut1xH = 0;
+  private groundReadScratch: Uint8Array | null = null;
+  private lanczosCache = new Map<number, { rad: number; weights: Float32Array }>();
+  private uniCache = new Map<WebGLProgram, Record<string, WebGLUniformLocation | null>>();
   /** BVH/texture yang SUDAH ter-upload — identitas dipakai untuk skip re-upload. */
   private uploadedTriBvh: BuiltWorldBvh | null = null;
   /** Scratch triData jalur legacy — dipakai ulang antar render (zero-GC). */
@@ -1113,7 +1321,7 @@ export class V4TrianglePathTracer {
   private lastPosedHash = 0;
   private lastPosedVerts = -1;
   private hasPosedUpload = false;
-  /** State hasil trace terakhir untuk presentLayer() (layer mesh/ground terpisah). */
+  /** State hasil trace terakhir untuk presentLayer() / presentDownsampled1x(). */
   private lastPresentPing = 0;
   private lastPresentW = 0;
   private lastPresentH = 0;
@@ -1130,11 +1338,74 @@ export class V4TrianglePathTracer {
     this.atrousProg = mkProg(gl, FULLSCREEN_VS, ATROUS_FS);
     this.postProg = mkProg(gl, FULLSCREEN_VS, POST_FS);
     this.denoiseProg = mkProg(gl, FULLSCREEN_VS, DENOISE_FS);
+    this.downsampleProg = mkProg(gl, FULLSCREEN_VS, DOWNSAMPLE_FS);
+    this.sharpenProg = mkProg(gl, FULLSCREEN_VS, SHARPEN_FS);
+    this.groundDownProg = mkProg(gl, FULLSCREEN_VS, GROUND_DOWNSCALE_FS);
     this.gFbo = gl.createFramebuffer()!;
     this.ptFbo = gl.createFramebuffer()!;
+    this.out1xFbo = gl.createFramebuffer()!;
+    this.groundOut1xFbo = gl.createFramebuffer()!;
     this.pingFbo = [gl.createFramebuffer()!, gl.createFramebuffer()!];
     this.dynVao = gl.createVertexArray()!;
     this.dynVbo = gl.createBuffer()!;
+  }
+
+  private uni(prog: WebGLProgram, name: string): WebGLUniformLocation | null {
+    let m = this.uniCache.get(prog);
+    if (!m) {
+      m = Object.create(null) as Record<string, WebGLUniformLocation | null>;
+      this.uniCache.set(prog, m);
+    }
+    let loc = m[name];
+    if (loc === undefined) {
+      loc = this.gl.getUniformLocation(prog, name);
+      m[name] = loc;
+    }
+    return loc;
+  }
+
+  private getLanczosWeights(ss: number): { rad: number; weights: Float32Array } {
+    let hit = this.lanczosCache.get(ss);
+    if (hit) return hit;
+    const a = 2;
+    const rad = Math.min(8, Math.ceil(a * ss));
+    const weights = new Float32Array(17);
+    const sinc = (x: number) => (Math.abs(x) < 1e-6 ? 1 : Math.sin(Math.PI * x) / (Math.PI * x));
+    for (let k = -rad; k <= rad; k++) {
+      const t = k / ss;
+      weights[k + rad] = Math.abs(t) < a ? sinc(t) * sinc(t / a) : 0;
+    }
+    hit = { rad, weights };
+    this.lanczosCache.set(ss, hit);
+    return hit;
+  }
+
+  private ensureOut1xTargets(w: number, h: number): void {
+    if (this.lastOut1xW === w && this.lastOut1xH === h) return;
+    const gl = this.gl;
+    if (this.out1xTex) gl.deleteTexture(this.out1xTex);
+    if (this.groundOut1xTex) gl.deleteTexture(this.groundOut1xTex);
+    const mk = () => {
+      const t = gl.createTexture()!;
+      gl.bindTexture(gl.TEXTURE_2D, t);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+      return t;
+    };
+    this.out1xTex = mk();
+    this.groundOut1xTex = mk();
+    gl.bindFramebuffer(gl.FRAMEBUFFER, this.out1xFbo);
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, this.out1xTex, 0);
+    gl.drawBuffers([gl.COLOR_ATTACHMENT0]);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, this.groundOut1xFbo);
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, this.groundOut1xTex, 0);
+    gl.drawBuffers([gl.COLOR_ATTACHMENT0]);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    this.lastOut1xW = w;
+    this.lastOut1xH = h;
   }
 
   get supported(): boolean {
@@ -1335,20 +1606,20 @@ export class V4TrianglePathTracer {
     if (!params.noGroundShadow) {
       const gRad = Math.max(2.5, Math.hypot(boundsMax[0] - boundsMin[0], boundsMax[2] - boundsMin[2]) * 1.8);
       gl.useProgram(this.gndProg);
-      gl.uniform2f(gl.getUniformLocation(this.gndProg, 'uViewport'), wSS, hSS);
-      gl.uniform1f(gl.getUniformLocation(this.gndProg, 'uScale'), params.scaleSS);
-      gl.uniform2f(gl.getUniformLocation(this.gndProg, 'uCenter'), params.centerSS[0], params.centerSS[1]);
-      gl.uniform1f(gl.getUniformLocation(this.gndProg, 'uRadius'), gRad);
+      gl.uniform2f(this.uni(this.gndProg, 'uViewport'), wSS, hSS);
+      gl.uniform1f(this.uni(this.gndProg, 'uScale'), params.scaleSS);
+      gl.uniform2f(this.uni(this.gndProg, 'uCenter'), params.centerSS[0], params.centerSS[1]);
+      gl.uniform1f(this.uni(this.gndProg, 'uRadius'), gRad);
       gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
     }
 
     if (!params.groundAlphaOnly) {
       gl.useProgram(this.gbufProg);
-      gl.uniform2f(gl.getUniformLocation(this.gbufProg, 'uViewport'), wSS, hSS);
-      gl.uniform1f(gl.getUniformLocation(this.gbufProg, 'uScale'), params.scaleSS);
-      gl.uniform2f(gl.getUniformLocation(this.gbufProg, 'uCenter'), params.centerSS[0], params.centerSS[1]);
-      gl.uniform1f(gl.getUniformLocation(this.gbufProg, 'uDepthScale'), params.depthScale);
-      gl.uniform1f(gl.getUniformLocation(this.gbufProg, 'uVoxelCm'), voxelCm);
+      gl.uniform2f(this.uni(this.gbufProg, 'uViewport'), wSS, hSS);
+      gl.uniform1f(this.uni(this.gbufProg, 'uScale'), params.scaleSS);
+      gl.uniform2f(this.uni(this.gbufProg, 'uCenter'), params.centerSS[0], params.centerSS[1]);
+      gl.uniform1f(this.uni(this.gbufProg, 'uDepthScale'), params.depthScale);
+      gl.uniform1f(this.uni(this.gbufProg, 'uVoxelCm'), voxelCm);
       gl.bindVertexArray(this.dynVao);
       gl.drawArrays(gl.TRIANGLES, 0, vertCount);
       gl.bindVertexArray(null);
@@ -1368,25 +1639,29 @@ export class V4TrianglePathTracer {
       gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, this.normTex);
       gl.activeTexture(gl.TEXTURE2); gl.bindTexture(gl.TEXTURE_2D, this.albTex);
       gl.activeTexture(gl.TEXTURE3); gl.bindTexture(gl.TEXTURE_2D, this.triTex);
-      gl.uniform1i(gl.getUniformLocation(this.ptProg, 'uPosTex'), 0);
-      gl.uniform1i(gl.getUniformLocation(this.ptProg, 'uNormTex'), 1);
-      gl.uniform1i(gl.getUniformLocation(this.ptProg, 'uAlbTex'), 2);
-      gl.uniform1i(gl.getUniformLocation(this.ptProg, 'uTriTex'), 3);
-      gl.uniform1i(gl.getUniformLocation(this.ptProg, 'uTriCount'), triCount);
-      gl.uniform1i(gl.getUniformLocation(this.ptProg, 'uTriTexW'), triTexW);
-      gl.uniform3f(gl.getUniformLocation(this.ptProg, 'uSunDir'), params.sunDir[0], params.sunDir[1], params.sunDir[2]);
-      gl.uniform1f(gl.getUniformLocation(this.ptProg, 'uSunIntensity'), params.sunIntensity);
-      gl.uniform1f(gl.getUniformLocation(this.ptProg, 'uAmbientIntensity'), params.ambientIntensity);
-      gl.uniform1f(gl.getUniformLocation(this.ptProg, 'uSunSoft'), params.softShadows ? params.sunSoftness : 0);
-      gl.uniform1f(gl.getUniformLocation(this.ptProg, 'uGiStrength'), params.giStrength);
-      gl.uniform1f(gl.getUniformLocation(this.ptProg, 'uShadowDarkness'), params.shadowDarkness ?? 1);
-      gl.uniform1i(gl.getUniformLocation(this.ptProg, 'uSpp'), params.spp);
-      gl.uniform1i(gl.getUniformLocation(this.ptProg, 'uBounces'), params.bounces);
-      gl.uniform1f(gl.getUniformLocation(this.ptProg, 'uGamma'), params.gamma ?? 1.15);
-      gl.uniform1i(gl.getUniformLocation(this.ptProg, 'uToneMap'), params.toneMap === 'classic' ? 1 : 0);
-      gl.uniform3f(gl.getUniformLocation(this.ptProg, 'uBoundsMin'), boundsMin[0], boundsMin[1], boundsMin[2]);
-      gl.uniform3f(gl.getUniformLocation(this.ptProg, 'uBoundsMax'), boundsMax[0], boundsMax[1], boundsMax[2]);
-      gl.uniform1f(gl.getUniformLocation(this.ptProg, 'uVoxelCm'), voxelCm);
+      gl.uniform1i(this.uni(this.ptProg, 'uPosTex'), 0);
+      gl.uniform1i(this.uni(this.ptProg, 'uNormTex'), 1);
+      gl.uniform1i(this.uni(this.ptProg, 'uAlbTex'), 2);
+      gl.uniform1i(this.uni(this.ptProg, 'uTriTex'), 3);
+      gl.uniform1i(this.uni(this.ptProg, 'uTriCount'), triCount);
+      gl.uniform1i(this.uni(this.ptProg, 'uTriTexW'), triTexW);
+      gl.uniform3f(this.uni(this.ptProg, 'uSunDir'), params.sunDir[0], params.sunDir[1], params.sunDir[2]);
+      gl.uniform1f(this.uni(this.ptProg, 'uSunIntensity'), params.sunIntensity);
+      gl.uniform1f(this.uni(this.ptProg, 'uAmbientIntensity'), params.ambientIntensity);
+      gl.uniform1f(this.uni(this.ptProg, 'uSunSoft'), params.sunSoftness);
+      gl.uniform1f(this.uni(this.ptProg, 'uGiStrength'), params.giStrength);
+      const gCol = params.groundColor ?? [0.55, 0.50, 0.44];
+      const gStr = Math.max(0, Math.min(1, params.groundBounceStrength ?? 1));
+      gl.uniform1f(this.uni(this.ptProg, 'uShadowDarkness'), params.shadowDarkness ?? 1);
+      gl.uniform3f(this.uni(this.ptProg, 'uGroundColor'), gCol[0], gCol[1], gCol[2]);
+      gl.uniform1f(this.uni(this.ptProg, 'uGroundBounceStrength'), gStr);
+      gl.uniform1i(this.uni(this.ptProg, 'uSpp'), params.spp);
+      gl.uniform1i(this.uni(this.ptProg, 'uBounces'), params.bounces);
+      gl.uniform1f(this.uni(this.ptProg, 'uGamma'), params.gamma ?? 1.15);
+      gl.uniform1i(this.uni(this.ptProg, 'uToneMap'), params.toneMap === 'classic' ? 1 : 0);
+      gl.uniform3f(this.uni(this.ptProg, 'uBoundsMin'), boundsMin[0], boundsMin[1], boundsMin[2]);
+      gl.uniform3f(this.uni(this.ptProg, 'uBoundsMax'), boundsMax[0], boundsMax[1], boundsMax[2]);
+      gl.uniform1f(this.uni(this.ptProg, 'uVoxelCm'), voxelCm);
       gl.drawArrays(gl.TRIANGLES, 0, 3);
 
       if (params.denoise) {
@@ -1398,10 +1673,10 @@ export class V4TrianglePathTracer {
         gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, this.ptColTex);
         gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, this.posTex);
         gl.activeTexture(gl.TEXTURE2); gl.bindTexture(gl.TEXTURE_2D, this.normTex);
-        gl.uniform1i(gl.getUniformLocation(this.denoiseProg, 'uColTex'), 0);
-        gl.uniform1i(gl.getUniformLocation(this.denoiseProg, 'uPosTex'), 1);
-        gl.uniform1i(gl.getUniformLocation(this.denoiseProg, 'uNormTex'), 2);
-        gl.uniform2f(gl.getUniformLocation(this.denoiseProg, 'uTexel'), 1 / wSS, 1 / hSS);
+        gl.uniform1i(this.uni(this.denoiseProg, 'uColTex'), 0);
+        gl.uniform1i(this.uni(this.denoiseProg, 'uPosTex'), 1);
+        gl.uniform1i(this.uni(this.denoiseProg, 'uNormTex'), 2);
+        gl.uniform2f(this.uni(this.denoiseProg, 'uTexel'), 1 / wSS, 1 / hSS);
         gl.drawArrays(gl.TRIANGLES, 0, 3);
       }
       return;
@@ -1422,32 +1697,39 @@ export class V4TrianglePathTracer {
     gl.activeTexture(gl.TEXTURE4); gl.bindTexture(gl.TEXTURE_2D, this.triTex);
     gl.activeTexture(gl.TEXTURE5); gl.bindTexture(gl.TEXTURE_2D, this.bvhNodeTex);
 
-    gl.uniform1i(gl.getUniformLocation(this.ptBvhProg, 'uPosTex'), 0);
-    gl.uniform1i(gl.getUniformLocation(this.ptBvhProg, 'uNormTex'), 1);
-    gl.uniform1i(gl.getUniformLocation(this.ptBvhProg, 'uAlbTex'), 2);
-    gl.uniform1i(gl.getUniformLocation(this.ptBvhProg, 'uAccumTex'), 3);
-    gl.uniform1i(gl.getUniformLocation(this.ptBvhProg, 'uTriTex'), 4);
-    gl.uniform1i(gl.getUniformLocation(this.ptBvhProg, 'uBvhNodeTex'), 5);
-    gl.uniform1i(gl.getUniformLocation(this.ptBvhProg, 'uTriCount'), bvh!.triCount);
-    gl.uniform1i(gl.getUniformLocation(this.ptBvhProg, 'uPack3'), flags!.pack3Texels ? 1 : 0);
-    gl.uniform1i(gl.getUniformLocation(this.ptBvhProg, 'uBounces'), params.bounces);
-    gl.uniform1i(gl.getUniformLocation(this.ptBvhProg, 'uUseQmc'), flags!.qmcR2 ? 1 : 0);
-    gl.uniform1i(gl.getUniformLocation(this.ptBvhProg, 'uUseRR'), flags!.russianRoulette ? 1 : 0);
-    gl.uniform1i(gl.getUniformLocation(this.ptBvhProg, 'uUseAnyHit'), flags!.shadowAnyHit ? 1 : 0);
-    gl.uniform3f(gl.getUniformLocation(this.ptBvhProg, 'uSunDir'), params.sunDir[0], params.sunDir[1], params.sunDir[2]);
-    gl.uniform1f(gl.getUniformLocation(this.ptBvhProg, 'uSunIntensity'), params.sunIntensity);
-    gl.uniform1f(gl.getUniformLocation(this.ptBvhProg, 'uAmbientIntensity'), params.ambientIntensity);
-    gl.uniform1f(gl.getUniformLocation(this.ptBvhProg, 'uSunSoft'), params.softShadows ? params.sunSoftness : 0);
-    gl.uniform1f(gl.getUniformLocation(this.ptBvhProg, 'uGiStrength'), params.giStrength);
-    gl.uniform1f(gl.getUniformLocation(this.ptBvhProg, 'uShadowDarkness'), params.shadowDarkness ?? 1);
-    gl.uniform3f(gl.getUniformLocation(this.ptBvhProg, 'uTriMin'), bvh!.triMin[0], bvh!.triMin[1], bvh!.triMin[2]);
-    gl.uniform3f(gl.getUniformLocation(this.ptBvhProg, 'uTriMax'), bvh!.triMax[0], bvh!.triMax[1], bvh!.triMax[2]);
-    gl.uniform1f(gl.getUniformLocation(this.ptBvhProg, 'uVoxelCm'), voxelCm);
+    gl.uniform1i(this.uni(this.ptBvhProg, 'uPosTex'), 0);
+    gl.uniform1i(this.uni(this.ptBvhProg, 'uNormTex'), 1);
+    gl.uniform1i(this.uni(this.ptBvhProg, 'uAlbTex'), 2);
+    gl.uniform1i(this.uni(this.ptBvhProg, 'uAccumTex'), 3);
+    gl.uniform1i(this.uni(this.ptBvhProg, 'uTriTex'), 4);
+    gl.uniform1i(this.uni(this.ptBvhProg, 'uBvhNodeTex'), 5);
+    gl.uniform1i(this.uni(this.ptBvhProg, 'uTriCount'), bvh!.triCount);
+    gl.uniform1i(this.uni(this.ptBvhProg, 'uPack3'), flags!.pack3Texels ? 1 : 0);
+    gl.uniform1i(this.uni(this.ptBvhProg, 'uBounces'), params.bounces);
+    gl.uniform1i(this.uni(this.ptBvhProg, 'uUseQmc'), flags!.qmcR2 ? 1 : 0);
+    gl.uniform1i(this.uni(this.ptBvhProg, 'uUseRR'), flags!.russianRoulette ? 1 : 0);
+    gl.uniform1i(this.uni(this.ptBvhProg, 'uUseAnyHit'), flags!.shadowAnyHit ? 1 : 0);
+    gl.uniform3f(this.uni(this.ptBvhProg, 'uSunDir'), params.sunDir[0], params.sunDir[1], params.sunDir[2]);
+    gl.uniform1f(this.uni(this.ptBvhProg, 'uSunIntensity'), params.sunIntensity);
+    gl.uniform1f(this.uni(this.ptBvhProg, 'uAmbientIntensity'), params.ambientIntensity);
+    gl.uniform1f(this.uni(this.ptBvhProg, 'uSunSoft'), params.sunSoftness);
+    gl.uniform1f(this.uni(this.ptBvhProg, 'uGiStrength'), params.giStrength);
+    const gColBvh = params.groundColor ?? [0.55, 0.50, 0.44];
+    const gStrBvh = Math.max(0, Math.min(1, params.groundBounceStrength ?? 1));
+    gl.uniform1f(this.uni(this.ptBvhProg, 'uShadowDarkness'), params.shadowDarkness ?? 1);
+    gl.uniform3f(this.uni(this.ptBvhProg, 'uGroundColor'), gColBvh[0], gColBvh[1], gColBvh[2]);
+    gl.uniform1f(this.uni(this.ptBvhProg, 'uGroundBounceStrength'), gStrBvh);
+    gl.uniform3f(this.uni(this.ptBvhProg, 'uTriMin'), bvh!.triMin[0], bvh!.triMin[1], bvh!.triMin[2]);
+    gl.uniform3f(this.uni(this.ptBvhProg, 'uTriMax'), bvh!.triMax[0], bvh!.triMax[1], bvh!.triMax[2]);
+    gl.uniform1f(this.uni(this.ptBvhProg, 'uVoxelCm'), voxelCm);
 
     gl.disable(gl.DEPTH_TEST);
     gl.disable(gl.BLEND);
     gl.clearColor(0, 0, 0, 0);
 
+    const uPassIndex = this.uni(this.ptBvhProg, 'uPassIndex');
+    const uSamplesPerPass = this.uni(this.ptBvhProg, 'uSamplesPerPass');
+    const uPrevSamples = this.uni(this.ptBvhProg, 'uPrevSamples');
     for (let pIdx = 0; pIdx < passes; pIdx++) {
       const dst = pIdx % 2;
       const src = 1 - dst;
@@ -1457,9 +1739,9 @@ export class V4TrianglePathTracer {
       gl.viewport(0, 0, wSS, hSS);
       gl.activeTexture(gl.TEXTURE3);
       gl.bindTexture(gl.TEXTURE_2D, this.pingTex[src]);
-      gl.uniform1i(gl.getUniformLocation(this.ptBvhProg, 'uPassIndex'), pIdx);
-      gl.uniform1i(gl.getUniformLocation(this.ptBvhProg, 'uSamplesPerPass'), curSpp);
-      gl.uniform1i(gl.getUniformLocation(this.ptBvhProg, 'uPrevSamples'), doneSpp);
+      gl.uniform1i(uPassIndex, pIdx);
+      gl.uniform1i(uSamplesPerPass, curSpp);
+      gl.uniform1i(uPrevSamples, doneSpp);
       gl.drawArrays(gl.TRIANGLES, 0, 3);
       activePing = dst;
       doneSpp += curSpp;
@@ -1472,11 +1754,11 @@ export class V4TrianglePathTracer {
       gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, this.posTex);
       gl.activeTexture(gl.TEXTURE2); gl.bindTexture(gl.TEXTURE_2D, this.normTex);
       gl.activeTexture(gl.TEXTURE3); gl.bindTexture(gl.TEXTURE_2D, this.albTex);
-      gl.uniform1i(gl.getUniformLocation(this.atrousProg, 'uColorTex'), 0);
-      gl.uniform1i(gl.getUniformLocation(this.atrousProg, 'uPosTex'), 1);
-      gl.uniform1i(gl.getUniformLocation(this.atrousProg, 'uNormTex'), 2);
-      gl.uniform1i(gl.getUniformLocation(this.atrousProg, 'uAlbTex'), 3);
-      const uStep = gl.getUniformLocation(this.atrousProg, 'uStepSize');
+      gl.uniform1i(this.uni(this.atrousProg, 'uColorTex'), 0);
+      gl.uniform1i(this.uni(this.atrousProg, 'uPosTex'), 1);
+      gl.uniform1i(this.uni(this.atrousProg, 'uNormTex'), 2);
+      gl.uniform1i(this.uni(this.atrousProg, 'uAlbTex'), 3);
+      const uStep = this.uni(this.atrousProg, 'uStepSize');
       for (const step of steps) {
         const dst = 1 - activePing;
         gl.bindFramebuffer(gl.FRAMEBUFFER, this.pingFbo[dst]);
@@ -1489,14 +1771,14 @@ export class V4TrianglePathTracer {
       }
     }
 
-    // Simpan state untuk presentLayer() (layer mesh/ground dari trace yang sama).
+    // Simpan state untuk presentLayer() / presentDownsampled1x().
     this.lastPresentPing = activePing;
     this.lastPresentW = wSS;
     this.lastPresentH = hSS;
     this.lastGamma = params.gamma ?? 1.15;
     this.lastToneMap = params.toneMap === 'classic' ? 1 : 0;
-    if (params.captureGroundLayer) {
-      // Caller akan memanggil presentLayer(1) & presentLayer(2) dari hasil trace ini.
+    if (params.captureGroundLayer || params.skipFinalPost) {
+      // Caller akan memanggil presentLayer() atau presentDownsampled1x() dari hasil trace ini.
       return;
     }
 
@@ -1508,16 +1790,15 @@ export class V4TrianglePathTracer {
     gl.useProgram(this.postProg);
     gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, this.pingTex[activePing]);
     gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, this.posTex);
-    gl.uniform1i(gl.getUniformLocation(this.postProg, 'uColTex'), 0);
-    gl.uniform1i(gl.getUniformLocation(this.postProg, 'uPosTex'), 1);
-    gl.uniform1f(gl.getUniformLocation(this.postProg, 'uGamma'), params.gamma ?? 1.15);
-    gl.uniform1i(gl.getUniformLocation(this.postProg, 'uToneMap'), params.toneMap === 'classic' ? 1 : 0);
-    gl.uniform1i(gl.getUniformLocation(this.postProg, 'uLayerMode'), 0);
+    gl.uniform1i(this.uni(this.postProg, 'uColTex'), 0);
+    gl.uniform1i(this.uni(this.postProg, 'uPosTex'), 1);
+    gl.uniform1f(this.uni(this.postProg, 'uGamma'), params.gamma ?? 1.15);
+    gl.uniform1i(this.uni(this.postProg, 'uToneMap'), params.toneMap === 'classic' ? 1 : 0);
+    gl.uniform1i(this.uni(this.postProg, 'uLayerMode'), 0);
     gl.drawArrays(gl.TRIANGLES, 0, 3);
   }
 
-  /** Present hasil trace terakhir ke canvas terikat (mode: 0=semua, 1=mesh saja, 2=ground saja).
-   *  Dipakai untuk memisahkan sprite & bayangan dari SATU trace PT. */
+  /** Present hasil trace terakhir ke canvas terikat (mode: 0=semua, 1=mesh saja, 2=ground saja, 3=mask ground). */
   presentLayer(mode: number): boolean {
     if (this.lastPresentW <= 0 || this.lastPresentH <= 0) return false;
     const gl = this.gl;
@@ -1530,12 +1811,131 @@ export class V4TrianglePathTracer {
     gl.useProgram(this.postProg);
     gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, this.pingTex[this.lastPresentPing]);
     gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, this.posTex);
-    gl.uniform1i(gl.getUniformLocation(this.postProg, 'uColTex'), 0);
-    gl.uniform1i(gl.getUniformLocation(this.postProg, 'uPosTex'), 1);
-    gl.uniform1f(gl.getUniformLocation(this.postProg, 'uGamma'), this.lastGamma);
-    gl.uniform1i(gl.getUniformLocation(this.postProg, 'uToneMap'), this.lastToneMap);
-    gl.uniform1i(gl.getUniformLocation(this.postProg, 'uLayerMode'), mode);
+    gl.uniform1i(this.uni(this.postProg, 'uColTex'), 0);
+    gl.uniform1i(this.uni(this.postProg, 'uPosTex'), 1);
+    gl.uniform1f(this.uni(this.postProg, 'uGamma'), this.lastGamma);
+    gl.uniform1i(this.uni(this.postProg, 'uToneMap'), this.lastToneMap);
+    gl.uniform1i(this.uni(this.postProg, 'uLayerMode'), mode);
     gl.drawArrays(gl.TRIANGLES, 0, 3);
     return true;
+  }
+
+  /**
+   * GPU post + exact SSAA downsample (Lanczos-2/box/bilinear) + optional 3×3 sharpen
+   * langsung ke default canvas ukuran `w1x × h1x`. Zero readback `wSS × hSS`, zero loop CPU!
+   */
+  presentDownsampled1x(
+    w1x: number,
+    h1x: number,
+    ss: number,
+    aaFilter: 'lanczos' | 'box' | 'bilinear',
+    sharpen: boolean,
+    layerMode = 1,
+  ): boolean {
+    if (this.lastPresentW <= 0 || this.lastPresentH <= 0) return false;
+    const gl = this.gl;
+    gl.disable(gl.DEPTH_TEST);
+    gl.disable(gl.BLEND);
+
+    // 1. Render POST_FS (gamma) at SS into RGBA8 ptColTex (matches canvasSS 8-bit values)
+    gl.bindFramebuffer(gl.FRAMEBUFFER, this.ptFbo);
+    gl.viewport(0, 0, this.lastPresentW, this.lastPresentH);
+    gl.clearColor(0, 0, 0, 0);
+    gl.clear(gl.COLOR_BUFFER_BIT);
+    gl.useProgram(this.postProg);
+    gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, this.pingTex[this.lastPresentPing]);
+    gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, this.posTex);
+    gl.uniform1i(this.uni(this.postProg, 'uColTex'), 0);
+    gl.uniform1i(this.uni(this.postProg, 'uPosTex'), 1);
+    gl.uniform1f(this.uni(this.postProg, 'uGamma'), this.lastGamma);
+    gl.uniform1i(this.uni(this.postProg, 'uToneMap'), this.lastToneMap);
+    gl.uniform1i(this.uni(this.postProg, 'uLayerMode'), layerMode);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+
+    // 2. Downsample directly to canvas (or to out1xFbo if sharpen pass follows)
+    if (sharpen) {
+      this.ensureOut1xTargets(w1x, h1x);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, this.out1xFbo);
+    } else {
+      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    }
+    gl.viewport(0, 0, w1x, h1x);
+    gl.clearColor(0, 0, 0, 0);
+    gl.clear(gl.COLOR_BUFFER_BIT);
+    gl.useProgram(this.downsampleProg);
+    gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, this.ptColTex);
+    gl.uniform1i(this.uni(this.downsampleProg, 'uSrcTex'), 0);
+    gl.uniform2i(this.uni(this.downsampleProg, 'uSrcSize'), this.lastPresentW, this.lastPresentH);
+    gl.uniform2i(this.uni(this.downsampleProg, 'uOutSize'), w1x, h1x);
+    gl.uniform1i(this.uni(this.downsampleProg, 'uSS'), ss);
+    const filterCode = aaFilter === 'lanczos' ? 0 : aaFilter === 'box' ? 1 : 2;
+    gl.uniform1i(this.uni(this.downsampleProg, 'uFilter'), filterCode);
+    const { rad, weights } = this.getLanczosWeights(Math.max(1, ss));
+    gl.uniform1i(this.uni(this.downsampleProg, 'uRad'), rad);
+    gl.uniform1fv(this.uni(this.downsampleProg, 'uWeights'), weights);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+
+    // 3. Optional 3×3 unsharp mask directly to canvas
+    if (sharpen) {
+      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+      gl.viewport(0, 0, w1x, h1x);
+      gl.clearColor(0, 0, 0, 0);
+      gl.clear(gl.COLOR_BUFFER_BIT);
+      gl.useProgram(this.sharpenProg);
+      gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, this.out1xTex);
+      gl.uniform1i(this.uni(this.sharpenProg, 'uSrcTex'), 0);
+      gl.uniform2i(this.uni(this.sharpenProg, 'uSize'), w1x, h1x);
+      gl.drawArrays(gl.TRIANGLES, 0, 3);
+    }
+    return true;
+  }
+
+  /**
+   * Downscale layer ground shadow + coverage mask langsung di GPU ke ukuran 1×,
+   * lalu readPixels HANYA w1x×h1x (16× lebih kecil di ss=4). Mengembalikan array
+   * top-down 1-byte/piksel `alpha` & `covered` (zero canvas/ImageData allocation).
+   */
+  readGroundLayer1x(w1x: number, h1x: number, ss: number): { alpha: Uint8Array; covered: Uint8Array } | null {
+    if (this.lastPresentW <= 0 || this.lastPresentH <= 0) return null;
+    const gl = this.gl;
+    this.ensureOut1xTargets(w1x, h1x);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, this.groundOut1xFbo);
+    gl.viewport(0, 0, w1x, h1x);
+    gl.disable(gl.DEPTH_TEST);
+    gl.disable(gl.BLEND);
+    gl.useProgram(this.groundDownProg);
+    gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, this.pingTex[this.lastPresentPing]);
+    gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, this.posTex);
+    gl.uniform1i(this.uni(this.groundDownProg, 'uColTex'), 0);
+    gl.uniform1i(this.uni(this.groundDownProg, 'uPosTex'), 1);
+    gl.uniform1i(this.uni(this.groundDownProg, 'uSS'), Math.max(1, ss));
+    gl.uniform1f(this.uni(this.groundDownProg, 'uGamma'), this.lastGamma);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+
+    const nPix = w1x * h1x;
+    const needed = nPix * 4;
+    if (!this.groundReadScratch || this.groundReadScratch.length < needed) {
+      this.groundReadScratch = new Uint8Array(needed);
+    }
+    const buf = this.groundReadScratch;
+    gl.readPixels(0, 0, w1x, h1x, gl.RGBA, gl.UNSIGNED_BYTE, buf);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+
+    // Flip Y from WebGL bottom-up to Canvas2D top-down into compact 1-byte arrays.
+    const alpha = new Uint8Array(nPix);
+    const covered = new Uint8Array(nPix);
+    for (let y = 0; y < h1x; y++) {
+      const srcRow = (h1x - 1 - y) * w1x * 4;
+      const dstRow = y * w1x;
+      for (let x = 0; x < w1x; x++) {
+        const si = srcRow + x * 4;
+        const cov = buf[si + 1];
+        if (cov > 0) {
+          covered[dstRow + x] = 1;
+          alpha[dstRow + x] = buf[si];
+        }
+      }
+    }
+    return { alpha, covered };
   }
 }
