@@ -57,10 +57,6 @@ class SoundEngine {
   private lastSiegeHitMs = 0;
   /** Ryan 19 Des: jendela berjalan start voice SFX tempur (anggaran global). */
   private voiceStarts: number[] = [];
-  private listenerX = 0;
-  private listenerY = 0;
-  private listenerRadius = 0;
-  private listenerHalfIsoW = 300;
   private _muted = false;
   private _musicMuted = false;
   private _musicVolume = 0.5;
@@ -256,65 +252,6 @@ class SoundEngine {
    * TERSENDAT (dropout). Semua SFX pertempuran melewati anggaran global ini
    * (≈26 voice/dtk); horn/drum/click (suara perintah/UI yang jarang) bebas.
    */
-  public setListener(wx: number, wy: number, viewRadiusWorld: number, viewHalfIsoW = 300) {
-    this.listenerX = wx;
-    this.listenerY = wy;
-    this.listenerRadius = Math.max(40, viewRadiusWorld);
-    this.listenerHalfIsoW = Math.max(40, viewHalfIsoW);
-  }
-
-  public setListenerFromIsoCam(
-    camX: number,
-    camY: number,
-    viewportCssW: number,
-    viewportCssH: number,
-    zoom: number,
-  ) {
-    const z = Math.max(0.1, zoom);
-    const halfIsoW = viewportCssW / (2 * z);
-    const halfIsoH = viewportCssH / (2 * z);
-    const centerIsoX = camX + halfIsoW;
-    const centerIsoY = camY + halfIsoH;
-    const a = centerIsoX / 1.12;
-    const b = centerIsoY / 0.56;
-    const wx = (a + b) * 0.5;
-    const wy = (b - a) * 0.5;
-    const viewRadiusWorld = Math.hypot(halfIsoW / 1.12, halfIsoH / 0.56) * 0.72;
-    this.setListener(wx, wy, viewRadiusWorld, halfIsoW);
-  }
-
-  public clearListener() {
-    this.listenerRadius = 0;
-  }
-
-  private resolveSpatial(
-    wx?: number,
-    wy?: number,
-    priority: 'high' | 'normal' = 'normal',
-  ): { vol: number; pan: number; maxVoices: number } | null {
-    if (this._muted) return null;
-    if (wx === undefined || wy === undefined || this.listenerRadius <= 0) {
-      return {
-        vol: 1,
-        pan: (Math.random() - 0.5) * 1.1,
-        maxVoices: priority === 'high' ? 16 : 14,
-      };
-    }
-    const dx = wx - this.listenerX;
-    const dy = wy - this.listenerY;
-    const maxDist = this.listenerRadius * 1.35;
-    const d2 = dx * dx + dy * dy;
-    if (d2 > maxDist * maxDist) return null;
-    const dist = Math.sqrt(d2);
-    const t = Math.min(1, dist / maxDist);
-    const vol = 1.0 - 0.8 * t * t;
-    const dxIso = (dx - dy) * 1.12;
-    const pan = Math.max(-0.85, Math.min(0.85, dxIso / this.listenerHalfIsoW));
-    const nearCutoff = this.listenerRadius * 0.65;
-    const maxVoices = dist <= nearCutoff || priority === 'high' ? 16 : 8;
-    return { vol, pan, maxVoices };
-  }
-
   private admitVoice(maxPerWindow = 14): boolean {
     const now = performance.now();
     const arr = this.voiceStarts;
@@ -654,14 +591,13 @@ class SoundEngine {
     }
   }
 
-  public playSiegeImpact(energyScale = 1, wx?: number, wy?: number) {
-    const sp = this.resolveSpatial(wx, wy, energyScale >= 1 ? 'high' : 'normal');
-    if (!sp || !this.admitVoice(sp.maxVoices)) return;
+  public playSiegeImpact(energyScale = 1) {
+    if (!this.admitVoice()) return;
     const sMs = performance.now();
     if (sMs - this.lastSiegeHitMs < 110) return;
     this.lastSiegeHitMs = sMs;
     const e = Math.max(0.45, Math.min(2.4, Number.isFinite(energyScale) ? energyScale : 1));
-    if (this.playThemeSfxPatch('heavyArtillery', Math.min(1.25, 0.75 + 0.25 * e) * sp.vol, sp.pan)) return;
+    if (this.playThemeSfxPatch('heavyArtillery', Math.min(1.25, 0.75 + 0.25 * e), (1 - e) * 0.12)) return;
     const ctx = this.ensureContext();
     if (!ctx) return;
     const now = ctx.currentTime;
@@ -674,7 +610,7 @@ class SoundEngine {
     sub.type = 'sine';
     sub.frequency.setValueAtTime(Math.max(58, 108 - 18 * e), now);
     sub.frequency.exponentialRampToValueAtTime(Math.max(18, 28 - 4 * e), now + subDur);
-    sg.gain.setValueAtTime(Math.min(0.55, 0.26 + 0.14 * e) * sp.vol, now);
+    sg.gain.setValueAtTime(Math.min(0.55, 0.26 + 0.14 * e), now);
     sg.gain.exponentialRampToValueAtTime(0.001, now + subDur + 0.04);
     sub.connect(sg);
     sg.connect(out);
@@ -692,7 +628,7 @@ class SoundEngine {
     lp.frequency.setValueAtTime(Math.max(900, 2200 - 320 * e), now);
     lp.frequency.exponentialRampToValueAtTime(Math.max(120, 210 - 30 * e), now + roarDur);
     const cg = ctx.createGain();
-    cg.gain.setValueAtTime(Math.min(0.42, 0.18 + 0.10 * e) * sp.vol, now);
+    cg.gain.setValueAtTime(Math.min(0.42, 0.18 + 0.10 * e), now);
     cg.gain.exponentialRampToValueAtTime(0.001, now + roarDur + 0.04);
     crunch.connect(lp);
     lp.connect(cg);
@@ -701,24 +637,21 @@ class SoundEngine {
     crunch.start(now, Math.random() * 0.2, Math.min(0.49, roarDur + 0.06));
   }
 
-  public playDirectArtillery(wx?: number, wy?: number) {
-    const sp = this.resolveSpatial(wx, wy, 'normal');
-    if (!sp) return;
-    if (this.playThemeSfxPatch('directArtillery', sp.vol, sp.pan)) return;
-    this.playVolley(wx, wy);
+  public playDirectArtillery() {
+    if (this.playThemeSfxPatch('directArtillery', 1.0, (Math.random() - 0.5) * 0.8)) return;
+    this.playVolley();
   }
 
-  public playVolley(wx?: number, wy?: number) {
-    const sp = this.resolveSpatial(wx, wy, 'normal');
-    if (!sp || !this.admitVoice(sp.maxVoices)) return;
+  public playVolley() {
+    if (!this.admitVoice()) return;
     const vMs = performance.now();
     if (vMs - this.lastVolleyMs < 75) return;
     this.lastVolleyMs = vMs;
-    if (this.playThemeSfxPatch('ranged', 0.9 * sp.vol, sp.pan)) return;
+    if (this.playThemeSfxPatch('ranged', 0.9, (Math.random() - 0.5) * 1.1)) return;
     const ctx = this.ensureContext();
     if (!ctx) return;
     const now = ctx.currentTime;
-    const pan = sp.pan;
+    const pan = (Math.random() - 0.5) * 1.1;
 
     // 1. Crisp bowstring twang transient
     const twang = ctx.createOscillator();
@@ -728,7 +661,7 @@ class SoundEngine {
     twang.frequency.exponentialRampToValueAtTime(tf * 0.48, now + 0.065);
     const tg = ctx.createGain();
     tg.gain.setValueAtTime(0.001, now);
-    tg.gain.linearRampToValueAtTime(0.11 * sp.vol, now + 0.003);
+    tg.gain.linearRampToValueAtTime(0.11, now + 0.003);
     tg.gain.exponentialRampToValueAtTime(0.001, now + 0.075);
     twang.connect(tg);
     this.connectWithPan(ctx, tg, pan);
@@ -748,29 +681,28 @@ class SoundEngine {
 
       const g = ctx.createGain();
       g.gain.setValueAtTime(0.001, start);
-      g.gain.linearRampToValueAtTime(0.085 * sp.vol, start + 0.018);
+      g.gain.linearRampToValueAtTime(0.085, start + 0.018);
       g.gain.exponentialRampToValueAtTime(0.001, start + 0.17);
       src.connect(bp);
       bp.connect(g);
-      this.connectWithPan(ctx, g, pan + (i - 0.5) * 0.18);
+      this.connectWithPan(ctx, g, (Math.random() - 0.5) * 1.25);
       src.start(start, Math.random() * 0.3, 0.19);
     }
   }
 
-  public playLaserRifle(intensity = 1.0, wx?: number, wy?: number) {
-    const sp = this.resolveSpatial(wx, wy, 'normal');
-    if (!sp || !this.admitVoice(sp.maxVoices)) return;
+  public playLaserRifle(intensity = 1.0) {
+    if (!this.admitVoice()) return;
     const ms = performance.now();
     if (ms - this.lastLaserMs < 48 + Math.random() * 28) return;
     this.lastLaserMs = ms;
-    if (this.playThemeSfxPatch('ranged', intensity * sp.vol, sp.pan)) return;
+    if (this.playThemeSfxPatch('ranged', intensity, (Math.random() - 0.5) * 1.2)) return;
 
     const ctx = this.ensureContext();
     if (!ctx) return;
 
     const now = ctx.currentTime;
-    const vol = Math.min(1.2, Math.max(0.4, intensity)) * sp.vol;
-    const pan = sp.pan;
+    const vol = Math.min(1.2, Math.max(0.4, intensity));
+    const pan = (Math.random() - 0.5) * 1.3;
 
     // 1. Classic crisp sci-fi laser sweep ("PEW-ZAP!")
     const osc = ctx.createOscillator();
@@ -810,9 +742,8 @@ class SoundEngine {
     pulse.stop(now + 0.07);
   }
 
-  public playLaserImpact(intensity = 1.0, wx?: number, wy?: number) {
-    const sp = this.resolveSpatial(wx, wy, 'normal');
-    if (!sp || !this.admitVoice(sp.maxVoices)) return;
+  public playLaserImpact(intensity = 1.0) {
+    if (!this.admitVoice()) return;
     const ctx = this.ensureContext();
     if (!ctx) return;
     const ms = performance.now();
@@ -820,8 +751,8 @@ class SoundEngine {
     this.lastLaserHitMs = ms;
 
     const now = ctx.currentTime;
-    const vol = Math.min(1.1, Math.max(0.35, intensity)) * sp.vol;
-    const pan = sp.pan;
+    const vol = Math.min(1.1, Math.max(0.35, intensity));
+    const pan = (Math.random() - 0.5) * 1.2;
 
     const src = ctx.createBufferSource();
     src.buffer = this.getNoiseBuffer(ctx);
@@ -839,13 +770,12 @@ class SoundEngine {
     src.start(now, Math.random() * 0.3, 0.08);
   }
 
-  public playPlasmaBlast(wx?: number, wy?: number) {
-    const sp = this.resolveSpatial(wx, wy, 'high');
-    if (!sp || !this.admitVoice(sp.maxVoices)) return;
+  public playPlasmaBlast() {
+    if (!this.admitVoice()) return;
     const pMs = performance.now();
     if (pMs - this.lastPlasmaMs < 70) return;
     this.lastPlasmaMs = pMs;
-    if (this.playThemeSfxPatch('heavyArtillery', sp.vol, sp.pan)) return;
+    if (this.playThemeSfxPatch('heavyArtillery', 1.0, 0)) return;
     const ctx = this.ensureContext();
     if (!ctx) return;
     const now = ctx.currentTime;
@@ -861,29 +791,28 @@ class SoundEngine {
     lp.frequency.exponentialRampToValueAtTime(180, now + 0.32);
 
     const g = ctx.createGain();
-    g.gain.setValueAtTime(0.22 * sp.vol, now);
+    g.gain.setValueAtTime(0.22, now);
     g.gain.exponentialRampToValueAtTime(0.001, now + 0.35);
     osc.connect(lp);
     lp.connect(g);
-    this.connectWithPan(ctx, g, sp.pan);
+    g.connect(ctx.destination);
     osc.start(now);
     osc.stop(now + 0.36);
   }
 
-  public playSwordClash(intensity = 1.0, wx?: number, wy?: number) {
-    const sp = this.resolveSpatial(wx, wy, 'normal');
-    if (!sp || !this.admitVoice(sp.maxVoices)) return;
+  public playSwordClash(intensity = 1.0) {
+    if (!this.admitVoice()) return;
     const ms = performance.now();
     const minGap = 75 + Math.random() * 35;
     if (ms - this.lastClashMs < minGap) return;
     this.lastClashMs = ms;
-    if (this.playThemeSfxPatch('melee', intensity * sp.vol, sp.pan)) return;
+    if (this.playThemeSfxPatch('melee', intensity, (Math.random() - 0.5) * 1.3)) return;
     const ctx = this.ensureContext();
     if (!ctx) return;
 
     const now = ctx.currentTime;
-    const vol = Math.min(1.25, Math.max(0.35, intensity)) * sp.vol;
-    const pan = sp.pan;
+    const vol = Math.min(1.25, Math.max(0.35, intensity));
+    const pan = (Math.random() - 0.5) * 1.3;
 
     // 1. Crisp metallic steel-on-steel scrape burst (bandpass noise)
     const noise = ctx.createBufferSource();
@@ -940,11 +869,8 @@ class SoundEngine {
     }
   }
 
-  public playBattleShout(kind: 'clash' | 'charge' | 'victory' = 'clash', intensity = 1.0, wx?: number, wy?: number) {
-    const sp = kind === 'clash'
-      ? this.resolveSpatial(wx, wy, 'normal')
-      : this.resolveSpatial(undefined, undefined, 'high');
-    if (!sp || !this.admitVoice(sp.maxVoices)) return;
+  public playBattleShout(kind: 'clash' | 'charge' | 'victory' = 'clash', intensity = 1.0) {
+    if (!this.admitVoice()) return;
     const ctx = this.ensureContext();
     if (!ctx) return;
     const ms = performance.now();
@@ -960,7 +886,7 @@ class SoundEngine {
     }
 
     const now = ctx.currentTime;
-    const vol = Math.min(1.25, Math.max(0.4, intensity)) * sp.vol;
+    const vol = Math.min(1.25, Math.max(0.4, intensity));
     const voiceCount = kind === 'victory' ? 6 : kind === 'charge' ? 5 : 3;
     const noiseBuffer = this.getNoiseBuffer(ctx);
 
@@ -1028,9 +954,8 @@ class SoundEngine {
     }
   }
 
-  public playHitGrunt(intensity = 1.0, wx?: number, wy?: number) {
-    const sp = this.resolveSpatial(wx, wy, 'normal');
-    if (!sp || !this.admitVoice(sp.maxVoices)) return;
+  public playHitGrunt(intensity = 1.0) {
+    if (!this.admitVoice()) return;
     const ctx = this.ensureContext();
     if (!ctx) return;
     const ms = performance.now();
@@ -1038,8 +963,8 @@ class SoundEngine {
     this.lastGruntMs = ms;
 
     const now = ctx.currentTime;
-    const vol = Math.min(1.2, Math.max(0.35, intensity)) * sp.vol;
-    const pan = sp.pan;
+    const vol = Math.min(1.2, Math.max(0.35, intensity));
+    const pan = (Math.random() - 0.5) * 1.3;
     const dur = 0.11 + Math.random() * 0.07;
 
     // Flesh/armor impact thud
@@ -1080,9 +1005,8 @@ class SoundEngine {
     cord.stop(now + dur + 0.01);
   }
 
-  public playDeathCry(intensity = 1.0, wx?: number, wy?: number) {
-    const sp = this.resolveSpatial(wx, wy, 'normal');
-    if (!sp || !this.admitVoice(sp.maxVoices)) return;
+  public playDeathCry(intensity = 1.0) {
+    if (!this.admitVoice()) return;
     const ctx = this.ensureContext();
     if (!ctx) return;
     const ms = performance.now();
@@ -1090,8 +1014,8 @@ class SoundEngine {
     this.lastDeathMs = ms;
 
     const now = ctx.currentTime;
-    const vol = Math.min(1.25, Math.max(0.4, intensity)) * sp.vol;
-    const pan = sp.pan;
+    const vol = Math.min(1.25, Math.max(0.4, intensity));
+    const pan = (Math.random() - 0.5) * 1.4;
     const dur = 0.28 + Math.random() * 0.22;
 
     const formant = ctx.createBiquadFilter();
@@ -1132,13 +1056,12 @@ class SoundEngine {
     breath.start(now, Math.random() * 0.2, dur + 0.02);
   }
 
-  public playSiegeCollapse(wx?: number, wy?: number) {
-    const sp = this.resolveSpatial(wx, wy, 'high');
-    if (!sp || !this.admitVoice(sp.maxVoices)) return;
+  public playSiegeCollapse() {
+    if (!this.admitVoice()) return;
     const ms = performance.now();
     if (ms - this.lastSiegeDestroyMs < 240) return;
     this.lastSiegeDestroyMs = ms;
-    if (this.playThemeSfxPatch('collapse', sp.vol, sp.pan)) return;
+    if (this.playThemeSfxPatch('collapse', 1.0, 0)) return;
     const ctx = this.ensureContext();
     if (!ctx) return;
 

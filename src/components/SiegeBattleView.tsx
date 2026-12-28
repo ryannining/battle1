@@ -401,7 +401,11 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
   const [atlasWarning, setAtlasWarning] = useState<string>('');
   const rendererRef = useRef<WebGL25DRenderer | null>(null);
   const camRef = useRef<{ x: number; y: number }>({ x: 0, y: 0 });
+  const camTargetRef = useRef<{ x: number; y: number }>({ x: 0, y: 0 });
   const zoomRef = useRef<number>(1);
+  const zoomTargetRef = useRef<number>(1);
+  const zoomAnchorRef = useRef<{ mx: number; my: number } | null>(null);
+  const lastHudZoomPctRef = useRef<number>(100);
   const [zoomPct, setZoomPct] = useState<number>(100);
   // Touch bookkeeping: suppress emulated mouse events after touch, pinch state.
   const lastTouchRef = useRef<number>(0);
@@ -804,22 +808,14 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
   };
 
   const applyZoom = (nextZoom: number, anchorClientX?: number, anchorClientY?: number) => {
-    const oldZoom = zoomRef.current;
     const clamped = Math.max(1.0, Math.min(8.0, Math.round(nextZoom * 100) / 100));
-    if (clamped === oldZoom) return;
     const rect = mainCanvasRef.current?.getBoundingClientRect();
     const mx =
       anchorClientX != null && rect ? anchorClientX - rect.left : (rect?.width ?? window.innerWidth) * 0.5;
     const my =
       anchorClientY != null && rect ? anchorClientY - rect.top : (rect?.height ?? window.innerHeight) * 0.5;
-    const anchorIx = camRef.current.x + mx / oldZoom;
-    const anchorIy = camRef.current.y + my / oldZoom;
-    zoomRef.current = clamped;
-    camRef.current = {
-      x: anchorIx - mx / clamped,
-      y: anchorIy - my / clamped,
-    };
-    setZoomPct(Math.round(clamped * 100));
+    zoomTargetRef.current = clamped;
+    zoomAnchorRef.current = { mx, my };
   };
 
   const focusCameraWorld = (wx: number, wy: number) => {
@@ -827,10 +823,10 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
     const h = sim ? sampleHeightAt(sim.landscape, wx, wy) : 8;
     const iso = worldToIso25D(wx, wy, h);
     const z = zoomRef.current;
-    camRef.current = {
-      x: iso.x - window.innerWidth / (2 * z),
-      y: iso.y - window.innerHeight / (2 * z),
-    };
+    const nx = iso.x - window.innerWidth / (2 * z);
+    const ny = iso.y - window.innerHeight / (2 * z);
+    camRef.current = { x: nx, y: ny };
+    camTargetRef.current = { x: nx, y: ny };
   };
 
   // Ryan 24 Des: kamera mengikuti skuad terpilih (tombol F / ikon Ikuti di panel pasukan).
@@ -1427,14 +1423,43 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
       const dt = Math.min(0.05, (now - lastTime) / 1000);
       lastTime = now;
 
+      // Smooth damped zoom interpolation anchored at cursor/viewport center (zero React re-renders)
+      const zTarget = zoomTargetRef.current;
+      if (Math.abs(zTarget - zoomRef.current) > 0.001) {
+        const oldZ = zoomRef.current;
+        const alphaZ = 1 - Math.exp(-dt * 20);
+        const nextZ = Math.abs(zTarget - oldZ) < 0.003 ? zTarget : oldZ + (zTarget - oldZ) * alphaZ;
+        const anchor = zoomAnchorRef.current;
+        const mx = anchor ? anchor.mx : window.innerWidth * 0.5;
+        const my = anchor ? anchor.my : window.innerHeight * 0.5;
+        const anchorIx = camRef.current.x + mx / oldZ;
+        const anchorIy = camRef.current.y + my / oldZ;
+        const targetIx = camTargetRef.current.x + mx / oldZ;
+        const targetIy = camTargetRef.current.y + my / oldZ;
+        zoomRef.current = nextZ;
+        camRef.current.x = anchorIx - mx / nextZ;
+        camRef.current.y = anchorIy - my / nextZ;
+        camTargetRef.current.x = targetIx - mx / nextZ;
+        camTargetRef.current.y = targetIy - my / nextZ;
+      }
+
       const zoom = zoomRef.current;
       const panSpeed = (580 / zoom) * dt;
       // Ryan 24 Des: A/D bukan lagi tombol pan — sekarang shortcut SERANG/BERTAHAN
       // untuk semua unit di layar. Pan kamera: W/S + tombol panah.
-      if (keysRef.current.has('w') || keysRef.current.has('arrowup')) camRef.current.y -= panSpeed;
-      if (keysRef.current.has('s') || keysRef.current.has('arrowdown')) camRef.current.y += panSpeed;
-      if (keysRef.current.has('arrowleft')) camRef.current.x -= panSpeed;
-      if (keysRef.current.has('arrowright')) camRef.current.x += panSpeed;
+      if (keysRef.current.has('w') || keysRef.current.has('arrowup')) camTargetRef.current.y -= panSpeed;
+      if (keysRef.current.has('s') || keysRef.current.has('arrowdown')) camTargetRef.current.y += panSpeed;
+      if (keysRef.current.has('arrowleft')) camTargetRef.current.x -= panSpeed;
+      if (keysRef.current.has('arrowright')) camTargetRef.current.x += panSpeed;
+
+      // Smooth damped pan interpolation (filters mouse/dt jitter while keeping snappy response)
+      const cdx = camTargetRef.current.x - camRef.current.x;
+      const cdy = camTargetRef.current.y - camRef.current.y;
+      if (Math.abs(cdx) > 0.01 || Math.abs(cdy) > 0.01) {
+        const alphaC = 1 - Math.exp(-dt * 22);
+        camRef.current.x = Math.abs(cdx) < 0.05 ? camTargetRef.current.x : camRef.current.x + cdx * alphaC;
+        camRef.current.y = Math.abs(cdy) < 0.05 ? camTargetRef.current.y : camRef.current.y + cdy * alphaC;
+      }
 
       const sim = simRef.current;
       const renderer = rendererRef.current;
@@ -1444,13 +1469,6 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
       if (sim && renderer && atlas && canvas && atlasReadyRef.current) {
         // Sinkronkan jumlah frame klip attack asli (sekali, setelah atlas siap).
         if (!sim.attackClipFrames) syncAttackClipFrames(sim, atlas);
-        soundFX.setListenerFromIsoCam(
-          camRef.current.x,
-          camRef.current.y,
-          canvas.clientWidth || window.innerWidth,
-          canvas.clientHeight || window.innerHeight,
-          zoom,
-        );
         const tSim0 = performance.now();
         stepSiegeSimulation(sim, dt);
 
@@ -1482,8 +1500,12 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
             const fIsoX = (fsq.centerX - fsq.centerY) * 1.12;
             const fIsoY = (fsq.centerX + fsq.centerY) * 0.56 - fh * 1.25;
             const fz = zoomRef.current;
-            camRef.current.x = fIsoX - window.innerWidth / (2 * fz);
-            camRef.current.y = fIsoY - window.innerHeight / (2 * fz);
+            const fx = fIsoX - window.innerWidth / (2 * fz);
+            const fy = fIsoY - window.innerHeight / (2 * fz);
+            camRef.current.x = fx;
+            camRef.current.y = fy;
+            camTargetRef.current.x = fx;
+            camTargetRef.current.y = fy;
           }
         }
 
@@ -1768,8 +1790,13 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
         }
 
         hudSyncAcc += dt;
-        if (hudSyncAcc >= 0.2) {
+        if (hudSyncAcc >= 0.35) {
           hudSyncAcc = 0;
+          const zPct = Math.round(zoomRef.current * 100);
+          if (zPct !== lastHudZoomPctRef.current) {
+            lastHudZoomPctRef.current = zPct;
+            setZoomPct(zPct);
+          }
           const rec = recorderRef.current;
           if (rec) {
             setRecState((prev) =>
@@ -1898,8 +1925,8 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
         button: e.button,
         startX: e.clientX,
         startY: e.clientY,
-        camStartX: camRef.current.x,
-        camStartY: camRef.current.y,
+        camStartX: camTargetRef.current.x,
+        camStartY: camTargetRef.current.y,
         moved: false,
       };
     }
@@ -1921,8 +1948,8 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
       dragRef.current.moved = true;
       // Ryan 24 Des: geser kamera manual = lepas follow.
       if (followSquadIdRef.current) setFollowSquad(null);
-      camRef.current.x = dragRef.current.camStartX - dx / zoomRef.current;
-      camRef.current.y = dragRef.current.camStartY - dy / zoomRef.current;
+      camTargetRef.current.x = dragRef.current.camStartX - dx / zoomRef.current;
+      camTargetRef.current.y = dragRef.current.camStartY - dy / zoomRef.current;
     }
   };
 
@@ -1934,7 +1961,7 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
     const onWheel = (e: WheelEvent) => {
       e.preventDefault();
       const factor = e.deltaY < 0 ? 1.2 : 1 / 1.2;
-      applyZoomRef.current(zoomRef.current * factor, e.clientX, e.clientY);
+      applyZoomRef.current(zoomTargetRef.current * factor, e.clientX, e.clientY);
     };
     el.addEventListener('wheel', onWheel, { passive: false });
     return () => el.removeEventListener('wheel', onWheel);
@@ -2115,8 +2142,8 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
         button: 0,
         startX: touches[0].clientX,
         startY: touches[0].clientY,
-        camStartX: camRef.current.x,
-        camStartY: camRef.current.y,
+        camStartX: camTargetRef.current.x,
+        camStartY: camTargetRef.current.y,
         moved: false,
       };
     }
@@ -2136,8 +2163,8 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
       }
       // Ryan 24 Des: pinch/drag dua jari = kontrol kamera manual, lepas follow.
       if (followSquadIdRef.current) setFollowSquad(null);
-      camRef.current.x -= (midX - pinchRef.current.lastMidX) / zoomRef.current;
-      camRef.current.y -= (midY - pinchRef.current.lastMidY) / zoomRef.current;
+      camTargetRef.current.x -= (midX - pinchRef.current.lastMidX) / zoomRef.current;
+      camTargetRef.current.y -= (midY - pinchRef.current.lastMidY) / zoomRef.current;
       pinchRef.current.lastMidX = midX;
       pinchRef.current.lastMidY = midY;
       return;
@@ -2150,8 +2177,8 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
         lastTapRef.current = null; // drag is not a tap
         // Ryan 24 Des: geser kamera manual (juga pinch) = lepas follow.
         if (followSquadIdRef.current) setFollowSquad(null);
-        camRef.current.x = dragRef.current.camStartX - dx / zoomRef.current;
-        camRef.current.y = dragRef.current.camStartY - dy / zoomRef.current;
+        camTargetRef.current.x = dragRef.current.camStartX - dx / zoomRef.current;
+        camTargetRef.current.y = dragRef.current.camStartY - dy / zoomRef.current;
       }
     }
   };

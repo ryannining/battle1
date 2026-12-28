@@ -2604,6 +2604,84 @@ export class WebGL25DRenderer {
   private lightH = 0;
   private lightCacheHash = 0;
   private atlasBuckets: SpriteDrawItem[][] = [];
+  private sortF32 = new Float32Array(1);
+  private sortU32 = new Uint32Array(this.sortF32.buffer);
+  private sortKeysA = new Uint32Array(4096);
+  private sortKeysB = new Uint32Array(4096);
+  private sortItemsB: SpriteDrawItem[] = [];
+  private sortCounts = new Int32Array(256);
+
+  private radixSortSprites(sprites: SpriteDrawItem[]): void {
+    const n = sprites.length;
+    if (n <= 1) return;
+    if (n < 48) {
+      for (let i = 1; i < n; i++) {
+        const cur = sprites[i];
+        const key = cur.sortY;
+        let j = i - 1;
+        while (j >= 0 && sprites[j].sortY > key) {
+          sprites[j + 1] = sprites[j];
+          j--;
+        }
+        sprites[j + 1] = cur;
+      }
+      return;
+    }
+    if (this.sortKeysA.length < n) {
+      let cap = this.sortKeysA.length;
+      while (cap < n) cap *= 2;
+      this.sortKeysA = new Uint32Array(cap);
+      this.sortKeysB = new Uint32Array(cap);
+    }
+    if (this.sortItemsB.length < n) {
+      this.sortItemsB.length = n;
+    }
+    const f32 = this.sortF32;
+    const u32 = this.sortU32;
+    let keysSrc = this.sortKeysA;
+    let keysDst = this.sortKeysB;
+    for (let i = 0; i < n; i++) {
+      f32[0] = sprites[i].sortY;
+      const bits = u32[0];
+      keysSrc[i] = (bits & 0x80000000) !== 0 ? (~bits >>> 0) : ((bits ^ 0x80000000) >>> 0);
+    }
+    const counts = this.sortCounts;
+    let itemsSrc: SpriteDrawItem[] = sprites;
+    let itemsDst: SpriteDrawItem[] = this.sortItemsB;
+    for (let pass = 0; pass < 4; pass++) {
+      const shift = pass * 8;
+      counts.fill(0);
+      for (let i = 0; i < n; i++) {
+        counts[(keysSrc[i] >>> shift) & 0xff]++;
+      }
+      // Skip pass if all keys share the same byte
+      let allSame = false;
+      for (let b = 0; b < 256; b++) {
+        if (counts[b] === n) {
+          allSame = true;
+          break;
+        }
+      }
+      if (allSame) continue;
+      let acc = 0;
+      for (let b = 0; b < 256; b++) {
+        const c = counts[b];
+        counts[b] = acc;
+        acc += c;
+      }
+      for (let i = 0; i < n; i++) {
+        const k = keysSrc[i];
+        const pos = counts[(k >>> shift) & 0xff]++;
+        keysDst[pos] = k;
+        itemsDst[pos] = itemsSrc[i];
+      }
+      const tk = keysSrc; keysSrc = keysDst; keysDst = tk;
+      const ti = itemsSrc; itemsSrc = itemsDst; itemsDst = ti;
+    }
+    if (itemsSrc !== sprites) {
+      for (let i = 0; i < n; i++) sprites[i] = itemsSrc[i];
+    }
+  }
 
   private worldSize = 1000;
   private townBounds = new Float32Array(16);
@@ -3723,8 +3801,8 @@ export class WebGL25DRenderer {
       return out;
     };
 
-    // Sort main sprites once up front (shared order for legacy shadow pass & main sprite pass)
-    sprites.sort((a, b) => a.sortY - b.sortY);
+    // Sort main sprites once up front (O(N) zero-GC radix sort)
+    this.radixSortSprites(sprites);
 
     // Phase 0: Pre-render all ground shadows into HALF-RES Light Buffer (MRT: terrain lightTex + unitShadowTex) using gl.MIN
     // Cleared to 1.0 (255) so overlapping shadows keep the darkest value without double-darkening.

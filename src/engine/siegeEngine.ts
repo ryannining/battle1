@@ -915,30 +915,30 @@ function firePendingShot(sim: SiegeSimulation, s: Soldier): void {
   });
   if (ps.sfx !== 'auto') {
     if (ps.sfx !== 'none' && Math.random() < ps.sfxChance) {
-      playUnitAttackSfx(ps.sfx, ps.sfxIntensity ?? 0.9, s.wx, s.wy);
+      playUnitAttackSfx(ps.sfx, ps.sfxIntensity ?? 0.9);
     }
   } else {
     switch (ps.fallbackSfx) {
       case 'laser':
-        if (Math.random() < 0.14) soundFX.playLaserRifle(0.85, s.wx, s.wy);
+        if (Math.random() < 0.14) soundFX.playLaserRifle(0.85);
         break;
       case 'plasma':
-        if (ps.projectile.unitType === 'heavy_artillery') soundFX.playSiegeImpact(0.75, s.wx, s.wy);
-        else soundFX.playPlasmaBlast(s.wx, s.wy);
+        if (ps.projectile.unitType === 'heavy_artillery') soundFX.playSiegeImpact(0.75);
+        else soundFX.playPlasmaBlast();
         break;
       case 'heavy_siege':
-        soundFX.playSiegeImpact(0.75, s.wx, s.wy);
+        soundFX.playSiegeImpact(0.75);
         break;
       case 'direct':
-        soundFX.playDirectArtillery(s.wx, s.wy);
+        soundFX.playDirectArtillery();
         break;
       case 'volley':
-        if (Math.random() < 0.04) soundFX.playVolley(s.wx, s.wy);
+        if (Math.random() < 0.04) soundFX.playVolley();
         break;
       case 'structure_artillery':
-        if (ps.projectile.kind === 'plasma' || ps.projectile.kind === 'laser') soundFX.playPlasmaBlast(s.wx, s.wy);
-        else if (ps.projectile.unitType === 'direct_artillery') soundFX.playDirectArtillery(s.wx, s.wy);
-        else soundFX.playSiegeImpact(1, s.wx, s.wy);
+        if (ps.projectile.kind === 'plasma' || ps.projectile.kind === 'laser') soundFX.playPlasmaBlast();
+        else if (ps.projectile.unitType === 'direct_artillery') soundFX.playDirectArtillery();
+        else soundFX.playSiegeImpact();
         break;
       default:
         break;
@@ -1275,27 +1275,27 @@ export function resolveUnitImpactSfx(
 }
 
 /** Play the chosen synthesized attack sound for a unit. */
-export function playUnitAttackSfx(sfx: UnitAttackSfxId, intensity = 1, wx?: number, wy?: number): void {
+export function playUnitAttackSfx(sfx: UnitAttackSfxId, intensity = 1): void {
   switch (sfx) {
     case 'none':
       break;
     case 'volley':
-      soundFX.playVolley(wx, wy);
+      soundFX.playVolley();
       break;
     case 'laserRifle':
-      soundFX.playLaserRifle(intensity, wx, wy);
+      soundFX.playLaserRifle(intensity);
       break;
     case 'plasmaBlast':
-      soundFX.playPlasmaBlast(wx, wy);
+      soundFX.playPlasmaBlast();
       break;
     case 'swordClash':
-      soundFX.playSwordClash(intensity, wx, wy);
+      soundFX.playSwordClash(intensity);
       break;
     case 'siegeImpact':
-      soundFX.playSiegeImpact(1, wx, wy);
+      soundFX.playSiegeImpact();
       break;
     case 'directArtillery':
-      soundFX.playDirectArtillery(wx, wy);
+      soundFX.playDirectArtillery();
       break;
     case 'horn':
       soundFX.playHorn();
@@ -2063,6 +2063,7 @@ function createNavGrid(obstacleGrid: ObstacleGrid, landscape: ContinuousLandscap
 }
 
 function rebuildNavGrid(nav: NavGrid, obstacleGrid: ObstacleGrid) {
+  if (_navPathCacheOwner === nav) _navPathCache.clear();
   for (const s of ALL_SIDES) nav.sideCosts[s]?.fill(0);
   const { cellSize, cols } = nav;
 
@@ -2147,16 +2148,14 @@ function hasClearNavLine(
   return true;
 }
 
-const NAV_DIRS: readonly [number, number, number][] = [
-  [1, 0, 1.0],
-  [-1, 0, 1.0],
-  [0, 1, 1.0],
-  [0, -1, 1.0],
-  [1, 1, 1.4142],
-  [1, -1, 1.4142],
-  [-1, 1, 1.4142],
-  [-1, -1, 1.4142],
-];
+const NAV_DX = new Int8Array([1, -1, 0, 0, 1, 1, -1, -1]);
+const NAV_DY = new Int8Array([0, 0, 1, -1, 1, -1, 1, -1]);
+const NAV_COST = new Float64Array([1.0, 1.0, 1.0, 1.0, 1.4142, 1.4142, 1.4142, 1.4142]);
+const _navRawPtsX = new Float64Array(512);
+const _navRawPtsY = new Float64Array(512);
+const _navRawPrefix = new Float64Array(512);
+const _navPathCache = new Map<string, { x: number; y: number }[]>();
+let _navPathCacheOwner: NavGrid | null = null;
 
 /**
  * Fast 8-directional Grid A* pathfinder with line-of-sight string-pulling.
@@ -2178,6 +2177,18 @@ function findNavPath(
   // pathfinder bisa memilih jalan (lebih cepat) sebagai jalur tercepat.
   if (straightDist < 140 && hasClearNavLine(nav, side, startX, startY, goalX, goalY, true, 4.5)) {
     return [{ x: goalX, y: goalY }];
+  }
+
+  if (_navPathCacheOwner !== nav) {
+    _navPathCache.clear();
+    _navPathCacheOwner = nav;
+  }
+  const cacheKey = `${side}:${(startX / 24) | 0}:${(startY / 24) | 0}:${(goalX / 24) | 0}:${(goalY / 24) | 0}`;
+  const cached = _navPathCache.get(cacheKey);
+  if (cached) {
+    const out = cached.slice();
+    out[out.length - 1] = { x: goalX, y: goalY };
+    return out;
   }
 
   const gridArr = nav.sideCosts[side] ?? nav.defenderCost;
@@ -2299,7 +2310,9 @@ function findNavPath(
     const curG = gScore[cur];
 
     for (let d = 0; d < 8; d++) {
-      const [dx, dy, stepCost] = NAV_DIRS[d];
+      const dx = NAV_DX[d];
+      const dy = NAV_DY[d];
+      const stepCost = NAV_COST[d];
       const nx = cx + dx;
       const ny = cy + dy;
       if (nx < 1 || ny < 1 || nx >= cols - 1 || ny >= cols - 1) continue;
@@ -2324,7 +2337,7 @@ function findNavPath(
         visited[nIdx] = sid;
         gScore[nIdx] = nextG;
         const h = octile(nx, ny, gCell.gx, gCell.gy);
-        fScore[nIdx] = nextG + h * minStepFactor * 1.08;
+        fScore[nIdx] = nextG + h * minStepFactor * 1.18;
         parent[nIdx] = cur;
         heapPush(nIdx);
         if (h < bestHeuristic) {
@@ -2339,19 +2352,24 @@ function findNavPath(
     return [{ x: goalX, y: goalY }];
   }
 
-  // Reconstruct raw grid world points
-  const rawPts: { x: number; y: number }[] = [];
+  // Reconstruct raw grid world points into scratch buffers (reverse in-place)
+  let rawCount = 0;
   let trace = reachedIdx;
-  let guard = 0;
-  while (trace !== -1 && trace !== startIdx && guard < 400) {
+  while (trace !== -1 && trace !== startIdx && rawCount < 400) {
     const tx = trace % cols;
     const ty = (trace - tx) / cols;
-    rawPts.push({ x: (tx + 0.5) * cellSize, y: (ty + 0.5) * cellSize });
+    _navRawPtsX[rawCount] = (tx + 0.5) * cellSize;
+    _navRawPtsY[rawCount] = (ty + 0.5) * cellSize;
+    rawCount++;
     trace = parent[trace];
-    guard++;
   }
-  rawPts.reverse();
-  rawPts.push({ x: goalX, y: goalY });
+  for (let l = 0, r = rawCount - 1; l < r; l++, r--) {
+    const tx = _navRawPtsX[l]; _navRawPtsX[l] = _navRawPtsX[r]; _navRawPtsX[r] = tx;
+    const ty = _navRawPtsY[l]; _navRawPtsY[l] = _navRawPtsY[r]; _navRawPtsY[r] = ty;
+  }
+  _navRawPtsX[rawCount] = goalX;
+  _navRawPtsY[rawCount] = goalY;
+  rawCount++;
 
   // Biaya tempuh per sel (rumput = 1, jalan = <1, sel clearance = +2.35).
   // Dipakai untuk smoothing: jalur lurus hanya dipilih jika tidak lebih lambat
@@ -2375,15 +2393,16 @@ function findNavPath(
     }
     return acc;
   };
-  const rawPrefix: number[] = new Array(rawPts.length);
   let prefixAcc = 0;
   let prevPx = startX;
   let prevPy = startY;
-  for (let k = 0; k < rawPts.length; k++) {
-    prefixAcc += segmentCost(prevPx, prevPy, rawPts[k].x, rawPts[k].y);
-    rawPrefix[k] = prefixAcc;
-    prevPx = rawPts[k].x;
-    prevPy = rawPts[k].y;
+  for (let k = 0; k < rawCount; k++) {
+    const rx = _navRawPtsX[k];
+    const ry = _navRawPtsY[k];
+    prefixAcc += segmentCost(prevPx, prevPy, rx, ry);
+    _navRawPrefix[k] = prefixAcc;
+    prevPx = rx;
+    prevPy = ry;
   }
 
   // String-pull (line-of-sight smoothing) so squads march in crisp straight segments around obstacles
@@ -2392,20 +2411,22 @@ function findNavPath(
   let anchorY = startY;
   let anchorIndex = -1;
   let i = 0;
-  while (i < rawPts.length) {
+  while (i < rawCount) {
     let furthest = i;
-    const maxLook = Math.min(rawPts.length - 1, i + 18);
+    const maxLook = Math.min(rawCount - 1, i + 18);
     for (let j = maxLook; j > i; j--) {
-      const isFinal = j === rawPts.length - 1;
-      if (!hasClearNavLine(nav, side, anchorX, anchorY, rawPts[j].x, rawPts[j].y, isFinal, 4.5)) continue;
-      const rawSubCost = rawPrefix[j] - (anchorIndex >= 0 ? rawPrefix[anchorIndex] : 0);
-      const candCost = segmentCost(anchorX, anchorY, rawPts[j].x, rawPts[j].y);
+      const isFinal = j === rawCount - 1;
+      const rjx = _navRawPtsX[j];
+      const rjy = _navRawPtsY[j];
+      if (!hasClearNavLine(nav, side, anchorX, anchorY, rjx, rjy, isFinal, 4.5)) continue;
+      const rawSubCost = _navRawPrefix[j] - (anchorIndex >= 0 ? _navRawPrefix[anchorIndex] : 0);
+      const candCost = segmentCost(anchorX, anchorY, rjx, rjy);
       if (candCost <= rawSubCost * 1.06 + 0.001) {
         furthest = j;
         break;
       }
     }
-    const chosen = rawPts[furthest];
+    const chosen = { x: _navRawPtsX[furthest], y: _navRawPtsY[furthest] };
     smoothed.push(chosen);
     anchorX = chosen.x;
     anchorY = chosen.y;
@@ -2435,7 +2456,10 @@ function findNavPath(
     }
   }
 
-  return smoothed.length > 0 ? smoothed : [{ x: goalX, y: goalY }];
+  const finalPath = smoothed.length > 0 ? smoothed : [{ x: goalX, y: goalY }];
+  if (_navPathCache.size >= 256) _navPathCache.clear();
+  _navPathCache.set(cacheKey, finalPath.slice());
+  return finalPath;
 }
 
 const _colliderSeenScratch = new Set<StructureCollider>();
@@ -2840,11 +2864,10 @@ export function steerAroundBlockingBuilding(
   return { tx: bestCorner.x, ty: bestCorner.y, blocked: true };
 }
 
-const _physBucketGrid: (number[] | undefined)[] = [];
-const _physBucketDirty: number[] = [];
-const _physBucketPool: number[][] = [];
 const _physLivingScratch: Soldier[] = [];
+let _physCellHead = new Int32Array(8192);
 let _physCap = 1024;
+let _physNext = new Int32Array(_physCap);
 let _physPreX = new Float32Array(_physCap);
 let _physPreY = new Float32Array(_physCap);
 let _physR = new Float32Array(_physCap);
@@ -2854,6 +2877,7 @@ let _physTouched = new Uint8Array(_physCap);
 function ensurePhysScratchCap(n: number) {
   if (n <= _physCap) return;
   while (_physCap < n) _physCap *= 2;
+  _physNext = new Int32Array(_physCap);
   _physPreX = new Float32Array(_physCap);
   _physPreY = new Float32Array(_physCap);
   _physR = new Float32Array(_physCap);
@@ -2870,17 +2894,12 @@ function resolveSoldierPhysicsCollisions(sim: SiegeSimulation) {
   const CELL = 20;
   const gridCols = Math.max(1, Math.ceil(sim.landscape.worldSize / CELL) + 2);
   const gridTotal = gridCols * gridCols;
-  if (_physBucketGrid.length < gridTotal) _physBucketGrid.length = gridTotal;
-  for (let di = 0; di < _physBucketDirty.length; di++) {
-    const idx = _physBucketDirty[di];
-    const arr = _physBucketGrid[idx];
-    if (arr) {
-      arr.length = 0;
-      if (_physBucketPool.length < 1024) _physBucketPool.push(arr);
-      _physBucketGrid[idx] = undefined;
-    }
+  if (_physCellHead.length < gridTotal) {
+    let cap = _physCellHead.length;
+    while (cap < gridTotal) cap *= 2;
+    _physCellHead = new Int32Array(cap);
   }
-  _physBucketDirty.length = 0;
+  _physCellHead.fill(-1, 0, gridTotal);
 
   const living = _physLivingScratch;
   living.length = 0;
@@ -2890,18 +2909,7 @@ function resolveSoldierPhysicsCollisions(sim: SiegeSimulation) {
     const s = sim.soldiers[i];
     if (!s.alive) continue;
     _livingSoldierByIdScratch.set(s.id, s);
-    const idx = living.length;
     living.push(s);
-    const gx = Math.max(0, Math.min(gridCols - 1, Math.floor(s.wx / CELL)));
-    const gy = Math.max(0, Math.min(gridCols - 1, Math.floor(s.wy / CELL)));
-    const cellIdx = gy * gridCols + gx;
-    let arr = _physBucketGrid[cellIdx];
-    if (!arr) {
-      arr = _physBucketPool.pop() ?? [];
-      _physBucketGrid[cellIdx] = arr;
-      _physBucketDirty.push(cellIdx);
-    }
-    arr.push(idx);
   }
 
   const count = living.length;
@@ -2912,6 +2920,11 @@ function resolveSoldierPhysicsCollisions(sim: SiegeSimulation) {
 
   for (let i = 0; i < count; i++) {
     const s = living[i];
+    const gx = Math.max(0, Math.min(gridCols - 1, Math.floor(s.wx / CELL)));
+    const gy = Math.max(0, Math.min(gridCols - 1, Math.floor(s.wy / CELL)));
+    const cellIdx = gy * gridCols + gx;
+    _physNext[i] = _physCellHead[cellIdx];
+    _physCellHead[cellIdx] = i;
     _physPreX[i] = s.wx;
     _physPreY[i] = s.wy;
     const u = s.unitType;
@@ -2936,10 +2949,7 @@ function resolveSoldierPhysicsCollisions(sim: SiegeSimulation) {
     for (let cy = gy0; cy <= gy1; cy++) {
       const rowOff = cy * gridCols;
       for (let cx = gx0; cx <= gx1; cx++) {
-        const bList = _physBucketGrid[rowOff + cx];
-        if (!bList) continue;
-        for (let j = 0; j < bList.length; j++) {
-          const bIdx = bList[j];
+        for (let bIdx = _physCellHead[rowOff + cx]; bIdx !== -1; bIdx = _physNext[bIdx]) {
           if (bIdx <= i) continue; // Symmetric pair: process each pair (a, b) once!
           const b = living[bIdx];
 
@@ -3805,7 +3815,7 @@ function killSoldierWithImpact(
     victim.deathVz = Math.min(18, 1.2 + flingSpeed * 1.3);
   }
   victim.deathZ = 0.5;
-  soundFX.playDeathCry(heavyImpact ? 1.05 : 0.85, victim.wx, victim.wy);
+  soundFX.playDeathCry(heavyImpact ? 1.05 : 0.85);
 
   if (!isSiege && sim.gore !== false && bloodScale > 0) {
     // Persistent ground blood stains: 2-4 tiny semi-transparent squares with randomized red tones around fallen soldier.
@@ -10391,7 +10401,7 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
 
     const skipOuterAllies = !isMedic && (!updateSep || sepChecks >= maxSepChecks);
     let skipWideEnemyScan = false;
-    if (!isMedic && s.cachedTargetId !== undefined && ((sim.tick + s.id) & 3) !== 0) {
+    if (!isMedic && searchCells >= 4 && s.cachedTargetId !== undefined && ((sim.tick + s.id) & 3) !== 0) {
       const cached = _livingSoldierByIdScratch.get(s.cachedTargetId);
       if (cached && cached.alive) {
         const cdx = cached.wx - s.wx;
@@ -11256,18 +11266,18 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
           nearestEnemy.hp -= dmg;
           const meleeSfx = resolveUnitAttackSfx(sim, s.unitType);
           if (meleeSfx !== 'auto') {
-            if (Math.random() < 0.35) playUnitAttackSfx(meleeSfx, 0.9, s.wx, s.wy);
+            if (Math.random() < 0.35) playUnitAttackSfx(meleeSfx, 0.9);
           } else if (s.unitType === 'heavy_artillery') {
-            soundFX.playSiegeImpact(0.75, s.wx, s.wy);
+            soundFX.playSiegeImpact(0.75);
           } else if (s.unitType === 'direct_artillery') {
-            soundFX.playDirectArtillery(s.wx, s.wy);
+            soundFX.playDirectArtillery();
           } else if (Math.random() < 0.28) {
-            soundFX.playSwordClash(0.8 + Math.random() * 0.4, s.wx, s.wy);
+            soundFX.playSwordClash(0.8 + Math.random() * 0.4);
           }
           // Ryan 19 Des: unit dengan attackSfx kustom = hanya suara itu yang
           // bunyi; jangan tumpuk grunt generik di atasnya.
           if (meleeSfx === 'auto' && nearestEnemy.hp > 0 && Math.random() < 0.14) {
-            soundFX.playHitGrunt(0.85, nearestEnemy.wx, nearestEnemy.wy);
+            soundFX.playHitGrunt(0.85);
           }
           if (nearestEnemy.hp <= 0) {
             killSoldierWithImpact(sim, nearestEnemy, s.wx, s.wy, false, {
@@ -11309,18 +11319,18 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
           nearestEnemy.hp -= dmg;
           const meleeSfx = resolveUnitAttackSfx(sim, s.unitType);
           if (meleeSfx !== 'auto') {
-            if (Math.random() < 0.35) playUnitAttackSfx(meleeSfx, 0.9, s.wx, s.wy);
+            if (Math.random() < 0.35) playUnitAttackSfx(meleeSfx, 0.9);
           } else if (s.unitType === 'heavy_artillery') {
-            soundFX.playSiegeImpact(0.75, s.wx, s.wy);
+            soundFX.playSiegeImpact(0.75);
           } else if (s.unitType === 'direct_artillery') {
-            soundFX.playDirectArtillery(s.wx, s.wy);
+            soundFX.playDirectArtillery();
           } else if (Math.random() < 0.28) {
-            soundFX.playSwordClash(0.8 + Math.random() * 0.4, s.wx, s.wy);
+            soundFX.playSwordClash(0.8 + Math.random() * 0.4);
           }
           // Ryan 19 Des: unit dengan attackSfx kustom = hanya suara itu yang
           // bunyi; jangan tumpuk grunt generik di atasnya.
           if (meleeSfx === 'auto' && nearestEnemy.hp > 0 && Math.random() < 0.14) {
-            soundFX.playHitGrunt(0.85, nearestEnemy.wx, nearestEnemy.wy);
+            soundFX.playHitGrunt(0.85);
           }
           if (nearestEnemy.hp <= 0) {
             killSoldierWithImpact(
@@ -12052,7 +12062,7 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
                 victim.hp > 0 &&
                 Math.random() < 0.14
               ) {
-                soundFX.playHitGrunt(0.8, victim.wx, victim.wy);
+                soundFX.playHitGrunt(0.8);
               }
               if (victim.hp <= 0) {
                 killSoldierWithImpact(
@@ -12122,10 +12132,10 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
       // Ryan 19 Des: SUARA KENA (Impact SFX) — sekali per proyektil saat mengenai.
       const impactSfxId = resolveUnitImpactSfx(sim, p.unitType);
       if (impactSfxId !== 'auto' && impactSfxId !== 'none') {
-        playUnitAttackSfx(impactSfxId, 1, p.targetX, p.targetY);
+        playUnitAttackSfx(impactSfxId, 1);
       } else if (impactSfxId === 'auto' && (p.areaRadius >= 6 || p.siegeDamage >= 25)) {
         // Default 'auto': heavier projectiles trigger a deeper, longer rumble!
-        soundFX.playSiegeImpact(energyScale, p.targetX, p.targetY);
+        soundFX.playSiegeImpact(energyScale);
       }
 
       if ((p.blendMode === 'additive' && hitCount > 0) || (expScale > 1.15 && hitCount > 0 && p.areaRadius < 6)) {
@@ -12138,7 +12148,7 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
           impactSfxId === 'auto' &&
           Math.random() < 0.2
         ) {
-          soundFX.playLaserImpact(0.7, p.targetX, p.targetY);
+          soundFX.playLaserImpact(0.7);
         }
         if (expScale > 0 && sim.particles.length < 750) {
           const sparkCount = Math.min(8, Math.max(1, Math.round(expScale * (p.blendMode === 'additive' ? 1.5 : 1))));
@@ -12536,11 +12546,9 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
   }
   if (sim.tick % 18 === 0 && activeMeleeFighters >= 6) {
     const crowdIntensity = Math.min(1.25, 0.55 + activeMeleeFighters / 65);
-    const mx = meleeSumX / activeMeleeFighters;
-    const my = meleeSumY / activeMeleeFighters;
-    soundFX.playSwordClash(crowdIntensity, mx, my);
+    soundFX.playSwordClash(crowdIntensity);
     if (activeMeleeFighters >= 14 && Math.random() < 0.45) {
-      soundFX.playBattleShout('clash', crowdIntensity, mx, my);
+      soundFX.playBattleShout('clash', crowdIntensity);
     }
   }
   sim.attackerAlive = atk;
@@ -13075,7 +13083,12 @@ export function getBalanceLabReport(sim: SiegeSimulation): BalanceLabReport {
 
 const _frameSoldierById = new Map<number, Soldier>();
 const _frameFirstAliveBySquad = new Map<string, Soldier>();
+const _frameArrowSquadsScratch = new Map<string, { sq: Squad; r: number; g: number; b: number }>();
 const _frameTownsScratch: FortressBounds[] = [];
+const _frameSpritesOut: SpriteDrawItem[] = [];
+const _frameShadowsOut: SpriteDrawItem[] = [];
+const _spritePool: SpriteDrawItem[] = [];
+const _shadowPool: SpriteDrawItem[] = [];
 
 export function buildWebGLFrameData(
   sim: SiegeSimulation,
@@ -13088,8 +13101,33 @@ export function buildWebGLFrameData(
   zoom = 1,
   extraAtlases?: PixelSpriteAtlas[],
 ) {
-  const sprites: SpriteDrawItem[] = [];
-  const shadows: SpriteDrawItem[] = [];
+  const sprites = _frameSpritesOut;
+  sprites.length = 0;
+  const shadows = _frameShadowsOut;
+  shadows.length = 0;
+  const allocSprite = (): SpriteDrawItem => {
+    const idx = sprites.length;
+    let item = _spritePool[idx];
+    if (!item) {
+      item = {
+        sortY: 0, depth: 0, x: 0, y: 0, w: 0, h: 0,
+        u0: 0, v0: 0, u1: 0, v1: 0,
+        tintR: 1, tintG: 1, tintB: 1, tintA: 1, emissive: 0,
+      };
+      _spritePool[idx] = item;
+    } else {
+      item.xray = undefined;
+      item.floor = undefined;
+      item.footX = undefined;
+      item.footY = undefined;
+      item.shadowMinCasterH = undefined;
+      item.unitCasterShadow = undefined;
+      item.atlasIndex = undefined;
+      item.rot = undefined;
+    }
+    sprites.push(item);
+    return item;
+  };
   const useSepShadows = atlas.hasSeparatedShadows();
   const extraSepFlags = extraAtlases ? extraAtlases.map((a) => a.hasSeparatedShadows()) : null;
   const atlasFromIdx = (idx: number): PixelSpriteAtlas =>
@@ -13146,28 +13184,33 @@ export function buildWebGLFrameData(
     if (!sr) return;
     const sw = sr.w * scale;
     const sh = sr.h * scale;
-    shadows.push({
-      sortY: isoY,
-      x: isoX - sw * sr.anchorX,
-      y: isoY - sh * sr.anchorY,
-      w: sw,
-      h: sh,
-      u0: sr.u0,
-      v0: sr.v0,
-      u1: sr.u1,
-      v1: sr.v1,
-      tintR: 1,
-      tintG: 1,
-      tintB: 1,
-      tintA: alpha,
-      emissive: 0,
-      atlasIndex,
-      // Ryan 19 Des: hanya bangunan & pohon yang boleh menggelapkan sprite lewat
-      // data tinggi bayangan; caster bergerak (unit_/scatter_ kecil, warga) cukup
-      // menggelapkan tanah — bayangan mesin siege dulu menggelapkan badannya
-      // sendiri sehingga sprite trebuchet tampak berkedip.
-      unitCasterShadow: !key.startsWith('tree_') && !key.startsWith('struct_'),
-    });
+    const idx = shadows.length;
+    let item = _shadowPool[idx];
+    if (!item) {
+      item = {
+        sortY: 0, x: 0, y: 0, w: 0, h: 0,
+        u0: 0, v0: 0, u1: 0, v1: 0,
+        tintR: 1, tintG: 1, tintB: 1, tintA: alpha, emissive: 0,
+      };
+      _shadowPool[idx] = item;
+    }
+    item.sortY = isoY;
+    item.x = isoX - sw * sr.anchorX;
+    item.y = isoY - sh * sr.anchorY;
+    item.w = sw;
+    item.h = sh;
+    item.u0 = sr.u0;
+    item.v0 = sr.v0;
+    item.u1 = sr.u1;
+    item.v1 = sr.v1;
+    item.tintR = 1;
+    item.tintG = 1;
+    item.tintB = 1;
+    item.tintA = alpha;
+    item.emissive = 0;
+    item.atlasIndex = atlasIndex;
+    item.unitCasterShadow = !key.startsWith('tree_') && !key.startsWith('struct_');
+    shadows.push(item);
   };
   const groundRects: { x: number; y: number; w: number; h: number; r: number; g: number; b: number; a: number; isProj?: boolean; blendMode?: ProjectileBlendMode; circle?: boolean }[] = [];
   const rects: { x: number; y: number; w: number; h: number; r: number; g: number; b: number; a: number; isProj?: boolean; blendMode?: ProjectileBlendMode; circle?: boolean }[] = [];
@@ -13203,29 +13246,29 @@ export function buildWebGLFrameData(
     }
     const treePhase = Math.abs(Math.floor(t.x * 0.09 + t.y * 0.05)) % 8;
     const treeFrame = (treeBaseTick + treePhase) % 8;
-    const tAtlasIdx = resolveWorldAtlasIdx(t.x, t.y);
+    const tTyped = t as typeof t & { _atlasIdx?: number };
+    const tAtlasIdx = tTyped._atlasIdx ?? (tTyped._atlasIdx = resolveWorldAtlasIdx(t.x, t.y));
     const tAtlas = atlasFromIdx(tAtlasIdx);
     const r = tAtlas.getTreeSprite(t.variant, t.flip, t.sizeTier, t.collapsed ? 0 : treeFrame, t.collapsed);
     const tFog = sampleFogAt(sim, t.x, t.y);
     const tFogMul = tFog < 80 ? 0.24 : tFog < 180 ? 0.72 : 1.0;
-    sprites.push({
-      sortY: isoY,
-      depth: isoY + h * 1.70,
-      x: isoX - r.w * r.anchorX,
-      y: isoY - r.h * r.anchorY,
-      w: r.w,
-      h: r.h,
-      u0: r.u0,
-      v0: r.v0,
-      u1: r.u1,
-      v1: r.v1,
-      tintR: t.tint * tFogMul,
-      tintG: t.tint * tFogMul,
-      tintB: t.tint * tFogMul,
-      tintA: 1,
-      emissive: 0,
-      atlasIndex: tAtlasIdx,
-    });
+    const sp = allocSprite();
+    sp.sortY = isoY;
+    sp.depth = isoY + h * 1.70;
+    sp.x = isoX - r.w * r.anchorX;
+    sp.y = isoY - r.h * r.anchorY;
+    sp.w = r.w;
+    sp.h = r.h;
+    sp.u0 = r.u0;
+    sp.v0 = r.v0;
+    sp.u1 = r.u1;
+    sp.v1 = r.v1;
+    sp.tintR = t.tint * tFogMul;
+    sp.tintG = t.tint * tFogMul;
+    sp.tintB = t.tint * tFogMul;
+    sp.tintA = 1;
+    sp.emissive = 0;
+    sp.atlasIndex = tAtlasIdx;
     if (atlasHasSepFromIdx(tAtlasIdx)) {
       const v6 = Math.abs(t.variant) % 6;
       const shIdx = v6 >= 4 ? v6 : (Math.abs(t.variant) % 4) + (t.flip ? 4 : 0) + (t.sizeTier === 1 ? 8 : 0);
@@ -13238,7 +13281,7 @@ export function buildWebGLFrameData(
 
   // 1b. Ground scatter (grass tufts, tall grass, small rocks, rock clusters, boulders)
   for (let i = 0; i < sim.landscape.scatters.length; i++) {
-    const sc = sim.landscape.scatters[i] as (typeof sim.landscape.scatters)[number] & { _ch?: number };
+    const sc = sim.landscape.scatters[i] as (typeof sim.landscape.scatters)[number] & { _ch?: number; _atlasIdx?: number };
     const flatIsoX = (sc.x - sc.y) * 1.12;
     if (flatIsoX < camX - 28 || flatIsoX > camX + viewWorldW + 28) continue;
     const flatIsoY = (sc.x + sc.y) * 0.56;
@@ -13249,30 +13292,29 @@ export function buildWebGLFrameData(
     if (isoY < camY - 24 || isoY > camY + viewWorldH + 24) {
       continue;
     }
-    const scAtlasIdx = resolveWorldAtlasIdx(sc.x, sc.y);
+    const scAtlasIdx = sc._atlasIdx ?? (sc._atlasIdx = resolveWorldAtlasIdx(sc.x, sc.y));
     const scAtlas = atlasFromIdx(scAtlasIdx);
     const r = scAtlas.getScatterSprite(sc.kind);
     if (!r) continue;
     const scFog = sampleFogAt(sim, sc.x, sc.y);
     const scFogMul = scFog < 80 ? 0.24 : scFog < 180 ? 0.72 : 1.0;
-    sprites.push({
-      sortY: isoY - (sc.kind === 'rock_boulder' ? 0 : 12),
-      depth: isoY + h * 1.70,
-      x: isoX - r.w * r.anchorX,
-      y: isoY - r.h * r.anchorY,
-      w: r.w,
-      h: r.h,
-      u0: r.u0,
-      v0: r.v0,
-      u1: r.u1,
-      v1: r.v1,
-      tintR: sc.tint * scFogMul,
-      tintG: sc.tint * scFogMul,
-      tintB: sc.tint * scFogMul,
-      tintA: 1,
-      emissive: 0,
-      atlasIndex: scAtlasIdx,
-    });
+    const sp = allocSprite();
+    sp.sortY = isoY - (sc.kind === 'rock_boulder' ? 0 : 12);
+    sp.depth = isoY + h * 1.70;
+    sp.x = isoX - r.w * r.anchorX;
+    sp.y = isoY - r.h * r.anchorY;
+    sp.w = r.w;
+    sp.h = r.h;
+    sp.u0 = r.u0;
+    sp.v0 = r.v0;
+    sp.u1 = r.u1;
+    sp.v1 = r.v1;
+    sp.tintR = sc.tint * scFogMul;
+    sp.tintG = sc.tint * scFogMul;
+    sp.tintB = sc.tint * scFogMul;
+    sp.tintA = 1;
+    sp.emissive = 0;
+    sp.atlasIndex = scAtlasIdx;
     if (atlasHasSepFromIdx(scAtlasIdx)) {
       pushShadow(`scatter_${sc.kind}`, isoX, isoY, 1, 1, scAtlas, scAtlasIdx);
     }
@@ -13314,25 +13356,24 @@ export function buildWebGLFrameData(
     const drawH = r.h;
     const spriteTopY = isoY - drawH * r.anchorY;
     const pushStructSprite = (u0: number, u1: number, sx: number, sw: number, sortY: number, depth: number) => {
-      sprites.push({
-        sortY,
-        depth,
-        x: sx,
-        y: spriteTopY,
-        w: sw,
-        h: drawH,
-        u0,
-        v0: r.v0,
-        u1,
-        v1: r.v1,
-        tintR: (1 + repairPulse * 0.8) * stFogMul,
-        tintG: (1 + repairPulse * 0.65) * stFogMul,
-        tintB: (1 - repairPulse * 0.2) * stFogMul,
-        tintA: isBuilding ? 0.58 + 0.34 * buildProg : 1,
-        emissive: st.type === 'forge' && !st.breached && stFog >= 180 ? 0.25 : repairPulse * stFogMul,
-        floor: st.type === 'bridge' || st.type === 'rice_paddy',
-        atlasIndex: stAtlasIdx,
-      });
+      const sp = allocSprite();
+      sp.sortY = sortY;
+      sp.depth = depth;
+      sp.x = sx;
+      sp.y = spriteTopY;
+      sp.w = sw;
+      sp.h = drawH;
+      sp.u0 = u0;
+      sp.v0 = r.v0;
+      sp.u1 = u1;
+      sp.v1 = r.v1;
+      sp.tintR = (1 + repairPulse * 0.8) * stFogMul;
+      sp.tintG = (1 + repairPulse * 0.65) * stFogMul;
+      sp.tintB = (1 - repairPulse * 0.2) * stFogMul;
+      sp.tintA = isBuilding ? 0.58 + 0.34 * buildProg : 1;
+      sp.emissive = st.type === 'forge' && !st.breached && stFog >= 180 ? 0.25 : repairPulse * stFogMul;
+      sp.floor = st.type === 'bridge' || st.type === 'rice_paddy';
+      sp.atlasIndex = stAtlasIdx;
     };
     if (st.type === 'gatehouse' && ext) {
       const horizGate = ext.hx >= ext.hy;
@@ -13372,24 +13413,23 @@ export function buildWebGLFrameData(
     if ((st.type === 'palace' || st.type === 'gatehouse') && !st.breached && st.ownerSide) {
       const b = stAtlas.getBannerSprite(st.ownerSide, animFrame);
       const bTint = getFaction(sim, st.ownerSide).bannerTint;
-      sprites.push({
-        sortY: isoY + 4,
-        depth: isoY + h * 1.70 + 6,
-        x: isoX - b.w * b.anchorX,
-        y: spriteTopY - 1,
-        w: b.w,
-        h: b.h,
-        u0: b.u0,
-        v0: b.v0,
-        u1: b.u1,
-        v1: b.v1,
-        tintR: stFogMul * bTint[0],
-        atlasIndex: stAtlasIdx,
-        tintG: stFogMul * bTint[1],
-        tintB: stFogMul * bTint[2],
-        tintA: 1,
-        emissive: stFog >= 180 ? 0.2 : 0,
-      });
+      const sp = allocSprite();
+      sp.sortY = isoY + 4;
+      sp.depth = isoY + h * 1.70 + 6;
+      sp.x = isoX - b.w * b.anchorX;
+      sp.y = spriteTopY - 1;
+      sp.w = b.w;
+      sp.h = b.h;
+      sp.u0 = b.u0;
+      sp.v0 = b.v0;
+      sp.u1 = b.u1;
+      sp.v1 = b.v1;
+      sp.tintR = stFogMul * bTint[0];
+      sp.atlasIndex = stAtlasIdx;
+      sp.tintG = stFogMul * bTint[1];
+      sp.tintB = stFogMul * bTint[2];
+      sp.tintA = 1;
+      sp.emissive = stFog >= 180 ? 0.2 : 0;
     }
 
     if (isBuilding) {
@@ -13538,28 +13578,27 @@ export function buildWebGLFrameData(
         spawnFade = Math.max(0.16, Math.min(0.96, 0.16 + progress * 0.92));
       }
     }
-    sprites.push({
-      sortY: s.alive ? isoY : isoY - 1000,
-      depth: isoY + h * 1.70 + (s.alive ? 0 : -0.3),
-      x: isoX + jx - r.w * r.anchorX,
-      y: isoY + jy - drawH * r.anchorY,
-      w: r.w,
-      h: drawH,
-      u0: r.u0,
-      v0: r.v0,
-      u1: r.u1,
-      v1: r.v1,
-      tintR: fTint[0] * deadMul,
-      tintG: fTint[1] * deadMul,
-      tintB: fTint[2] * deadMul,
-      tintA: corpseAlpha * spawnFade,
-      emissive: 0,
-      xray: s.alive,
-      footX: isoX,
-      footY: footIsoY,
-      shadowMinCasterH: 29 / 255,
-      atlasIndex: sAtlasIdx,
-    });
+    const sp = allocSprite();
+    sp.sortY = s.alive ? isoY : isoY - 1000;
+    sp.depth = isoY + h * 1.70 + (s.alive ? 0 : -0.3);
+    sp.x = isoX + jx - r.w * r.anchorX;
+    sp.y = isoY + jy - drawH * r.anchorY;
+    sp.w = r.w;
+    sp.h = drawH;
+    sp.u0 = r.u0;
+    sp.v0 = r.v0;
+    sp.u1 = r.u1;
+    sp.v1 = r.v1;
+    sp.tintR = fTint[0] * deadMul;
+    sp.tintG = fTint[1] * deadMul;
+    sp.tintB = fTint[2] * deadMul;
+    sp.tintA = corpseAlpha * spawnFade;
+    sp.emissive = 0;
+    sp.xray = s.alive;
+    sp.footX = isoX;
+    sp.footY = footIsoY;
+    sp.shadowMinCasterH = 29 / 255;
+    sp.atlasIndex = sAtlasIdx;
     if (atlasHasSepFromIdx(sAtlasIdx)) {
       const uBase = `unit_${normalizeUnitTypeId(s.unitType)}_${s.angle}`;
       const brKey = `${uBase}_breached`;
@@ -13605,24 +13644,23 @@ export function buildWebGLFrameData(
     const hoverY = c.role === 'drone' ? Math.sin(sim.timeAccumulator * 12 + c.animSeed) * 1.5 - 3 : 0;
     const cFog = sampleFogAt(sim, c.wx, c.wy);
     const cFogMul = cFog < 80 ? 0.24 : cFog < 180 ? 0.72 : 1.0;
-    sprites.push({
-      sortY: isoY,
-      depth: isoY + h * 1.70,
-      x: isoX - cw * r.anchorX,
-      y: isoY - ch * r.anchorY + hoverY,
-      atlasIndex: cAtlasIdx,
-      w: cw,
-      h: ch,
-      u0: r.u0,
-      v0: r.v0,
-      u1: r.u1,
-      v1: r.v1,
-      tintR: c.tintR * cFogMul,
-      tintG: c.tintG * cFogMul,
-      tintB: c.tintB * cFogMul,
-      tintA: 1,
-      emissive: 0,
-    });
+    const sp = allocSprite();
+    sp.sortY = isoY;
+    sp.depth = isoY + h * 1.70;
+    sp.x = isoX - cw * r.anchorX;
+    sp.y = isoY - ch * r.anchorY + hoverY;
+    sp.atlasIndex = cAtlasIdx;
+    sp.w = cw;
+    sp.h = ch;
+    sp.u0 = r.u0;
+    sp.v0 = r.v0;
+    sp.u1 = r.u1;
+    sp.v1 = r.v1;
+    sp.tintR = c.tintR * cFogMul;
+    sp.tintG = c.tintG * cFogMul;
+    sp.tintB = c.tintB * cFogMul;
+    sp.tintA = 1;
+    sp.emissive = 0;
     if (useSepShadows) {
       const shKey = c.customScatterId
         ? `scatter_${c.customScatterId}`
@@ -13678,7 +13716,27 @@ export function buildWebGLFrameData(
           2.5,
         );
       if (firstLegBlocked) {
-        const bearerPath = findGateFirstNavPath(sim, sq.side, bearer.wx, bearer.wy, sq.targetX, sq.targetY);
+        const sqAny = sq as Squad & {
+          _previewPath?: { x: number; y: number }[];
+          _previewTick?: number;
+          _previewNavVer?: number;
+          _previewTx?: number;
+          _previewTy?: number;
+        };
+        const stale =
+          !sqAny._previewPath ||
+          sqAny._previewNavVer !== sim.navVersion ||
+          Math.abs((sqAny._previewTx ?? 0) - sq.targetX) > 12 ||
+          Math.abs((sqAny._previewTy ?? 0) - sq.targetY) > 12 ||
+          sim.tick - (sqAny._previewTick ?? -999) >= 12;
+        if (stale) {
+          sqAny._previewPath = findGateFirstNavPath(sim, sq.side, bearer.wx, bearer.wy, sq.targetX, sq.targetY);
+          sqAny._previewTick = sim.tick;
+          sqAny._previewNavVer = sim.navVersion;
+          sqAny._previewTx = sq.targetX;
+          sqAny._previewTy = sq.targetY;
+        }
+        const bearerPath = sqAny._previewPath!;
         for (let bi = 0; bi < bearerPath.length; bi++) {
           waypoints.push({ wx: bearerPath[bi].x, wy: bearerPath[bi].y });
         }
@@ -13798,7 +13856,8 @@ export function buildWebGLFrameData(
   // - In normal battle (`showTrajectories`): shown for the SELECTED player squad.
   // - In Balance Lab (`sim.sandboxMode`): ALWAYS shown for all living soldiers on BOTH sides.
   if (showTrajectories || sim.sandboxMode) {
-    const arrowSquads = new Map<string, { sq: Squad; r: number; g: number; b: number }>();
+    const arrowSquads = _frameArrowSquadsScratch;
+    arrowSquads.clear();
     for (const sq of sim.squads) {
       if (!sim.sandboxMode && (!sq.selected || sq.side !== 'attacker')) continue;
       let r = 0.98;
@@ -13900,24 +13959,23 @@ export function buildWebGLFrameData(
     const bAtlas = atlasFromIdx(bAtlasIdx);
     const b = bAtlas.getBannerSprite(sq.side, bannerFrame);
     const bTint = getFaction(sim, sq.side).bannerTint;
-    sprites.push({
-      sortY: isoY + 1,
-      depth: isoY + h * 1.70 + 3,
-      x: isoX - b.w * b.anchorX + 1.5,
-      y: isoY - b.h * b.anchorY - 3,
-      w: b.w,
-      h: b.h,
-      u0: b.u0,
-      v0: b.v0,
-      u1: b.u1,
-      v1: b.v1,
-      tintR: bTint[0],
-      tintG: bTint[1],
-      tintB: bTint[2],
-      tintA: 1,
-      emissive: 0.1,
-      atlasIndex: bAtlasIdx,
-    });
+    const sp = allocSprite();
+    sp.sortY = isoY + 1;
+    sp.depth = isoY + h * 1.70 + 3;
+    sp.x = isoX - b.w * b.anchorX + 1.5;
+    sp.y = isoY - b.h * b.anchorY - 3;
+    sp.w = b.w;
+    sp.h = b.h;
+    sp.u0 = b.u0;
+    sp.v0 = b.v0;
+    sp.u1 = b.u1;
+    sp.v1 = b.v1;
+    sp.tintR = bTint[0];
+    sp.tintG = bTint[1];
+    sp.tintB = bTint[2];
+    sp.tintA = 1;
+    sp.emissive = 0.1;
+    sp.atlasIndex = bAtlasIdx;
 
     if (sq.selected) {
       const sx = (isoX - camX) * zoom;
@@ -13992,26 +14050,25 @@ export function buildWebGLFrameData(
         a: 0.42 * fFog,
         circle: false,
       });
-      sprites.push({
-        sortY: isoY - 1020,
-        depth: isoY + fb.wz * 1.70 - 0.32,
-        x: isoX - b.w * b.anchorX + 1.5,
-        y: isoY - b.h * b.anchorY - 1.5,
-        w: b.w,
-        h: b.h * 0.88,
-        u0: b.u0,
-        v0: b.v0,
-        u1: b.u1,
-        v1: b.v1,
-        tintR: bTint[0] * groundShade,
-        tintG: bTint[1] * groundShade,
-        tintB: bTint[2] * groundShade,
-        tintA: 1,
-        emissive: 0,
-        floor: true,
-        rot,
-        atlasIndex: bAtlasIdx,
-      });
+      const sp = allocSprite();
+      sp.sortY = isoY - 1020;
+      sp.depth = isoY + fb.wz * 1.70 - 0.32;
+      sp.x = isoX - b.w * b.anchorX + 1.5;
+      sp.y = isoY - b.h * b.anchorY - 1.5;
+      sp.w = b.w;
+      sp.h = b.h * 0.88;
+      sp.u0 = b.u0;
+      sp.v0 = b.v0;
+      sp.u1 = b.u1;
+      sp.v1 = b.v1;
+      sp.tintR = bTint[0] * groundShade;
+      sp.tintG = bTint[1] * groundShade;
+      sp.tintB = bTint[2] * groundShade;
+      sp.tintA = 1;
+      sp.emissive = 0;
+      sp.floor = true;
+      sp.rot = rot;
+      sp.atlasIndex = bAtlasIdx;
     }
   }
 
@@ -14213,23 +14270,22 @@ export function buildWebGLFrameData(
         const swirlR = pt.swirlSpeed ? (1 - lifeRatio) * 3.5 * Math.min(1.8, pt.size) : 0;
         const swX = swirlR ? Math.cos(pt.swirlPhase ?? 0) * swirlR : 0;
         const swY = swirlR ? Math.sin(pt.swirlPhase ?? 0) * swirlR * 0.5 : 0;
-        sprites.push({
-          sortY: isoY + 6,
-          depth: isoY + h * 1.70 + 2,
-          x: isoX + swX - fw * fx.anchorX,
-          y: isoY + swY - fh * fx.anchorY,
-          w: fw,
-          h: fh,
-          u0: fx.u0,
-          v0: fx.v0,
-          u1: fx.u1,
-          v1: fx.v1,
-          tintR: pt.r * ptFogMul,
-          tintG: pt.g * ptFogMul,
-          tintB: pt.b * ptFogMul,
-          tintA: fadeAlpha * ptFogMul,
-          emissive: pt.spriteKind === 'fire' ? 0.85 * ptFogMul : 0,
-        });
+        const sp = allocSprite();
+        sp.sortY = isoY + 6;
+        sp.depth = isoY + h * 1.70 + 2;
+        sp.x = isoX + swX - fw * fx.anchorX;
+        sp.y = isoY + swY - fh * fx.anchorY;
+        sp.w = fw;
+        sp.h = fh;
+        sp.u0 = fx.u0;
+        sp.v0 = fx.v0;
+        sp.u1 = fx.u1;
+        sp.v1 = fx.v1;
+        sp.tintR = pt.r * ptFogMul;
+        sp.tintG = pt.g * ptFogMul;
+        sp.tintB = pt.b * ptFogMul;
+        sp.tintA = fadeAlpha * ptFogMul;
+        sp.emissive = pt.spriteKind === 'fire' ? 0.85 * ptFogMul : 0;
         continue;
       }
     }

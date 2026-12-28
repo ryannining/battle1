@@ -883,14 +883,6 @@ export const SandboxView: React.FC<{ onBack?: () => void }> = ({ onBack }) => {
       }
 
       if (sim && !sim.paused) {
-        const canvasEl = canvasRef.current;
-        soundFX.setListenerFromIsoCam(
-          camRef.current.x,
-          camRef.current.y,
-          canvasEl?.clientWidth || window.innerWidth,
-          canvasEl?.clientHeight || window.innerHeight,
-          zoomRef.current,
-        );
         // Smoothly ramp simulation speed for cinema slow-mo (shortcut: Q)
         const targetSpd = slowMoActiveRef.current ? Math.max(0.05, slowMoPctRef.current / 100) : speedRef.current;
         smoothSpeedRef.current += (targetSpd - smoothSpeedRef.current) * (1 - Math.exp(-dt * 7.5));
