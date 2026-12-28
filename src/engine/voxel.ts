@@ -8630,7 +8630,7 @@ export async function bakeDefaultThemeAtlas(
       framesPerClip = Math.max(1, po.cols);
       for (const k of Object.keys(clipFrames)) delete clipFrames[k];
       clipFrames[po.anim] = framesPerClip;
-      previewDirs = [po.dir8];
+      previewDirs = previewBakeDirsFor(def.gameSlot, po.dir8);
     }
     const slotId = def.gameSlot.kind === 'unit' || def.gameSlot.kind === 'siege' ? def.gameSlot.id : null;
     if (slotId) {
@@ -9772,6 +9772,29 @@ export function mapShadowFramesToGameKeys(
 /** Pure mapping baked frames -> main-game atlas rect keys for a library slot.
  *  Field-based (angle8/gameAngle/anim/frame) so pre-8dir manifests still map:
  *  missing angle8 falls back to GAME_TO_DIR8[angle]. */
+/**
+ * dir8 yang harus dibake untuk preview 1 arah: key game yang ditampilkan
+ * butuh dir8 tertentu (pohon: 0 + 2; bangunan: axisDir8/bridgeDir8/GAME_TO_DIR8
+ * untuk sudut yang dipilih). Tanpa ini frame animasi f ≥ 1 tidak pernah dibuat.
+ */
+export function previewBakeDirsFor(slot: VoxelGameSlot, dir8: number): number[] {
+  if (slot.kind === 'tree') return [0, 2];
+  if (slot.kind === 'structure') {
+    const a = (VOXEL_8_ANGLES[dir8]?.gameAngle ?? 0) as VoxelAngleId;
+    if (slot.id === 'bridge') {
+      const bridgeDir8: Record<VoxelAngleId, number> = { 0: 2, 1: 0, 2: 1, 3: 3 };
+      return [bridgeDir8[a]];
+    }
+    if (slot.id === 'gatehouse' || slot.id === 'wall_h' || slot.id === 'palisade') {
+      const axisDir8: Record<VoxelAngleId, number> = { 0: 2, 1: 0, 2: 6, 3: 4 };
+      return [axisDir8[a]];
+    }
+    if (slot.id === 'wall_v') return [2];
+    return [GAME_TO_DIR8[a] ?? 0];
+  }
+  return [dir8];
+}
+
 export function mapFramesToGameKeys(
   frames: BakeManifestFrame[],
   slot: VoxelGameSlot,

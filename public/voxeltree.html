@@ -152,6 +152,8 @@
         <div class="ctl"><div class="ctl-top"><span>Lilitan (Twist)</span><span class="mono val" id="tTwVal">0.54</span></div><input type="range" id="tTwRange" min="0" max="1.40" step="0.02" value="0.54"></div>
         <div class="ctl"><div class="ctl-top"><span>Garis Cabang (L2 Forks)</span><span class="mono val" id="tFkVal">7</span></div><input type="range" id="tFkRange" min="1" max="12" step="1" value="7"></div>
         <div class="ctl"><div class="ctl-top"><span>Ranting (L3 Shoots)</span><span class="mono val" id="tShVal">4</span></div><input type="range" id="tShRange" min="0" max="8" step="1" value="4"></div>
+        <div class="ctl"><div class="ctl-top"><span>Tebal Ranting</span><span class="mono val" id="tTwRVal">0.65×</span></div><input type="range" id="tTwRRange" min="0.2" max="1.5" step="0.05" value="0.65"></div>
+        <div class="ctl"><div class="ctl-top"><span>Skala Panjang Ranting</span><span class="mono val" id="tTwLVal">0.85×</span></div><input type="range" id="tTwLRange" min="0.2" max="1.5" step="0.05" value="0.85"></div>
         <div class="ctl"><div class="ctl-top"><span>Juntai (Droop)</span><span class="mono val" id="tDrpVal">0.12</span></div><input type="range" id="tDrpRange" min="0" max="1.20" step="0.02" value="0.12"></div>
       </div>
 
@@ -159,7 +161,7 @@
 
       <div>
         <div class="sec-title"><span>Dedaunan &amp; Voxelisasi</span></div>
-        <div class="ctl"><div class="ctl-top"><span>Kepadatan Daun</span><span class="mono val" id="tDenVal">1.00</span></div><input type="range" id="tDenRange" min="0" max="2.0" step="0.05" value="1.0"></div>
+        <div class="ctl"><div class="ctl-top"><span>Kepadatan Daun (Dither)</span><span class="mono val" id="tDenVal">85%</span></div><input type="range" id="tDenRange" min="0" max="1" step="0.05" value="0.85"></div>
         <div class="ctl"><div class="ctl-top"><span>Ukuran Klaster Daun</span><span class="mono val" id="tLszVal">0.22</span></div><input type="range" id="tLszRange" min="0.08" max="0.55" step="0.01" value="0.22"></div>
         <div class="ctl"><div class="ctl-top"><span>Gerigi Tajuk</span><span class="mono val" id="tJagVal">0.45</span></div><input type="range" id="tJagRange" min="0" max="1.0" step="0.05" value="0.45"></div>
         <div class="ctl"><div class="ctl-top"><span>Ukuran Voxel</span><span class="mono val" id="voxCmVal">10.0 cm</span></div><input type="range" id="voxCmRange" min="5" max="20" step="1" value="10"></div>
@@ -1330,121 +1332,121 @@ void main() {
     'English Oak': {
       slot: 'prop.flora.canopy|2', shape: 'oak', seed: 334, height: 6.4, radius: 0.36, flare: 0.72,
       bend: 0.65, lean: 0.0, branches: 21, start: 0.24, spread: 0.62, lift: 0.52, twist: 0.75,
-      forks: 8, shoots: 4, droop: 0.12, density: 1.30, leafSize: 0.22, jagged: 0.45,
+      forks: 8, shoots: 4, droop: 0.12, density: 0.90, leafSize: 0.22, jagged: 0.45,
       bark: '#796955', leaf: '#4e752d', tips: '#bdda58', grove: false
     },
     'Ancient Banyan': {
       slot: 'prop.flora.spreading|4', shape: 'oak', seed: 842, height: 6.0, radius: 0.52, flare: 1.15,
       bend: 0.52, lean: 0.02, branches: 18, start: 0.18, spread: 0.85, lift: 0.42, twist: 0.80,
-      forks: 9, shoots: 4, droop: 0.35, density: 1.35, leafSize: 0.24, jagged: 0.40,
+      forks: 9, shoots: 4, droop: 0.35, density: 0.95, leafSize: 0.24, jagged: 0.40,
       bark: '#6e5c4a', leaf: '#3d6928', tips: '#96bf49', grove: false
     },
     'Blue Spruce': {
       slot: 'prop.flora.tall|0', shape: 'conical', seed: 755, height: 7.2, radius: 0.28, flare: 0.55,
       bend: 0.08, lean: 0.0, branches: 38, start: 0.10, spread: 0.28, lift: 0.16, twist: 0.35,
-      forks: 6, shoots: 4, droop: 0.28, density: 1.25, leafSize: 0.24, jagged: 0.35,
+      forks: 6, shoots: 4, droop: 0.28, density: 0.90, leafSize: 0.24, jagged: 0.35,
       bark: '#6b5342', leaf: '#3f6e62', tips: '#9bc4aa', grove: false
     },
     'Siberian Fir': {
       slot: 'prop.flora.tall|0', shape: 'conical', seed: 412, height: 7.8, radius: 0.24, flare: 0.45,
       bend: 0.05, lean: 0.0, branches: 42, start: 0.12, spread: 0.22, lift: 0.14, twist: 0.25,
-      forks: 5, shoots: 4, droop: 0.38, density: 1.30, leafSize: 0.21, jagged: 0.30,
+      forks: 5, shoots: 4, droop: 0.38, density: 0.90, leafSize: 0.21, jagged: 0.30,
       bark: '#5c493e', leaf: '#284d3e', tips: '#628f6c', grove: false
     },
     'Scots Pine': {
       slot: 'prop.flora.tall|0', shape: 'pine', seed: 98, height: 7.0, radius: 0.31, flare: 0.55,
       bend: 0.26, lean: 0.04, branches: 24, start: 0.42, spread: 0.46, lift: 0.26, twist: 0.55,
-      forks: 7, shoots: 4, droop: 0.10, density: 1.10, leafSize: 0.22, jagged: 0.40,
+      forks: 7, shoots: 4, droop: 0.10, density: 0.80, leafSize: 0.22, jagged: 0.40,
       bark: '#9e623d', leaf: '#446a48', tips: '#93ab6c', grove: false
     },
     'Japanese Black Pine': {
       slot: 'prop.flora.tall|0', shape: 'pine', seed: 1204, height: 5.4, radius: 0.34, flare: 0.70,
       bend: 0.78, lean: 0.22, branches: 16, start: 0.32, spread: 0.64, lift: 0.24, twist: 0.85,
-      forks: 6, shoots: 4, droop: 0.08, density: 1.15, leafSize: 0.23, jagged: 0.45,
+      forks: 6, shoots: 4, droop: 0.08, density: 0.85, leafSize: 0.23, jagged: 0.45,
       bark: '#59483f', leaf: '#2f5938', tips: '#6da358', grove: false
     },
     'Silver Birch': {
       slot: 'prop.flora.tall|0', shape: 'oval', seed: 6132, height: 6.8, radius: 0.20, flare: 0.40,
       bend: 0.24, lean: 0.05, branches: 19, start: 0.21, spread: 0.32, lift: 0.52, twist: 0.50,
-      forks: 7, shoots: 5, droop: 0.72, density: 1.20, leafSize: 0.16, jagged: 0.50,
+      forks: 7, shoots: 5, droop: 0.72, density: 0.85, leafSize: 0.16, jagged: 0.50,
       bark: '#d5cdbc', leaf: '#6d9e38', tips: '#d4e866', grove: false
     },
     'Lombardy Poplar': {
       slot: 'prop.flora.tall|0', shape: 'columnar', seed: 382, height: 7.6, radius: 0.24, flare: 0.45,
       bend: 0.10, lean: 0.0, branches: 28, start: 0.12, spread: 0.16, lift: 0.86, twist: 0.28,
-      forks: 6, shoots: 4, droop: 0.04, density: 1.25, leafSize: 0.18, jagged: 0.35,
+      forks: 6, shoots: 4, droop: 0.04, density: 0.90, leafSize: 0.18, jagged: 0.35,
       bark: '#6e6559', leaf: '#5c7d2e', tips: '#b8cf47', grove: false
     },
     'Weeping Willow': {
       slot: 'prop.flora.spreading|4', shape: 'willow', seed: 137, height: 6.4, radius: 0.38, flare: 0.65,
       bend: 0.45, lean: 0.0, branches: 18, start: 0.22, spread: 0.58, lift: 0.62, twist: 0.55,
-      forks: 7, shoots: 5, droop: 0.92, density: 1.25, leafSize: 0.20, jagged: 0.35,
+      forks: 7, shoots: 5, droop: 0.92, density: 0.90, leafSize: 0.20, jagged: 0.35,
       bark: '#735741', leaf: '#5c7c32', tips: '#c7d46d', grove: false
     },
     'Cypress Swamp': {
       slot: 'prop.flora.tall|0', shape: 'columnar', seed: 644, height: 7.2, radius: 0.44, flare: 1.35,
       bend: 0.14, lean: 0.03, branches: 24, start: 0.28, spread: 0.36, lift: 0.38, twist: 0.45,
-      forks: 6, shoots: 4, droop: 0.34, density: 1.10, leafSize: 0.20, jagged: 0.45,
+      forks: 6, shoots: 4, droop: 0.34, density: 0.80, leafSize: 0.20, jagged: 0.45,
       bark: '#635347', leaf: '#4b6b3a', tips: '#8ca65b', grove: false
     },
     'Flat-top Acacia': {
       slot: 'prop.flora.canopy|2', shape: 'umbrella', seed: 365, height: 5.6, radius: 0.32, flare: 0.60,
       bend: 0.62, lean: 0.04, branches: 14, start: 0.37, spread: 0.78, lift: 0.56, twist: 0.62,
-      forks: 8, shoots: 4, droop: 0.04, density: 0.95, leafSize: 0.24, jagged: 0.40,
+      forks: 8, shoots: 4, droop: 0.04, density: 0.70, leafSize: 0.24, jagged: 0.40,
       bark: '#66513d', leaf: '#54742b', tips: '#bdcb4c', grove: false
     },
     'African Baobab': {
       slot: 'prop.flora.canopy|2', shape: 'umbrella', seed: 901, height: 6.2, radius: 0.68, flare: 0.85,
       bend: 0.18, lean: 0.0, branches: 12, start: 0.68, spread: 0.56, lift: 0.65, twist: 0.55,
-      forks: 7, shoots: 3, droop: 0.05, density: 0.90, leafSize: 0.22, jagged: 0.45,
+      forks: 7, shoots: 3, droop: 0.05, density: 0.70, leafSize: 0.22, jagged: 0.45,
       bark: '#8a7362', leaf: '#5c7834', tips: '#a4bd53', grove: false
     },
     'Cherry Bloom': {
       slot: 'prop.flora.bloom|1', shape: 'oak', seed: 984, height: 5.2, radius: 0.28, flare: 0.55,
       bend: 0.58, lean: 0.03, branches: 16, start: 0.24, spread: 0.60, lift: 0.45, twist: 0.65,
-      forks: 7, shoots: 4, droop: 0.16, density: 1.20, leafSize: 0.23, jagged: 0.42,
+      forks: 7, shoots: 4, droop: 0.16, density: 0.85, leafSize: 0.23, jagged: 0.42,
       bark: '#59463d', leaf: '#d46b8e', tips: '#ffc2d6', grove: false
     },
     'Jacaranda': {
       slot: 'prop.flora.bloom|1', shape: 'oak', seed: 122, height: 5.8, radius: 0.31, flare: 0.55,
       bend: 0.72, lean: 0.04, branches: 17, start: 0.26, spread: 0.66, lift: 0.48, twist: 0.70,
-      forks: 7, shoots: 4, droop: 0.14, density: 1.18, leafSize: 0.22, jagged: 0.45,
+      forks: 7, shoots: 4, droop: 0.14, density: 0.85, leafSize: 0.22, jagged: 0.45,
       bark: '#6b5e54', leaf: '#6d4fa8', tips: '#b894ff', grove: false
     },
     'Golden Cassia': {
       slot: 'prop.flora.bloom|1', shape: 'umbrella', seed: 477, height: 5.2, radius: 0.27, flare: 0.50,
       bend: 0.48, lean: 0.05, branches: 15, start: 0.30, spread: 0.64, lift: 0.50, twist: 0.55,
-      forks: 7, shoots: 4, droop: 0.22, density: 1.25, leafSize: 0.23, jagged: 0.38,
+      forks: 7, shoots: 4, droop: 0.22, density: 0.90, leafSize: 0.23, jagged: 0.38,
       bark: '#6e5c4a', leaf: '#c78c18', tips: '#ffe047', grove: false
     },
     'Japanese Maple': {
       slot: 'prop.flora.bloom|1', shape: 'oak', seed: 261, height: 4.6, radius: 0.20, flare: 0.45,
       bend: 0.72, lean: 0.04, branches: 15, start: 0.14, spread: 0.68, lift: 0.38, twist: 0.92,
-      forks: 7, shoots: 4, droop: 0.18, density: 1.15, leafSize: 0.22, jagged: 0.48,
+      forks: 7, shoots: 4, droop: 0.18, density: 0.85, leafSize: 0.22, jagged: 0.48,
       bark: '#897065', leaf: '#9c2238', tips: '#fa5238', grove: false
     },
     'Ginkgo Autumn': {
       slot: 'prop.flora.bloom|1', shape: 'oval', seed: 551, height: 6.0, radius: 0.28, flare: 0.50,
       bend: 0.32, lean: 0.02, branches: 18, start: 0.22, spread: 0.44, lift: 0.58, twist: 0.48,
-      forks: 7, shoots: 4, droop: 0.08, density: 1.20, leafSize: 0.21, jagged: 0.42,
+      forks: 7, shoots: 4, droop: 0.08, density: 0.85, leafSize: 0.21, jagged: 0.42,
       bark: '#7a6c5d', leaf: '#d49a1c', tips: '#ffdf4d', grove: false
     },
     'Coconut Palm': {
       slot: 'prop.flora.bloom|1', shape: 'palm', seed: 784, height: 6.8, radius: 0.24, flare: 0.32,
       bend: 0.72, lean: 0.18, branches: 16, start: 0.88, spread: 0.46, lift: 0.48, twist: 0.30,
-      forks: 2, shoots: 3, droop: 0.55, density: 1.10, leafSize: 0.26, jagged: 0.25,
+      forks: 2, shoots: 3, droop: 0.55, density: 0.80, leafSize: 0.26, jagged: 0.25,
       bark: '#9c8061', leaf: '#477727', tips: '#b5cc48', grove: false
     },
     'Desert Date Palm': {
       slot: 'prop.flora.bloom|1', shape: 'palm', seed: 309, height: 6.2, radius: 0.28, flare: 0.42,
       bend: 0.22, lean: 0.04, branches: 20, start: 0.86, spread: 0.42, lift: 0.55, twist: 0.25,
-      forks: 2, shoots: 3, droop: 0.42, density: 1.20, leafSize: 0.24, jagged: 0.30,
+      forks: 2, shoots: 3, droop: 0.42, density: 0.85, leafSize: 0.24, jagged: 0.30,
       bark: '#856b4d', leaf: '#537a38', tips: '#9fc265', grove: false
     },
     'Bamboo Grove': {
       slot: 'prop.flora.stalks|5', shape: 'bamboo', seed: 711, height: 6.2, radius: 0.13, flare: 0.15,
       bend: 0.42, lean: 0.08, branches: 21, start: 0.55, spread: 0.38, lift: 0.45, twist: 0.30,
-      forks: 4, shoots: 3, droop: 0.24, density: 1.05, leafSize: 0.18, jagged: 0.45,
+      forks: 4, shoots: 3, droop: 0.24, density: 0.75, leafSize: 0.18, jagged: 0.45,
       bark: '#628c3e', leaf: '#4a7a2c', tips: '#a6d154', grove: false
     },
     'Desert Saguaro': {
@@ -1456,7 +1458,7 @@ void main() {
     'Flowering Shrub': {
       slot: 'prop.flora.spreading|4', shape: 'shrub', seed: 188, height: 3.0, radius: 0.16, flare: 0.30,
       bend: 0.55, lean: 0.0, branches: 16, start: 0.08, spread: 0.82, lift: 0.52, twist: 0.75,
-      forks: 6, shoots: 4, droop: 0.18, density: 1.35, leafSize: 0.22, jagged: 0.45,
+      forks: 6, shoots: 4, droop: 0.18, density: 0.95, leafSize: 0.22, jagged: 0.45,
       bark: '#665242', leaf: '#497a32', tips: '#ff7aa8', grove: false
     },
     'Dead / Dry Snag': {
@@ -1495,7 +1497,7 @@ void main() {
 
     const stampSphere = (cx, cy, cz, rM, part, toneFn) => {
       const rV = rM / stepM;
-      if (rV < 0.45) {
+      if (rV < 0.65) {
         const vx = Math.round(cx / stepM), vy = Math.round(cy / stepM), vz = Math.round(cz / stepM);
         setVox(vx, vy, vz, part, toneFn(vx, vy, vz, 0));
         return;
@@ -1604,10 +1606,18 @@ void main() {
       return pts;
     };
 
-    // Place a jagged voxel foliage cluster (NO smooth lollipop spheres!)
+    // Organic 3D stochastic dither (zero grid/line patterns) for canopy holes
+    const dither3d = (x, y, z) => {
+      const fine = hash3i(x, y, z, tp.seed + 911);
+      const coarse = hash3i(x >> 1, y >> 1, z >> 1, tp.seed + 37);
+      return fine * 0.72 + coarse * 0.28;
+    };
+
+    // Place a jagged voxel foliage cluster with 3D ordered dithering for leaf density
     const placeFoliageCluster = (cx, cy, cz, radiusM, seed, isWillow, isPalm) => {
-      if (tp.density <= 0.01) return;
-      const rV = Math.max(1.2, (radiusM * (0.75 + 0.35 * Math.sqrt(tp.density))) / stepM);
+      const fill = Math.max(0, Math.min(1, tp.density));
+      if (fill <= 0.01) return;
+      const rV = Math.max(1.2, (radiusM * 1.1) / stepM);
       const rx = isPalm ? rV * 1.4 : isWillow ? rV * 0.72 : rV * 1.25;
       const ry = isPalm ? rV * 0.42 : isWillow ? rV * 1.55 : rV * 0.68;
       const rz = isPalm ? rV * 1.4 : isWillow ? rV * 0.72 : rV * 1.25;
@@ -1621,13 +1631,16 @@ void main() {
           for (let dx = -irx; dx <= irx; dx++) {
             const nx = dx / rx, ny = dy / ry, nz = dz / rz;
             const dist = nx*nx + ny*ny + nz*nz;
-            const n = hash3i(gx0 + dx, yy, gz0 + dz, seed);
+            const vx = gx0 + dx, vz = gz0 + dz;
+            const n = hash3i(vx, yy, vz, seed);
             // Jagged shell: outer voxels eroded by noise
             const edgeCut = 1.05 - tp.jagged * 0.45 * n;
             if (dist > edgeCut) continue;
             if (dist > 0.55 && n < tp.jagged * 0.32) continue;
+            // Organic 3D dither punches natural leaf gaps when density < 100%
+            if (fill < 0.995 && dither3d(vx, yy, vz) > fill) continue;
             const tone = ny > 0.28 || (n > 0.78 && ny >= 0) ? '6' : (ny < -0.25 || dist < 0.35) ? '4' : '5';
-            setVox(gx0 + dx, yy, gz0 + dz, 'canopy', tone);
+            setVox(vx, yy, vz, 'canopy', tone);
           }
         }
       }
@@ -1741,12 +1754,14 @@ void main() {
             ? (h * 0.88 - base[1]) * (0.75 + 0.2 * tp.lift + 0.1 * r())
             : (h - base[1]) * (tp.lift * (0.62 + 0.32 * u) + 0.12 * u + 0.11 * r());
 
+        const twR = tp.twigRad ?? 0.65;
+        const twL = tp.twigLen ?? 0.85;
         const bDelta = [Math.cos(a) * reach * (isUmbrella ? 0.95 : 0.78), rise * (isUmbrella ? 0.95 : 0.82), Math.sin(a) * reach * (isUmbrella ? 0.95 : 0.78)];
         const bLen = Math.hypot(bDelta[0], bDelta[1], bDelta[2]);
-        const bRad = Math.max(stepM * 0.42, rad0 * (0.46 - 0.38 * u) * (isSpruce ? 0.5 : 1));
+        const bRad = Math.max(stepM * 0.32, rad0 * (0.46 - 0.38 * u) * (isSpruce ? 0.5 : 1) * twR);
         const bArch = isWillow ? 0.22 : isUmbrella ? 0.11 : isSpruce ? -0.08 : 0.05 + 0.06 * r();
         const bPts = buildLimbPoints(base, bDelta, 8, 1, bArch, isSpruce ? tp.droop * 0.3 : 0, rng);
-        rasterTube(bPts, bRad, Math.max(stepM * 0.35, bRad * 0.18), true, tp.seed + i * 43);
+        rasterTube(bPts, bRad, Math.max(stepM * 0.25, bRad * 0.18), true, tp.seed + i * 43);
 
         // 4. Secondary Forks (Level 2)
         const nForks = Math.max(1, tp.forks);
@@ -1755,14 +1770,14 @@ void main() {
           const tFork = 0.28 + 0.70 * v;
           const anchor = samplePoly(bPts, tFork);
           const phi = a + (f % 2 === 0 ? -1 : 1) * (f === nForks - 1 ? 0.15 : 0.45 + (1 - v) * 0.95 + r() * 0.25);
-          const ext = Math.max(h * 0.06, bLen * (0.24 + 0.18 * (1 - v))) * (0.9 + 0.25 * r());
+          const ext = Math.max(h * 0.06, bLen * (0.24 + 0.18 * (1 - v))) * (0.9 + 0.25 * r()) * twL;
           let fRise = isSpruce ? ext * (0.12 + 0.16 * r()) : isUmbrella ? (h * 0.92 - anchor[1]) * 0.65 : ext * (0.35 + tp.lift * 0.55 + 0.3 * r());
           if (isWillow) fRise = ext * (0.28 + 0.35 * r());
 
           const fDelta = [Math.cos(phi) * ext * 0.85, fRise, Math.sin(phi) * ext * 0.85];
-          const fRad = Math.max(stepM * 0.35, bRad * (0.48 - 0.24 * v));
+          const fRad = Math.max(stepM * 0.25, bRad * (0.48 - 0.24 * v));
           const fPts = buildLimbPoints(anchor, fDelta, 5, 2, isWillow ? 0.18 : 0.02, 0, rng);
-          rasterTube(fPts, fRad, Math.max(stepM * 0.3, fRad * 0.35), true, tp.seed + i * 97 + f);
+          rasterTube(fPts, fRad, Math.max(stepM * 0.2, fRad * 0.35), true, tp.seed + i * 97 + f);
 
           // 5. Terminal Shoots (Level 3) + Foliage Clusters
           const nShoots = Math.max(0, tp.shoots);
@@ -1774,13 +1789,15 @@ void main() {
               const q = (m + 0.6 + r() * 0.2) / nShoots;
               const sOrig = samplePoly(fPts, 0.3 + 0.7 * q);
               const sAng = phi + (m % 2 ? -1 : 1) * (0.85 + r() * 0.65);
-              const sLen = Math.max(h * 0.05, ext * 0.42) * (0.85 + 0.35 * r());
+              const sLen = Math.max(h * 0.04, ext * 0.42) * (0.85 + 0.35 * r()) * twL;
               let sY = isWillow
                 ? -Math.min(sOrig[1] * 0.75, h * tp.droop * (0.14 + 0.24 * leafRng()))
                 : sLen * (0.35 + 0.5 * r() - tp.droop * 1.2);
               const sDelta = [Math.cos(sAng) * sLen * (isWillow ? 0.48 : 0.85), sY, Math.sin(sAng) * sLen * (isWillow ? 0.48 : 0.85)];
               const sPts = buildLimbPoints(sOrig, sDelta, 3, 3, isWillow ? 0.04 : 0.12, isWillow ? 0.2 : 0, rng);
-              rasterTube(sPts, Math.max(stepM * 0.3, fRad * 0.35), stepM * 0.28, true, tp.seed + i * 313 + f * 17 + m);
+              if (twR > 0.25) {
+                rasterTube(sPts, Math.max(stepM * 0.2, fRad * 0.35), stepM * 0.18, true, tp.seed + i * 313 + f * 17 + m);
+              }
 
               const tip = sPts[sPts.length - 1];
               placeFoliageCluster(tip[0], tip[1], tip[2], tp.leafSize * scaleH * (1.15 + 0.35 * leafRng()), tp.seed + i * 1009 + f * 41 + m, isWillow, false);
@@ -1958,8 +1975,10 @@ void main() {
     setR("tTwRange", "tTwVal", t.twist, v => v.toFixed(2));
     setR("tFkRange", "tFkVal", t.forks, v => String(v));
     setR("tShRange", "tShVal", t.shoots, v => String(v));
+    setR("tTwRRange", "tTwRVal", t.twigRad ?? 0.65, v => v.toFixed(2) + "×");
+    setR("tTwLRange", "tTwLVal", t.twigLen ?? 0.85, v => v.toFixed(2) + "×");
     setR("tDrpRange", "tDrpVal", t.droop, v => v.toFixed(2));
-    setR("tDenRange", "tDenVal", t.density, v => v.toFixed(2));
+    setR("tDenRange", "tDenVal", Math.min(1, t.density), v => Math.round(v * 100) + "%");
     setR("tLszRange", "tLszVal", t.leafSize, v => v.toFixed(2));
     setR("tJagRange", "tJagVal", t.jagged, v => v.toFixed(2));
     setR("voxCmRange", "voxCmVal", t.voxCm, v => v.toFixed(1) + " cm");
@@ -2154,8 +2173,10 @@ void main() {
   bindTreeRange("tTwRange", "tTwVal", "twist", v => v.toFixed(2));
   bindTreeRange("tFkRange", "tFkVal", "forks", v => String(v));
   bindTreeRange("tShRange", "tShVal", "shoots", v => String(v));
+  bindTreeRange("tTwRRange", "tTwRVal", "twigRad", v => v.toFixed(2) + "×");
+  bindTreeRange("tTwLRange", "tTwLVal", "twigLen", v => v.toFixed(2) + "×");
   bindTreeRange("tDrpRange", "tDrpVal", "droop", v => v.toFixed(2));
-  bindTreeRange("tDenRange", "tDenVal", "density", v => v.toFixed(2));
+  bindTreeRange("tDenRange", "tDenVal", "density", v => Math.round(v * 100) + "%");
   bindTreeRange("tLszRange", "tLszVal", "leafSize", v => v.toFixed(2));
   bindTreeRange("tJagRange", "tJagVal", "jagged", v => v.toFixed(2));
   bindTreeRange("voxCmRange", "voxCmVal", "voxCm", v => v.toFixed(1) + " cm");

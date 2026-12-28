@@ -327,34 +327,46 @@ interface PreviewAtlasRect {
 }
 
 /** Key atlas (sama persis dengan mapFramesToGameKeys) untuk 1 pose preview. */
-function previewMainKeysFor(slot: VoxelGameSlot, dir8: number, anim: string, f: number, breached: boolean): string[] {
+function previewMainKeysFor(slot: VoxelGameSlot, dir8: number, anim: string, f: number, breached: boolean, cols = 1): string[] {
   const id = 'id' in slot ? slot.id : '';
   const out: string[] = [];
+  // Frame 0 boleh jatuh ke key dasar; frame f > 0 JANGAN fallback ke frame 0
+  // (dulu frame animasi yang hilang diam-diam jadi gambar diam).
   if (slot.kind === 'unit') {
-    out.push(
-      `${id}_attacker_${dir8}_${anim}_${f}`,
-      `${id}_defender_${dir8}_${anim}_${f}`,
-      `${id}_attacker_${dir8}_rest_0`,
-      `${id}_defender_${dir8}_rest_0`,
-    );
+    out.push(`${id}_attacker_${dir8}_${anim}_${f}`, `${id}_defender_${dir8}_${anim}_${f}`);
+    if (f === 0) out.push(`${id}_attacker_${dir8}_rest_0`, `${id}_defender_${dir8}_rest_0`);
   } else if (slot.kind === 'siege') {
-    out.push(
-      breached ? `${id}_${dir8}_breached` : `${id}_${dir8}_${anim}_${f}`,
-      `${id}_${dir8}_rest_0`,
-    );
+    if (breached) out.push(`${id}_${dir8}_breached`, `${id}_${dir8}_rest_0`);
+    else {
+      out.push(`${id}_${dir8}_${anim}_${f}`);
+      if (f === 0) out.push(`${id}_${dir8}_rest_0`);
+    }
   } else if (slot.kind === 'structure') {
     const a = VOXEL_8_ANGLES[dir8]?.gameAngle ?? 0;
-    out.push(breached ? `struct_${id}_${a}_breached` : `struct_${id}_${a}_${f}`, `struct_${id}_${a}_0`);
+    if (breached) out.push(`struct_${id}_${a}_breached`, `struct_${id}_${a}_0`);
+    else if (f === 0) out.push(`struct_${id}_${a}_0`);
+    else out.push(`struct_${id}_${a}_${f}`);
   } else if (slot.kind === 'tree') {
     const v = slot.variant;
+    // Pohon di-resample ke 8 key game (pick8): N frame sumber ditahan merata di 8 key.
+    // Preview wajib mengambil key yang memetakan ke frame sumber f, bukan key f —
+    // untuk 2 frame, key 0 DAN key 1 sama-sama frame sumber 0 (= gambar diam).
+    const kf = cols <= 1 ? 0 : Math.max(0, Math.min(7, Math.floor(((f + 0.5) * 8) / cols)));
     // Ryan 27 Des: varian 4..5 dibake dengan prefiks tree_hi<v> (anti-bentrok grid alias)
     if (breached) out.push(v >= 4 ? `tree_hi${v}_breached` : `tree_${v}_breached`);
-    else if (v <= 3) out.push(`tree_${v}_${Math.min(7, f)}`, `tree_${v}`, `tree_${v + 4}`, `tree_${v + 8}`, `tree_${v + 12}`);
-    else out.push(`tree_hi${v}_${Math.min(7, f)}`, `tree_hi${v}`, `tree_${v}_${Math.min(7, f)}`, `tree_${v}`);
+    else if (v <= 3) {
+      out.push(`tree_${v}_${kf}`);
+      if (f === 0) out.push(`tree_${v}`, `tree_${v + 4}`, `tree_${v + 8}`, `tree_${v + 12}`);
+    } else {
+      out.push(`tree_hi${v}_${kf}`);
+      if (f === 0) out.push(`tree_hi${v}`, `tree_${v}_${kf}`, `tree_${v}`);
+    }
   } else if (slot.kind === 'scatter') {
     if (breached) out.push(`scatter_${id}_breached`);
-    else if (id.startsWith('fauna_')) out.push(`scatter_${id}_${dir8}_${f}`, `scatter_${id}_${dir8}_0`, `scatter_${id}`);
-    else out.push(`scatter_${id}`);
+    else if (id.startsWith('fauna_')) {
+      out.push(`scatter_${id}_${dir8}_${f}`);
+      if (f === 0) out.push(`scatter_${id}_${dir8}_0`, `scatter_${id}`);
+    } else if (f === 0) out.push(`scatter_${id}`);
   }
   return out;
 }
@@ -854,6 +866,7 @@ export function VoxelGeneratorView({ lang, onBack, initialThemeId, initialTab, o
   const useAtlasPreview = !!selectedSlotDef && !(canonicalSelectedSlot ?? '').startsWith('fx.');
   const [atlasPreview, setAtlasPreview] = useState<AtlasPreviewData | null>(null);
   const [atlasPreviewError, setAtlasPreviewError] = useState('');
+  const [atlasPreviewWarning, setAtlasPreviewWarning] = useState('');
   const [atlasPreviewBusy, setAtlasPreviewBusy] = useState<{ stage: string; startedAt: number; elapsedMs: number } | null>(null);
   const atlasPreviewMeta = useMemo(() => {
     if (!useAtlasPreview || !canonicalSelectedSlot || !selectedSlotDef) return null;
@@ -861,7 +874,13 @@ export function VoxelGeneratorView({ lang, onBack, initialThemeId, initialTab, o
     const clip = current.animations?.[targetAnim];
     const clipDur = showBreachedPreview ? 0 : (clip?.duration ?? 0);
     const isFauna = !!selectedSlotDef.id.startsWith('fauna.');
-    const dur = isFauna && clipDur > 0.01 ? clipDur / 2 : clipDur;
+    // Pohon di game: 8 key game berputar pada 4.2 key/detik (siegeEngine treeBaseTick),
+    // satu siklus ±1.9 dtk — bukan durasi klip rest V4 (yang bisa 8+ dtk).
+    const dur = isFauna && clipDur > 0.01
+      ? clipDur / 2
+      : selectedSlotDef.kind === 'tree' && !showBreachedPreview
+        ? 8 / 4.2
+        : clipDur;
     const unitSlot = selectedSlotDef.kind === 'character' || selectedSlotDef.kind === 'siege';
     const cols = showBreachedPreview
       ? 1
@@ -882,6 +901,7 @@ export function VoxelGeneratorView({ lang, onBack, initialThemeId, initialTab, o
       void (async () => {
         try {
           setAtlasPreviewError('');
+          setAtlasPreviewWarning('');
           const startedAt = performance.now();
           setAtlasPreviewBusy({ stage: canonicalSelectedSlot, startedAt, elapsedMs: 0 });
           console.info(`[preview-bake] mulai bake 1 aset: ${canonicalSelectedSlot} anim=${meta.targetAnim} cols=${meta.cols} dir8=${dir8}`);
@@ -918,10 +938,11 @@ export function VoxelGeneratorView({ lang, onBack, initialThemeId, initialTab, o
           const shadowCanvas = shadowRect ? decodeShadowRect(single.canvas, shadowRect) : undefined;
           const frames: AtlasPreviewData['frames'] = [];
           for (let f = 0; f < Math.max(1, meta.cols); f++) {
-            const k = previewMainKeysFor(slot, dir8, meta.targetAnim, f, showBreachedPreview).find((kk) => rects[kk]);
+            const wanted = previewMainKeysFor(slot, dir8, meta.targetAnim, f, showBreachedPreview, meta.cols);
+            const k = wanted.find((kk) => rects[kk]);
             if (!k) {
-              // [preview-bake] DIAG: key yang dicari tidak ada di rects
-              if (f === 0) console.warn(`[preview-bake] frame 0 TIDAK ketak: cari`, previewMainKeysFor(slot, dir8, meta.targetAnim, f, showBreachedPreview), `cols=${meta.cols} anim=${meta.targetAnim} dir8=${dir8}`);
+              // Jangan diam-diam pakai frame 0: frame f hilang = animasi diam.
+              console.warn(`[preview-bake] frame ${f}/${meta.cols} tidak ada di rects: cari`, wanted, `cols=${meta.cols} anim=${meta.targetAnim} dir8=${dir8}`);
               break;
             }
             if (f === 0) console.info(`[preview-bake] frame 0 ketemu: key=${k}`);
@@ -931,6 +952,9 @@ export function VoxelGeneratorView({ lang, onBack, initialThemeId, initialTab, o
             setAtlasPreviewBusy(null);
             setAtlasPreviewError(`Frame preview tidak ditemukan (${canonicalSelectedSlot}).`);
             return;
+          }
+          if (frames.length < Math.max(1, meta.cols)) {
+            setAtlasPreviewWarning(`Hanya ${frames.length}/${meta.cols} frame preview yang ketemu (${canonicalSelectedSlot}) — animasi bisa diam.`);
           }
           let maxL = 0, maxR = 0, maxT = 0, maxB = 0;
           const grow = (r: PreviewAtlasRect | undefined) => {
@@ -3559,6 +3583,11 @@ export function VoxelGeneratorView({ lang, onBack, initialThemeId, initialTab, o
               {useAtlasPreview && atlasView && atlasPreviewBusy && (
                 <div className="absolute top-1.5 right-1.5 z-20 px-2 py-1 rounded-sm bg-[#160F09]/90 border border-[#D4A13E]/60 text-[10px] text-[#E6BA64] pointer-events-none">
                   {L('Bake 1 aset…', 'Baking 1 asset…')} {atlasPreviewBusy.stage} · {(atlasPreviewBusy.elapsedMs / 1000).toFixed(1)}s
+                </div>
+              )}
+              {useAtlasPreview && atlasView && !atlasPreviewBusy && atlasPreviewWarning && (
+                <div className="absolute top-1.5 right-1.5 z-20 px-2 py-1 rounded-sm bg-[#160F09]/90 border border-[#C8643C]/70 text-[10px] text-[#F0A070] pointer-events-none">
+                  ⚠ {atlasPreviewWarning}
                 </div>
               )}
               <div className="relative z-10 m-auto flex items-start gap-3">
