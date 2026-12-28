@@ -1,7 +1,7 @@
 {
   "id": "kerajaan_namek",
   "name": "Kerajaan Namek",
-  "updatedAt": 1798388959607,
+  "updatedAt": 1798419884496,
   "assetsUpdatedAt": 1798387469276,
   "entriesHash": "0c310f0659719e36786d0bf600c7b78869d90b85",
   "entries": [
@@ -593,7 +593,7 @@
   ],
   "textConfig": {
     "retreatChancePct": 0,
-    "formationDensity": 0.5,
+    "formationDensity": 1.15,
     "structureHpMult": 4.2,
     "commanderName": "Guru Besar Namek",
     "commanderSubtitle": "Pemimpin Desa Namek",
@@ -629,7 +629,7 @@
       "shieldman": {
         "label": "Garda Perisai",
         "shortLabel": "Garda",
-        "count": 20
+        "count": 64
       },
       "halberdier": {
         "label": "Infanteri Berat",
@@ -686,7 +686,178 @@
         "shortLabel": "Ki",
         "count": 10
       }
-    }
+    },
+    "projectiles": {
+      "archer": {
+        "speed": 50,
+        "weight": 0.1,
+        "areaRadius": 0,
+        "blendMode": "normal",
+        "shape": "line",
+        "length": 0.9,
+        "color": [
+          0.45,
+          0.92,
+          1,
+          1
+        ],
+        "size": 0.06,
+        "trail": [
+          0.3,
+          0.9,
+          1,
+          0.7
+        ]
+      },
+      "crossbowman": {
+        "speed": 760,
+        "weight": 0.025,
+        "areaRadius": 0,
+        "blendMode": "normal",
+        "shape": "line",
+        "length": 1.5,
+        "color": [
+          0.55,
+          0.95,
+          1,
+          1
+        ],
+        "size": 0.09,
+        "trail": [
+          0.35,
+          0.9,
+          1,
+          0.8
+        ]
+      },
+      "fire_archer": {
+        "speed": 50,
+        "weight": 0.3,
+        "areaRadius": 4,
+        "blendMode": "additive",
+        "shape": "ball",
+        "length": 1,
+        "color": [
+          1,
+          0.62,
+          0.22,
+          1
+        ],
+        "size": 0.38,
+        "trail": [
+          1,
+          0.45,
+          0.15,
+          0.8
+        ]
+      },
+      "special_unit": {
+        "speed": 920,
+        "weight": 0.35,
+        "areaRadius": 0,
+        "blendMode": "normal",
+        "shape": "ball",
+        "length": 1,
+        "color": [
+          0.35,
+          0.95,
+          1,
+          1
+        ],
+        "size": 0.42,
+        "trail": [
+          0.4,
+          0.95,
+          1,
+          0.9
+        ]
+      },
+      "horse_archer": {
+        "speed": 520,
+        "weight": 0.015,
+        "areaRadius": 0,
+        "blendMode": "normal",
+        "shape": "line",
+        "length": 1.1,
+        "color": [
+          0.5,
+          0.92,
+          1,
+          1
+        ],
+        "size": 0.07,
+        "trail": [
+          0.3,
+          0.9,
+          1,
+          0.7
+        ]
+      },
+      "direct_artillery": {
+        "speed": 70,
+        "weight": 6.5,
+        "areaRadius": 6,
+        "blendMode": "normal",
+        "shape": "line",
+        "length": 4,
+        "color": [
+          0.45,
+          0.98,
+          1,
+          1
+        ],
+        "size": 0.24,
+        "trail": [
+          0.35,
+          0.9,
+          1,
+          0.85
+        ]
+      },
+      "heavy_artillery": {
+        "speed": 40,
+        "weight": 30,
+        "areaRadius": 14,
+        "blendMode": "normal",
+        "shape": "ball",
+        "length": 1,
+        "color": [
+          0.35,
+          0.92,
+          1,
+          1
+        ],
+        "size": 1.2,
+        "trail": [
+          0.3,
+          0.85,
+          1,
+          0.75
+        ]
+      },
+      "laser_rifle": {
+        "speed": 920,
+        "weight": 0.35,
+        "areaRadius": 0,
+        "blendMode": "normal",
+        "shape": "line",
+        "length": 2.4,
+        "color": [
+          0.4,
+          0.98,
+          1,
+          1
+        ],
+        "size": 0.08,
+        "trail": [
+          0.35,
+          0.95,
+          1,
+          0.9
+        ]
+      }
+    },
+    "impactFx": {}
   },
   "projectiles": {
     "archer": {
@@ -858,6 +1029,7 @@
       ]
     }
   },
+  "impactFx": {},
   "bakeSettings": {
     "sunIntensity": 1.05,
     "ambientIntensity": 0.3,

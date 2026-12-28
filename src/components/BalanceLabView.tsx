@@ -104,8 +104,10 @@ const MIN_ZOOM = 0.18;
 const MAX_ZOOM = 3.2;
 const FIXED_DT = 1 / 60;
 /** Per-frame time budget for the MAX speed setting (keeps rendering responsive). */
-const MAX_SPEED_BUDGET_MS = 25;
+const MAX_SPEED_BUDGET_MS = 10;
 const MAX_SPEED_STEPS = 360;
+/** Per-frame time budget for fixed-step catch-up at normal/fast speeds (preserves exact FIXED_DT). */
+const NORMAL_STEP_BUDGET_MS = 10;
 
 const LEFT_COLOR = '#C0392B';
 const RIGHT_COLOR = '#2563EB';
@@ -222,7 +224,7 @@ export const BalanceLabView: React.FC<BalanceLabViewProps> = ({
   const [zoomPct, setZoomPct] = useState<number>(55);
   const [settingsOpen, setSettingsOpen] = useState<boolean>(false);
   const [savedRenderSettings] = useState(() => loadSavedRenderSettings());
-  const [resScale, setResScale] = useState<RenderResolutionScale>(savedRenderSettings.resScale ?? 1);
+  const [resScale, setResScale] = useState<RenderResolutionScale>(savedRenderSettings.resScale ?? 0.5);
   const [bilinearFilter, setBilinearFilter] = useState<boolean>(savedRenderSettings.bilinearFilter ?? true);
   const [terrainDetail, setTerrainDetail] = useState<boolean>(savedRenderSettings.terrainDetail ?? false);
   const [grassShader, setGrassShader] = useState<boolean>(savedRenderSettings.grassShader ?? true);
@@ -673,13 +675,19 @@ export const BalanceLabView: React.FC<BalanceLabViewProps> = ({
               if (Boolean(sim.sandboxStopped)) break;
             }
           } else {
-            simAccRef.current = Math.min(0.75, simAccRef.current + realDt * curSpeed);
+            simAccRef.current = Math.min(FIXED_DT * Math.max(16, curSpeed * 2), simAccRef.current + realDt * curSpeed);
+            const t0 = performance.now();
             let steps = 0;
-            while (simAccRef.current >= FIXED_DT && steps < 360) {
+            while (simAccRef.current >= FIXED_DT && steps < 64) {
               stepSiegeSimulation(sim, FIXED_DT);
               simAccRef.current -= FIXED_DT;
               steps++;
               if (Boolean(sim.sandboxStopped)) break;
+              if (steps >= 1 && performance.now() - t0 >= NORMAL_STEP_BUDGET_MS) {
+                // Avoid spiral-of-death catch-up spikes while preserving exact FIXED_DT stepping.
+                simAccRef.current = Math.min(simAccRef.current, FIXED_DT * 4);
+                break;
+              }
             }
           }
           simMs = performance.now() - simT0;
@@ -695,7 +703,7 @@ export const BalanceLabView: React.FC<BalanceLabViewProps> = ({
           setReportOpen(true);
         } else {
           hudAcc += realDt;
-          if (hudAcc >= 0.18) {
+          if (hudAcc >= 0.35) {
             hudAcc = 0;
             syncHud(sim);
           }
@@ -709,7 +717,7 @@ export const BalanceLabView: React.FC<BalanceLabViewProps> = ({
             canvas.width = w;
             canvas.height = h;
           }
-          if (sim.trailDirty) {
+          if (sim.trailDirty && sim.tick % 4 === 0) {
             renderer.uploadTrails(sim.trailBytes, sim.trailSize);
             sim.trailDirty = false;
           }

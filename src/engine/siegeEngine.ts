@@ -1598,6 +1598,7 @@ export interface SiegeSimulation {
   defenderAlive: number;
   breachedGates: number;
   winner: FactionSide | null;
+  continueAfterWin?: boolean;
   activeBuffs: {
     attackerFireBoostUntil: number;
     attackerSpeedBoostUntil: number;
@@ -2890,7 +2891,7 @@ function ensurePhysScratchCap(n: number) {
  * When any two soldiers collide, BOTH move apart proportionally to their inverse mass,
  * plus crossing squads gently slip sideways past each other so crowds never jam.
  */
-function resolveSoldierPhysicsCollisions(sim: SiegeSimulation) {
+function resolveSoldierPhysicsCollisions(sim: SiegeSimulation, precomputedLiving?: Soldier[]) {
   const CELL = 20;
   const gridCols = Math.max(1, Math.ceil(sim.landscape.worldSize / CELL) + 2);
   const gridTotal = gridCols * gridCols;
@@ -2904,12 +2905,19 @@ function resolveSoldierPhysicsCollisions(sim: SiegeSimulation) {
   const living = _physLivingScratch;
   living.length = 0;
 
-  _livingSoldierByIdScratch.clear();
-  for (let i = 0; i < sim.soldiers.length; i++) {
-    const s = sim.soldiers[i];
-    if (!s.alive) continue;
-    _livingSoldierByIdScratch.set(s.id, s);
-    living.push(s);
+  if (precomputedLiving) {
+    for (let i = 0; i < precomputedLiving.length; i++) {
+      const s = precomputedLiving[i];
+      if (s.alive) living.push(s);
+    }
+  } else {
+    _livingSoldierByIdScratch.clear();
+    for (let i = 0; i < sim.soldiers.length; i++) {
+      const s = sim.soldiers[i];
+      if (!s.alive) continue;
+      _livingSoldierByIdScratch.set(s.id, s);
+      living.push(s);
+    }
   }
 
   const count = living.length;
@@ -2980,17 +2988,15 @@ function resolveSoldierPhysicsCollisions(sim: SiegeSimulation) {
           const wB = invMB / totalInv;
           const isBig = invMA < 0.8 || invMB < 0.8;
           if (isBig) {
-            const hA = worldHeadingFromFacing8(a.angle);
-            const axA = Math.cos(hA);
-            const ayA = Math.sin(hA);
+            const axA = _facing8Cos[a.angle];
+            const ayA = _facing8Sin[a.angle];
             const projA = -nx * axA - ny * ayA;
             const stepA = projA * overlap * 0.25 * wA;
             a.wx += axA * stepA;
             a.wy += ayA * stepA;
 
-            const hB = worldHeadingFromFacing8(b.angle);
-            const axB = Math.cos(hB);
-            const ayB = Math.sin(hB);
+            const axB = _facing8Cos[b.angle];
+            const ayB = _facing8Sin[b.angle];
             const projB = nx * axB + ny * ayB;
             const stepB = projB * overlap * 0.25 * wB;
             b.wx += axB * stepB;
@@ -3165,10 +3171,10 @@ function findGateFirstNavPath(
   goalX: number,
   goalY: number,
 ): { x: number; y: number }[] {
-  const towns = sim.factions.map((f) => f.town);
   const teamBySide = sim.obstacleGrid.teamBySide;
 
-  for (const ring of towns) {
+  for (let fi = 0; fi < sim.factions.length; fi++) {
+    const ring = sim.factions[fi].town;
     const startInside =
       startX >= ring.minX - 6 &&
       startX <= ring.maxX + 6 &&
@@ -4741,7 +4747,7 @@ export function sampleFogAt(sim: SiegeSimulation, wx: number, wy: number): numbe
 
 const _fogRevealedScratch = new Set<number>();
 
-function updateFogOfWar(sim: SiegeSimulation): void {
+function updateFogOfWar(sim: SiegeSimulation, livingSoldiers?: Soldier[]): void {
   const fs = sim.fogSize;
   const fog = sim.fogBytes;
   // Ryan 26 Des: fog of war mati (config) = seluruh peta terlihat, sama
@@ -4807,8 +4813,9 @@ function updateFogOfWar(sim: SiegeSimulation): void {
     const rad = st.type === 'palace' ? 190 : st.type === 'watchtower' ? 175 : 135;
     revealOnce(st.x, st.y, rad);
   }
-  for (let i = 0; i < sim.soldiers.length; i++) {
-    const s = sim.soldiers[i];
+  const fogSoldiers = livingSoldiers ?? sim.soldiers;
+  for (let i = 0; i < fogSoldiers.length; i++) {
+    const s = fogSoldiers[i];
     if (!s.alive || !isPlayerTeam(sim, s.side)) continue;
     // Once fighting (attack), vision temporarily expands to illuminate the battleground
     const rad = s.isScout ? 145 : s.animState === 'attack' ? 155 : 105;
@@ -7354,24 +7361,56 @@ export function damageTreesNear(
   maxAmount: number,
   fire = false,
 ): void {
-  const trees = sim.landscape.trees;
-  if (!trees.length || maxAmount <= 0 || radius <= 0) return;
+  if (maxAmount <= 0 || radius <= 0) return;
+  const grid = sim.treeGrid;
   const r2 = radius * radius;
   let collapsedAny = false;
-  for (let i = 0; i < trees.length; i++) {
-    const t: LandscapeTree = trees[i];
-    if (t.collapsed || t.hp <= 0) continue;
-    const dx = t.x - wx;
-    const dy = t.y - wy;
-    const d2 = dx * dx + dy * dy;
-    if (d2 >= r2) continue;
-    const falloff = Math.max(TREE_FALLOFF_MIN, 1 - Math.sqrt(d2) / radius);
-    t.hp -= maxAmount * falloff;
-    if (t.hp <= 0) {
-      t.hp = 0;
-      t.collapsed = true;
-      collapsedAny = true;
-      spawnTreeCollapseFx(sim, t.x, t.y, fire);
+  if (grid) {
+    const { cell, cols, buckets } = grid;
+    const x0 = Math.max(0, Math.floor((wx - radius) / cell));
+    const x1 = Math.min(cols - 1, Math.floor((wx + radius) / cell));
+    const y0 = Math.max(0, Math.floor((wy - radius) / cell));
+    const y1 = Math.min(cols - 1, Math.floor((wy + radius) / cell));
+    for (let gy = y0; gy <= y1; gy++) {
+      const rowOff = gy * cols;
+      for (let gx = x0; gx <= x1; gx++) {
+        const list = buckets[rowOff + gx];
+        for (let i = 0; i < list.length; i++) {
+          const t: LandscapeTree = list[i];
+          if (t.collapsed || t.hp <= 0) continue;
+          const dx = t.x - wx;
+          const dy = t.y - wy;
+          const d2 = dx * dx + dy * dy;
+          if (d2 >= r2) continue;
+          const falloff = Math.max(TREE_FALLOFF_MIN, 1 - Math.sqrt(d2) / radius);
+          t.hp -= maxAmount * falloff;
+          if (t.hp <= 0) {
+            t.hp = 0;
+            t.collapsed = true;
+            collapsedAny = true;
+            spawnTreeCollapseFx(sim, t.x, t.y, fire);
+          }
+        }
+      }
+    }
+  } else {
+    const trees = sim.landscape.trees;
+    if (!trees.length) return;
+    for (let i = 0; i < trees.length; i++) {
+      const t: LandscapeTree = trees[i];
+      if (t.collapsed || t.hp <= 0) continue;
+      const dx = t.x - wx;
+      const dy = t.y - wy;
+      const d2 = dx * dx + dy * dy;
+      if (d2 >= r2) continue;
+      const falloff = Math.max(TREE_FALLOFF_MIN, 1 - Math.sqrt(d2) / radius);
+      t.hp -= maxAmount * falloff;
+      if (t.hp <= 0) {
+        t.hp = 0;
+        t.collapsed = true;
+        collapsedAny = true;
+        spawnTreeCollapseFx(sim, t.x, t.y, fire);
+      }
     }
   }
   if (collapsedAny) {
@@ -8098,9 +8137,29 @@ const _livingMemberPool: Soldier[][] = [];
 const _settledSquadsScratch = new Set<string>();
 const _townsScratch: FortressBounds[] = [];
 const _livingSoldierByIdScratch = new Map<number, Soldier>();
+const _livingSoldiersScratch: Soldier[] = [];
+let _lastSoldierArrayLen = -1;
+const _baseThreatByTeam = new Map<number, Soldier | null>();
+const _facing8Cos = new Float32Array(8);
+const _facing8Sin = new Float32Array(8);
+const _cornerEscapeOrdered: { idx: FacingAngle8; diff: number; signed: number }[] = Array.from(
+  { length: 8 },
+  (_, i) => ({ idx: i as FacingAngle8, diff: 0, signed: 0 }),
+);
+let _facing8LutReady = false;
+function ensureFacing8Lut(): void {
+  if (_facing8LutReady) return;
+  for (let i = 0; i < 8; i++) {
+    const h = worldHeadingFromFacing8(i as FacingAngle8);
+    _facing8Cos[i] = Math.cos(h);
+    _facing8Sin[i] = Math.sin(h);
+  }
+  _facing8LutReady = true;
+}
 
 export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
-  if (sim.paused || sim.winner || (sim.sandboxMode && sim.sandboxStopped === true)) return;
+  if (sim.paused || (sim.winner && !sim.continueAfterWin) || (sim.sandboxMode && sim.sandboxStopped === true)) return;
+  ensureFacing8Lut();
   const dt = Math.min(0.05, dtRaw) * sim.speedMultiplier;
   sim.tick += 1;
   sim.timeAccumulator += dt;
@@ -8123,14 +8182,10 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
       sim.tempVisionZones.splice(ti, 1);
     }
   }
-  if (sim.tick % 6 === 0) {
-    updateFogOfWar(sim);
-  }
-
   const mods = getWeatherModifiers(sim.weather, sim.timeOfDay);
 
-  // Live Skirmish Civilian-Driven Economy & Gradual Population Growth
-  if (sim.tick % 20 === 0) {
+  // Live Skirmish Civilian-Driven Economy & Gradual Population Growth (staggered off tick % 30 / % 6)
+  if (sim.tick % 20 === 3) {
     refreshEconomyRates(sim);
   }
   const growSide = (econ: SkirmishEconomy) => {
@@ -8224,17 +8279,18 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
       return _moveVecTick;
     }
     turnSoldierToward(s, dx, dy, dt);
-    const h8 = worldHeadingFromFacing8(s.angle);
-    _moveVecTick.x = Math.cos(h8);
-    _moveVecTick.y = Math.sin(h8);
+    _moveVecTick.x = _facing8Cos[s.angle];
+    _moveVecTick.y = _facing8Sin[s.angle];
     return _moveVecTick;
   };
 
   _livingSoldierByIdScratch.clear();
+  _livingSoldiersScratch.length = 0;
   for (let i = 0; i < sim.soldiers.length; i++) {
     const s = sim.soldiers[i];
     if (!s.alive) continue;
     _livingSoldierByIdScratch.set(s.id, s);
+    _livingSoldiersScratch.push(s);
     const bcx = Math.max(0, Math.min(gridCols - 1, Math.floor(s.wx / CELL)));
     const bcy = Math.max(0, Math.min(gridCols - 1, Math.floor(s.wy / CELL)));
     const bIdx = bcy * gridCols + bcx;
@@ -8245,6 +8301,12 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
       _soldierBucketDirty.push(bIdx);
     }
     arr.push(s);
+  }
+  _lastSoldierArrayLen = sim.soldiers.length;
+
+  // Fog of war update staggered off % 30 / % 20 and uses pre-filtered living list (skips corpses!)
+  if (sim.tick % 6 === 1) {
+    updateFogOfWar(sim, _livingSoldiersScratch);
   }
 
   // Enemy-Free Structure Repair & Watchtower Defensive Fire
@@ -8654,32 +8716,67 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
     sim.aiTelemetryLastAt = sim.timeAccumulator;
     logAiFactionTelemetry(sim);
   }
+  // Step ALL AI Commanders — max 1 AI commander decision per frame so multi-AI ticks never stack!
+  let aiSteppedThisTick = false;
   for (const f of sim.factions) {
     if (sim.sandboxMode) break;
     if (f.isPlayer || f.eliminated) continue;
     f.aiDecisionTimer -= dt;
-    if (f.aiDecisionTimer <= 0) {
+    if (f.aiDecisionTimer <= 0 && !aiSteppedThisTick) {
       f.aiDecisionTimer = aiInterval + Math.random() * 0.45;
       stepEnemyAI(sim, f);
       // Ryan 23 Des: koordinator gelombang berjalan bersama keputusan AI.
       stepAIAttackWaves(sim, f);
+      aiSteppedThisTick = true;
     }
   }
-  if (!sim.sandboxMode && sim.tick % 240 === 120) {
-    for (const f of sim.factions) {
+  if (!sim.sandboxMode) {
+    for (let fi = 0; fi < sim.factions.length; fi++) {
+      const f = sim.factions[fi];
       if (f.isPlayer || f.eliminated) continue;
-      stepAICityBuilder(sim, f);
+      if ((sim.tick + fi * 40) % 240 === 120) {
+        stepAICityBuilder(sim, f);
+        break;
+      }
     }
   }
 
   const towns = _townsScratch;
   towns.length = 0;
   for (let fi = 0; fi < sim.factions.length; fi++) towns.push(sim.factions[fi].town);
+
+  // Single-pass living-by-squad + members bucket (skips dead corpses; refreshed only if spawns added soldiers)
+  const livingMembersBySquad = _livingMembersBySquadScratch;
+  for (const arr of livingMembersBySquad.values()) {
+    arr.length = 0;
+    if (_livingMemberPool.length < 256) _livingMemberPool.push(arr);
+  }
+  livingMembersBySquad.clear();
   const livingBySquad = _livingBySquadScratch;
   livingBySquad.clear();
-  for (let i = 0; i < sim.soldiers.length; i++) {
-    const s = sim.soldiers[i];
-    if (s.alive) livingBySquad.set(s.squadId, (livingBySquad.get(s.squadId) ?? 0) + 1);
+  if (sim.soldiers.length !== _lastSoldierArrayLen) {
+    _livingSoldiersScratch.length = 0;
+    _livingSoldierByIdScratch.clear();
+    for (let i = 0; i < sim.soldiers.length; i++) {
+      const s = sim.soldiers[i];
+      if (!s.alive) continue;
+      _livingSoldiersScratch.push(s);
+      _livingSoldierByIdScratch.set(s.id, s);
+    }
+    _lastSoldierArrayLen = sim.soldiers.length;
+  }
+  for (let i = 0; i < _livingSoldiersScratch.length; i++) {
+    const s = _livingSoldiersScratch[i];
+    if (!s.alive) continue;
+    let list = livingMembersBySquad.get(s.squadId);
+    if (!list) {
+      list = _livingMemberPool.pop() ?? [];
+      livingMembersBySquad.set(s.squadId, list);
+    }
+    list.push(s);
+  }
+  for (const [sqId, list] of livingMembersBySquad) {
+    livingBySquad.set(sqId, list.length);
   }
 
   // Build per-tick cache of active targetable structures for O(active) zero-closure lookups.
@@ -8707,23 +8804,12 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
     });
   }
 
-  // Autonomous Squad Tactical Psychology & Role Brain (BOTH Player & Enemy):
+  // Autonomous Squad Tactical Psychology & Role Brain (time-sliced per squad so squads never spike on 1 frame!):
   // - Evaluates local balance, casualties, squad trait courage, and faction army morale
   // - Retreats to home fortress when losing/low morale -> recovers morale & light HP -> guards or rejoins counter-attack!
-  if (sim.tick % 30 === 0) {
+  {
     const psyDt = 0.5 * sim.speedMultiplier;
-    // Ryan 18 Des: moral tidak boleh berubah terlalu cepat — batasi laju perubahan
-    // moral ke maks ±8 poin per detik game time, supaya skuad tidak bolak-balik
-    // ngeper (mundur) ↔ maju dalam hitungan detik. Blok psy jalan tiap 30 tick =
-    // 1 dtk game time pada 1x sementara psyDt = 0.5, jadi langkah maks per blok
-    // = 8 x 2 x psyDt. Sebelumnya moral bisa jatuh ~21/dtk (kalah jumlah + korban)
-    // dan naik +28/dtk (rally snap, berulang) — satu siklus ngeper↔maju hanya ~2-3 dtk.
     const MORALE_MAX_RATE = 8; // morale points per game-second
-    // Ryan 19 Des: mundur/ngeper harus SANGAT jarang — hanya saat moral ekstrim.
-    // Ambang break mengikuti slider tema "Kemungkinan Mundur" (default 20% →
-    // ambang dasar ~16 moral; dulu 36 sehingga skuad gampang kabur semua).
-    // Ryan 22 Des: per-unit — unitStats.retreatChancePct override per jenis unit
-    // (slider Balance Lab per-unit), fallback textConfig.retreatChancePct global.
     const applyMorale = (sq: Squad, next: number) => {
       const maxStep = MORALE_MAX_RATE * 2 * psyDt;
       sq.morale = Math.max(
@@ -8731,7 +8817,44 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
         Math.min(100, Math.max(sq.morale - maxStep, Math.min(sq.morale + maxStep, next))),
       );
     };
-    for (const sq of sim.squads) {
+    _baseThreatByTeam.clear();
+    const getBaseThreatForTeam = (teamId: number, ownTown: FortressBounds): Soldier | null => {
+      const cached = _baseThreatByTeam.get(teamId);
+      if (cached !== undefined) return cached;
+      const thrR = 275;
+      const thrR2 = thrR * thrR;
+      const tcx = Math.floor(ownTown.centerX / CELL);
+      const tcy = Math.floor(ownTown.centerY / CELL);
+      const rCells = Math.ceil(thrR / CELL);
+      const ty0 = Math.max(0, tcy - rCells);
+      const ty1 = Math.min(gridCols - 1, tcy + rCells);
+      const tx0 = Math.max(0, tcx - rCells);
+      const tx1 = Math.min(gridCols - 1, tcx + rCells);
+      let threat: Soldier | null = null;
+      let bestD2 = thrR2;
+      for (let ry = ty0; ry <= ty1; ry++) {
+        const rowOff = ry * gridCols;
+        for (let rx = tx0; rx <= tx1; rx++) {
+          const b = _soldierBucketGrid[rowOff + rx];
+          if (!b) continue;
+          for (let j = 0; j < b.length; j++) {
+            const cand = b[j];
+            if (!cand.alive) continue;
+            if ((teamBySide[cand.side] ?? (cand.side === 'attacker' ? 0 : 1)) === teamId) continue;
+            const d2 = (cand.wx - ownTown.centerX) ** 2 + (cand.wy - ownTown.centerY) ** 2;
+            if (d2 < bestD2) {
+              bestD2 = d2;
+              threat = cand;
+            }
+          }
+        }
+      }
+      _baseThreatByTeam.set(teamId, threat);
+      return threat;
+    };
+    for (let sqIdx = 0; sqIdx < sim.squads.length; sqIdx++) {
+      if ((sim.tick + sqIdx) % 30 !== 0) continue;
+      const sq = sim.squads[sqIdx];
       const alive = livingBySquad.get(sq.id) ?? 0;
       if (alive <= 0) continue;
 
@@ -8832,18 +8955,8 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
       }
       sq.nearbyFriendlySquads = nearbyFriendlySquads;
 
-      // Check if own fortress / rear farms are currently threatened
-      let baseThreat: Soldier | null = null;
-      let bestThreatD2 = 275 * 275;
-      for (let i = 0; i < sim.soldiers.length; i++) {
-        const s = sim.soldiers[i];
-        if (!s.alive || !isHostile(sim, s.side, sq.side)) continue;
-        const d2 = (s.wx - ownTown.centerX) ** 2 + (s.wy - ownTown.centerY) ** 2;
-        if (d2 < bestThreatD2) {
-          bestThreatD2 = d2;
-          baseThreat = s;
-        }
-      }
+      // Check if own fortress / rear farms are currently threatened (O(1) spatial grid, cached per team)
+      const baseThreat = getBaseThreatForTeam(sqTeam, ownTown);
 
       // Update squad morale (own fortress recovery radius = 250u, and the
       // squad's rally/regroup point counts as a safe recovery spot too).
@@ -8860,10 +8973,13 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
         applyMorale(sq, sq.morale + 15 * psyDt);
         if (sq.aiMode === 'retreat_recover') {
           // Light field bandaging while resting at home fortress
-          for (let i = 0; i < sim.soldiers.length; i++) {
-            const s = sim.soldiers[i];
-            if (s.alive && s.squadId === sq.id && s.hp < s.maxHp) {
-              s.hp = Math.min(s.maxHp, s.hp + 3.8 * psyDt);
+          const sqMembersHeal = livingMembersBySquad.get(sq.id);
+          if (sqMembersHeal) {
+            for (let i = 0; i < sqMembersHeal.length; i++) {
+              const s = sqMembersHeal[i];
+              if (s.alive && s.hp < s.maxHp) {
+                s.hp = Math.min(s.maxHp, s.hp + 3.8 * psyDt);
+              }
             }
           }
         }
@@ -9172,12 +9288,15 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
           let nearSoldiers = 0;
           const arriveR = 44 + Math.sqrt(Math.max(1, sq.initialCount)) * 3.2;
           const arriveR2 = arriveR * arriveR;
-          for (let i = 0; i < sim.soldiers.length; i++) {
-            const m = sim.soldiers[i];
-            if (!m.alive || m.squadId !== sq.id) continue;
-            livingSoldiers++;
-            const d2 = (m.wx - sq.targetX) ** 2 + (m.wy - sq.targetY) ** 2;
-            if (d2 <= arriveR2) nearSoldiers++;
+          const sqMembersArr = livingMembersBySquad.get(sq.id);
+          if (sqMembersArr) {
+            for (let i = 0; i < sqMembersArr.length; i++) {
+              const m = sqMembersArr[i];
+              if (!m.alive) continue;
+              livingSoldiers++;
+              const d2 = (m.wx - sq.targetX) ** 2 + (m.wy - sq.targetY) ** 2;
+              if (d2 <= arriveR2) nearSoldiers++;
+            }
           }
           if (livingSoldiers > 0 && nearSoldiers >= Math.ceil(livingSoldiers * 0.8)) {
             sq.aiMode = 'rally_ready';
@@ -9286,28 +9405,24 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
     }
   }
 
-  // Pre-bucket living soldiers by squad once (O(N) instead of O(squads * N))
-  const livingMembersBySquad = _livingMembersBySquadScratch;
-  for (const arr of livingMembersBySquad.values()) {
-    arr.length = 0;
-    if (_livingMemberPool.length < 256) _livingMemberPool.push(arr);
-  }
-  livingMembersBySquad.clear();
-  _livingSoldierByIdScratch.clear();
-  for (let i = 0; i < sim.soldiers.length; i++) {
-    const s = sim.soldiers[i];
-    if (!s.alive) continue;
-    _livingSoldierByIdScratch.set(s.id, s);
-    let list = livingMembersBySquad.get(s.squadId);
-    if (!list) {
-      list = _livingMemberPool.pop() ?? [];
-      livingMembersBySquad.set(s.squadId, list);
-    }
-    list.push(s);
-  }
-
   // Commander banner & tactical anchor updates (leashed to living troops + standard-bearer handoff)
-  for (const sq of sim.squads) {
+  let squadAstarBudget = 2;
+  let astarDeadlineMs = 0;
+  const consumeAstarBudget = (isSquad: boolean, urgent = false): boolean => {
+    const nowMs = performance.now();
+    if (astarDeadlineMs === 0) {
+      astarDeadlineMs = nowMs + 0.85; // strict <0.85ms A* ceiling per frame!
+    } else if (!urgent && nowMs >= astarDeadlineMs) {
+      return false;
+    }
+    if (isSquad) {
+      if (!urgent && squadAstarBudget <= 0) return false;
+      squadAstarBudget--;
+    }
+    return true;
+  };
+  for (let sqIdx = 0; sqIdx < sim.squads.length; sqIdx++) {
+    const sq = sim.squads[sqIdx];
     const members = livingMembersBySquad.get(sq.id) ?? [];
     if (members.length === 0) {
       sq.bannerSoldierId = -1;
@@ -9418,18 +9533,21 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
         (timerDue && curWpBlocked);
 
       if (needsPath) {
-        sq.waypoints = findGateFirstNavPath(
-          sim,
-          sq.side,
-          sq.centerX,
-          sq.centerY,
-          sq.targetX,
-          sq.targetY,
-        );
-        sq.pathTargetX = sq.targetX;
-        sq.pathTargetY = sq.targetY;
-        sq.pathNavVersion = sim.navVersion;
-        sq.pathRecomputeAt = sim.timeAccumulator + 1.8 + (sq.id.charCodeAt(sq.id.length - 1) % 7) * 0.16;
+        const urgentSquadPath = !sq.waypoints || sq.waypoints.length === 0;
+        if (consumeAstarBudget(true, urgentSquadPath)) {
+          sq.waypoints = findGateFirstNavPath(
+            sim,
+            sq.side,
+            sq.centerX,
+            sq.centerY,
+            sq.targetX,
+            sq.targetY,
+          );
+          sq.pathTargetX = sq.targetX;
+          sq.pathTargetY = sq.targetY;
+          sq.pathNavVersion = sim.navVersion;
+          sq.pathRecomputeAt = sim.timeAccumulator + 1.8 + (sq.id.charCodeAt(sq.id.length - 1) % 7) * 0.16;
+        }
       }
 
       // Advance waypoints only when reached OR when BOTH nav-grid (with margin) and exact building check are clear to wp1
@@ -9678,9 +9796,9 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
       }
     }
 
-    // Autonomous Attack Target Tracking, Periodic Mid-March Interception & Post-Victory Re-Targeting!
+    // Autonomous Attack Target Tracking, Periodic Mid-March Interception & Post-Victory Re-Targeting (time-sliced per squad!)
     const goalDist = Math.hypot(sq.targetX - sq.centerX, sq.targetY - sq.centerY);
-    if (sim.tick % 20 === 0 && sq.stance === 'attack' && (sq.orderMoveTimer ?? 0) <= 0) {
+    if ((sim.tick + sqIdx) % 20 === 0 && sq.stance === 'attack' && (sq.orderMoveTimer ?? 0) <= 0) {
       if (sq.unitType === 'field_medic') {
         pickMedicSupportTarget(sim, sq, livingBySquad);
         continue;
@@ -9743,10 +9861,10 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
       }
 
       // Periodic mid-march re-evaluation: if a closer enemy squad crosses our path, intercept it!
-      const squadSalt = sq.id.charCodeAt(sq.id.length - 1) * 20;
+      const retargetBucket = Math.floor(sim.tick / 20) + sqIdx;
       // Ryan 23 Des: skuad yang sedang ditahan di titik staging gelombang tidak
       // boleh terkuras mengintercept musuh yang lewat — tunggu gelombang dilepas.
-      if (!needNewTarget && !sq.waveStaging && def.category !== 'siege' && (sim.tick + squadSalt) % 60 === 0) {
+      if (!needNewTarget && !sq.waveStaging && def.category !== 'siege' && retargetBucket % 3 === 0) {
         let closerEnemy: Squad | null = null;
         let closerDist = sim.sandboxMode ? curTargetDist - 24 : Math.min(240, curTargetDist - 42);
         for (const enemy of sim.squads) {
@@ -9767,7 +9885,7 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
           const standoff = autonomousStandoffFor(sim, sq);
           sq.targetX = Math.max(65, Math.min(maxCoord, closerEnemy.centerX + (dirX / dist) * standoff));
           sq.targetY = Math.max(65, Math.min(maxCoord, closerEnemy.centerY + (dirY / dist) * standoff));
-        } else if ((sim.tick + squadSalt) % 120 === 0) {
+        } else if (retargetBucket % 6 === 0) {
           // Ryan 25 Des: recheck prioritas target tiap ~2 detik (120 tick,
           // 1 tick = 1 frame). Dulu hanya saat masih jauh dari target
           // (>90u), jadi skuad yang sudah menempel bangunan tidak pernah
@@ -9787,8 +9905,8 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
   const squadMap = _squadMapScratch;
   squadMap.clear();
   for (let i = 0; i < sim.squads.length; i++) squadMap.set(sim.squads[i].id, sim.squads[i]);
-  // Lower per-tick A* budget: worst-case pathfinding spikes drop, queued soldiers get path next tick.
-  let soldierAstarBudget = _livingSoldierByIdScratch.size > 350 ? 5 : 10;
+  // Strict per-frame A* budget + <0.85ms ceiling so pathfinding never spikes a single frame
+  let soldierAstarBudget = _livingSoldierByIdScratch.size > 350 ? 2 : 3;
 
   // Local ally avoidance ("nyalip/nyisip"): if a friendly unit sits directly
   // in front on our path and is moving slower along that heading, bias the
@@ -10109,7 +10227,8 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
           destY = pickedSqWp.y + s.offsetY * 0.14;
         } else if (
           soldierAstarBudget > 0 &&
-          (sim.timeAccumulator >= (s.personalPathAt ?? 0) || (s.stuckFrames ?? 0) >= 3)
+          (sim.timeAccumulator >= (s.personalPathAt ?? 0) || (s.stuckFrames ?? 0) >= 3) &&
+          consumeAstarBudget(false)
         ) {
           soldierAstarBudget--;
           const p = findGateFirstNavPath(sim, s.side, s.wx, s.wy, goalX, goalY);
@@ -10156,7 +10275,7 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
     const moved = Math.hypot(s.wx - prevWx, s.wy - prevWy);
     if (d > 4 && (nextMedic.hitStructure !== null || moved < step * 0.3)) {
       s.stuckFrames = (s.stuckFrames ?? 0) + 1;
-      if (s.stuckFrames >= 5 && soldierAstarBudget > 0 && sim.timeAccumulator >= (s.personalPathAt ?? 0)) {
+      if (s.stuckFrames >= 5 && soldierAstarBudget > 0 && sim.timeAccumulator >= (s.personalPathAt ?? 0) && consumeAstarBudget(false)) {
         soldierAstarBudget--;
         s.personalWps = findGateFirstNavPath(sim, s.side, s.wx, s.wy, goalX, goalY);
         s.personalNavVer = sim.navVersion;
@@ -11453,7 +11572,8 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
           destY = sq.recentCornerWp.y + s.offsetY * 0.75;
         } else if (
           soldierAstarBudget > 0 &&
-          (sim.timeAccumulator >= (s.personalPathAt ?? 0) || (s.stuckFrames ?? 0) >= 3)
+          (sim.timeAccumulator >= (s.personalPathAt ?? 0) || (s.stuckFrames ?? 0) >= 3) &&
+          consumeAstarBudget(false)
         ) {
           // 4. Compute throttled personal A* escape path around walls & corner watchtowers
           soldierAstarBudget--;
@@ -11586,7 +11706,10 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
           if (now - (s.reverseStartedAt ?? now) > 15) {
             s.reversing = false;
             reversing = false;
-          } else if (canDriveTurnArc(s, Math.atan2(dy, dx), rad, baseSpd)) {
+          } else if (
+            ((sim.tick + s.id) & 7) === 0 &&
+            canDriveTurnArc(s, Math.atan2(dy, dx), rad, baseSpd)
+          ) {
             // Enough room behind us now: the forward turning arc is clear.
             s.reversing = false;
             reversing = false;
@@ -11597,17 +11720,16 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
         if (reversing) {
           // Back straight along the sprite's facing axis (no sideways slide),
           // capped at 25% of forward speed.
-          const h8 = worldHeadingFromFacing8(s.angle);
-          moveX = -Math.cos(h8);
-          moveY = -Math.sin(h8);
+          moveX = -_facing8Cos[s.angle];
+          moveY = -_facing8Sin[s.angle];
           spdUsed = baseSpd * 0.25;
           step = Math.min(dist, spdUsed * dt);
         } else if (escaping) {
-          const h = worldHeadingFromFacing8(s.cornerEscapeAngle!);
-          moveX = Math.cos(h);
-          moveY = Math.sin(h);
-          s.angle = s.cornerEscapeAngle!;
-          s.heading = h;
+          const ea = s.cornerEscapeAngle!;
+          moveX = _facing8Cos[ea];
+          moveY = _facing8Sin[ea];
+          s.angle = ea;
+          s.heading = worldHeadingFromFacing8(ea);
         } else {
           const move = soldierMoveVectorTick(s, dx, dy);
           moveX = move.x;
@@ -11767,11 +11889,14 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
                 Math.sin(desiredAng - baseCenter),
                 Math.cos(desiredAng - baseCenter),
               );
-              const ordered: { idx: FacingAngle8; diff: number; signed: number }[] = [];
+              const ordered = _cornerEscapeOrdered;
               for (let idx = 0; idx < 8; idx++) {
                 const h = worldHeadingFromFacing8(idx as FacingAngle8);
                 const signed = Math.atan2(Math.sin(h - desiredAng), Math.cos(h - desiredAng));
-                ordered.push({ idx: idx as FacingAngle8, diff: Math.abs(signed), signed });
+                const slot = ordered[idx];
+                slot.idx = idx as FacingAngle8;
+                slot.diff = Math.abs(signed);
+                slot.signed = signed;
               }
               ordered.sort((a, b) => {
                 if (Math.abs(a.diff - b.diff) > 1e-3) return a.diff - b.diff;
@@ -11873,7 +11998,7 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
         // Detect corner pin / zero-progress stalls and trigger fast corner escape
         if (dist > 4 && (next.hitStructure !== null || movedStep < step * 0.3)) {
           s.stuckFrames = (s.stuckFrames ?? 0) + 1;
-          if (s.stuckFrames >= 5 && soldierAstarBudget > 0 && sim.timeAccumulator >= (s.personalPathAt ?? 0)) {
+          if (s.stuckFrames >= 5 && soldierAstarBudget > 0 && sim.timeAccumulator >= (s.personalPathAt ?? 0) && consumeAstarBudget(false)) {
             soldierAstarBudget--;
             s.personalWps = findGateFirstNavPath(sim, s.side, s.wx, s.wy, rawGoalX, rawGoalY);
             s.personalNavVer = sim.navVersion;
@@ -11909,8 +12034,8 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
     }
   }
 
-  // Symmetric 2-body physics collision resolution so colliding soldiers/squads both yield naturally
-  resolveSoldierPhysicsCollisions(sim);
+  // Symmetric 2-body physics collision resolution (reuses pre-filtered living soldiers list!)
+  resolveSoldierPhysicsCollisions(sim, _livingSoldiersScratch);
 
   // Record 20 Hz ghost trail (max 100 pts = 5s) strictly for the clicked Balance Lab unit
   if (sim.sandboxMode && sim.debugTrailSoldierId != null) {
@@ -12265,17 +12390,16 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
           }
         }
       }
-      sim.projectiles.splice(i, 1);
+      const lastProjIdx = sim.projectiles.length - 1;
+      if (i !== lastProjIdx) sim.projectiles[i] = sim.projectiles[lastProjIdx];
+      sim.projectiles.pop();
     }
   }
 
-  // Ryan 23 Des: TITIK TEMPUR → HP POHON. Tiap 0.5 dtk, prajurit yang sedang
-  // adu jarak dekat (anim attack, kategori melee/cavalry) menggerus HP pohon
-  // di sekitarnya secara gradasi (radius ≈ 9 m) — hutan di tepi garis tempur
-  // perlahan roboh makin lama makin banyak.
-  if (sim.tick % TREE_CLASH_SWEEP_TICKS === 0) {
-    for (let i = 0; i < sim.soldiers.length; i++) {
-      const s = sim.soldiers[i];
+  // Ryan 23 Des: TITIK TEMPUR → HP POHON (staggered off tick % 30; uses spatial treeGrid + living list!)
+  if (sim.tick % TREE_CLASH_SWEEP_TICKS === 4) {
+    for (let i = 0; i < _livingSoldiersScratch.length; i++) {
+      const s = _livingSoldiersScratch[i];
       if (!s.alive || s.animState !== 'attack') continue;
       const cat = UNIT_DEFINITIONS[s.unitType].category;
       if (cat !== 'infantry' && cat !== 'cavalry') continue;
@@ -12283,8 +12407,8 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
     }
   }
 
-  // Dynamic smoke & embers ONLY on damaged / breached structures (never floating randomly!)
-  if (sim.tick % 5 === 0 && sim.particles.length < 560) {
+  // Dynamic smoke & embers ONLY on damaged / breached structures (staggered off % 30 / % 2)
+  if (sim.tick % 5 === 2 && sim.particles.length < 560) {
     for (let i = 0; i < sim.structures.length; i++) {
       const st = sim.structures[i];
       if (st.type === 'none' || st.type === 'moat' || st.type === 'bridge') continue;
@@ -12454,13 +12578,13 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
   }
   }
 
-  // Stamp moving soldier trails onto the 256x256 terrain trail map & gradually recover according to weather
+  // Stamp moving soldier trails onto the 256x256 terrain trail map (living list only — skips corpses!)
   if (sim.tick % 2 === 0) {
     const tSize = sim.trailSize;
     const invWorld = (tSize - 1) / sim.landscape.worldSize;
     const tv = sim.trailValues;
-    for (let i = 0; i < sim.soldiers.length; i++) {
-      const s = sim.soldiers[i];
+    for (let i = 0; i < _livingSoldiersScratch.length; i++) {
+      const s = _livingSoldiersScratch[i];
       if (!s.alive || s.animState === 'rest') continue;
       // Enemy footprints must not reveal units hidden by fog of war.
       if (!isPlayerTeam(sim, s.side) && sampleFogAt(sim, s.wx, s.wy) < 165) continue;
@@ -12483,8 +12607,8 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
     }
   }
 
-  if (sim.tick % 8 === 0) {
-    // Weather-driven trail recovery rate: gale blows sand/dust fastest, snow buries tracks steadily, rain/clear linger longer
+  // Time-sliced trail decay: 1/8 of the 256x256 buffer per tick (same decay speed, 8x smaller per-frame peak!)
+  {
     const decayRate =
       sim.weather === 'gale'
         ? 0.072
@@ -12497,8 +12621,11 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
     const tv = sim.trailValues;
     const tb = sim.trailBytes;
     const len = tv.length;
+    const sliceIdx = sim.tick & 7;
+    const start = (len * sliceIdx) >>> 3;
+    const end = (len * (sliceIdx + 1)) >>> 3;
     let changed = false;
-    for (let i = 0; i < len; i++) {
+    for (let i = start; i < end; i++) {
       const v = tv[i];
       if (v > 0) {
         const nv = v > decayStep ? v - decayStep : 0;
@@ -12516,18 +12643,16 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
     if (changed) sim.trailDirty = true;
   }
 
-  // Tally living soldiers & Palace HP + ambient melee crowd clamor when big battles rage
+  // Tally living soldiers & Palace HP + ambient melee crowd clamor (living list only — skips corpses!)
   for (const f of sim.factions) f.aliveCount = 0;
   let atk = 0;
   let def = 0;
   let activeMeleeFighters = 0;
   let meleeSumX = 0;
   let meleeSumY = 0;
-  _livingSoldierByIdScratch.clear();
-  for (let i = 0; i < sim.soldiers.length; i++) {
-    const s = sim.soldiers[i];
+  for (let i = 0; i < _livingSoldiersScratch.length; i++) {
+    const s = _livingSoldiersScratch[i];
     if (!s.alive) continue;
-    _livingSoldierByIdScratch.set(s.id, s);
     const f = getFaction(sim, s.side);
     f.aliveCount++;
     if (f.teamId === sim.playerTeamId) atk++;
@@ -13229,6 +13354,7 @@ export function buildWebGLFrameData(
   const viewWorldW = viewportW / Math.max(0.25, zoom);
   const viewWorldH = viewportH / Math.max(0.25, zoom);
   const uiScale = 1 + (zoom - 1) * 0.45;
+  const skipFogCheck = Boolean(sim.sandboxMode || sim.fogOfWar === false);
 
   // 1. Animated multi-tree forest groves from continuous landscape (4-frame wind sway + spatial phase wave)
   const treeBaseTick = Math.floor(sim.timeAccumulator * 4.2);
@@ -13250,7 +13376,7 @@ export function buildWebGLFrameData(
     const tAtlasIdx = tTyped._atlasIdx ?? (tTyped._atlasIdx = resolveWorldAtlasIdx(t.x, t.y));
     const tAtlas = atlasFromIdx(tAtlasIdx);
     const r = tAtlas.getTreeSprite(t.variant, t.flip, t.sizeTier, t.collapsed ? 0 : treeFrame, t.collapsed);
-    const tFog = sampleFogAt(sim, t.x, t.y);
+    const tFog = skipFogCheck ? 255 : sampleFogAt(sim, t.x, t.y);
     const tFogMul = tFog < 80 ? 0.24 : tFog < 180 ? 0.72 : 1.0;
     const sp = allocSprite();
     sp.sortY = isoY;
@@ -13296,7 +13422,7 @@ export function buildWebGLFrameData(
     const scAtlas = atlasFromIdx(scAtlasIdx);
     const r = scAtlas.getScatterSprite(sc.kind);
     if (!r) continue;
-    const scFog = sampleFogAt(sim, sc.x, sc.y);
+    const scFog = skipFogCheck ? 255 : sampleFogAt(sim, sc.x, sc.y);
     const scFogMul = scFog < 80 ? 0.24 : scFog < 180 ? 0.72 : 1.0;
     const sp = allocSprite();
     sp.sortY = isoY - (sc.kind === 'rock_boulder' ? 0 : 12);
@@ -13314,6 +13440,8 @@ export function buildWebGLFrameData(
     sp.tintB = sc.tint * scFogMul;
     sp.tintA = 1;
     sp.emissive = 0;
+    // Skip tiny ground scatter from SSR/depth tag pass (zero visual change, huge win at >1000 sprites!)
+    sp.floor = sc.kind !== 'rock_boulder';
     sp.atlasIndex = scAtlasIdx;
     if (atlasHasSepFromIdx(scAtlasIdx)) {
       pushShadow(`scatter_${sc.kind}`, isoX, isoY, 1, 1, scAtlas, scAtlasIdx);
@@ -13351,7 +13479,7 @@ export function buildWebGLFrameData(
     const isBuilding = Boolean(st.isUnderConstruction);
     const buildProg = Math.max(0, Math.min(1, st.buildProgress ?? 0));
     const repairPulse = !isBuilding && st.isRepairing ? 0.08 + 0.08 * Math.sin(sim.timeAccumulator * 15) : 0;
-    const stFog = sampleFogAt(sim, st.x, st.y);
+    const stFog = skipFogCheck ? 255 : sampleFogAt(sim, st.x, st.y);
     const stFogMul = stFog < 80 ? 0.24 : stFog < 180 ? 0.72 : 1.0;
     const drawH = r.h;
     const spriteTopY = isoY - drawH * r.anchorY;
@@ -13463,7 +13591,6 @@ export function buildWebGLFrameData(
   }
 
   // 2b. Persistent Soldier Blood Stains (2-4 small ground squares per fallen soldier)
-  const skipFogCheck = Boolean(sim.sandboxMode || sim.fogOfWar === false);
   if (sim.gore !== false && sim.bloodStains.length > 0) {
     for (let bi = 0; bi < sim.bloodStains.length; bi++) {
       const st = sim.bloodStains[bi];
@@ -13492,7 +13619,16 @@ export function buildWebGLFrameData(
   }
 
   // 3. Living & Fallen Soldiers (4 angles x 4 states) + Siege Machines + Faction Palette Tint
+  // Populate banner/first-alive lookup maps in the same pass (avoids an extra full scan below!).
+  const soldierById = _frameSoldierById;
+  soldierById.clear();
+  const firstAliveBySquad = _frameFirstAliveBySquad;
+  firstAliveBySquad.clear();
   const emitSoldierOrCorpse = (s: Soldier) => {
+    if (s.alive) {
+      soldierById.set(s.id, s);
+      if (!firstAliveBySquad.has(s.squadId)) firstAliveBySquad.set(s.squadId, s);
+    }
     const isSiegeUnit = UNIT_DEFINITIONS[s.unitType].category === 'siege';
     let corpseAlpha = 1;
     if (!s.alive && !sim.keepCorpses) {
@@ -13511,7 +13647,13 @@ export function buildWebGLFrameData(
     if (!skipFogCheck && !isPlayerTeam(sim, s.side) && sampleFogAt(sim, s.wx, s.wy) < 165) {
       return;
     }
-    const terrainH = sampleHeightAt(sim.landscape, s.wx, s.wy);
+    let terrainH: number;
+    if (!s.alive && !s.deathZ && !s.deathVx && !s.deathVy) {
+      const sCached = s as Soldier & { _corpseH?: number };
+      terrainH = sCached._corpseH ?? (sCached._corpseH = sampleHeightAt(sim.landscape, s.wx, s.wy));
+    } else {
+      terrainH = sampleHeightAt(sim.landscape, s.wx, s.wy);
+    }
     const h = terrainH + (s.alive ? 0 : s.deathZ ?? 0);
     const isoX = flatIsoX;
     const isoY = flatIsoY - h * 1.25;
@@ -13642,7 +13784,7 @@ export function buildWebGLFrameData(
     const cw = r.w * scale;
     const ch = r.h * scale;
     const hoverY = c.role === 'drone' ? Math.sin(sim.timeAccumulator * 12 + c.animSeed) * 1.5 - 3 : 0;
-    const cFog = sampleFogAt(sim, c.wx, c.wy);
+    const cFog = skipFogCheck ? 255 : sampleFogAt(sim, c.wx, c.wy);
     const cFogMul = cFog < 80 ? 0.24 : cFog < 180 ? 0.72 : 1.0;
     const sp = allocSprite();
     sp.sortY = isoY;
@@ -13670,17 +13812,7 @@ export function buildWebGLFrameData(
   }
 
   // 4. Regimental Banners carried directly by living Standard-Bearer soldiers
-  const soldierById = _frameSoldierById;
-  soldierById.clear();
-  const firstAliveBySquad = _frameFirstAliveBySquad;
-  firstAliveBySquad.clear();
-  for (let i = 0; i < sim.soldiers.length; i++) {
-    const s = sim.soldiers[i];
-    if (s.alive) {
-      soldierById.set(s.id, s);
-      if (!firstAliveBySquad.has(s.squadId)) firstAliveBySquad.set(s.squadId, s);
-    }
-  }
+  // (soldierById & firstAliveBySquad already populated during step 3!)
   // 4a. Clean Static Thin Trajectory Lines for Moving Squads (toggleable ON/OFF)
   if (showTrajectories) {
     const towns = _frameTownsScratch;
@@ -13884,10 +14016,15 @@ export function buildWebGLFrameData(
     }
     if (arrowSquads.size > 0) {
       for (let si = 0; si < sim.soldiers.length; si++) {
+        if (lines.length >= 1020) break;
         const s = sim.soldiers[si];
         if (!s.alive) continue;
         const info = arrowSquads.get(s.squadId);
         if (!info) continue;
+        const sFlatX = (s.wx - s.wy) * 1.12;
+        if (sFlatX < camX - 24 || sFlatX > camX + viewWorldW + 24) continue;
+        const sFlatY = (s.wx + s.wy) * 0.56;
+        if (sFlatY < camY - 32 || sFlatY > camY + viewWorldH + 96) continue;
         const { sq, r, g, b } = info;
         const sp = Math.hypot(s.vx, s.vy);
         let ux = 0;
@@ -13909,8 +14046,9 @@ export function buildWebGLFrameData(
           }
         }
         const sH = sampleHeightAt(sim.landscape, s.wx, s.wy);
-        const sIsoX = (s.wx - s.wy) * 1.12;
-        const sIsoY = (s.wx + s.wy) * 0.56 - sH * 1.25;
+        const sIsoX = sFlatX;
+        const sIsoY = sFlatY - sH * 1.25;
+        if (sIsoY < camY - 24 || sIsoY > camY + viewWorldH + 24) continue;
         const exW = s.wx + ux * 3.2;
         const eyW = s.wy + uy * 3.2;
         const eIsoX = (exW - eyW) * 1.12;
@@ -13927,9 +14065,11 @@ export function buildWebGLFrameData(
         const apY = auX;
         const headLen = Math.max(1.6, alen * 0.34);
         const headSpread = Math.max(1.0, alen * 0.21);
-        lines.push({ x0: ax0, y0: ay0 + 1, x1: ax1, y1: ay1 + 1, r: 0.05, g: 0.06, b: 0.09, a: 0.4 });
-        lines.push({ x0: ax1, y0: ay1 + 1, x1: ax1 - auX * headLen + apX * headSpread, y1: ay1 - auY * headLen + apY * headSpread, r: 0.05, g: 0.06, b: 0.09, a: 0.4 });
-        lines.push({ x0: ax1, y0: ay1 + 1, x1: ax1 - auX * headLen - apX * headSpread, y1: ay1 - auY * headLen - apY * headSpread, r: 0.05, g: 0.06, b: 0.09, a: 0.4 });
+        if (!sim.sandboxMode) {
+          lines.push({ x0: ax0, y0: ay0 + 1, x1: ax1, y1: ay1 + 1, r: 0.05, g: 0.06, b: 0.09, a: 0.4 });
+          lines.push({ x0: ax1, y0: ay1 + 1, x1: ax1 - auX * headLen + apX * headSpread, y1: ay1 - auY * headLen + apY * headSpread, r: 0.05, g: 0.06, b: 0.09, a: 0.4 });
+          lines.push({ x0: ax1, y0: ay1 + 1, x1: ax1 - auX * headLen - apX * headSpread, y1: ay1 - auY * headLen - apY * headSpread, r: 0.05, g: 0.06, b: 0.09, a: 0.4 });
+        }
         lines.push({ x0: ax0, y0: ay0, x1: ax1, y1: ay1, r, g, b, a: 0.85 });
         lines.push({ x0: ax1, y0: ay1, x1: ax1 - auX * headLen + apX * headSpread, y1: ay1 - auY * headLen + apY * headSpread, r, g, b, a: 0.85 });
         lines.push({ x0: ax1, y0: ay1, x1: ax1 - auX * headLen - apX * headSpread, y1: ay1 - auY * headLen - apY * headSpread, r, g, b, a: 0.85 });

@@ -569,6 +569,7 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
   const [musicVolume, setMusicVolume] = useState<number>(() => Math.round(soundFX.musicVolume * 100));
   const [showRecButton, setShowRecButton] = useState<boolean>(false);
   const prevWinnerRef = useRef<FactionSide | null>(null);
+  const [winnerModalDismissed, setWinnerModalDismissed] = useState(false);
   const [showTrajectories, setShowTrajectories] = useState<boolean>(() => loadSavedRenderSettings().showTrajectories ?? false);
   const showTrajectoriesRef = useRef(showTrajectories);
   showTrajectoriesRef.current = showTrajectories;
@@ -936,6 +937,7 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
     // goldCostRate x structureHpMult per second per damaged structure).
     sim.autoRepairPlayer = true;
     prevWinnerRef.current = null;
+    setWinnerModalDismissed(false);
     soundFX.playMusic(
       battleTheme === 'wars_on_mars'
         ? 'battle_mars'
@@ -1420,7 +1422,8 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
     let hudSyncAcc = 0;
 
     const frame = (now: number) => {
-      const dt = Math.min(0.05, (now - lastTime) / 1000);
+      const rawDtMs = now - lastTime;
+      const dt = Math.min(0.05, rawDtMs / 1000);
       lastTime = now;
 
       // Smooth damped zoom interpolation anchored at cursor/viewport center (zero React re-renders)
@@ -1524,7 +1527,7 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
             canvas.height = ch;
           }
 
-          if (sim.trailDirty) {
+          if (sim.trailDirty && sim.tick % 4 === 0) {
             renderer.uploadTrails(sim.trailBytes, sim.trailSize);
             sim.trailDirty = false;
           }
@@ -1687,11 +1690,10 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
           }
 
           if (showSettingsModalRef.current && sim.tick % 12 === 0) {
-            const instFps = dt > 0.0005 ? Math.min(144, Math.round(1 / dt)) : 60;
-            const totalMs = simElapsed + renderElapsed;
+            const instFps = rawDtMs > 0.5 ? Math.min(144, Math.round(1000 / rawDtMs)) : 60;
             setPerfStats((prev) => ({
               fps: Math.round(prev.fps * 0.4 + instFps * 0.6),
-              frameMs: Number((prev.frameMs * 0.4 + totalMs * 0.6).toFixed(1)),
+              frameMs: Number((prev.frameMs * 0.4 + rawDtMs * 0.6).toFixed(1)),
               simMs: Number(simElapsed.toFixed(1)),
               renderMs: Number(renderElapsed.toFixed(1)),
               sprites: sprites.length,
@@ -1700,9 +1702,9 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
           }
         }
 
-        // Minimap rendering (7.5 Hz cukup; hemat loop canvas tiap frame)
+        // Minimap rendering (7.5 Hz cukup; offset dari tick % 12 perfStats)
         const mini = minimapRef.current;
-        if (mini && sim.tick % 8 === 0) {
+        if (mini && sim.tick % 8 === 3) {
           const mctx = mini.getContext('2d');
           if (mctx) {
             const mw = mini.width;
@@ -2822,7 +2824,7 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
                 )}
               </svg>
               <div className="flex justify-between text-[9px] font-mono-num text-[#B6A489] mt-1">
-                <span>CPU+GPU: {perfStats.frameMs}ms</span>
+                <span>Frame: {perfStats.frameMs}ms</span>
                 <span>Sim: {perfStats.simMs}ms</span>
                 <span>Ren: {perfStats.renderMs}ms</span>
                 <span>Spr: {perfStats.sprites}</span>
@@ -4427,8 +4429,29 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
         />
       )}
 
+      {/* Compact pill to reopen Victory/Defeat modal after returning to the battlefield */}
+      {hudState.winner && winnerModalDismissed && (
+        <div className="fixed top-14 left-1/2 -translate-x-1/2 z-30 pointer-events-auto">
+          <button
+            onClick={() => setWinnerModalDismissed(false)}
+            className="imperial-btn px-3.5 py-1.5 text-[11px] rounded-sm flex items-center gap-1.5 shadow-lg border-[#D4A13E]/80"
+          >
+            <Flag className="w-3.5 h-3.5 text-[#E6BA64]" />
+            <span>
+              {hudState.winner === playerSide
+                ? lang === 'en'
+                  ? 'Victory · Menu'
+                  : 'Menang · Menu'
+                : lang === 'en'
+                  ? 'Defeat · Menu'
+                  : 'Kalah · Menu'}
+            </span>
+          </button>
+        </div>
+      )}
+
       {/* Victory / Defeat Modal */}
-      {hudState.winner && (
+      {hudState.winner && !winnerModalDismissed && (
         <div className="fixed inset-0 z-40 flex items-center justify-center bg-black/70">
           <div className="imperial-panel p-6 rounded-sm max-w-md w-full text-center space-y-4">
             <div className="w-12 h-12 mx-auto flex items-center justify-center rounded-sm bg-[#3B2A18] border border-[#D4A13E]">
@@ -4452,13 +4475,23 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
                 ? `Kills: ${hudState.playerKills} · Losses: ${hudState.playerLosses} · Morale: ${hudState.playerMorale}`
                 : `Musuh Gugur: ${hudState.playerKills} · Pasukan Gugur: ${hudState.playerLosses} · Moral: ${hudState.playerMorale}`}
             </p>
-            <div className="flex items-center justify-center gap-3 pt-2">
+            <div className="flex flex-wrap items-center justify-center gap-2.5 pt-2">
               <button
                 onClick={initBattle}
                 className="imperial-btn px-4 py-2 text-xs rounded-sm flex items-center gap-1.5"
               >
                 <FastForward className="w-3.5 h-3.5" />
                 <span>{lang === 'en' ? 'Rematch' : 'Main Ulang'}</span>
+              </button>
+              <button
+                onClick={() => {
+                  if (simRef.current) simRef.current.continueAfterWin = true;
+                  setWinnerModalDismissed(true);
+                }}
+                className="imperial-btn px-4 py-2 text-xs rounded-sm flex items-center gap-1.5"
+              >
+                <Play className="w-3.5 h-3.5" />
+                <span>{lang === 'en' ? 'Back to Game' : 'Kembali ke Game'}</span>
               </button>
               <button
                 onClick={() => onExitBattle(hudState.winner)}
