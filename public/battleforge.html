@@ -481,6 +481,8 @@ function normalizeMarsPrimitive(raw, fallbackPart = "base") {
     }
     if (tOut.pos || tOut.rot || tOut.scale !== void 0) transform = tOut;
   }
+  const rawOp = optNum(p.opacity);
+  const opacity = rawOp !== void 0 && rawOp >= 0 && rawOp < 0.999 ? rawOp : void 0;
   const base = {
     ...id ? { id } : {},
     ...groupId ? { groupId } : {},
@@ -491,6 +493,8 @@ function normalizeMarsPrimitive(raw, fallbackPart = "base") {
     ...shading ? { shading } : {},
     ...emissive ? { emissive: true } : {},
     ...emissiveAnim ? { emissiveAnim } : {},
+    ...opacity !== void 0 ? { opacity } : {},
+    ...p.glass ? { glass: true } : {},
     ...rot,
     ...transform ? { transform } : {}
   };
@@ -846,7 +850,7 @@ function normalizeMarsPrimitive(raw, fallbackPart = "base") {
     case "svgExtrude": {
       const sketchId = typeof p.sketchId === "string" ? p.sketchId.trim() : typeof p.profileId === "string" ? p.profileId.trim() : "";
       const axis = p.axis === "x" || p.axis === "y" || p.axis === "z" ? p.axis : "z";
-      const [cx, cy, cz] = extractVec3(p, ["cx", "cy", "cz"], ["center"], [0, 0, 0]);
+      const [cx, cy, cz] = extractVec3(p, ["cx", "cy", "cz"], ["pos", "position", "center"], [0, 0, 0]);
       return {
         ...base,
         kind: "svgExtrude",
@@ -914,7 +918,7 @@ function normalizeMarsPrimitive(raw, fallbackPart = "base") {
     case "svgRevolve": {
       const sketchId = typeof p.sketchId === "string" ? p.sketchId.trim() : typeof p.profileId === "string" ? p.profileId.trim() : "";
       const axis = p.axis === "x" || p.axis === "y" || p.axis === "z" ? p.axis : "y";
-      const [cx, cy, cz] = extractVec3(p, ["cx", "cy", "cz"], ["center"], [0, 0, 0]);
+      const [cx, cy, cz] = extractVec3(p, ["cx", "cy", "cz"], ["pos", "position", "center"], [0, 0, 0]);
       return {
         ...base,
         kind: "svgRevolve",
@@ -1522,7 +1526,16 @@ function buildExtrude(p) {
   geo.translate(0, 0, -depth * 0.5);
   const axis = p.axis ?? "z";
   if (axis === "x") {
-    geo.rotateY(Math.PI / 2);
+    // Match v4MeshRenderer: [u, v, w] -> [w, u, v] (det = +1, preserves winding)
+    const pos = geo.attributes.position;
+    for (let i = 0; i < pos.count; i++) {
+      const u = pos.getX(i);
+      const v = pos.getY(i);
+      const w = pos.getZ(i);
+      pos.setXYZ(i, w, u, v);
+    }
+    pos.needsUpdate = true;
+    geo.computeVertexNormals();
   } else if (axis === "y") {
     geo.rotateX(-Math.PI / 2);
   }
@@ -2360,7 +2373,16 @@ function buildSvgExtrudeGeometry(p, sketchMap) {
   }
   const axis = p.axis ?? "z";
   if (axis === "x") {
-    geo.rotateY(Math.PI / 2);
+    // Match v4MeshRenderer: [u, v, w] -> [w, u, v] (det = +1, preserves winding)
+    const pos = geo.attributes.position;
+    for (let i = 0; i < pos.count; i++) {
+      const u = pos.getX(i);
+      const v = pos.getY(i);
+      const w = pos.getZ(i);
+      pos.setXYZ(i, w, u, v);
+    }
+    pos.needsUpdate = true;
+    geo.computeVertexNormals();
   } else if (axis === "y") {
     geo.rotateX(-Math.PI / 2);
   }
@@ -4381,6 +4403,142 @@ function compileAsset(asset, settings) {
   let totalTris = 0;
   let totalVerts = 0;
   let emissiveCount = 0;
+  const _v4TexCache = window.__v4ProcTexCache || (window.__v4ProcTexCache = new Map());
+  const _v4TexAlias = {
+    brick: "brick", bricks: "brick", bata: "brick",
+    stone: "stone", ashlar: "stone", batu: "stone",
+    cobble: "cobble", cobblestone: "cobble",
+    roof_tile: "roof_tile", roof: "roof_tile", tile: "roof_tile", genteng: "roof_tile", kawara: "roof_tile",
+    concrete: "concrete", beton: "concrete",
+    plaster: "plaster", stucco: "plaster", plester: "plaster",
+    wood_plank: "wood_plank", wood: "wood_plank", plank: "wood_plank", kayu: "wood_plank",
+    metal_panel: "metal_panel", metal: "metal_panel", panel: "metal_panel", armor: "metal_panel",
+    corrugated: "corrugated", container: "corrugated", ribbed: "corrugated",
+    fabric: "fabric", canvas: "fabric", sandbag: "fabric", tenda: "fabric",
+    thatch: "thatch", straw: "thatch", jerami: "thatch"
+  };
+  const _v4TexDef = {
+    brick: { scale: 1.8, strength: 0.72 }, stone: { scale: 2.6, strength: 0.7 }, cobble: { scale: 2.2, strength: 0.75 },
+    roof_tile: { scale: 1.6, strength: 0.72 }, concrete: { scale: 2.8, strength: 0.5 }, plaster: { scale: 2.2, strength: 0.42 },
+    wood_plank: { scale: 2.2, strength: 0.65 }, metal_panel: { scale: 2.4, strength: 0.58 }, corrugated: { scale: 1.6, strength: 0.62 },
+    fabric: { scale: 1.2, strength: 0.48 }, thatch: { scale: 1.8, strength: 0.68 }
+  };
+  function _getV4ProcCanvasTex(raw) {
+    if (!raw) return null;
+    const isObj = typeof raw === "object";
+    const kRaw = typeof raw === "string" ? raw : (isObj && typeof raw.kind === "string" ? raw.kind : "");
+    const kind = _v4TexAlias[String(kRaw).trim().toLowerCase()];
+    if (!kind) return null;
+    const def = _v4TexDef[kind];
+    const scale = isObj && Number.isFinite(raw.scale) && raw.scale > 0.05 ? raw.scale : def.scale;
+    const strength = isObj && Number.isFinite(raw.strength) ? Math.max(0, Math.min(1, raw.strength)) : def.strength;
+    const cKey = kind + ":" + strength.toFixed(2);
+    if (!_v4TexCache.has(cKey)) {
+      const S = 128;
+      const cv = document.createElement("canvas");
+      cv.width = S; cv.height = S;
+      const cx = cv.getContext("2d");
+      const img = cx.createImageData(S, S);
+      const h2 = (ix, iy, sd) => {
+        let n = Math.imul(ix, 374761393) + Math.imul(iy, 668265263) + Math.imul(sd, 1442695041);
+        n = (n ^ (n >>> 13)) | 0; n = Math.imul(n, 1274126177);
+        return ((n ^ (n >>> 16)) >>> 0) / 4294967296;
+      };
+      const tn = (x, y, per, sd) => {
+        const px = ((x % per) + per) % per, py = ((y % per) + per) % per;
+        const x0 = Math.floor(px), y0 = Math.floor(py), x1 = (x0 + 1) % per, y1 = (y0 + 1) % per;
+        const fx = px - x0, fy = py - y0, u = fx * fx * (3 - 2 * fx), v = fy * fy * (3 - 2 * fy);
+        return (h2(x0, y0, sd) + (h2(x1, y0, sd) - h2(x0, y0, sd)) * u) * (1 - v) +
+               (h2(x0, y1, sd) + (h2(x1, y1, sd) - h2(x0, y1, sd)) * u) * v;
+      };
+      const fbm = (u, v, fq, oct, sd) => {
+        let s = 0, a = 0.5, nm = 0, f = fq;
+        for (let i = 0; i < oct; i++) { s += tn(u * f, v * f, f, sd + i * 31) * a; nm += a; a *= 0.5; f *= 2; }
+        return s / nm;
+      };
+      const cl = (v) => v < 0 ? 0 : (v > 1 ? 1 : v);
+      for (let y = 0; y < S; y++) {
+        const v = (y + 0.5) / S;
+        for (let x = 0; x < S; x++) {
+          const u = (x + 0.5) / S;
+          let alb = 1;
+          if (kind === "brick") {
+            const ry = Math.floor(v * 8), off = (ry % 2) * 0.5, fu = (u * 4 + off) % 1, fv = (v * 8) % 1, ix = Math.floor(u * 4 + off) % 4;
+            const n = fbm(u, v, 16, 3, 11);
+            alb = (fu < 0.055 || fu > 0.945 || fv < 0.095 || fv > 0.905) ? (0.48 + 0.14 * n) : (0.84 + 0.24 * h2(ix, ry, 7)) * (0.86 + 0.18 * n);
+          } else if (kind === "stone") {
+            const ry = Math.floor(v * 4), fv = (v * 4) % 1, cols = ry % 2 === 0 ? 3 : 2, sh = h2(ry, 1, 23) * 0.5;
+            const bu = (u * cols + sh) % 1, ix = Math.floor(u * cols + sh) % cols, n = fbm(u, v, 12, 3, 29), wp = (n - 0.5) * 0.04;
+            alb = Math.min(bu + wp, 1 - bu - wp, fv + wp, 1 - fv - wp) < 0.05 ? (0.46 + 0.14 * n) : (0.82 + 0.28 * h2(ix, ry, 41)) * (0.82 + 0.24 * n);
+          } else if (kind === "cobble") {
+            const g = 5, gx = u * g, gy = v * g, ix = Math.floor(gx), iy = Math.floor(gy);
+            let d1 = 9, d2 = 9, cid = 0;
+            for (let oy = -1; oy <= 1; oy++) for (let ox = -1; ox <= 1; ox++) {
+              const nx = (ix + ox + g) % g, ny = (iy + oy + g) % g;
+              const d = Math.hypot(gx - (ix + ox + 0.18 + 0.64 * h2(nx, ny, 53)), gy - (iy + oy + 0.18 + 0.64 * h2(nx, ny, 67)));
+              if (d < d1) { d2 = d1; d1 = d; cid = h2(nx, ny, 71); } else if (d < d2) d2 = d;
+            }
+            const n = fbm(u, v, 16, 2, 79);
+            alb = (d2 - d1) < 0.065 ? (0.38 + 0.14 * n) : (0.76 + 0.28 * cid) * (0.9 + 0.14 * n);
+          } else if (kind === "roof_tile") {
+            const rv = v * 6, ry = Math.floor(rv), fv = rv - ry, ru = u * 6 + (ry % 2) * 0.5, rx = Math.floor(ru) % 6, fu = ru - Math.floor(ru);
+            const arc = Math.sin(fu * Math.PI), lip = fv < 0.16 ? fv / 0.16 : 1;
+            alb = (0.84 + 0.22 * h2(rx, ry, 103)) * (0.62 + 0.38 * arc) * (0.58 + 0.42 * lip);
+          } else if (kind === "concrete") {
+            const nL = fbm(u, v, 6, 3, 131), nH = fbm(u, v, 24, 2, 149), pu = (u * 2) % 1, pv = (v * 2) % 1;
+            const seam = pu < 0.025 || pu > 0.975 || pv < 0.025 || pv > 0.975;
+            const tie = Math.min(Math.hypot(pu - 0.14, pv - 0.14), Math.hypot(pu - 0.86, pv - 0.14), Math.hypot(pu - 0.14, pv - 0.86), Math.hypot(pu - 0.86, pv - 0.86)) < 0.026;
+            alb = seam ? 0.62 : tie ? 0.56 : (0.84 + 0.16 * nL + 0.08 * (nH - 0.5));
+          } else if (kind === "plaster") {
+            alb = 0.88 + 0.14 * (fbm(u, v, 8, 3, 163) - 0.5) + 0.08 * (fbm(u, v, 32, 2, 179) - 0.5);
+          } else if (kind === "wood_plank") {
+            const py = v * 6, idx = Math.floor(py), fv = py - idx, gr = fbm(u * 0.5, v * 4 + idx * 0.37, 8, 3, 193 + idx);
+            alb = (fv < 0.06 || fv > 0.94) ? 0.44 : (0.82 + 0.26 * h2(idx, 2, 211)) * (0.84 + 0.2 * (0.5 + 0.5 * Math.sin((fv * 6 + gr * 2.2) * Math.PI * 2)));
+          } else if (kind === "metal_panel") {
+            const pu = (u * 2) % 1, pv = (v * 2) % 1, ix = Math.floor(u * 2), iy = Math.floor(v * 2);
+            const dE = Math.min(pu, 1 - pu, pv, 1 - pv), dR = Math.min(Math.hypot(pu - 0.09, pv - 0.09), Math.hypot(pu - 0.91, pv - 0.09), Math.hypot(pu - 0.09, pv - 0.91), Math.hypot(pu - 0.91, pv - 0.91));
+            alb = dE < 0.032 ? 0.5 : dR < 0.042 ? 0.78 + 0.26 * (1 - dR / 0.042) : (0.9 + 0.14 * h2(ix, iy, 263)) * (0.9 + 0.1 * fbm(u, v * 0.5, 16, 2, 251));
+          } else if (kind === "corrugated") {
+            const rdg = cl(((0.5 + 0.5 * Math.sin(u * 20 * Math.PI)) - 0.18) / 0.64);
+            alb = (0.72 + 0.3 * rdg) * (0.94 + 0.08 * fbm(u, v, 16, 2, 277));
+          } else if (kind === "fabric") {
+            const wv = 0.5 + 0.25 * Math.sin(u * 56 * Math.PI) + 0.25 * Math.sin(v * 56 * Math.PI);
+            alb = (0.82 + 0.16 * wv) * (0.88 + 0.18 * fbm(u, v, 6, 3, 307));
+          } else if (kind === "thatch") {
+            const tv = (v * 5) % 1;
+            alb = (0.72 + 0.32 * fbm(u * 6, v * 0.5, 16, 3, 331)) * (0.64 + 0.36 * (tv < 0.14 ? tv / 0.14 : 1));
+          }
+          const q = Math.round(cl(1 + (alb - 1) * strength) * 255);
+          const idx = (y * S + x) * 4;
+          img.data[idx] = q; img.data[idx + 1] = q; img.data[idx + 2] = q; img.data[idx + 3] = 255;
+        }
+      }
+      cx.putImageData(img, 0, 0);
+      const tex = new THREE3.CanvasTexture(cv);
+      tex.wrapS = THREE3.RepeatWrapping;
+      tex.wrapT = THREE3.RepeatWrapping;
+      tex.colorSpace = THREE3.SRGBColorSpace;
+      _v4TexCache.set(cKey, tex);
+    }
+    return { map: _v4TexCache.get(cKey), scale };
+  }
+  function _applyV4TriplanarUV(geo, pivot, scale) {
+    const posAttr = geo.attributes.position;
+    if (!posAttr) return;
+    if (!geo.attributes.normal) geo.computeVertexNormals();
+    const normAttr = geo.attributes.normal;
+    const n = posAttr.count;
+    const uvs = new Float32Array(n * 2);
+    const inv = 1 / Math.max(0.05, scale);
+    for (let i = 0; i < n; i++) {
+      const px = posAttr.getX(i) + pivot.x, py = posAttr.getY(i) + pivot.y, pz = posAttr.getZ(i) + pivot.z;
+      const ax = Math.abs(normAttr.getX(i)), ay = Math.abs(normAttr.getY(i)), az = Math.abs(normAttr.getZ(i));
+      if (ax >= ay && ax >= az) { uvs[i * 2] = pz * inv; uvs[i * 2 + 1] = py * inv; }
+      else if (ay >= ax && ay >= az) { uvs[i * 2] = px * inv; uvs[i * 2 + 1] = pz * inv; }
+      else { uvs[i * 2] = px * inv; uvs[i * 2 + 1] = py * inv; }
+    }
+    geo.setAttribute("uv", new THREE3.BufferAttribute(uvs, 2));
+  }
   for (const s2 of stagedPrims) {
     const targetBoneName = boneMap.has(s2.partName) ? s2.partName : rootSpec.part;
     const bone = boneMap.get(targetBoneName);
@@ -4388,10 +4546,13 @@ function compileAsset(asset, settings) {
     s2.geo.translate(-pivot.x, -pivot.y, -pivot.z);
     s2.geo.computeBoundingBox();
     s2.geo.computeBoundingSphere();
+    const procTex = _getV4ProcCanvasTex(s2.dp.texture);
+    if (procTex) _applyV4TriplanarUV(s2.geo, pivot, procTex.scale);
     const dbgCol = boneDebugColors.get(targetBoneName) ?? new THREE3.Color("#94A3B8");
     const dGouraud = new THREE3.MeshLambertMaterial({
       vertexColors: true,
       flatShading: s2.isFlat,
+      ...procTex ? { map: procTex.map } : {},
       ...s2.isEmissive ? {
         emissive: s2.baseColor.clone(),
         emissiveIntensity: s2.dp.emissiveAnim?.max ?? 1.5
@@ -5738,14 +5899,16 @@ function slug(str) {
   return (str || "asset").toLowerCase().replace(/[^a-z0-9]+/g, "_").replace(/^_+|_+$/g, "").slice(0, 42);
 }
 function toCleanMeshV4JSON(asset, includeExportMeta = false, meshSettings) {
-  const { _meta, dust3dGraph, customAnimations, ...rest } = asset;
+  const { _meta, dust3dGraph, customAnimations, primitives, schemaVersion, ...rest } = asset;
   void _meta;
   void dust3dGraph;
+  void schemaVersion;
   const serializedAnims = serializeCustomAnimationsForOutput(customAnimations);
   const basePayload = {
+    format: "forge-mesh-v4",
     ...rest,
     ...serializedAnims && serializedAnims.length > 0 ? { customAnimations: serializedAnims } : {},
-    schemaVersion: "mars-poly-v4"
+    parts: Array.isArray(primitives) ? primitives : (Array.isArray(asset.parts) ? asset.parts : [])
   };
   if (!includeExportMeta) {
     return basePayload;
@@ -5768,7 +5931,7 @@ function toCleanMeshV4JSON(asset, includeExportMeta = false, meshSettings) {
 }
 function exportMeshV4JSON(asset, meshSettings) {
   const payload = toCleanMeshV4JSON(asset, true, meshSettings);
-  const filename = `${slug(asset.id || asset.nameEn)}.mars-v4.json`;
+  const filename = `${slug(asset.id || asset.nameEn)}.v4.json`;
   const blob = new Blob([JSON.stringify(payload, null, 2)], { type: "application/json" });
   downloadBlob(blob, filename);
   return filename;
@@ -5805,13 +5968,13 @@ async function copyMeshV4JSON(asset, meshSettings) {
 }
 function exportKindPackJSON(rigKind, assets, meshSettings) {
   const payload = {
-    schemaVersion: "mars-poly-v4-pack",
+    format: "forge-mesh-v4-pack",
     rigKind,
     exportedAt: (/* @__PURE__ */ new Date()).toISOString(),
     count: assets.length,
     assets: assets.map((a) => toCleanMeshV4JSON(a, true, meshSettings))
   };
-  const filename = `red_shaft_mars_v4_pack_${slug(rigKind)}.json`;
+  const filename = `battle2_v4_pack_${slug(rigKind)}.json`;
   const blob = new Blob([JSON.stringify(payload, null, 2)], { type: "application/json" });
   downloadBlob(blob, filename);
   return filename;
@@ -6229,6 +6392,7 @@ function forgeMeshV4ToMarsAsset(raw) {
     occluder: raw.occluder !== false,
     descriptionId: name,
     descriptionEn: name,
+    ...Array.isArray(raw.sketches) && raw.sketches.length > 0 ? { sketches: raw.sketches } : {},
     primitives,
     // Animasi kustom ikut apa adanya — SEMANTIK voxelgenerator4.html: saat
     // mirror, hanya GEOMETRI & pivot.x yang dicerminkan; rotasi keyframe
@@ -6777,10 +6941,12 @@ function applyV4ToTheme(theme, entryId, v4Asset) {
   const merged = {
     ...oldV4,
     ...rest,
+    format: "forge-mesh-v4",
     id: target === "assetsV4" && typeof oldV4.id === "string" && oldV4.id ? oldV4.id : entryId
   };
   merged.parts = primitives;
   delete merged.primitives;
+  delete merged.schemaVersion;
   delete merged.mirrorX;
   if (!("customAnimations" in v4obj)) delete merged.customAnimations;
   else if (Array.isArray(merged.customAnimations)) {
@@ -10715,9 +10881,18 @@ const App = {
   applyJson() {
     try {
       const raw = JSON.parse(S.jsonText ?? $('jsonText').value);
-      let toApply = raw; let converted = false;
-      if (F.isForgeMeshV4(raw)) { toApply = F.forgeMeshV4ToMarsAsset(raw); converted = true; }
-      if (!toApply || typeof toApply !== 'object' || !Array.isArray(toApply.primitives)) throw new Error('JSON bukan aset mars-poly yang valid (butuh array "primitives").');
+      let src = raw;
+      if (raw && typeof raw === 'object' && !Array.isArray(raw) && !F.isForgeMeshV4(raw) && !Array.isArray(raw.primitives)) {
+        const inner = raw.v4 ?? raw.asset ?? raw.character?.__v4;
+        if (inner && typeof inner === 'object') {
+          src = { ...inner };
+          if (!src.name && typeof raw.name === 'string') src.name = raw.name;
+          if (!src.registryId && typeof raw.registryId === 'string') src.registryId = raw.registryId;
+        }
+      }
+      let toApply = src; let converted = false;
+      if (F.isForgeMeshV4(src)) { toApply = F.forgeMeshV4ToMarsAsset(src); converted = true; }
+      if (!toApply || typeof toApply !== 'object' || !Array.isArray(toApply.primitives)) throw new Error('JSON bukan aset V4 yang valid (butuh array "parts" atau "primitives").');
       const animErr = F.validateAssetAnimations(toApply);
       if (animErr) throw new Error(animErr);
       const uniqueId = `${toApply.id || 'paste'}_paste_${Date.now().toString(36).slice(-4)}`;

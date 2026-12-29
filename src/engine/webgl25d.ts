@@ -44,10 +44,10 @@ const DEF_WATER_D_MARS = new Float32Array([0.14, 0.28, 0.38]);
 const DEF_WATER_D_NORM = new Float32Array([0.11, 0.34, 0.48]);
 const DEF_HAZE_DAY_MARS = new Float32Array([0.82, 0.58, 0.44]);
 const DEF_HAZE_DAY_NORM = new Float32Array([0.76, 0.82, 0.88]);
-const SHADOW_COL_BROWN = new Float32Array([0.50, 0.52, 0.56]);
-const SHADOW_COL_STUDIO = new Float32Array([0.64, 0.67, 0.72]);
-const SHADOW_COL_NIGHT = new Float32Array([0.62, 0.66, 0.74]);
-const SHADOW_COL_DAY = new Float32Array([0.46, 0.50, 0.58]);
+const SHADOW_COL_BROWN = new Float32Array([0.14, 0.15, 0.18]);
+const SHADOW_COL_STUDIO = new Float32Array([0.20, 0.22, 0.26]);
+const SHADOW_COL_NIGHT = new Float32Array([0.36, 0.40, 0.48]);
+const SHADOW_COL_DAY = new Float32Array([0.15, 0.18, 0.24]);
 
 // Randomized wind direction & cloud layout seed per game launch
 const LAUNCH_WIND_ANGLE = Math.random() * Math.PI * 2;
@@ -1008,8 +1008,8 @@ void main() {
   // Hutan poligon: ground makin gelap ke tengah (hanya area poligon)
   float forestZoneShade = canopySample.g;
   if (forestZoneShade > 0.01) {
-    vec3 zoneFloor = ground * vec3(0.24, 0.32, 0.20);
-    ground = mix(ground, zoneFloor, forestZoneShade * 0.92);
+    vec3 zoneFloor = ground * vec3(0.11, 0.15, 0.09);
+    ground = mix(ground, zoneFloor, forestZoneShade * 0.96);
   }
 
   // Snow dusting on hills & high ground
@@ -1985,8 +1985,8 @@ void main() {
   vXray = aXray;
 
   // Kegelapan unit sudah dicatat per unit dari lightmap (3 titik sampel) sebelum
-  // ground shadow unit ditulis ke lightmap — tinggal pakai hasilnya.
-  vFootShadowLight = uPassMode == 0 ? aShadowLight : vec3(1.0);
+  // ground shadow unit ditulis ke lightmap — clamp agar unit di kolong tetap terbaca.
+  vFootShadowLight = uPassMode == 0 ? max(aShadowLight, vec3(0.46)) : vec3(1.0);
 }
 `;
 
@@ -2092,12 +2092,14 @@ void main() {
   if (uShadowDataV2 > 0.5 && uPassMode == 0) {
     float cov = clamp(tex.a, 0.0, 1.0);
     if (cov < 0.02) discard;
-    float shadowAmt = clamp(tex.r * vTint.a * uShadowStrength, 0.0, 1.0);
+    float rawAmt = clamp(tex.r * vTint.a * uShadowStrength, 0.0, 1.0);
+    float shadowAmt = pow(rawAmt, 1.35);
     oLight = vec4(mix(vec3(1.0), uShadowColor, shadowAmt), 1.0);
   } else {
     if (tex.a < 0.01) discard;
     if (uPassMode == 2 && (vTint.a < 0.98 || tex.a >= 0.90 || vXray < -0.5)) discard;
-    float shadowAmt = clamp(tex.a * vTint.a * uShadowStrength, 0.0, 1.0);
+    float rawAmt = clamp(tex.a * vTint.a * uShadowStrength, 0.0, 1.0);
+    float shadowAmt = pow(rawAmt, 1.35);
     oLight = vec4(mix(vec3(1.0), uShadowColor, shadowAmt), 1.0);
   }
 }
@@ -2119,6 +2121,7 @@ out vec4 vColor;
 out float vApproxDepth;
 out float vIsSoft;
 out float vIsCircle;
+out float vIsSoftPlume;
 out vec2 vLocalUv;
 
 void main() {
@@ -2130,6 +2133,7 @@ void main() {
   vColor = aColor;
   vLocalUv = aCorner;
   vIsCircle = aRect.z < 0.0 ? 1.0 : 0.0;
+  vIsSoftPlume = aRect.w < 0.0 ? 1.0 : 0.0;
   float approxWorld = uCamY + pxPos.y / max(0.25, uZoom);
   vApproxDepth = 1.0 - clamp(approxWorld / max(1.0, uDepthMax), 0.001, 0.999);
   vIsSoft = (absSize.x >= 3.0 && absSize.y >= 3.0) ? 1.0 : 0.0;
@@ -2142,6 +2146,7 @@ in vec4 vColor;
 in float vApproxDepth;
 in float vIsSoft;
 in float vIsCircle;
+in float vIsSoftPlume;
 in vec2 vLocalUv;
 
 uniform sampler2D uDepthTex;
@@ -2154,7 +2159,9 @@ void main() {
   float a = vColor.a;
   if (vIsCircle > 0.5) {
     float d = length(vLocalUv - vec2(0.5)) * 2.0;
-    float mask = 1.0 - smoothstep(0.76, 1.0, d);
+    float mask = vIsSoftPlume > 0.5
+      ? (1.0 - smoothstep(0.30, 1.0, d))
+      : (1.0 - smoothstep(0.76, 1.0, d));
     if (mask <= 0.01) discard;
     a *= mask;
   }
@@ -2515,10 +2522,10 @@ export class WebGL25DRenderer {
   private lineVao: WebGLVertexArrayObject;
   private lineBuf: WebGLBuffer;
   private lineData = new Float32Array(MAX_LINES * 12);
-  private projRectsBuf: { x: number; y: number; w: number; h: number; r: number; g: number; b: number; a: number; isProj?: boolean; blendMode?: ProjectileBlendMode; circle?: boolean }[] = [];
-  private postRectsBuf: { x: number; y: number; w: number; h: number; r: number; g: number; b: number; a: number; isProj?: boolean; blendMode?: ProjectileBlendMode; circle?: boolean }[] = [];
+  private projRectsBuf: { x: number; y: number; w: number; h: number; r: number; g: number; b: number; a: number; isProj?: boolean; blendMode?: ProjectileBlendMode; circle?: boolean; softPlume?: boolean }[] = [];
+  private postRectsBuf: { x: number; y: number; w: number; h: number; r: number; g: number; b: number; a: number; isProj?: boolean; blendMode?: ProjectileBlendMode; circle?: boolean; softPlume?: boolean }[] = [];
   private lineBlendBuckets: Record<ProjectileBlendMode, LineDrawItem[]> = { normal: [], additive: [], subtract: [] };
-  private rectBlendBuckets: Record<ProjectileBlendMode, { x: number; y: number; w: number; h: number; r: number; g: number; b: number; a: number; isProj?: boolean; blendMode?: ProjectileBlendMode; circle?: boolean }[]> = { normal: [], additive: [], subtract: [] };
+  private rectBlendBuckets: Record<ProjectileBlendMode, { x: number; y: number; w: number; h: number; r: number; g: number; b: number; a: number; isProj?: boolean; blendMode?: ProjectileBlendMode; circle?: boolean; softPlume?: boolean }[]> = { normal: [], additive: [], subtract: [] };
   private atlasGroupPool: Array<{ slotIdx: number; list: SpriteDrawItem[] }> = [];
   private singleAtlasGroup: Array<{ slotIdx: number; list: SpriteDrawItem[] }> = [{ slotIdx: 0, list: [] }];
   private uploadedGroupPool: Array<{ slotIdx: number; first: number; count: number; hasXray: boolean; atlasTex: WebGLTexture }> = [];
@@ -3928,8 +3935,8 @@ export class WebGL25DRenderer {
     torchesWorld: { x: number; y: number }[];
     shadows?: SpriteDrawItem[];
     sprites: SpriteDrawItem[];
-    groundRects?: { x: number; y: number; w: number; h: number; r: number; g: number; b: number; a: number; isProj?: boolean; blendMode?: ProjectileBlendMode; circle?: boolean }[];
-    rects: { x: number; y: number; w: number; h: number; r: number; g: number; b: number; a: number; isProj?: boolean; blendMode?: ProjectileBlendMode; circle?: boolean }[];
+    groundRects?: { x: number; y: number; w: number; h: number; r: number; g: number; b: number; a: number; isProj?: boolean; blendMode?: ProjectileBlendMode; circle?: boolean; softPlume?: boolean }[];
+    rects: { x: number; y: number; w: number; h: number; r: number; g: number; b: number; a: number; isProj?: boolean; blendMode?: ProjectileBlendMode; circle?: boolean; softPlume?: boolean }[];
     lines?: LineDrawItem[];
     projLines?: LineDrawItem[];
   }) {
@@ -4015,77 +4022,82 @@ export class WebGL25DRenderer {
       gl.vertexAttribPointer(8, 1, gl.FLOAT, false, INSTANCE_BYTES, off + 72);
     };
 
-    const packSpriteGroups = (
-      groups: Array<{ slotIdx: number; list: SpriteDrawItem[] }>,
+    const packSortedSprites = (
+      list: SpriteDrawItem[],
+      maxSlot: number,
       targetBuf: WebGLBuffer,
-      isShadow: boolean,
     ): number => {
       let total = 0;
       let gOut = 0;
       const cullPad = 8;
-      for (let gi = 0; gi < groups.length; gi++) {
-        const g = groups[gi];
-        const list = g.list;
-        const first = total;
-        let hasXray = false;
-        const rem = MAX_INSTANCES - total;
-        const n = Math.min(rem, list.length);
-        for (let i = 0; i < n; i++) {
-          const s = list[i];
-          const sx = (s.x - camX) * zoom;
-          const sy = (s.y - camY) * zoom;
-          const sw = Math.max(0.5, s.w * zoom);
-          const sh = Math.max(0.5, s.h * zoom);
-          const rotPad = s.rot ? Math.max(sw, sh) : 0;
-          if (sx - rotPad > viewportW + cullPad || sy - rotPad > viewportH + cullPad || sx + sw + rotPad < -cullPad || sy + sh + rotPad < -cullPad) continue;
-          if (s.xray) hasXray = true;
-          const base = total * INSTANCE_FLOATS;
-          this.spriteData[base + 0] = sx;
-          this.spriteData[base + 1] = sy;
-          this.spriteData[base + 2] = sw;
-          this.spriteData[base + 3] = sh;
-          this.spriteData[base + 4] = s.u0;
-          this.spriteData[base + 5] = s.v0;
-          this.spriteData[base + 6] = s.u1;
-          this.spriteData[base + 7] = s.v1;
-          this.spriteData[base + 8] = s.tintR;
-          this.spriteData[base + 9] = s.tintG;
-          this.spriteData[base + 10] = s.tintB;
-          this.spriteData[base + 11] = s.tintA;
-          this.spriteData[base + 12] = s.emissive;
-          this.spriteData[base + 13] = s.depth ?? s.sortY;
-          this.spriteData[base + 14] = s.floor ? -1.0 : s.xray ? 1.0 : 0.0;
-          this.spriteData[base + 15] = s.receiveShadowLight ? (s.shadowLightR ?? 1) : 1;
-          this.spriteData[base + 16] = s.receiveShadowLight ? (s.shadowLightG ?? 1) : 1;
-          this.spriteData[base + 17] = s.receiveShadowLight ? (s.shadowLightB ?? 1) : 1;
-          this.spriteData[base + 18] = s.rot ?? 0;
-          total++;
+      const n = Math.min(MAX_INSTANCES, list.length);
+      let curSlot = -1;
+      let runFirst = 0;
+      let runHasXray = false;
+
+      const flushRun = () => {
+        const count = total - runFirst;
+        if (count <= 0) return;
+        const atlasTex =
+          curSlot > 0 && curSlot <= this.extraAtlases.length
+            ? this.extraAtlases[curSlot - 1].atlasTex
+            : this.atlasTex;
+        let entry = this.uploadedGroupPool[gOut];
+        if (!entry) {
+          entry = { slotIdx: curSlot, first: runFirst, count, hasXray: runHasXray, atlasTex };
+          this.uploadedGroupPool[gOut] = entry;
+        } else {
+          entry.slotIdx = curSlot;
+          entry.first = runFirst;
+          entry.count = count;
+          entry.hasXray = runHasXray;
+          entry.atlasTex = atlasTex;
         }
-        const count = total - first;
-        if (count > 0) {
-          const atlasTex =
-            g.slotIdx > 0 && g.slotIdx <= this.extraAtlases.length
-              ? this.extraAtlases[g.slotIdx - 1].atlasTex
-              : this.atlasTex;
-          if (!isShadow) {
-            let entry = this.uploadedGroupPool[gOut];
-            if (!entry) {
-              entry = { slotIdx: g.slotIdx, first, count, hasXray, atlasTex };
-              this.uploadedGroupPool[gOut] = entry;
-            } else {
-              entry.slotIdx = g.slotIdx;
-              entry.first = first;
-              entry.count = count;
-              entry.hasXray = hasXray;
-              entry.atlasTex = atlasTex;
-            }
-          }
-          gOut++;
+        gOut++;
+      };
+
+      for (let i = 0; i < n; i++) {
+        const s = list[i];
+        const sx = (s.x - camX) * zoom;
+        const sy = (s.y - camY) * zoom;
+        const sw = Math.max(0.5, s.w * zoom);
+        const sh = Math.max(0.5, s.h * zoom);
+        const rotPad = s.rot ? Math.max(sw, sh) : 0;
+        if (sx - rotPad > viewportW + cullPad || sy - rotPad > viewportH + cullPad || sx + sw + rotPad < -cullPad || sy + sh + rotPad < -cullPad) continue;
+
+        const slotIdx = maxSlot === 0 ? 0 : Math.min(maxSlot, Math.max(0, s.atlasIndex ?? 0));
+        if (slotIdx !== curSlot) {
+          flushRun();
+          curSlot = slotIdx;
+          runFirst = total;
+          runHasXray = false;
         }
+        if (s.xray) runHasXray = true;
+
+        const base = total * INSTANCE_FLOATS;
+        this.spriteData[base + 0] = sx;
+        this.spriteData[base + 1] = sy;
+        this.spriteData[base + 2] = sw;
+        this.spriteData[base + 3] = sh;
+        this.spriteData[base + 4] = s.u0;
+        this.spriteData[base + 5] = s.v0;
+        this.spriteData[base + 6] = s.u1;
+        this.spriteData[base + 7] = s.v1;
+        this.spriteData[base + 8] = s.tintR;
+        this.spriteData[base + 9] = s.tintG;
+        this.spriteData[base + 10] = s.tintB;
+        this.spriteData[base + 11] = s.tintA;
+        this.spriteData[base + 12] = s.emissive;
+        this.spriteData[base + 13] = s.depth ?? s.sortY;
+        this.spriteData[base + 14] = s.floor ? -1.0 : s.xray ? 1.0 : 0.0;
+        this.spriteData[base + 15] = s.receiveShadowLight ? (s.shadowLightR ?? 1) : 1;
+        this.spriteData[base + 16] = s.receiveShadowLight ? (s.shadowLightG ?? 1) : 1;
+        this.spriteData[base + 17] = s.receiveShadowLight ? (s.shadowLightB ?? 1) : 1;
+        this.spriteData[base + 18] = s.rot ?? 0;
+        total++;
       }
-      if (!isShadow) {
-        this.uploadedGroupPool.length = gOut;
-      }
+      flushRun();
+      this.uploadedGroupPool.length = gOut;
       if (total > 0) {
         // Single orphaned upload per frame: NEVER overwrites an in-flight GPU buffer!
         gl.bindBuffer(gl.ARRAY_BUFFER, targetBuf);
@@ -4787,7 +4799,7 @@ export class WebGL25DRenderer {
             this.particleData[base + 0] = r.x;
             this.particleData[base + 1] = r.y;
             this.particleData[base + 2] = r.circle ? -Math.abs(r.w) : Math.abs(r.w);
-            this.particleData[base + 3] = Math.abs(r.h);
+            this.particleData[base + 3] = r.softPlume ? -Math.abs(r.h) : Math.abs(r.h);
             this.particleData[base + 4] = r.r;
             this.particleData[base + 5] = r.g;
             this.particleData[base + 6] = r.b;
@@ -4822,9 +4834,9 @@ export class WebGL25DRenderer {
       gl.uniform1f(this.uLoc(this.spriteFlatProg, 'uAaaEnabled'), aaaEnabled ? 1.0 : 0.0);
       const passModeLoc = this.uLoc(this.spriteFlatProg, 'uPassMode');
 
-      const atlasGroups = collectAtlasGroups(sprites, maxAtlasSlot);
-      // Single orphaned upload of ALL visible sprites across ALL atlas slots!
-      packSpriteGroups(atlasGroups, this.spriteInstanceBuf, false);
+      // Single orphaned upload of ALL visible sprites in sorted sortY painter's order
+      // (run-length batched by atlas slot so multi-theme battles never break Z-sorting!).
+      packSortedSprites(sprites, maxAtlasSlot, this.spriteInstanceBuf);
       const uploadedCount = this.uploadedGroupPool.length;
       let anyXray = false;
 

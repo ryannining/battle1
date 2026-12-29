@@ -148,6 +148,82 @@ treeAsset.name = 'Oak Canopy';
 fitAndGround(treeAsset, CONTRACT_TARGET_M['prop.flora.canopy']);
 ```
 
+### 6. Muzzle Flash & Per-Keyframe Part Visibility (`hiddenParts` / `partsVisible`)
+
+The engine (`voxelSources.ts` + `V4MeshRenderer`) supports hiding/showing parts per keyframe in `customAnimations` via `hiddenParts: string[]`, `partsHidden: Record<string, boolean>`, or `partsVisible: Record<string, boolean>`, plus `emissive: true` + `emissiveIntensity` on parts.
+
+To make a **muzzle flash** (an emissive sphere/burst in front of a barrel) appear **only during the firing frame** and stay hidden everywhere else:
+
+1. Create a separate `muzzleFlash` part (parented to `weaponR` or the barrel in `partParents`) with `"emissive": true, "emissiveIntensity": 2.0`.
+2. Hide it in **all** keyframes of `rest`, `move`, `death`, and non-firing frames of `attack` using `"hiddenParts": ["muzzleFlash"]` (or `"partsVisible": { "muzzleFlash": false }`), and omit it (or set `"partsVisible": { "muzzleFlash": true }`) only on the firing frame(s) of `attack`:
+
+```ts
+// Example: muzzle flash visible only at t = 0.33 of 'attack'
+{
+  id: 'attack',
+  duration: 0.7,
+  loop: false,
+  frames: 4,
+  keyframes: [
+    { t: 0.0,  parts: { armR: [-0.2, 0, 0] }, hiddenParts: ['muzzleFlash'] },
+    { t: 0.33, parts: { armR: [-0.35, 0, 0] }, partsVisible: { muzzleFlash: true } }, // fire!
+    { t: 0.67, parts: { armR: [-0.25, 0, 0] }, hiddenParts: ['muzzleFlash'] },
+    { t: 1.0,  parts: { armR: [-0.2, 0, 0] }, hiddenParts: ['muzzleFlash'] },
+  ],
+}
+```
+> Note: Include `hiddenParts: ['muzzleFlash']` in `rest`, `move`, and `death` keyframes as well so the flash never stays visible outside `attack`.
+
+### 7. Distinct `attack` Animations & Weapon Orientation (No Flat-Side Slaps)
+
+- **Never reuse one `attack` animation across all units.** Each weapon/role MUST have its own distinct `attack` clip (see `example/` for working reference clips: `stickman.json` for sword, `stickmanspear.json` for spear thrust, `stickmanarcher.json` for bow draw, `stickmanrifle.json` for firearm recoil, `stickmanhorse.json` for cavalry, `stickman_altilery.json` for siege recoil):
+  - **Sword / Axe / Hammer:** wind-up (`armR` back + `torso` twist), then chop/swing forward (`armR`, `torso`, `weaponR` follow-through).
+  - **Spear / Halberd:** pull back, then **thrust forward** along `+Z` (extend arm + `partsPos: { weaponR: [0, 0, +0.35] }` / `rootPos` lunge `+Z`).
+  - **Bow:** twist `torso`, raise `shieldL` (vertical bow), pull `armR`/`forearmR` back to draw, then release.
+  - **Pistol / Rifle:** aim forward, **recoil kick** (`armR`/`weaponR`/`torso` pitch up `-X`, `rootPos` `-Z`), plus optional `muzzleFlash` on the firing frame.
+  - **Field Medic (`support.field_medic`):** raise staff/orb upward to channel heal — never a sword slash.
+  - **Death (`death`, 3 keyframes, `loop: false`):** units MUST be **thrown backward onto their back** (like `example/stickman.json` / `stickmanarcher.json`): `rootPos` drops & moves `-Z` (`[0, 0, 0] → [0, -0.35, -0.2] → [0, -0.82, -0.45]`) and `pelvis` pitches backward (`rotX: 0 → -0.75 → -1.52` rad) with arms splaying out (for cavalry, `horseBody` collapses sideways/backward). Read `example/*.json` directly for exact animation references!
+- **Fix the 90° Blade / Hammer Rotation (Do Not Hit With the Flat Side):**
+  - Overhead/vertical swings rotate `armR` around **X** (`rotX`). If a sword/axe blade is wide in `X` and thin in `Y`, or a hammer head cylinder runs sideways along `X`, the swing will slap with the **flat side** instead of the edge/striking face!
+  - **Sword / Axe blades:** orient the blade in the **Y-Z plane** (thin in `X`, tall/wide in `Y`, extending along `+Z` — rotated **90° around Z** relative to a flat X-Z slab).
+  - **Hammers:** orient the hammer head vertically along **Y** (striking faces at `+Y`/`-Y`), not sideways along `X`, so the striking face lands squarely during a vertical swing.
+
+### 8. Per-Part Procedural Textures (`texture` — Triplanar Bump Mapping)
+
+Every `V4Kit` primitive (`box`, `beveledBox`, `taper`, `polyExtrude`, `loftHull`, `slopedRoofX`, `pagodaRoofX`, `vaultRoofX`, `cyl`, `ell`, etc.) supports an optional `texture` field for seamless triplanar surface detail (albedo modulation + height bump + roughness variation). It is **100% backward-compatible**: omitting `texture` leaves parts flat as before (`texId = 0`).
+
+Because the tile is tintable, you can reuse the same texture with any part `color`.
+
+```ts
+// Shorthand string
+k.box('wall', 0, 2, 0, 10, 4, 1, '#a8523d', { texture: 'brick' });
+k.slopedRoofX('roof', 0, 4, 0, 10, 8, 2.5, '#8c3b2b', { texture: 'roof_tile' });
+k.vaultRoofX('tent', 0, 3.5, 0, 11, 7, 3.0, '#7b805c', { texture: 'fabric' });
+
+// Full control object (scale = metres per tile repeat, strength = 0..1, bump = 0..1)
+k.box('bunker', 0, 2, 0, 8, 4, 8, '#9fa299', {
+  texture: { kind: 'concrete', scale: 3.2, strength: 0.65, bump: 0.72 },
+});
+```
+
+Available texture kinds (implemented in `src/standalone/v4ProceduralTex.ts`):
+
+| `kind` | Aliases | Best for |
+| --- | --- | --- |
+| `brick` | `bricks`, `bata` | Brick walls, chimneys, ovens |
+| `stone` | `ashlar`, `batu` | Castles, ruins, fort bastions, temples |
+| `cobble` | `cobblestone` | Roads, courtyards, bridges |
+| `roof_tile` | `roof`, `tile`, `genteng`, `kawara` | Pitched/pagoda roofs, terracotta/slate tiles |
+| `concrete` | `beton` | Bunkers, blast walls, modern/sci-fi bases |
+| `plaster` | `stucco`, `plester` | Houses, plastered walls |
+| `wood_plank` | `wood`, `plank`, `kayu` | Cabins, barracks, decks, docks, crates |
+| `metal_panel` | `metal`, `panel`, `armor` | Sci-fi hulls, tanks, habitat pods, workshops |
+| `corrugated` | `container`, `ribbed` | ISO shipping containers, sheet-metal roofs |
+| `fabric` | `canvas`, `sandbag`, `tenda` | Military tents, awnings, sandbags |
+| `thatch` | `straw`, `jerami` | Straw/palm thatched roofs |
+
+> Note: Triplanar sampling uses **part-local coordinates** (`srcPos`/`srcNorm`), so patterns stick cleanly to moving or rotating parts without swimming.
+
 ---
 
 ## Contract Checklist (Must Pass `audit-v4.ts`)
@@ -163,6 +239,23 @@ fitAndGround(treeAsset, CONTRACT_TARGET_M['prop.flora.canopy']);
 ```bash
 npx tsx scripts/gen-<theme>-v4.ts --theme <id> --name "<Name>" --out data/voxel-themes/<id>.json
 npx tsx scripts/audit-v4.ts data/voxel-themes/<id>.json --svg /tmp/<id>_audit.svg
-npm run balance:parity
-node scripts/render-v4-sheet.mjs data/voxel-themes/<id>.json --out /tmp/<id>_sheet.png --yaw 35 --cols 6 --cell 220 --ss 2
+node scripts/render-v4-sheet.mjs data/voxel-themes/<id>.json --out /tmp/<id>_sheet.png --yaw 0 --cols 6 --cell 220 --ss 2
+```
+> Note: Do not spend time tuning or validating `balance:parity` manually; copy the baseline `unitStats`/`projectiles`/`textConfig` from §6 (or run `node scripts/check-theme-balance-parity.mjs --fix` if needed).
+
+### Visual Inspection Tips (`render-v4-sheet.mjs`)
+
+- **Do not write your own renderer.** `scripts/render-v4-sheet.mjs` already uses the game's `V4MeshRenderer` with normal V4 PCF shadow mapping (`usePT: false`, `softShadows: true`), front-lit studio lighting (`sunAzimuth: 55°`, `sunElevation: 38°`, `sunIntensity: 1.08`, `ambientIntensity: 1.0`), and a neutral gray background so shadows fall cleanly behind each asset and grounding/facing errors are easy to spot.
+- **Use canonical game yaw angles** (`0` = SW, `90` = SE, `-90` = NW, `180` = NE). Avoid arbitrary angles like `35°`.
+- **Render focused sheets for large or detailed assets** using `--filter` and `--cell 260` so gate openings, roofs, and tree canopies are clearly readable:
+
+```bash
+# Units & siege from SE (verify +Z facing & weapon direction)
+node scripts/render-v4-sheet.mjs data/voxel-themes/<id>.json --out /tmp/<id>_units_se.png --yaw 90 --filter char. --cols 5 --cell 220 --ss 2
+
+# Buildings, walls & gates (verify main_gate opening & roof silhouettes)
+node scripts/render-v4-sheet.mjs data/voxel-themes/<id>.json --out /tmp/<id>_structures.png --yaw 0 --filter structure. --cols 4 --cell 260 --ss 2
+
+# Trees & flora (verify canopy opacity 0.4 & grounding)
+node scripts/render-v4-sheet.mjs data/voxel-themes/<id>.json --out /tmp/<id>_flora.png --yaw 0 --filter prop.flora. --cols 3 --cell 260 --ss 2
 ```

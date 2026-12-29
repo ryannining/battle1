@@ -515,16 +515,27 @@
       const pts=(Array.isArray(part.points)?part.points:[]).filter(pt=>pt&&typeof pt==='object'&&Number.isFinite(Number(pt.x))&&Number.isFinite(Number(pt.y))&&Number.isFinite(Number(pt.z)));
       if (pts.length>=2) {
         const seg=Math.max(quality==='lowest'?4:5, Math.min(20, Math.round(num(part,'radialSegments',7)*tessBoost)));
+        const prof=Array.isArray(part.profile)&&part.profile.length>=3?part.profile:null;
         const tangs=pts.map((_,i)=>{ const pr=pts[Math.max(0,i-1)], nx=pts[Math.min(pts.length-1,i+1)]; return norm3([nx.x-pr.x,nx.y-pr.y,nx.z-pr.z]); });
         let { u, v } = buildBasis(tangs[0]);
         const rings=[];
         for(let i=0;i<pts.length;i++){
           if(i>0){ const t=tangs[i], d=dot3(u,t), pr=[u[0]-t[0]*d,u[1]-t[1]*d,u[2]-t[2]*d], l=Math.hypot(pr[0],pr[1],pr[2]); if(l>1e-4){ u=[pr[0]/l,pr[1]/l,pr[2]/l]; v=norm3(cross3(t,u)); } else { const b=buildBasis(t); u=b.u; v=b.v; } }
           const p=pts[i], rx=p.rx??p.r??0.03, rz=p.rz??p.r??rx, r=[];
-          for(let j=0;j<=seg;j++){ const a=(j/seg)*Math.PI*2,ca=Math.cos(a)*rx,sa=Math.sin(a)*rz; r.push([p.x+u[0]*ca+v[0]*sa, p.y+u[1]*ca+v[1]*sa, p.z+u[2]*ca+v[2]*sa]); }
+          if(prof){
+            const tw=num(p,'twist',0)*(Math.PI/180), ct=Math.cos(tw), st=Math.sin(tw);
+            for(let j=0;j<=prof.length;j++){ const [pu,pv]=prof[j%prof.length], su=pu*rx, sv=pv*rz, tu=su*ct-sv*st, tv=su*st+sv*ct; r.push([p.x+u[0]*tu+v[0]*tv, p.y+u[1]*tu+v[1]*tv, p.z+u[2]*tu+v[2]*tv]); }
+          } else {
+            for(let j=0;j<=seg;j++){ const a=(j/seg)*Math.PI*2,ca=Math.cos(a)*rx,sa=Math.sin(a)*rz; r.push([p.x+u[0]*ca+v[0]*sa, p.y+u[1]*ca+v[1]*sa, p.z+u[2]*ca+v[2]*sa]); }
+          }
           rings.push(r);
         }
-        for(let i=0;i<rings.length-1;i++){ const c0=triGrad(i/(rings.length-1),botCol,midCol,topCol), c1=triGrad((i+1)/(rings.length-1),botCol,midCol,topCol); for(let j=0;j<seg;j++) pushQuad(local,rings[i][j],rings[i][j+1],rings[i+1][j+1],rings[i+1][j],c0,c0,c1,c1,mat); }
+        const rSeg=rings[0].length-1;
+        for(let i=0;i<rings.length-1;i++){ const c0=triGrad(i/(rings.length-1),botCol,midCol,topCol), c1=triGrad((i+1)/(rings.length-1),botCol,midCol,topCol); for(let j=0;j<rSeg;j++) pushQuad(local,rings[i][j],rings[i][j+1],rings[i+1][j+1],rings[i+1][j],c0,c0,c1,c1,mat); }
+        if(part.capped!==false&&rings.length>=2){
+          if(prof){ const tris=earClip2D(prof), r0=rings[0], r1=rings[rings.length-1]; for(const [i0,i1,i2]of tris){ pushTri(local,r0[i0],r0[i2],r0[i1],botCol,botCol,botCol,mat); pushTri(local,r1[i0],r1[i1],r1[i2],topCol,topCol,topCol,mat); } }
+          else { const p0=pts[0],p1=pts[pts.length-1],c0=[p0.x,p0.y,p0.z],c1=[p1.x,p1.y,p1.z],r0=rings[0],r1=rings[rings.length-1]; for(let j=0;j<rSeg;j++){ pushTri(local,c0,r0[j+1],r0[j],botCol,botCol,botCol,mat); pushTri(local,c1,r1[j],r1[j+1],topCol,topCol,topCol,mat); } }
+        }
       }
     } else if (kind==='extrude') {
       const contour = part.shape || part.contour || [];
@@ -1705,15 +1716,88 @@
     $('renderMeta').textContent = e.message || String(e);
   }
 
+  function parseSvgSubpaths(d, segs=6){
+    const toks=(d||'').match(/[a-zA-Z]|[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?/g); if(!toks)return[];
+    const subs=[]; let cur=[], i=0, cmd='', x=0, y=0, sx=0, sy=0, lx=0, ly=0, pc='';
+    const nxt=()=>parseFloat(toks[i++]), isN=()=>i<toks.length&&!/^[a-zA-Z]$/.test(toks[i]);
+    const flush=()=>{ if(cur.length>=2)subs.push(cur); cur=[]; };
+    while(i<toks.length){
+      if(/^[a-zA-Z]$/.test(toks[i]))cmd=toks[i++]; const rel=cmd===cmd.toLowerCase(), C=cmd.toUpperCase();
+      if(C==='M'){ flush(); x=nxt()+(rel?x:0); y=nxt()+(rel?y:0); sx=x; sy=y; cur.push([x,y]); cmd=rel?'l':'L'; pc='M'; }
+      else if(C==='L'){ while(isN()){ x=nxt()+(rel?x:0); y=nxt()+(rel?y:0); cur.push([x,y]); } pc='L'; }
+      else if(C==='H'){ while(isN()){ x=nxt()+(rel?x:0); cur.push([x,y]); } pc='H'; }
+      else if(C==='V'){ while(isN()){ y=nxt()+(rel?y:0); cur.push([x,y]); } pc='V'; }
+      else if(C==='C'){ while(isN()){ const x1=nxt()+(rel?x:0),y1=nxt()+(rel?y:0),x2=nxt()+(rel?x:0),y2=nxt()+(rel?y:0),x3=nxt()+(rel?x:0),y3=nxt()+(rel?y:0); for(let s=1;s<=segs;s++){ const t=s/segs,mt=1-t; cur.push([mt**3*x+3*mt**2*t*x1+3*mt*t**2*x2+t**3*x3, mt**3*y+3*mt**2*t*y1+3*mt*t**2*y2+t**3*y3]); } lx=x2; ly=y2; x=x3; y=y3; } pc='C'; }
+      else if(C==='Q'){ while(isN()){ const x1=nxt()+(rel?x:0),y1=nxt()+(rel?y:0),x2=nxt()+(rel?x:0),y2=nxt()+(rel?y:0); for(let s=1;s<=segs;s++){ const t=s/segs,mt=1-t; cur.push([mt*mt*x+2*mt*t*x1+t*t*x2, mt*mt*y+2*mt*t*y1+t*t*y2]); } lx=x1; ly=y1; x=x2; y=y2; } pc='Q'; }
+      else if(C==='Z'){ x=sx; y=sy; flush(); pc='Z'; }
+      else i++;
+    }
+    flush(); return subs;
+  }
+  function expandV4SvgCad(src){
+    if(!src||typeof src!=='object')return src;
+    const rawList=Array.isArray(src.parts)&&src.parts.length?src.parts:(Array.isArray(src.primitives)?src.primitives:[]);
+    const hasSvg=Array.isArray(src.sketches)&&src.sketches.length>0 || rawList.some(p=>p&&(['svgExtrude','svgSweep','svgRevolve'].includes(String(p.kind))||(p.kind==='extrude'&&typeof p.d==='string'&&!Array.isArray(p.contour))));
+    if(!hasSvg)return src;
+    const skMap=new Map(); for(const s of (src.sketches||[])) if(s&&s.id) skMap.set(s.id,s);
+    const getSub=(p,idK,dK)=>{
+      const sk=typeof p[idK]==='string'?skMap.get(p[idK]):null;
+      const d=sk&&typeof sk.d==='string'?sk.d:(typeof p[dK]==='string'?p[dK]:'');
+      if(d.trim()) return parseSvgSubpaths(d,6);
+      if(sk&&Array.isArray(sk.points)) return [sk.points];
+      if(Array.isArray(p.profilePoints)) return [p.profilePoints];
+      return [];
+    };
+    const parts=[];
+    for(const p of rawList){
+      if(!p)continue; const k=String(p.kind||''); const b=Object.assign({},p);
+      if(k==='svgExtrude'||(k==='extrude'&&typeof p.d==='string'&&!Array.isArray(p.contour))){
+        const subs=getSub(p,'sketchId','d'); if(!subs.length)continue;
+        b.kind='extrude'; b.contour=subs[0]; if(subs.length>1)b.holes=subs.slice(1); b.axis=p.axis||'z'; b.depth=typeof p.depth==='number'?p.depth:0.04;
+        parts.push(b);
+      } else if(k==='svgRevolve'){
+        const subs=getSub(p,'sketchId','d'); if(!subs.length)continue;
+        b.kind='lathe'; b.rings=subs[0].map(([r,y])=>({y,rx:Math.max(0.004,Math.abs(r)),rz:Math.max(0.004,Math.abs(r))})); parts.push(b);
+      } else if(k==='svgSweep'){
+        const pSubs=getSub(p,'profileId','profileD'); let baseR=0.04, prof;
+        if(pSubs.length&&pSubs[0].length){ let mx=0; for(const [u,v]of pSubs[0])mx=Math.max(mx,Math.hypot(u,v)); if(mx>1e-4){ baseR=mx; if(pSubs[0].length>=3)prof=pSubs[0].map(([u,v])=>[u/mx,v/mx]); } }
+        const pts=Array.isArray(p.pathPoints)?p.pathPoints:[];
+        if(pts.length>=2){
+          const ps=typeof p.profileScale==='number'?p.profileScale:1;
+          b.kind='tube'; if(prof)b.profile=prof;
+          b.points=pts.map(q=>({x:Number(q.x||0),y:Number(q.y||0),z:Number(q.z||0),rx:Math.max(0.004,baseR*ps*Number(q.sx??q.scale??1)),rz:Math.max(0.004,baseR*ps*Number(q.sy??q.scale??1)),r:Math.max(0.004,baseR*ps*Number(q.scale??q.sx??1)),...(q.twist?{twist:Number(q.twist)}:{} )}));
+          parts.push(b);
+        }
+      } else parts.push(b);
+    }
+    return Object.assign({},src,{parts});
+  }
   const isV4 = (o) => o && typeof o==='object' && ((Array.isArray(o.primitives)&&o.primitives.length>0) || (Array.isArray(o.parts)&&o.parts.length>0&&!o.palette));
+  function unwrapV4(o) {
+    if (!o || typeof o !== 'object') return null;
+    if (isV4(o)) return expandV4SvgCad(o);
+    const inner = o.v4 || o.asset || (o.character && o.character.__v4);
+    if (isV4(inner)) {
+      const merged = Object.assign({}, inner);
+      if (!merged.name && typeof o.name === 'string') merged.name = o.name;
+      if (!merged.registryId && typeof o.registryId === 'string') merged.registryId = o.registryId;
+      return expandV4SvgCad(merged);
+    }
+    return null;
+  }
   function parseJsonProject(raw) {
     if (!raw || typeof raw !== 'object') return { assets:[], error:'JSON tidak valid.' };
-    if (Array.isArray(raw)) { const v=raw.filter(isV4); return v.length?{assets:v,label:'Array ('+v.length+' aset)'}:{assets:[],error:'Array JSON tidak berisi aset V4.'}; }
-    if (Array.isArray(raw.assetsV4)) { const v=raw.assetsV4.filter(isV4); return v.length?{assets:v,label:'Proyek forge3D ('+v.length+' aset)'}:{assets:[],error:'assetsV4[] kosong / tidak valid.'}; }
+    if (Array.isArray(raw)) { const v=raw.map(unwrapV4).filter(Boolean); return v.length?{assets:v,label:'Array ('+v.length+' aset)'}:{assets:[],error:'Array JSON tidak berisi aset V4.'}; }
+    if (Array.isArray(raw.assetsV4)) { const v=raw.assetsV4.map(unwrapV4).filter(Boolean); return v.length?{assets:v,label:'Proyek forge3D ('+v.length+' aset)'}:{assets:[],error:'assetsV4[] kosong / tidak valid.'}; }
+    if (Array.isArray(raw.entries)) {
+      const v = raw.entries.map(unwrapV4).filter(Boolean);
+      if (v.length) return { assets:v, label:(raw.name||'Proyek V4')+' ('+v.length+' aset)' };
+    }
     const vProj = parseVoxelEntries(raw);
     if (vProj) return { assets:[], voxelAssets:vProj.assets, label:vProj.label };
-    for (const k of ['assets','models','items']) if (Array.isArray(raw[k])) { const v=raw[k].filter(isV4); if(v.length) return {assets:v,label:k+'[] ('+v.length+' aset)'}; }
-    if (isV4(raw)) return { assets:[raw], label:'V4 Asset' };
+    for (const k of ['assets','models','items']) if (Array.isArray(raw[k])) { const v=raw[k].map(unwrapV4).filter(Boolean); if(v.length) return {assets:v,label:k+'[] ('+v.length+' aset)'}; }
+    const single = unwrapV4(raw);
+    if (single) return { assets:[single], label:'V4 Asset' };
     if (isVoxelJson(raw)) return { assets:[], voxelAsset:raw, label:'Voxel JSON (Battle2)' };
     return { assets:[], error:'Format JSON tidak dikenali (butuh assetsV4[], Battle2 entries[], parts[], primitives[], atau Voxel JSON).' };
   }

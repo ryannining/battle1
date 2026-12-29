@@ -51,7 +51,9 @@ export function resolveThemeActorVoxel(
     const canonical = resolveRegistryId(slot) ?? slot;
     const hit = list.find((e) => {
       const reg = resolveRegistryId(e.registryId);
-      return reg === canonical || (Boolean(e.gameSlot) && 'id' in e.gameSlot! && e.gameSlot.id === slot);
+      const gs = e.gameSlot as unknown;
+      const slotId = typeof gs === 'string' ? gs : gs && typeof gs === 'object' && 'id' in gs ? (gs as { id?: string }).id : undefined;
+      return reg === canonical || (Boolean(slotId) && (slotId === slot || resolveRegistryId(slotId) === canonical));
     });
     if (entryHasRenderableVoxels(hit?.character)) return hit.character;
   }

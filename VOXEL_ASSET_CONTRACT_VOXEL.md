@@ -82,7 +82,7 @@ Engine **tidak** memiliki clip bernama `"run"`. Nama clip yang dibaca baker/vali
 | `structure` (11 bangunan) | `idle` | Frame 0 `idle` × 4 arah | Boleh statis; part yang harus bergerak (banner/smoke/waterwheel/fire) diberi track. |
 | `wall` (4), `rock` (3) | `idle` (statis boleh) | Frame 0 `idle` | Sertakan `idle` default agar aman di validator. |
 | `fauna` (5 fauna) | `rest` + `move` | 6 frame × 8 arah; baker memutar `move` (fallback `rest`) | `move` wajib menggerakkan langkah/hop/kepak (bukan ayunan diam). Nama lama `idle`/`walk` diterima sebagai alias. |
-| `fx` (2 efek) | `idle` | `scatter_fx_*` | `fx.fire`: kedip/putar ringan + `lights.blink`; `fx.smoke`: naik `+Y`. |
+| `prop.rock.*` (5 batu) | `idle` statis | `scatter_rock_*` | Batu statis (kecil, gugusan, besar, pipih, tegak). |
 
 Catatan engine:
 - Semua aset `assetKind: "prop"` (termasuk `wall`/`rock`) wajib memiliki `animations.idle` dengan minimal satu track (statis 2-frame `[[0,[0,0,0]],[1,[0,0,0]]]` boleh).
@@ -296,8 +296,8 @@ Catatan mounted/vehicle: jika memakai hewan tunggangan, gunakan nama part kanoni
 | `fauna.critter_small` | `rock` | `scatter:fauna_lizard` | `~[10, 6, 14]` | 8 | `rest`, `move` | Reptil/makhluk kecil |
 | `fauna.herbivore_med` | `rock` | `scatter:fauna_deer` | `~[10, 16, 14]` | 16 | `rest`, `move` | Fauna darat sedang sesuai era |
 | `fauna.bird_small` | `rock` | `scatter:fauna_junglefowl` | `~[10, 10, 14]` | 10 | `rest`, `move` | Burung/unggas sesuai era |
-| `fx.fire` | `rock` | `scatter:fx_fire` | `~[8, 12, 8]` | 12 | `idle` | Efek api; dukung `lights` glow/blink |
-| `fx.smoke` | `rock` | `scatter:fx_smoke` | `~[8, 10, 8]` | 10 | `idle` | Efek asap; animasi naik `+Y` |
+| `prop.rock.slab` | `rock` | `scatter:rock_slab` | `~[10, 5, 10]` | 8 | `idle` statis | Batu pipih/datar |
+| `prop.rock.spire` | `rock` | `scatter:rock_spire` | `~[9, 15, 9]` | 16 | `idle` statis | Batu tegak/monolit |
 
 Catatan fauna: `walk` wajib menggerakkan part/body (langkah kaki bergantian untuk multi-part, atau hop/bob/gerak badan/kepak untuk satu part) — bukan track kosong/ayunan diam. Nama part fauna bebas (prop), tidak diwajibkan rig humanoid.
 

@@ -397,14 +397,14 @@ function decodeShadowRect(atlas: HTMLCanvasElement, r: PreviewAtlasRect): HTMLCa
   ctx.drawImage(atlas, r.x, r.y, r.w, r.h, 0, 0, r.w, r.h);
   const img = ctx.getImageData(0, 0, c.width, c.height);
   const d = img.data;
-  // Game: lightMul = mix(1, shadowColor≈(0.46,0.50,0.58), shadowAmt). Overlay hitam
-  // dengan alpha ≈ shadowAmt × (1 − rata-rata shadowColor) ≈ 0.51 × shadowAmt.
+  // Game: lightMul = mix(1, shadowColor≈(0.15,0.18,0.24), pow(shadowAmt, 1.35)). Overlay hitam
+  // dengan alpha ≈ pow(shadowAmt, 1.35) × (1 − rata-rata shadowColor) ≈ 0.81 × pow(shadowAmt, 1.35).
   for (let i = 0; i < d.length; i += 4) {
     const cov = d[i + 3] / 255;
     if (cov < 0.02) { d[i] = d[i + 1] = d[i + 2] = d[i + 3] = 0; continue; }
-    const amt = d[i] / 255;
+    const amt = Math.pow(d[i] / 255, 1.35);
     d[i] = 0; d[i + 1] = 0; d[i + 2] = 0;
-    d[i + 3] = Math.round(Math.max(0, Math.min(1, amt * 0.51)) * 255);
+    d[i + 3] = Math.round(Math.max(0, Math.min(1, amt * 0.81)) * 255);
   }
   ctx.putImageData(img, 0, 0);
   return c;

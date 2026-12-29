@@ -1329,6 +1329,14 @@ export interface Particle {
   swirlSpeed?: number;
   /** When set, particle scales down toward 0.25× its size as life fades out. */
   shrinkFade?: boolean;
+  /** Downward gravity acceleration (world height units/s²). */
+  gravity?: number;
+  /** When true, leaves a persistent ground debris square (bloodStains) on impact with wz <= 0. */
+  leaveStain?: boolean;
+  /** When true, leaves a persistent 2.5D baked rumble sprite (building debris) on impact with wz <= 0. */
+  leaveRumble?: boolean;
+  /** Variant index (0..19) for airborne rumble sprite rendering. */
+  rumbleVariant?: number;
 }
 
 export interface BattleLogEntry {
@@ -1496,6 +1504,104 @@ export interface BloodStain {
   g: number;
   b: number;
   a: number;
+  /** True for explosion/rubble debris stains (renders even when gore is off). */
+  isDebris?: boolean;
+}
+
+function getStructureImpactHeight(type: StructureType): number {
+  switch (type) {
+    case 'palace':
+      return 14 + Math.random() * 10;
+    case 'watchtower':
+      return 13 + Math.random() * 9;
+    case 'gatehouse':
+    case 'wall_h':
+    case 'wall_v':
+    case 'wall_corner':
+      return 8 + Math.random() * 6;
+    case 'barracks':
+    case 'granary':
+    case 'forge':
+    case 'house':
+    case 'market':
+    case 'camp':
+      return 6 + Math.random() * 6;
+    case 'palisade':
+      return 3 + Math.random() * 3;
+    default:
+      return 4 + Math.random() * 4;
+  }
+}
+
+function getRuinFxScale(type: StructureType): { fireScale: number; smokeScale: number } {
+  switch (type) {
+    case 'palace':
+      return { fireScale: 1.45, smokeScale: 1.45 };
+    case 'gatehouse':
+    case 'watchtower':
+      return { fireScale: 1.2, smokeScale: 1.25 };
+    case 'barracks':
+    case 'granary':
+    case 'forge':
+    case 'market':
+      return { fireScale: 1.0, smokeScale: 1.05 };
+    case 'house':
+    case 'camp':
+    case 'wall_h':
+    case 'wall_v':
+    case 'wall_corner':
+      return { fireScale: 0.78, smokeScale: 0.82 };
+    case 'palisade':
+      return { fireScale: 0.55, smokeScale: 0.60 };
+    default:
+      return { fireScale: 0.85, smokeScale: 0.90 };
+  }
+}
+
+function sampleImpactSurfaceColor(
+  sim: SiegeSimulation,
+  wx: number,
+  wy: number,
+  hitStructType?: StructureType,
+): [number, number, number] {
+  const j = (Math.random() - 0.5) * 0.08;
+  const cl = (v: number) => Math.max(0.06, Math.min(0.95, v + j));
+  if (hitStructType) {
+    const roll = Math.random();
+    if (roll < 0.55) {
+      // Masonry / stone / brick tones
+      const v = 0.42 + Math.random() * 0.22;
+      return [cl(v * 1.03), cl(v), cl(v * 0.94)];
+    }
+    if (roll < 0.80) {
+      // Timber / roof wood tones
+      return [cl(0.46 + Math.random() * 0.12), cl(0.32 + Math.random() * 0.09), cl(0.20 + Math.random() * 0.06)];
+    }
+    // Scorched / dark slate
+    const d = 0.22 + Math.random() * 0.12;
+    return [cl(d), cl(d * 0.96), cl(d * 0.92)];
+  }
+  if (sim.battleTheme === 'wars_on_mars') {
+    return [cl(0.56 + Math.random() * 0.16), cl(0.26 + Math.random() * 0.10), cl(0.15 + Math.random() * 0.07)];
+  }
+  const { heightSize, worldSize, terrainMasks } = sim.landscape;
+  const hx = Math.max(0, Math.min(heightSize - 1, Math.floor((wx / worldSize) * (heightSize - 1))));
+  const hy = Math.max(0, Math.min(heightSize - 1, Math.floor((wy / worldSize) * (heightSize - 1))));
+  const idx = (hy * heightSize + hx) * 4;
+  if (terrainMasks[idx] > 55 || terrainMasks[idx + 2] > 110) {
+    // Water / wet mud
+    return [cl(0.36 + Math.random() * 0.10), cl(0.44 + Math.random() * 0.12), cl(0.46 + Math.random() * 0.12)];
+  }
+  if (terrainMasks[idx + 1] > 70) {
+    // Road / packed dirt
+    return [cl(0.48 + Math.random() * 0.12), cl(0.40 + Math.random() * 0.10), cl(0.28 + Math.random() * 0.08)];
+  }
+  if (terrainMasks[idx + 3] > 60) {
+    // Grass / turf / earth
+    return [cl(0.30 + Math.random() * 0.12), cl(0.36 + Math.random() * 0.12), cl(0.18 + Math.random() * 0.08)];
+  }
+  // Dry soil / gravel
+  return [cl(0.46 + Math.random() * 0.14), cl(0.38 + Math.random() * 0.10), cl(0.25 + Math.random() * 0.09)];
 }
 
 export interface FallenBanner {
@@ -1508,6 +1614,63 @@ export interface FallenBanner {
   fallWallMs?: number;
   fallAngle: number;
   atlasIndex: number;
+}
+
+export interface RubbleDebrisItem {
+  wx: number;
+  wy: number;
+  wz: number;
+  variant: number;
+  r?: number;
+  g?: number;
+  b?: number;
+}
+
+const MAX_RUBBLE_DEBRIS = 1200;
+
+function pushRubbleDebris(
+  sim: SiegeSimulation,
+  wx: number,
+  wy: number,
+  rSrc: number,
+  gSrc: number,
+  bSrc: number,
+  variant?: number,
+): void {
+  const { heightSize, worldSize, terrainMasks } = sim.landscape;
+  const hx = Math.max(0, Math.min(heightSize - 1, Math.floor((wx / worldSize) * (heightSize - 1))));
+  const hy = Math.max(0, Math.min(heightSize - 1, Math.floor((wy / worldSize) * (heightSize - 1))));
+  const idx = (hy * heightSize + hx) * 4;
+  if (terrainMasks[idx] > 55 || terrainMasks[idx + 2] > 110) return; // jangan taruh debris di atas air
+  const og = sim.obstacleGrid;
+  const oc = Math.floor(wx / og.cellSize);
+  const or = Math.floor(wy / og.cellSize);
+  if (oc >= 0 && or >= 0 && oc < og.cols && or < og.cols) {
+    const colliders = og.cells[or * og.cols + oc];
+    if (colliders) {
+      for (let ci = 0; ci < colliders.length; ci++) {
+        const c = colliders[ci];
+        if (Math.abs(wx - c.cx) < c.hx && Math.abs(wy - c.cy) < c.hy) return;
+      }
+    }
+  }
+  if (!sim.rubbleDebris) sim.rubbleDebris = [];
+  const lum = Math.max(0.25, (rSrc + gSrc + bSrc) / 3);
+  const item: RubbleDebrisItem = {
+    wx,
+    wy,
+    wz: sampleHeightAt(sim.landscape, wx, wy),
+    variant: variant ?? Math.floor(Math.random() * 20),
+    r: Math.min(1.0, (0.45 + (rSrc / lum) * 0.48) * 0.78),
+    g: Math.min(1.0, (0.45 + (gSrc / lum) * 0.48) * 0.78),
+    b: Math.min(1.0, (0.45 + (bSrc / lum) * 0.48) * 0.78),
+  };
+  if (sim.rubbleDebris.length >= MAX_RUBBLE_DEBRIS) {
+    const victimIdx = Math.floor(Math.random() * sim.rubbleDebris.length);
+    sim.rubbleDebris[victimIdx] = item;
+  } else {
+    sim.rubbleDebris.push(item);
+  }
 }
 
 export interface SiegeSimulation {
@@ -1528,6 +1691,7 @@ export interface SiegeSimulation {
   projectiles: Projectile[];
   particles: Particle[];
   bloodStains: BloodStain[];
+  rubbleDebris?: RubbleDebrisItem[];
   fallenBanners: FallenBanner[];
   orderPings: { wx: number; wy: number; life: number; maxLife: number; isAttack: boolean }[];
   weather: WeatherType;
@@ -2033,6 +2197,18 @@ function createNavGrid(obstacleGrid: ObstacleGrid, landscape: ContinuousLandscap
   return nav;
 }
 
+/** Walls, palisades, and gatehouses become passable once breached; standalone buildings remain solid ruins. */
+function isColliderPassable(c: StructureCollider): boolean {
+  if (!c.st.breached && c.st.hp > 0) return false;
+  return (
+    c.type === 'wall_h' ||
+    c.type === 'wall_v' ||
+    c.type === 'wall_corner' ||
+    c.type === 'palisade' ||
+    c.type === 'gatehouse'
+  );
+}
+
 function rebuildNavGrid(nav: NavGrid, obstacleGrid: ObstacleGrid) {
   if (_navPathCacheOwner === nav) _navPathCache.clear();
   for (const s of ALL_SIDES) nav.sideCosts[s]?.fill(0);
@@ -2042,7 +2218,7 @@ function rebuildNavGrid(nav: NavGrid, obstacleGrid: ObstacleGrid) {
   const stampForSide = (gridArr: Uint8Array, side: FactionSide) => {
     for (let i = 0; i < obstacleGrid.all.length; i++) {
       const c = obstacleGrid.all[i];
-      if (c.st.breached || c.st.hp <= 0) continue;
+      if (isColliderPassable(c)) continue;
       if (c.type === 'gatehouse' && areSidesAlliedOnGrid(obstacleGrid, c.ownerSide, side)) continue;
 
       // Keep generous corner padding on perimeter walls/towers, tighter margin on courtyard buildings so alleys stay passable
@@ -2477,7 +2653,7 @@ export function resolveObstacleCollision(
             const c = list[i];
             if (seen.has(c)) continue;
             seen.add(c);
-            if (c.st.breached || c.st.hp <= 0) continue;
+            if (isColliderPassable(c)) continue;
             if (c.type === 'gatehouse' && areSidesAlliedOnGrid(grid, side, c.ownerSide)) continue;
 
             const ex = c.hx + radius;
@@ -2541,7 +2717,7 @@ export function resolveObstacleCollision(
     let passHits = 0;
     for (let i = 0; i < list.length; i++) {
       const c = list[i];
-      if (c.st.breached || c.st.hp <= 0) continue;
+      if (isColliderPassable(c)) continue;
       // Friendly troops can sortie freely through friendly/allied intact gatehouses
       if (c.type === 'gatehouse' && areSidesAlliedOnGrid(grid, side, c.ownerSide)) continue;
 
@@ -2598,7 +2774,7 @@ function isPointClearOfBuildings(
       if (!list) continue;
       for (let i = 0; i < list.length; i++) {
         const c = list[i];
-        if (c.st.breached || c.st.hp <= 0) continue;
+        if (isColliderPassable(c)) continue;
         if (c.type === 'gatehouse' && areSidesAlliedOnGrid(grid, side, c.ownerSide)) continue;
         if (Math.abs(wx - c.cx) < c.hx + pad && Math.abs(wy - c.cy) < c.hy + pad) {
           return false;
@@ -2633,7 +2809,7 @@ function shiftCenterClearOfBuildings(
     let blocking: StructureCollider | null = null;
     for (let i = 0; i < grid.all.length; i++) {
       const c = grid.all[i];
-      if (c.st.breached || c.st.hp <= 0) continue;
+      if (isColliderPassable(c)) continue;
       if (c.type === 'gatehouse' && areSidesAlliedOnGrid(grid, side, c.ownerSide)) continue;
       if (c.type.startsWith('wall_')) continue;
       if (Math.abs(x - c.cx) < c.hx + clearance && Math.abs(y - c.cy) < c.hy + clearance) {
@@ -2719,7 +2895,7 @@ export function steerAroundBlockingBuilding(
 
   for (let i = 0; i < grid.all.length; i++) {
     const c = grid.all[i];
-    if (c.st.breached || c.st.hp <= 0) continue;
+    if (isColliderPassable(c)) continue;
     // Allow steering around watchtowers and wall_corner nodes; straight wall_h/wall_v panels are routed by NavGrid A*
     if (c.type === 'wall_h' || c.type === 'wall_v') continue;
     if (c.type === 'gatehouse' && areSidesAlliedOnGrid(grid, side, c.ownerSide)) continue;
@@ -7493,42 +7669,79 @@ function applyStructureDamage(sim: SiegeSimulation, st: PlacedStructure, amount:
     );
     soundFX.playSiegeImpact();
     soundFX.playBattleShout('victory', st.type === 'palace' ? 1.25 : 0.9);
-    // Burst of collapse dust plumes & masonry embers when structure gives way
-    if (sim.particles.length < 620) {
-      const burstCount = st.type === 'palace' || st.type === 'gatehouse' ? 10 : 7;
-      for (let k = 0; k < burstCount; k++) {
-        const ang = (k / burstCount) * Math.PI * 2 + Math.random() * 0.5;
-        const spd = 10 + Math.random() * 18;
+    // Dramatic collapse GFX: dense brownish settling dust clouds (masking intact->ruin swap)
+    // + flying masonry debris + extra permanent ground debris around the ruined perimeter.
+    const ext = getStructureHalfExtents(st) ?? { ox: 0, oy: 0, hx: 12, hy: 12 };
+    const sxCenter = st.x + ext.ox;
+    const syCenter = st.y + ext.oy;
+    const isMajor = st.type === 'palace' || st.type === 'gatehouse';
+    const maxH = getStructureImpactHeight(st.type);
+
+    // 1) Extra permanent 2.5D rumble debris clustered around the building's outer perimeter
+    const groundCount = isMajor ? 16 : 10;
+    for (let k = 0; k < groundCount; k++) {
+      const ang = (k / groundCount) * Math.PI * 2 + (Math.random() - 0.5) * 0.4;
+      const rx = ext.hx * (1.02 + Math.random() * 0.35);
+      const ry = ext.hy * (1.02 + Math.random() * 0.35);
+      const dx = sxCenter + Math.cos(ang) * rx;
+      const dy = syCenter + Math.sin(ang) * ry;
+      const dc = sampleImpactSurfaceColor(sim, dx, dy, st.type);
+      pushRubbleDebris(sim, dx, dy, dc[0], dc[1], dc[2]);
+    }
+
+    // 2) Dense settling brownish collapse dust clouds + flying debris chunks
+    if (sim.particles.length < 820) {
+      const dustCount = isMajor ? 40 : 28;
+      for (let k = 0; k < dustCount; k++) {
+        const ang = (k / dustCount) * Math.PI * 2 + Math.random() * 0.5;
+        const spread = 0.15 + Math.random() * 0.85;
+        const px = sxCenter + Math.cos(ang) * ext.hx * spread;
+        const py = syCenter + Math.sin(ang) * ext.hy * spread;
+        const spd = 5 + Math.random() * 14;
+        const brown = 0.34 + Math.random() * 0.18;
         sim.particles.push({
-          wx: st.x + Math.cos(ang) * 5,
-          wy: st.y + Math.sin(ang) * 5,
-          wz: 6 + Math.random() * 8,
+          wx: px,
+          wy: py,
+          wz: 1.5 + Math.random() * (maxH * 0.65),
           vx: Math.cos(ang) * spd,
           vy: Math.sin(ang) * spd,
-          vz: 10 + Math.random() * 14,
-          life: 1.2 + Math.random() * 0.7,
-          maxLife: 1.9,
-          r: 1,
-          g: 1,
-          b: 1,
-          a: 0.7 + Math.random() * 0.25,
-          size: 1.3 + Math.random() * 0.9,
+          vz: 0.5 + Math.random() * 3.5,
+          gravity: 16,
+          life: 2.6 + Math.random() * 1.0,
+          maxLife: 3.6,
+          r: brown * 1.10,
+          g: brown * 0.88,
+          b: brown * 0.62,
+          a: 0.90 + Math.random() * 0.10,
+          size: 2.8 + Math.random() * 1.6,
           spriteKind: 'smoke',
+          drag: 1.4,
+          swirlPhase: Math.random() * Math.PI * 2,
+          swirlSpeed: (Math.random() < 0.5 ? -1 : 1) * 0.6,
         });
+      }
+      const chunkCount = isMajor ? 14 : 9;
+      for (let k = 0; k < chunkCount; k++) {
+        const ang = (k / chunkCount) * Math.PI * 2 + (Math.random() - 0.5) * 0.5;
+        const spd = 7 + Math.random() * 12;
+        const dc = sampleImpactSurfaceColor(sim, sxCenter, syCenter, st.type);
         sim.particles.push({
-          wx: st.x + (Math.random() - 0.5) * 10,
-          wy: st.y + (Math.random() - 0.5) * 10,
-          wz: 5 + Math.random() * 6,
-          vx: Math.cos(ang) * (spd * 1.4),
-          vy: Math.sin(ang) * (spd * 1.4),
-          vz: 20 + Math.random() * 18,
-          life: 0.6 + Math.random() * 0.35,
-          maxLife: 0.95,
-          r: k % 2 === 0 ? 0.92 : 0.32,
-          g: k % 2 === 0 ? 0.45 : 0.25,
-          b: k % 2 === 0 ? 0.14 : 0.20,
+          wx: sxCenter + Math.cos(ang) * ext.hx * (0.3 + Math.random() * 0.5),
+          wy: syCenter + Math.sin(ang) * ext.hy * (0.3 + Math.random() * 0.5),
+          wz: 3 + Math.random() * maxH,
+          vx: Math.cos(ang) * spd,
+          vy: Math.sin(ang) * spd,
+          vz: 16 + Math.random() * 22,
+          life: 2.4,
+          maxLife: 2.4,
+          r: dc[0],
+          g: dc[1],
+          b: dc[2],
           a: 0.95,
-          size: 2.0 + Math.random() * 1.2,
+          size: 2.0 + Math.random() * 1.4,
+          gravity: 115,
+          leaveRumble: true,
+          rumbleVariant: Math.floor(Math.random() * 20),
         });
       }
     }
@@ -8500,25 +8713,6 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
     if (st.breached && (st.rebuildCooldown ?? 0) > 0) {
       st.rebuildCooldown = Math.max(0, (st.rebuildCooldown ?? 0) - dt);
       st.isRepairing = false;
-      // Subtle smoldering voxel smoke while ruins settle
-      if (Math.random() < 0.10 && sim.particles.length < 620) {
-        sim.particles.push({
-          wx: st.x + (Math.random() - 0.5) * 16,
-          wy: st.y + (Math.random() - 0.5) * 16,
-          wz: 6 + Math.random() * 6,
-          vx: (Math.random() - 0.5) * 3,
-          vy: -2 - Math.random() * 2,
-          vz: 9 + Math.random() * 5,
-          life: 1.2,
-          maxLife: 1.2,
-          r: 1,
-          g: 1,
-          b: 1,
-          a: 0.28 + Math.random() * 0.32,
-          size: 0.95 + Math.random() * 0.55,
-          spriteKind: 'smoke',
-        });
-      }
       continue;
     }
 
@@ -12301,14 +12495,16 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
           false,
           false,
         );
-        if (wall && wall.distSq < 900) {
+        const hitStruct = wall && wall.distSq < 900 ? wall.st : undefined;
+        if (hitStruct) {
           // Ryan 22 Des: damage artileri (kategori siege) ikut ×structureHpMult —
           // pace artileri vs benteng tetap walau HP struktur naik ×mult.
           const srcCat = p.unitType ? UNIT_DEFINITIONS[p.unitType as UnitTypeId]?.category : undefined;
-          const pMult = srcCat === 'siege' ? structureHpMultFor(sim, wall.st.ownerSide) : 1;
-          applyStructureDamage(sim, wall.st, p.siegeDamage * pMult, p.kind === 'plasma' ? 'Artileri Plasma' : 'Artileri Berat');
+          const pMult = srcCat === 'siege' ? structureHpMultFor(sim, hitStruct.ownerSide) : 1;
+          applyStructureDamage(sim, hitStruct, p.siegeDamage * pMult, p.kind === 'plasma' ? 'Artileri Plasma' : 'Artileri Berat');
         }
         if (expScale > 0 && sim.particles.length < 750) {
+          const impactWz = hitStruct ? getStructureImpactHeight(hitStruct.type) : 1.5 + Math.random() * 1.5;
           const puffScale = Math.min(2.4, Math.max(0.65, expScale * energyScale)) * 0.8;
           const puffCount = Math.min(16, Math.max(3, Math.round((p.areaRadius >= 10 ? 6 : 4) * (puffScale / 0.8))));
           for (let f = 0; f < puffCount; f++) {
@@ -12318,19 +12514,20 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
             // Dust puffs drift slowly along the projectile's direction of travel (0.8x area, 2x slower fade/drift).
             const forwardBias = (isFire ? 3 : 8 + Math.random() * 6) * 0.4;
             const lifeDur = (isFire ? 0.45 : 1.05 + 0.35 * energyScale) + Math.random() * 0.45;
+            const dustCol = isFire ? expRgb : sampleImpactSurfaceColor(sim, p.targetX, p.targetY, hitStruct?.type);
             sim.particles.push({
               wx: p.targetX + (Math.random() - 0.5) * 4.8 * Math.min(1.8, energyScale),
               wy: p.targetY + (Math.random() - 0.5) * 4.8 * Math.min(1.8, energyScale),
-              wz: 2 + Math.random() * 3,
+              wz: impactWz + (Math.random() - 0.5) * 2,
               vx: Math.cos(ang) * spd + pDirX * forwardBias,
               vy: Math.sin(ang) * spd + pDirY * forwardBias,
               vz: ((isFire ? 9 : 11) + Math.random() * 10 * Math.min(1.6, energyScale)) * 0.45,
               life: lifeDur * 2.0,
               maxLife: (isFire ? 0.8 : 1.45 + 0.35 * energyScale) * 2.0,
-              r: isFire ? (impFx.explosionColor ? expRgb[0] : 1) : 0.78 + Math.random() * 0.1,
-              g: isFire ? (impFx.explosionColor ? expRgb[1] : 1) : 0.72 + Math.random() * 0.08,
-              b: isFire ? (impFx.explosionColor ? expRgb[2] : 1) : 0.60 + Math.random() * 0.08,
-              a: isFire ? 0.92 : 0.68,
+              r: isFire ? (impFx.explosionColor ? expRgb[0] : 1) : dustCol[0],
+              g: isFire ? (impFx.explosionColor ? expRgb[1] : 0.62) : dustCol[1],
+              b: isFire ? (impFx.explosionColor ? expRgb[2] : 0.18) : dustCol[2],
+              a: isFire ? 0.92 : 0.62,
               size: (isFire ? 0.85 : 1.15) * Math.min(2.3, Math.max(0.55, puffScale)),
               spriteKind: isFire ? 'fire' : 'smoke',
               windX: pDirX * (isFire ? 1.25 : 3.25),
@@ -12341,24 +12538,33 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
               shrinkFade: true,
             });
           }
-          const emberCount = Math.min(18, Math.max(2, Math.round(7 * expScale)));
-          for (let k = 0; k < emberCount; k++) {
-            const ang = Math.random() * Math.PI * 2;
-            const spd = (12 + Math.random() * 20) * Math.max(0.75, expScale);
+          // Square debris chunks colored by impact surface (reduced to 1/3 to avoid battlefield clutter)
+          const debrisCount = Math.min(6, Math.max(1, Math.round(3 * expScale)));
+          const baseOutAng = hitStruct ? Math.atan2(p.targetY - hitStruct.y, p.targetX - hitStruct.x) : 0;
+          for (let k = 0; k < debrisCount; k++) {
+            const ang = hitStruct
+              ? baseOutAng + (Math.random() - 0.5) * 2.2
+              : Math.random() * Math.PI * 2;
+            const spd = (hitStruct ? 6 + Math.random() * 10 : 10 + Math.random() * 18) * Math.max(0.75, expScale);
+            const dc = sampleImpactSurfaceColor(sim, p.targetX, p.targetY, hitStruct?.type);
             sim.particles.push({
-              wx: p.targetX + (Math.random() - 0.5) * 8,
-              wy: p.targetY + (Math.random() - 0.5) * 8,
-              wz: 4,
-              vx: Math.cos(ang) * spd,
-              vy: Math.sin(ang) * spd,
-              vz: 20 + Math.random() * 18,
-              life: 0.6,
-              maxLife: 0.6,
-              r: expRgb[0],
-              g: expRgb[1],
-              b: expRgb[2],
+              wx: p.targetX + (Math.random() - 0.5) * 6,
+              wy: p.targetY + (Math.random() - 0.5) * 6,
+              wz: impactWz,
+              vx: Math.cos(ang) * spd + pDirX * 4,
+              vy: Math.sin(ang) * spd + pDirY * 4,
+              vz: 14 + Math.random() * 22,
+              life: 2.2,
+              maxLife: 2.2,
+              r: dc[0],
+              g: dc[1],
+              b: dc[2],
               a: 0.95,
-              size: 2.8 * Math.min(1.8, Math.max(0.6, expScale)),
+              size: 1.9,
+              gravity: 115,
+              leaveStain: !hitStruct,
+              leaveRumble: Boolean(hitStruct),
+              rumbleVariant: Math.floor(Math.random() * 20),
             });
           }
         }
@@ -12380,53 +12586,122 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
     }
   }
 
-  // Dynamic smoke & embers ONLY on damaged / breached structures (staggered off % 30 / % 2)
-  if (sim.tick % 5 === 2 && sim.particles.length < 560) {
+  // Fixed flickering fire points & tall billowing wind-blown smoke on destroyed/damaged structures and destroyed artillery
+  if (sim.tick % 4 === 2 && sim.particles.length < 720) {
     for (let i = 0; i < sim.structures.length; i++) {
       const st = sim.structures[i];
       if (st.type === 'none' || st.type === 'moat' || st.type === 'bridge') continue;
       if (st.hp >= st.maxHp * 0.6 && !st.breached) continue;
       if (st.isRepairing) continue;
-      if (Math.random() < 0.32) {
-        sim.particles.push({
-          wx: st.x + (Math.random() - 0.5) * 14,
-          wy: st.y + (Math.random() - 0.5) * 14,
-          wz: 8,
-          vx: 4 + Math.random() * 4,
-          vy: -3 - Math.random() * 4,
-          vz: 13 + Math.random() * 6,
-          life: 1.6,
-          maxLife: 1.6,
-          r: 1,
-          g: 1,
-          b: 1,
-          a: 0.32 + Math.random() * 0.42,
-          size: 1.15 + Math.random() * 0.65,
-          spriteKind: 'smoke',
-        });
+      const hasFlame = st.breached || st.hp < st.maxHp * 0.35;
+      const spots = ((Math.floor(st.x * 7 + st.y * 13) & 1) === 0) ? 1 : 2;
+      const { fireScale, smokeScale } = getRuinFxScale(st.type);
+      for (let sp = 0; sp < spots; sp++) {
+        // Deterministic offset per structure & spot so flame flickers in the exact same location
+        const seed = Math.sin((st.x * 12.9898 + st.y * 78.233 + sp * 41.7) * 0.1) * 43758.5453;
+        const f1 = seed - Math.floor(seed);
+        const f2 = (seed * 1.37) - Math.floor(seed * 1.37);
+        const fx = st.x + (f1 - 0.5) * 10 * smokeScale;
+        const fy = st.y + (f2 - 0.5) * 10 * smokeScale;
+        const fz = st.breached ? 1.0 : 2.5;
+        if (hasFlame) {
+          sim.particles.push({
+            wx: fx,
+            wy: fy,
+            wz: fz,
+            vx: 0,
+            vy: 0,
+            vz: 0.5 + Math.random() * 0.8,
+            life: 0.24 + Math.random() * 0.14,
+            maxLife: 0.38,
+            r: 0.92,
+            g: 0.42 + Math.random() * 0.24,
+            b: 0.08,
+            a: 0.28 + Math.random() * 0.16,
+            size: (1.25 + Math.random() * 0.75) * fireScale,
+            spriteKind: 'fire',
+          });
+        }
+        if (Math.random() < 0.78) {
+          const ash = 0.13 + Math.random() * 0.10;
+          sim.particles.push({
+            wx: fx,
+            wy: fy,
+            wz: fz + 1.2,
+            vx: (Math.random() - 0.5) * 1.4,
+            vy: (Math.random() - 0.5) * 1.4,
+            vz: (11.0 + Math.random() * 5.0) * (0.75 + 0.25 * smokeScale),
+            windX: 4.5,
+            windY: -2.8,
+            drag: 0.25,
+            life: 3.8 + Math.random() * 1.4,
+            maxLife: 5.2,
+            r: ash,
+            g: ash * 0.96,
+            b: ash * 0.92,
+            a: 0.64 + Math.random() * 0.24,
+            size: (0.95 + Math.random() * 0.45) * smokeScale,
+            spriteKind: 'smoke',
+            swirlPhase: Math.random() * Math.PI * 2,
+            swirlSpeed: (Math.random() < 0.5 ? -1 : 1) * 0.6,
+          });
+        }
       }
-      if (st.hp < st.maxHp * 0.35 && Math.random() < 0.28) {
+    }
+    // Destroyed siege artillery: smaller, grounded flickering fire + rising wind-blown smoke at wreckage
+    for (let i = 0; i < sim.soldiers.length; i++) {
+      const s = sim.soldiers[i];
+      if (s.alive) continue;
+      if (UNIT_DEFINITIONS[s.unitType].category !== 'siege') continue;
+      if (sim.particles.length >= 720) break;
+      const fx = s.wx + (((s.id * 7) % 5) - 2) * 0.6;
+      const fy = s.wy + (((s.id * 11) % 5) - 2) * 0.6;
+      const artFireScale = 0.42;
+      const artSmokeScale = 0.45;
+      sim.particles.push({
+        wx: fx,
+        wy: fy,
+        wz: 0.8,
+        vx: 0,
+        vy: 0,
+        vz: 0.4 + Math.random() * 0.6,
+        life: 0.22 + Math.random() * 0.12,
+        maxLife: 0.34,
+        r: 0.90,
+        g: 0.42 + Math.random() * 0.22,
+        b: 0.08,
+        a: 0.26 + Math.random() * 0.14,
+        size: (1.15 + Math.random() * 0.65) * artFireScale,
+        spriteKind: 'fire',
+      });
+      if (Math.random() < 0.65) {
+        const ash = 0.16 + Math.random() * 0.12;
         sim.particles.push({
-          wx: st.x + (Math.random() - 0.5) * 12,
-          wy: st.y + (Math.random() - 0.5) * 12,
-          wz: 5,
-          vx: (Math.random() - 0.5) * 4,
-          vy: (Math.random() - 0.5) * 4,
-          vz: 10 + Math.random() * 4,
-          life: 0.55,
-          maxLife: 0.55,
-          r: 1,
-          g: 1,
-          b: 1,
-          a: 0.65 + Math.random() * 0.33,
-          size: 1.0 + Math.random() * 0.5,
-          spriteKind: 'fire',
+          wx: fx,
+          wy: fy,
+          wz: 1.8,
+          vx: (Math.random() - 0.5) * 1.0,
+          vy: (Math.random() - 0.5) * 1.0,
+          vz: 9.5 + Math.random() * 4.0,
+          windX: 4.5,
+          windY: -2.8,
+          drag: 0.25,
+          life: 3.2 + Math.random() * 1.0,
+          maxLife: 4.2,
+          r: ash,
+          g: ash * 0.96,
+          b: ash * 0.92,
+          a: 0.48 + Math.random() * 0.22,
+          size: (0.80 + Math.random() * 0.35) * artSmokeScale,
+          spriteKind: 'smoke',
+          swirlPhase: Math.random() * Math.PI * 2,
+          swirlSpeed: (Math.random() < 0.5 ? -1 : 1) * 0.6,
         });
       }
     }
   }
 
-  // Update particles (supports velocity drag, directional wind drift, and swirling dust)
+  // Update particles (supports velocity drag, gravity, ground debris landing, wind drift, and swirling dust)
   for (let i = sim.particles.length - 1; i >= 0; i--) {
     const pt = sim.particles[i];
     if (pt.drag && pt.drag > 0) {
@@ -12435,10 +12710,42 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
       pt.vy *= damp;
       pt.vz *= damp;
     }
+    if (pt.gravity) {
+      pt.vz -= pt.gravity * dt;
+    }
     pt.wx += (pt.vx + (pt.windX ?? 0)) * dt;
     pt.wy += (pt.vy + (pt.windY ?? 0)) * dt;
     pt.wz += pt.vz * dt;
     if (pt.swirlSpeed) pt.swirlPhase = (pt.swirlPhase ?? 0) + pt.swirlSpeed * dt;
+    if (pt.gravity && pt.wz <= 0) {
+      if (pt.spriteKind === 'smoke') {
+        // Collapse dust settles on the ground and dissipates there
+        pt.wz = 0;
+        pt.vz = 0;
+        pt.vx *= 0.85;
+        pt.vy *= 0.85;
+      } else {
+        if (pt.leaveRumble) {
+          pushRubbleDebris(sim, pt.wx, pt.wy, pt.r, pt.g, pt.b, pt.rumbleVariant);
+        } else if (pt.leaveStain && sim.bloodStains.length < 2200) {
+          sim.bloodStains.push({
+            wx: pt.wx,
+            wy: pt.wy,
+            wz: sampleHeightAt(sim.landscape, pt.wx, pt.wy),
+            size: 0.9,
+            r: Math.max(0.08, pt.r * 0.85),
+            g: Math.max(0.08, pt.g * 0.85),
+            b: Math.max(0.08, pt.b * 0.85),
+            a: 0.80,
+            isDebris: true,
+          });
+        }
+        const lastIdx = sim.particles.length - 1;
+        if (i !== lastIdx) sim.particles[i] = sim.particles[lastIdx];
+        sim.particles.pop();
+        continue;
+      }
+    }
     pt.life -= dt;
     if (pt.life <= 0) {
       const lastIdx = sim.particles.length - 1;
@@ -12912,6 +13219,7 @@ export function createBalanceLabSimulation(opts: {
   sim.projectiles = [];
   sim.particles = [];
   sim.bloodStains = [];
+  sim.rubbleDebris = [];
   sim.fallenBanners = [];
   sim.orderPings = [];
   sim.productionQueue = [];
@@ -13313,8 +13621,8 @@ export function buildWebGLFrameData(
     item.unitCasterShadow = !key.startsWith('tree_') && !key.startsWith('struct_');
     shadows.push(item);
   };
-  const groundRects: { x: number; y: number; w: number; h: number; r: number; g: number; b: number; a: number; isProj?: boolean; blendMode?: ProjectileBlendMode; circle?: boolean }[] = [];
-  const rects: { x: number; y: number; w: number; h: number; r: number; g: number; b: number; a: number; isProj?: boolean; blendMode?: ProjectileBlendMode; circle?: boolean }[] = [];
+  const groundRects: { x: number; y: number; w: number; h: number; r: number; g: number; b: number; a: number; isProj?: boolean; blendMode?: ProjectileBlendMode; circle?: boolean; softPlume?: boolean }[] = [];
+  const rects: { x: number; y: number; w: number; h: number; r: number; g: number; b: number; a: number; isProj?: boolean; blendMode?: ProjectileBlendMode; circle?: boolean; softPlume?: boolean }[] = [];
   const lines: LineDrawItem[] = [];
   const projLines: LineDrawItem[] = [];
   const torchesWorld: { x: number; y: number }[] = [];
@@ -13510,7 +13818,7 @@ export function buildWebGLFrameData(
     const scFog = skipFogCheck ? 255 : sampleFogAt(sim, sc.x, sc.y);
     const scFogMul = scFog < 80 ? 0.24 : scFog < 180 ? 0.72 : 1.0;
     const sp = allocSprite();
-    sp.sortY = isoY - (sc.kind === 'rock_boulder' ? 0 : 12);
+    sp.sortY = isoY - (sc.kind === 'rock_boulder' || sc.kind === 'rock_spire' ? 0 : 12);
     sp.depth = isoY + h * 1.70;
     sp.x = isoX - r.w * r.anchorX;
     sp.y = isoY - r.h * r.anchorY;
@@ -13526,7 +13834,7 @@ export function buildWebGLFrameData(
     sp.tintA = 1;
     sp.emissive = 0;
     // Skip tiny ground scatter from SSR/depth tag pass (zero visual change, huge win at >1000 sprites!)
-    sp.floor = sc.kind !== 'rock_boulder';
+    sp.floor = sc.kind !== 'rock_boulder' && sc.kind !== 'rock_spire';
     sp.atlasIndex = scAtlasIdx;
     if (atlasHasSepFromIdx(scAtlasIdx)) {
       pushShadow(`scatter_${sc.kind}`, isoX, isoY, 1, 1, scAtlas, scAtlasIdx);
@@ -13675,10 +13983,11 @@ export function buildWebGLFrameData(
     }
   }
 
-  // 2b. Persistent Soldier Blood Stains (2-4 small ground squares per fallen soldier)
-  if (sim.gore !== false && sim.bloodStains.length > 0) {
+  // 2b. Persistent Soldier Blood Stains & Explosion Debris Squares
+  if (sim.bloodStains.length > 0) {
     for (let bi = 0; bi < sim.bloodStains.length; bi++) {
       const st = sim.bloodStains[bi];
+      if (!st.isDebris && sim.gore === false) continue;
       const bFlatX = (st.wx - st.wy) * 1.12;
       if (bFlatX < camX - 16 || bFlatX > camX + viewWorldW + 16) continue;
       const bFlatY = (st.wx + st.wy) * 0.56;
@@ -13700,6 +14009,55 @@ export function buildWebGLFrameData(
         a: st.a,
         circle: false,
       });
+    }
+  }
+
+  // 2c. Persistent 2.5D Voxel Rubble Debris around destroyed buildings (rumble_0..19)
+  if (sim.rubbleDebris && sim.rubbleDebris.length > 0) {
+    const rumbles = atlas.getRumbleSprites();
+    for (let ri = 0; ri < sim.rubbleDebris.length; ri++) {
+      const rb = sim.rubbleDebris[ri];
+      const bFlatX = (rb.wx - rb.wy) * 1.12;
+      if (bFlatX < camX - 24 || bFlatX > camX + viewWorldW + 24) continue;
+      const bFlatY = (rb.wx + rb.wy) * 0.56;
+      if (bFlatY < camY - 32 || bFlatY > camY + viewWorldH + 72) continue;
+      const isoY = bFlatY - rb.wz * 1.25;
+      if (isoY < camY - 24 || isoY > camY + viewWorldH + 24) continue;
+      const fogV = skipFogCheck ? 255 : sampleFogAt(sim, rb.wx, rb.wy);
+      if (!skipFogCheck && fogV < 80) continue;
+      const fogMul = fogV < 180 ? 0.65 : 1.0;
+      if (rumbles.length > 0) {
+        const rr = rumbles[rb.variant % rumbles.length];
+        const sp = allocSprite();
+        sp.atlasIndex = 0;
+        sp.sortY = isoY + 1;
+        sp.depth = isoY + rb.wz * 1.70 + 1;
+        sp.x = bFlatX - rr.w * rr.anchorX;
+        sp.y = isoY - rr.h * rr.anchorY;
+        sp.w = rr.w;
+        sp.h = rr.h;
+        sp.u0 = rr.u0;
+        sp.v0 = rr.v0;
+        sp.u1 = rr.u1;
+        sp.v1 = rr.v1;
+        sp.tintR = (rb.r ?? 1) * fogMul;
+        sp.tintG = (rb.g ?? 1) * fogMul;
+        sp.tintB = (rb.b ?? 1) * fogMul;
+        sp.tintA = 1;
+      } else {
+        const sz = Math.max(1.0, 0.95 * zoom);
+        groundRects.push({
+          x: (bFlatX - camX) * zoom - sz * 0.5,
+          y: (isoY - camY) * zoom - sz * 0.5,
+          w: sz,
+          h: sz,
+          r: 0.45 * fogMul,
+          g: 0.42 * fogMul,
+          b: 0.38 * fogMul,
+          a: 0.82,
+          circle: false,
+        });
+      }
     }
   }
 
@@ -13786,8 +14144,7 @@ export function buildWebGLFrameData(
     }
 
     const fTint = getFaction(sim, s.side).soldTint;
-    const isSiegeWreck = !s.alive && isSiegeEngine;
-    const deadMul = s.alive ? 1 : isSiegeWreck ? 0.56 : 0.76;
+    const deadMul = 1;
     const drawH = r.h;
     const jAmp = !sim.paused && s.alive && s.hitShake && s.hitShake > 0 ? Math.min(0.9, (s.hitShakeMag ?? 0.4) * Math.min(1, s.hitShake / 0.12)) : 0;
     const jx = jAmp > 0 ? (Math.random() - 0.5) * 2 * jAmp : 0;
@@ -14472,6 +14829,7 @@ export function buildWebGLFrameData(
     }
   }
 
+  const rumbleSprites = atlas.getRumbleSprites();
   for (let pi = 0; pi < sim.particles.length; pi++) {
     const pt = sim.particles[pi];
     const ptFlatX = (pt.wx - pt.wy) * 1.12;
@@ -14487,32 +14845,81 @@ export function buildWebGLFrameData(
     const ptFog = skipFogCheck ? 255 : sampleFogAt(sim, pt.wx, pt.wy);
     const ptFogMul = ptFog < 80 ? 0.24 : ptFog < 180 ? 0.72 : 1.0;
     if (pt.spriteKind) {
-      const fx = atlas.getScatterSprite(pt.spriteKind === 'fire' ? 'fx_fire' : 'fx_smoke');
-      if (fx) {
-        const sizeScale = pt.shrinkFade ? 0.28 + 0.72 * lifeRatio : 1.0;
-        const fw = fx.w * pt.size * sizeScale;
-        const fh = fx.h * pt.size * sizeScale;
-        const swirlR = pt.swirlSpeed ? (1 - lifeRatio) * 3.5 * Math.min(1.8, pt.size) : 0;
-        const swX = swirlR ? Math.cos(pt.swirlPhase ?? 0) * swirlR : 0;
-        const swY = swirlR ? Math.sin(pt.swirlPhase ?? 0) * swirlR * 0.5 : 0;
-        const sp = allocSprite();
-        sp.sortY = isoY + 6;
-        sp.depth = isoY + h * 1.70 + 2;
-        sp.x = isoX + swX - fw * fx.anchorX;
-        sp.y = isoY + swY - fh * fx.anchorY;
-        sp.w = fw;
-        sp.h = fh;
-        sp.u0 = fx.u0;
-        sp.v0 = fx.v0;
-        sp.u1 = fx.u1;
-        sp.v1 = fx.v1;
-        sp.tintR = pt.r * ptFogMul;
-        sp.tintG = pt.g * ptFogMul;
-        sp.tintB = pt.b * ptFogMul;
-        sp.tintA = fadeAlpha * ptFogMul;
-        sp.emissive = pt.spriteKind === 'fire' ? 0.85 * ptFogMul : 0;
-        continue;
+      const swirlR = pt.swirlSpeed ? (1 - lifeRatio) * 3.5 * Math.min(1.8, pt.size) : 0;
+      const swX = swirlR ? Math.cos(pt.swirlPhase ?? 0) * swirlR : 0;
+      const swY = swirlR ? Math.sin(pt.swirlPhase ?? 0) * swirlR * 0.5 : 0;
+      const px = (isoX + swX - camX) * zoom;
+      const py = (isoY + swY - camY) * zoom;
+      const fadeIn = Math.min(1, (1 - lifeRatio) * 5.0 + 0.25);
+      if (pt.spriteKind === 'fire') {
+        const sizeScale = pt.shrinkFade ? (0.35 + 0.65 * lifeRatio) : (0.65 + 0.40 * Math.sin(lifeRatio * Math.PI));
+        const rad = Math.max(2.0, 5.5 * pt.size * sizeScale * zoom);
+        const outerA = fadeIn * lifeRatio * pt.a * 0.35 * ptFogMul;
+        rects.push({
+          x: px - rad * 0.5,
+          y: py - rad * 0.5,
+          w: rad,
+          h: rad,
+          r: Math.min(1, pt.r),
+          g: Math.min(1, pt.g * (0.45 + 0.45 * lifeRatio)),
+          b: Math.min(1, pt.b * 0.4 + 0.05),
+          a: outerA,
+          blendMode: 'additive',
+          circle: true,
+          softPlume: true,
+        });
+        const coreRad = rad * 0.55;
+        rects.push({
+          x: px - coreRad * 0.5,
+          y: py - coreRad * 0.5,
+          w: coreRad,
+          h: coreRad,
+          r: 1.0,
+          g: 0.72 + 0.24 * lifeRatio,
+          b: 0.25 + 0.35 * lifeRatio,
+          a: Math.min(1, outerA * 1.65),
+          blendMode: 'additive',
+          circle: true,
+          softPlume: true,
+        });
+      } else {
+        const sizeScale = pt.shrinkFade ? (0.45 + 0.55 * lifeRatio) : (0.55 + (1 - lifeRatio) * 0.95);
+        const rad = Math.max(4, 12.0 * pt.size * sizeScale * zoom);
+        rects.push({
+          x: px - rad * 0.5,
+          y: py - rad * 0.5,
+          w: rad,
+          h: rad,
+          r: pt.r * ptFogMul,
+          g: pt.g * ptFogMul,
+          b: pt.b * ptFogMul,
+          a: fadeIn * lifeRatio * pt.a * ptFogMul,
+          circle: true,
+          softPlume: true,
+        });
       }
+      continue;
+    }
+    if (pt.leaveRumble && rumbleSprites.length > 0) {
+      const rr = rumbleSprites[(pt.rumbleVariant ?? pi) % rumbleSprites.length];
+      const lum = Math.max(0.25, (pt.r + pt.g + pt.b) / 3);
+      const sp = allocSprite();
+      sp.atlasIndex = 0;
+      sp.sortY = isoY + 4;
+      sp.depth = isoY + (h + pt.wz) * 1.70 + 2;
+      sp.x = isoX - rr.w * rr.anchorX;
+      sp.y = isoY - rr.h * rr.anchorY;
+      sp.w = rr.w;
+      sp.h = rr.h;
+      sp.u0 = rr.u0;
+      sp.v0 = rr.v0;
+      sp.u1 = rr.u1;
+      sp.v1 = rr.v1;
+      sp.tintR = Math.min(1.0, (0.45 + (pt.r / lum) * 0.48) * 0.78) * ptFogMul;
+      sp.tintG = Math.min(1.0, (0.45 + (pt.g / lum) * 0.48) * 0.78) * ptFogMul;
+      sp.tintB = Math.min(1.0, (0.45 + (pt.b / lum) * 0.48) * 0.78) * ptFogMul;
+      sp.tintA = 1;
+      continue;
     }
     const sz = Math.max(1, Math.round(pt.size * projScale));
     rects.push({
@@ -14740,6 +15147,7 @@ export function createCustomSandboxSimulation(opts: {
   sim.squads = [];
   sim.soldiers = [];
   sim.bloodStains = [];
+  sim.rubbleDebris = [];
   sim.fallenBanners = [];
   sim.scoutRespawnTimers = [0, 0, 0];
   if (!opts.structures || opts.structures.length === 0) {

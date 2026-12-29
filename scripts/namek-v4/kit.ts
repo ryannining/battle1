@@ -61,9 +61,27 @@ export const KIT_COLORS = {
   glassDark: C.tealLo,
 };
 
+const NM_AUTO_TEX: Record<string, NonNullable<MatOpts['texture']>> = {
+  [C.cream]:   { kind: 'plaster', scale: 2.2, strength: 0.50, bump: 0.56 },
+  [C.creamHi]: { kind: 'plaster', scale: 2.2, strength: 0.44, bump: 0.50 },
+  [C.creamLo]: { kind: 'plaster', scale: 2.2, strength: 0.56, bump: 0.62 },
+  [C.stone]:   { kind: 'stone', scale: 2.4, strength: 0.72, bump: 0.80 },
+  [C.stoneLo]: { kind: 'stone', scale: 2.4, strength: 0.74, bump: 0.82 },
+  [C.stoneHi]: { kind: 'stone', scale: 2.4, strength: 0.64, bump: 0.72 },
+  [C.wood]:    { kind: 'wood_plank', scale: 2.0, strength: 0.62, bump: 0.66 },
+  [C.woodLo]:  { kind: 'wood_plank', scale: 2.0, strength: 0.66, bump: 0.68 },
+};
+
 export class NamekKit extends V4Kit {
   constructor() {
     super(KIT_COLORS);
+  }
+
+  override raw(part: string, kind: string, fields: P, color: string, o: MatOpts = {}): P {
+    const isArch = (kind === 'box' || kind === 'beveledBox' || kind === 'taperedBox' || kind === 'extrude' || kind === 'cylinder' || kind === 'lathe') &&
+      /wall|tower|gate|keep|house|bridge|bastion|barracks|depot|granary|forge|workshop|market|camp|palace|hq|pad|floor|base|plinth|dome|hut|pod|hall|barricade/i.test(part);
+    const autoTex = isArch && !o.texture && !o.emissive && !o.glass ? NM_AUTO_TEX[color] : undefined;
+    return super.raw(part, kind, fields, color, autoTex ? { ...o, texture: autoTex } : o);
   }
 
   /** Emissive energy orb with a soft halo shell. */

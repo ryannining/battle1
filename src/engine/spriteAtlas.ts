@@ -125,6 +125,7 @@ export interface PixelSpriteAtlas {
   getTreeSprite: (variant: number, flip?: boolean, sizeTier?: 0 | 1, frame?: number, collapsed?: boolean) => AtlasSpriteRect;
   getScatterSprite: (id: string) => AtlasSpriteRect | null;
   getBannerSprite: (side: FactionSide, frame: number) => AtlasSpriteRect;
+  getRumbleSprites: () => AtlasSpriteRect[];
   getGroundShadowSprite: (key: string) => AtlasSpriteRect | null;
   hasSeparatedShadows: () => boolean;
   hasHeightEncodedShadows: () => boolean;
@@ -565,6 +566,14 @@ export function buildPixelSpriteAtlas(): PixelSpriteAtlas {
         rects.get(`banner_${spriteSide}_${frame % 2}`) ??
         fallback
       );
+    },
+    getRumbleSprites() {
+      const out: AtlasSpriteRect[] = [];
+      for (let i = 0; i < 20; i++) {
+        const r = rects.get(`rumble_${i}`);
+        if (r) out.push(r);
+      }
+      return out;
     },
     getGroundShadowSprite(key) {
       return rects.get(`gshadow_${key}`) ?? null;

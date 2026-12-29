@@ -56,6 +56,10 @@ export interface V4PTParams {
   skipFinalPost?: boolean;
   /** Ryan 23 Des: ukuran sel bolong kanopi dalam METER (½ voxel/ppv → 0.05 @ voxel 10 cm). */
   voxelCm?: number;
+  /** Optional V4 procedural texture array (12-layer RGBA) for G-buffer triplanar albedo + bump. */
+  procTexArray?: WebGLTexture | null;
+  /** Optional per-vertex texture/object-space buffer (10 floats/vert: tex4, objPos3, objNorm3). */
+  posedTex?: Float32Array | null;
   /** Optimasi BVH/PT (port voxelgenerator-v4-bvh). Tidak di-set = jalur legacy. */
   bvhFlags?: V4BvhPTFlags;
 }
@@ -168,6 +172,9 @@ layout(location = 0) in vec3 aPos;
 layout(location = 1) in vec3 aNorm;
 layout(location = 2) in vec3 aCol;
 layout(location = 3) in vec4 aMat;
+layout(location = 4) in vec4 aTex;
+layout(location = 5) in vec3 aObjPos;
+layout(location = 6) in vec3 aObjNorm;
 
 uniform vec2 uViewport;
 uniform float uScale;
@@ -178,6 +185,9 @@ out vec3 vWorldPos;
 out vec3 vWorldNorm;
 out vec3 vCol;
 out vec4 vMat;
+flat out vec4 vTex;
+out vec3 vObjPos;
+out vec3 vObjNorm;
 
 void main() {
   float px = aPos.x - aPos.z;
@@ -189,6 +199,9 @@ void main() {
   vWorldNorm = aNorm;
   vCol = aCol;
   vMat = aMat;
+  vTex = aTex;
+  vObjPos = aObjPos;
+  vObjNorm = aObjNorm;
   gl_Position = vec4((sx / uViewport.x) * 2.0 - 1.0, 1.0 - (sy / uViewport.y) * 2.0, clamp(-depth * uDepthScale, -0.99, 0.99), 1.0);
 }`;
 
@@ -198,8 +211,13 @@ in vec3 vWorldPos;
 in vec3 vWorldNorm;
 in vec3 vCol;
 in vec4 vMat;
+flat in vec4 vTex;
+in vec3 vObjPos;
+in vec3 vObjNorm;
 
 uniform float uVoxelCm;
+uniform int uUseProcTex;
+uniform highp sampler2DArray uTexArray;
 
 layout(location = 0) out vec4 oPos;
 layout(location = 1) out vec4 oNorm;
@@ -222,14 +240,46 @@ void main() {
   // Sel yang hash-nya >= alpha jadi BOLONG asli (fragment dibuang → langit/GI tembus)
   if (canopyNoise && cellRnd >= alpha) discard;
   vec3 N = normalize(vWorldNorm);
-  vec3 V = normalize(vec3(0.6325, 0.4472, 0.6325));
+  // True orthographic view vector perpendicular to px = x - z, py = (x + z)*0.5 - y
+  vec3 V = normalize(vec3(1.0, 1.0, 1.0));
   if (dot(N, V) < 0.0) N = -N;
   // Jitter warna per sel → bercak rumpun daun, ellipsoid tak lagi lolipop mulus
   vec3 alb = vCol;
+  float rough = vMat.y;
+  if (uUseProcTex == 1 && vTex.x > 0.5) {
+    float slice = floor(vTex.x + 0.5);
+    float invS = 1.0 / max(0.05, vTex.y);
+    float strength = vTex.z;
+    float bump = vTex.w;
+    vec3 nObj = normalize(vObjNorm);
+    vec3 w = pow(abs(nObj), vec3(4.0));
+    w /= (w.x + w.y + w.z + 1e-5);
+    vec2 uvX = vObjPos.zy * invS;
+    vec2 uvY = vObjPos.xz * invS;
+    vec2 uvZ = vObjPos.xy * invS;
+    vec3 tx = texture(uTexArray, vec3(uvX, slice)).rgb;
+    vec3 ty = texture(uTexArray, vec3(uvY, slice)).rgb;
+    vec3 tz = texture(uTexArray, vec3(uvZ, slice)).rgb;
+    vec3 ts = tx * w.x + ty * w.y + tz * w.z;
+    alb *= mix(1.0, ts.r, strength);
+    rough = clamp(rough + (ts.b - 0.5) * 0.55 * strength, 0.05, 1.0);
+    if (bump > 0.01) {
+      float eps = 1.0 / 128.0;
+      float hxU = texture(uTexArray, vec3(uvX + vec2(eps, 0.0), slice)).g - texture(uTexArray, vec3(uvX - vec2(eps, 0.0), slice)).g;
+      float hxV = texture(uTexArray, vec3(uvX + vec2(0.0, eps), slice)).g - texture(uTexArray, vec3(uvX - vec2(0.0, eps), slice)).g;
+      float hyU = texture(uTexArray, vec3(uvY + vec2(eps, 0.0), slice)).g - texture(uTexArray, vec3(uvY - vec2(eps, 0.0), slice)).g;
+      float hyV = texture(uTexArray, vec3(uvY + vec2(0.0, eps), slice)).g - texture(uTexArray, vec3(uvY - vec2(0.0, eps), slice)).g;
+      float hzU = texture(uTexArray, vec3(uvZ + vec2(eps, 0.0), slice)).g - texture(uTexArray, vec3(uvZ - vec2(eps, 0.0), slice)).g;
+      float hzV = texture(uTexArray, vec3(uvZ + vec2(0.0, eps), slice)).g - texture(uTexArray, vec3(uvZ - vec2(0.0, eps), slice)).g;
+      vec3 gObj = vec3(0.0, hxV, hxU) * w.x + vec3(hyU, 0.0, hyV) * w.y + vec3(hzU, hzV, 0.0) * w.z;
+      N = normalize(N - gObj * (bump * 3.0));
+      if (dot(N, V) < 0.0) N = -N;
+    }
+  }
   if (canopyNoise) alb *= 0.86 + 0.26 * fract(cellRnd * 7.31);
   oPos = vec4(vWorldPos, 1.0);
   oNorm = vec4(N, vMat.x); // w = emissive
-  oAlb = vec4(alb, vMat.y); // w = roughness
+  oAlb = vec4(alb, rough); // w = roughness
 }`;
 
 const GND_GBUF_VS = `#version 300 es
@@ -1315,6 +1365,7 @@ export class V4TrianglePathTracer {
   private bvhNodeTex: WebGLTexture | null = null;
   private dynVao: WebGLVertexArrayObject;
   private dynVbo: WebGLBuffer;
+  private dynTexVbo: WebGLBuffer;
   private lastW = 0;
   private lastH = 0;
   private lastOut1xW = 0;
@@ -1357,6 +1408,7 @@ export class V4TrianglePathTracer {
     this.pingFbo = [gl.createFramebuffer()!, gl.createFramebuffer()!];
     this.dynVao = gl.createVertexArray()!;
     this.dynVbo = gl.createBuffer()!;
+    this.dynTexVbo = gl.createBuffer()!;
   }
 
   private uni(prog: WebGLProgram, name: string): WebGLUniformLocation | null {
@@ -1601,6 +1653,22 @@ export class V4TrianglePathTracer {
     gl.enableVertexAttribArray(1); gl.vertexAttribPointer(1, 3, gl.FLOAT, false, stride, 3 * 4);
     gl.enableVertexAttribArray(2); gl.vertexAttribPointer(2, 3, gl.FLOAT, false, stride, 6 * 4);
     gl.enableVertexAttribArray(3); gl.vertexAttribPointer(3, 4, gl.FLOAT, false, stride, 9 * 4);
+    const useProcTex = !!(params.procTexArray && params.posedTex && params.posedTex.length >= vertCount * 10);
+    if (useProcTex) {
+      gl.bindBuffer(gl.ARRAY_BUFFER, this.dynTexVbo);
+      gl.bufferData(gl.ARRAY_BUFFER, params.posedTex!, gl.DYNAMIC_DRAW);
+      const tStride = 10 * 4;
+      gl.enableVertexAttribArray(4); gl.vertexAttribPointer(4, 4, gl.FLOAT, false, tStride, 0);
+      gl.enableVertexAttribArray(5); gl.vertexAttribPointer(5, 3, gl.FLOAT, false, tStride, 4 * 4);
+      gl.enableVertexAttribArray(6); gl.vertexAttribPointer(6, 3, gl.FLOAT, false, tStride, 7 * 4);
+    } else {
+      gl.disableVertexAttribArray(4);
+      gl.disableVertexAttribArray(5);
+      gl.disableVertexAttribArray(6);
+      gl.vertexAttrib4f(4, 0, 1, 0, 0);
+      gl.vertexAttrib3f(5, 0, 0, 0);
+      gl.vertexAttrib3f(6, 0, 1, 0);
+    }
 
     // Pass 1: G-Buffer (ground catcher + mesh)
     gl.bindFramebuffer(gl.FRAMEBUFFER, this.gFbo);
@@ -1629,6 +1697,13 @@ export class V4TrianglePathTracer {
       gl.uniform2f(this.uni(this.gbufProg, 'uCenter'), params.centerSS[0], params.centerSS[1]);
       gl.uniform1f(this.uni(this.gbufProg, 'uDepthScale'), params.depthScale);
       gl.uniform1f(this.uni(this.gbufProg, 'uVoxelCm'), voxelCm);
+      gl.uniform1i(this.uni(this.gbufProg, 'uUseProcTex'), useProcTex ? 1 : 0);
+      if (useProcTex && params.procTexArray) {
+        gl.activeTexture(gl.TEXTURE4);
+        gl.bindTexture(gl.TEXTURE_2D_ARRAY, params.procTexArray);
+        gl.uniform1i(this.uni(this.gbufProg, 'uTexArray'), 4);
+        gl.activeTexture(gl.TEXTURE0);
+      }
       gl.bindVertexArray(this.dynVao);
       gl.drawArrays(gl.TRIANGLES, 0, vertCount);
       gl.bindVertexArray(null);

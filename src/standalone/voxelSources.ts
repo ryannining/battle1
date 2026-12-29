@@ -15,6 +15,7 @@
  * - Pemetaan part kanonik: pelvis/torso/head/armL/armR/legL/legR; part lain jadi part kustom.
  */
 import { expandDustforgeToForgeV4, isDustforgeAsset } from './svgCadExpand';
+import { resolveV4Texture, sampleV4ProceduralAlbedo } from './v4ProceduralTex';
 
 const VOX = 0.1; // 1 voxel = 10 cm
 const PALETTE_KEYS = '123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ'.split('');
@@ -2316,15 +2317,45 @@ function* forgeMeshV4ToVoxelAssetGen(
           }
           return pickColorLocal(p, pyC, yMinM, yMaxM, base, pal);
         };
+        const rawPartTex = resolveV4Texture((rawParts[pi] as unknown as Record<string, unknown>)?.texture);
+        const hasPartTex = rawPartTex.id > 0 && rawPartTex.strength > 0;
+        const texPalCache = new Map<string, string>();
+        const applyVoxelTex = (baseKey: string, px: number, py: number, pz: number, nx: number, ny: number, nz: number): string => {
+          if (!hasPartTex) return baseKey;
+          const m = sampleV4ProceduralAlbedo(rawPartTex, px, py, pz, nx, ny, nz);
+          // Quantize multiplier to 10 discrete steps so the voxel palette stays compact.
+          const q = Math.round(Math.max(0.4, Math.min(1.15, m)) * 10);
+          if (q === 10) return baseKey;
+          const ck = `${baseKey}#${q}`;
+          const hit = texPalCache.get(ck);
+          if (hit) return hit;
+          const hex = pal.palette[baseKey];
+          if (!hex || hex.length < 7) return baseKey;
+          const f = q / 10;
+          const r = Math.max(0, Math.min(255, Math.round(parseInt(hex.slice(1, 3), 16) * f)));
+          const g = Math.max(0, Math.min(255, Math.round(parseInt(hex.slice(3, 5), 16) * f)));
+          const b = Math.max(0, Math.min(255, Math.round(parseInt(hex.slice(5, 7), 16) * f)));
+          const shadedHex = `#${r.toString(16).padStart(2, '0')}${g.toString(16).padStart(2, '0')}${b.toString(16).padStart(2, '0')}`;
+          const shadedKey = pal.key(shadedHex);
+          texPalCache.set(ck, shadedKey);
+          return shadedKey;
+        };
         let triPassed = 0;
         for (let t = 0; t < triCount; t++) {
           const i0 = t * 9;
           const ax = triPos[i0], ay = triPos[i0 + 1], az = triPos[i0 + 2];
           const bx = triPos[i0 + 3], by = triPos[i0 + 4], bz = triPos[i0 + 5];
           const cx = triPos[i0 + 6], cy = triPos[i0 + 7], cz = triPos[i0 + 8];
+          const e1x = bx - ax, e1y = by - ay, e1z = bz - az;
+          const e2x = cx - ax, e2y = cy - ay, e2z = cz - az;
+          let fnx = e1y * e2z - e1z * e2y;
+          let fny = e1z * e2x - e1x * e2z;
+          let fnz = e1x * e2y - e1y * e2x;
+          const fnl = Math.hypot(fnx, fny, fnz) || 1;
+          fnx /= fnl; fny /= fnl; fnz /= fnl;
           const maxE = Math.max(
-            Math.hypot(bx - ax, by - ay, bz - az),
-            Math.hypot(cx - ax, cy - ay, cz - az),
+            Math.hypot(e1x, e1y, e1z),
+            Math.hypot(e2x, e2y, e2z),
             Math.hypot(cx - bx, cy - by, cz - bz),
           ) * K;
           // Tanpa cap 48 (v4.html 26 Des): st >= sisi terpanjang (voxel)
@@ -2336,7 +2367,7 @@ function* forgeMeshV4ToVoxelAssetGen(
             if (partAlpha !== null && !ditherKeeps(wx, wy, wz, partAlpha)) return;
             const vk = `${wx},${wy},${wz}`;
             if (!store.has(vk)) {
-              store.set(vk, key);
+              store.set(vk, hasPartTex ? applyVoxelTex(key, px, py, pz, fnx, fny, fnz) : key);
               storedAny++;
             }
             triPassed++;

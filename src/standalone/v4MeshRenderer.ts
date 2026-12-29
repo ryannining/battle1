@@ -10,6 +10,7 @@
 import { V4TrianglePathTracer } from './v4PathTracer';
 import { groundV4Source, resolveV4MirrorX, v4AssetScale, type GreedyMeshResult } from './voxelSources';
 import { expandDustforgeToForgeV4, isDustforgeAsset } from './svgCadExpand';
+import { buildV4ProceduralAtlas, resolveV4Texture } from './v4ProceduralTex';
 
 type Vec3 = [number, number, number];
 type Mat3 = [number, number, number, number, number, number, number, number, number];
@@ -49,6 +50,7 @@ interface PartGeo {
   norm: Float32Array;
   col: Float32Array;
   mat: Float32Array; // [emissive, rough, metal, opacity]
+  tex: Float32Array; // [texId, scale, strength, bump]
   triCount: number;
   vao: WebGLVertexArrayObject | null;
   vbo: WebGLBuffer | null;
@@ -62,7 +64,11 @@ interface RawMeshBuilder {
   norm: number[];
   col: number[];
   mat: number[];
+  tex?: number[];
 }
+
+const DEFAULT_TEX: [number, number, number, number] = [0, 1, 0, 0];
+let activeTex: [number, number, number, number] = DEFAULT_TEX;
 
 // "Compile Mesh" (port voxelgenerator-v4-bvh): boost tessellation global.
 // 'full' = 1 (Asli), 0.72 (Ringan), 0.45 (Lowest) — seperti meshQuality v3.
@@ -237,6 +243,7 @@ function pushTri(
     b.norm.push(ns[i][0], ns[i][1], ns[i][2]);
     b.col.push(cols[i][0], cols[i][1], cols[i][2]);
     b.mat.push(mat[0], mat[1], mat[2], mat[3]);
+    if (b.tex) b.tex.push(activeTex[0], activeTex[1], activeTex[2], activeTex[3]);
   }
 }
 
@@ -280,6 +287,10 @@ function xformBuilder(
     dst.norm.push(wn[0], wn[1], wn[2]);
     dst.col.push(src.col[i3], src.col[i3 + 1], src.col[i3 + 2]);
     dst.mat.push(src.mat[i4], src.mat[i4 + 1], src.mat[i4 + 2], src.mat[i4 + 3]);
+    if (dst.tex) {
+      if (src.tex) dst.tex.push(src.tex[i4], src.tex[i4 + 1], src.tex[i4 + 2], src.tex[i4 + 3]);
+      else dst.tex.push(activeTex[0], activeTex[1], activeTex[2], activeTex[3]);
+    }
   }
 }
 
@@ -366,6 +377,9 @@ function buildPrimitiveGeometry(p: Record<string, unknown>, dst: RawMeshBuilder)
   const ditherAlpha = Math.max(0.05, Math.min(1, ditherRaw));
   const glassAlpha = Math.max(0.25, Math.min(0.95, num(p, 'opacity', 0.55)));
   const mat: [number, number, number, number] = [emissive, rough, metal, p.glass ? -glassAlpha : ditherAlpha];
+  const prevTex = activeTex;
+  const rTex = resolveV4Texture(p.texture);
+  activeTex = [rTex.id, rTex.scale, rTex.strength, rTex.bump];
   const isSmooth = p.shading === 'smooth';
 
   const rotArr = Array.isArray(p.rot) ? (p.rot as number[]) : [num(p, 'rotX', 0), num(p, 'rotY', 0), num(p, 'rotZ', 0)];
@@ -832,6 +846,7 @@ function buildPrimitiveGeometry(p: Record<string, unknown>, dst: RawMeshBuilder)
   }
 
   xformBuilder(tmp, sc, rotMat, pos, dst);
+  activeTex = prevTex;
 }
 
 /**
@@ -866,6 +881,7 @@ layout(location = 0) in vec3 aPos;
 layout(location = 1) in vec3 aNorm;
 layout(location = 2) in vec3 aCol;
 layout(location = 3) in vec4 aMat;
+layout(location = 4) in vec4 aTex;
 
 uniform mat3 uBoneRot;
 uniform vec3 uBoneTrans;
@@ -882,6 +898,10 @@ out vec3 vNorm;
 out vec3 vCol;
 out vec4 vMat;
 out vec3 vWorld;
+flat out vec4 vTex;
+out vec3 vTexPos;
+out vec3 vTexNorm;
+flat out mat3 vObjToWorld;
 
 void main() {
   vec3 srcPos = vec3(aPos.x * uMirrorX, aPos.y, aPos.z);
@@ -905,6 +925,10 @@ void main() {
   vCol = aCol;
   vMat = aMat;
   vWorld = wp;
+  vTex = aTex;
+  vTexPos = srcPos;
+  vTexNorm = srcNorm;
+  vObjToWorld = uYawMat * uBoneRot;
   gl_Position = vec4(ndcX, ndcY, ndcZ, 1.0);
 }`;
 
@@ -914,6 +938,10 @@ in vec3 vNorm;
 in vec3 vCol;
 in vec4 vMat;
 in vec3 vWorld;
+flat in vec4 vTex;
+in vec3 vTexPos;
+in vec3 vTexNorm;
+flat in mat3 vObjToWorld;
 
 uniform vec3 uSunDir;
 uniform float uSunIntensity;
@@ -924,6 +952,7 @@ uniform vec3 uLightCenter;
 uniform float uLightRadius;
 uniform float uShadowSoft;
 uniform sampler2D uShadowTex;
+uniform highp sampler2DArray uTexArray;
 uniform float uGamma;
 uniform int uToneMap;
 /** Ukuran sel noise kanopi (meter) = ukuran voxel bake (ppv). 0 = nonaktif. */
@@ -990,6 +1019,49 @@ void main() {
 
   // Jitter warna per sel → bercak rumpun daun (rimbun), bukan permukaan mulus
   vec3 base = vCol;
+  // Per-part triplanar procedural texture (backward-compatible: vTex.x == 0 => no-op)
+  if (vTex.x > 0.5) {
+    float slice = floor(vTex.x + 0.5);
+    float invS = 1.0 / max(0.05, vTex.y);
+    float strength = vTex.z;
+    float bump = vTex.w;
+    vec3 nObj = normalize(vTexNorm);
+    vec3 w = pow(abs(nObj), vec3(4.0));
+    w /= (w.x + w.y + w.z + 1e-5);
+    vec2 uvX = vTexPos.zy * invS;
+    vec2 uvY = vTexPos.xz * invS;
+    vec2 uvZ = vTexPos.xy * invS;
+    vec3 tx = texture(uTexArray, vec3(uvX, slice)).rgb;
+    vec3 ty = texture(uTexArray, vec3(uvY, slice)).rgb;
+    vec3 tz = texture(uTexArray, vec3(uvZ, slice)).rgb;
+    vec3 ts = tx * w.x + ty * w.y + tz * w.z;
+    base *= mix(1.0, ts.r, strength);
+    rough = clamp(rough + (ts.b - 0.5) * 0.55 * strength, 0.05, 1.0);
+    if (bump > 0.01) {
+      float eps = 1.0 / 128.0;
+      float hxU = texture(uTexArray, vec3(uvX + vec2(eps, 0.0), slice)).g - texture(uTexArray, vec3(uvX - vec2(eps, 0.0), slice)).g;
+      float hxV = texture(uTexArray, vec3(uvX + vec2(0.0, eps), slice)).g - texture(uTexArray, vec3(uvX - vec2(0.0, eps), slice)).g;
+      float hyU = texture(uTexArray, vec3(uvY + vec2(eps, 0.0), slice)).g - texture(uTexArray, vec3(uvY - vec2(eps, 0.0), slice)).g;
+      float hyV = texture(uTexArray, vec3(uvY + vec2(0.0, eps), slice)).g - texture(uTexArray, vec3(uvY - vec2(0.0, eps), slice)).g;
+      float hzU = texture(uTexArray, vec3(uvZ + vec2(eps, 0.0), slice)).g - texture(uTexArray, vec3(uvZ - vec2(eps, 0.0), slice)).g;
+      float hzV = texture(uTexArray, vec3(uvZ + vec2(0.0, eps), slice)).g - texture(uTexArray, vec3(uvZ - vec2(0.0, eps), slice)).g;
+      vec3 gObj = vec3(0.0);
+      gObj += vec3(0.0, hxV, hxU) * w.x;
+      gObj += vec3(hyU, 0.0, hyV) * w.y;
+      gObj += vec3(hzU, hzV, 0.0) * w.z;
+      vec3 nPertObj = normalize(nObj - gObj * (bump * 3.2));
+      vec3 nPertW = normalize(vObjToWorld * nPertObj);
+      if (dot(nPertW, V) < 0.0) nPertW = -nPertW;
+      N = nPertW;
+      ndl = max(dot(N, L), 0.0);
+      hemi = N.y * 0.5 + 0.5;
+      ambient = mix(gndCol, skyCol, hemi) * 0.55 * uAmbientIntensity;
+      specPow = mix(96.0, 10.0, rough * rough);
+      specStr = mix(0.06, 0.55, metal) * (1.0 - rough * 0.6);
+      spec = pow(max(dot(N, H), 0.0), specPow) * specStr * uSunIntensity * sh;
+      fresnel = pow(1.0 - max(dot(N, V), 0.0), 3.0) * 0.14;
+    }
+  }
   if (canopyNoise) base *= 0.86 + 0.26 * fract(cellRnd * 7.31);
   vec3 lit = base * (ambient + vec3(1.0, 0.96, 0.88) * ndl * uSunIntensity * 0.92 * sh) + vec3(1.0, 0.97, 0.9) * spec + skyCol * fresnel * 0.3;
   if (emissive > 0.01) {
@@ -1099,6 +1171,7 @@ export class V4MeshRenderer {
   private groundProg: WebGLProgram | null = null;
   private shadowFbo: WebGLFramebuffer | null = null;
   private shadowTex: WebGLTexture | null = null;
+  private procTexArray: WebGLTexture | null = null;
   private pt: V4TrianglePathTracer | null = null;
   private parts: PartGeo[] = [];
   private partMap = new Map<string, PartGeo>();
@@ -1120,6 +1193,8 @@ export class V4MeshRenderer {
   get hasPT(): boolean { return !!this.pt?.supported; }
   /** Grow-only scratch buffer untuk vertex ter-posed (zero per-frame Float32Array alloc). */
   private posedScratch = new Float32Array(0);
+  /** Grow-only scratch buffer untuk atribut procedural texture + object coords PT G-buffer. */
+  private posedTexScratch = new Float32Array(0);
   /** Cache uniform location per WebGLProgram (zero string lookup di hot loop). */
   private uniCache = new Map<WebGLProgram, Record<string, WebGLUniformLocation | null>>();
 
@@ -1183,6 +1258,19 @@ export class V4MeshRenderer {
     gl.bindTexture(gl.TEXTURE_2D, null);
     this.shadowTex = tex;
     this.shadowFbo = fbo;
+
+    // Upload seamless procedural texture array (slice 0 = flat neutral, 1..11 = materials)
+    const atlas = buildV4ProceduralAtlas();
+    const tArr = gl.createTexture()!;
+    gl.bindTexture(gl.TEXTURE_2D_ARRAY, tArr);
+    gl.texImage3D(gl.TEXTURE_2D_ARRAY, 0, gl.RGBA, atlas.size, atlas.size, atlas.layers, 0, gl.RGBA, gl.UNSIGNED_BYTE, atlas.data);
+    gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_WRAP_S, gl.REPEAT);
+    gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_WRAP_T, gl.REPEAT);
+    gl.generateMipmap(gl.TEXTURE_2D_ARRAY);
+    gl.bindTexture(gl.TEXTURE_2D_ARRAY, null);
+    this.procTexArray = tArr;
     try {
       this.pt = new V4TrianglePathTracer(gl);
     } catch (e) {
@@ -1250,7 +1338,7 @@ export class V4MeshRenderer {
     for (const raw of rawList) {
       const partName = String(raw.part || 'body');
       const target = PART_MAP[partName] || partName;
-      if (!builders.has(target)) builders.set(target, { pos: [], norm: [], col: [], mat: [] });
+      if (!builders.has(target)) builders.set(target, { pos: [], norm: [], col: [], mat: [], tex: [] });
       buildPrimitiveGeometry(raw, builders.get(target)!);
     }
 
@@ -1286,7 +1374,7 @@ export class V4MeshRenderer {
     }
 
     this.finalizeParts(
-      [...builders].map(([name, b]) => ({ name, pos: b.pos, norm: b.norm, col: b.col, mat: b.mat })),
+      [...builders].map(([name, b]) => ({ name, pos: b.pos, norm: b.norm, col: b.col, mat: b.mat, tex: b.tex })),
       voxelAnims,
       extraParents,
       extraPivots,
@@ -1321,7 +1409,7 @@ export class V4MeshRenderer {
    * loadGreedyMesh (quad greedy).
    */
   private finalizeParts(
-    list: Array<{ name: string; pos: ArrayLike<number>; norm: ArrayLike<number>; col: ArrayLike<number>; mat: ArrayLike<number> }>,
+    list: Array<{ name: string; pos: ArrayLike<number>; norm: ArrayLike<number>; col: ArrayLike<number>; mat: ArrayLike<number>; tex?: ArrayLike<number> }>,
     voxelAnims?: Record<string, unknown>,
     extraParents?: Record<string, string>,
     extraPivots?: Record<string, Vec3>,
@@ -1353,6 +1441,7 @@ export class V4MeshRenderer {
         norm: Float32Array.from(b.norm),
         col: Float32Array.from(b.col),
         mat: Float32Array.from(b.mat),
+        tex: b.tex && b.tex.length === vc * 4 ? Float32Array.from(b.tex) : new Float32Array(vc * 4),
         triCount: Math.floor(vc / 3),
         vao: null,
         vbo: null,
@@ -1395,9 +1484,9 @@ export class V4MeshRenderer {
 
       if (this.gl && this.prog) {
         const gl = this.gl;
-        const interleaved = new Float32Array(vc * 13);
+        const interleaved = new Float32Array(vc * 17);
         for (let i = 0; i < vc; i++) {
-          const o = i * 13, i3 = i * 3, i4 = i * 4;
+          const o = i * 17, i3 = i * 3, i4 = i * 4;
           interleaved[o] = b.pos[i3];
           interleaved[o + 1] = b.pos[i3 + 1];
           interleaved[o + 2] = b.pos[i3 + 2];
@@ -1411,13 +1500,17 @@ export class V4MeshRenderer {
           interleaved[o + 10] = b.mat[i4 + 1];
           interleaved[o + 11] = b.mat[i4 + 2];
           interleaved[o + 12] = b.mat[i4 + 3];
+          interleaved[o + 13] = geo.tex[i4];
+          interleaved[o + 14] = geo.tex[i4 + 1];
+          interleaved[o + 15] = geo.tex[i4 + 2];
+          interleaved[o + 16] = geo.tex[i4 + 3];
         }
         const vao = gl.createVertexArray()!;
         const vbo = gl.createBuffer()!;
         gl.bindVertexArray(vao);
         gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
         gl.bufferData(gl.ARRAY_BUFFER, interleaved, gl.STATIC_DRAW);
-        const stride = 13 * 4;
+        const stride = 17 * 4;
         gl.enableVertexAttribArray(0);
         gl.vertexAttribPointer(0, 3, gl.FLOAT, false, stride, 0);
         gl.enableVertexAttribArray(1);
@@ -1426,6 +1519,8 @@ export class V4MeshRenderer {
         gl.vertexAttribPointer(2, 3, gl.FLOAT, false, stride, 6 * 4);
         gl.enableVertexAttribArray(3);
         gl.vertexAttribPointer(3, 4, gl.FLOAT, false, stride, 9 * 4);
+        gl.enableVertexAttribArray(4);
+        gl.vertexAttribPointer(4, 4, gl.FLOAT, false, stride, 13 * 4);
         gl.bindVertexArray(null);
         geo.vao = vao;
         geo.vbo = vbo;
@@ -1637,6 +1732,12 @@ export class V4MeshRenderer {
     gl.uniform1f(gl.getUniformLocation(this.prog, 'uSunIntensity'), opts.sunIntensity);
     gl.uniform1f(gl.getUniformLocation(this.prog, 'uAmbientIntensity'), opts.ambientIntensity);
     gl.uniform1i(gl.getUniformLocation(this.prog, 'uUseShadow'), 0);
+    if (this.procTexArray) {
+      gl.activeTexture(gl.TEXTURE1);
+      gl.bindTexture(gl.TEXTURE_2D_ARRAY, this.procTexArray);
+      gl.uniform1i(gl.getUniformLocation(this.prog, 'uTexArray'), 1);
+      gl.activeTexture(gl.TEXTURE0);
+    }
     // Ryan 23 Des: sel bolong kanopi = ½ voxel (5 cm @ ppv 10 cm) — 1 voxel penuh
     // terlalu bolong sehingga daunnya nyaris tak terlihat
     gl.uniform1f(gl.getUniformLocation(this.prog, 'uVoxelCm'), Math.max(0.005, (opts.voxelCm || 10) / 200));
@@ -1863,6 +1964,22 @@ export class V4MeshRenderer {
         this.posedScratch = new Float32Array(Math.max(neededFloats, Math.max(4096, this.posedScratch.length * 2)));
       }
       const posed = this.posedScratch.subarray(0, neededFloats);
+      let anyTex = false;
+      for (const part of visibleParts) {
+        const pt = part.tex;
+        for (let i = 0; i < pt.length; i += 4) {
+          if (pt[i] > 0.5) { anyTex = true; break; }
+        }
+        if (anyTex) break;
+      }
+      let posedTex: Float32Array | null = null;
+      if (anyTex) {
+        const needTex = totalVerts * 10;
+        if (this.posedTexScratch.length < needTex) {
+          this.posedTexScratch = new Float32Array(Math.max(needTex, Math.max(4096, this.posedTexScratch.length * 2)));
+        }
+        posedTex = this.posedTexScratch.subarray(0, needTex);
+      }
       let cursor = 0;
       let mnX = Infinity, mnY = Infinity, mnZ = Infinity;
       let mxX = -Infinity, mxY = -Infinity, mxZ = -Infinity;
@@ -1875,7 +1992,7 @@ export class V4MeshRenderer {
         const r10 = R[3], r11 = R[4], r12 = R[5];
         const r20 = R[6], r21 = R[7], r22 = R[8];
         const tx = t[0], ty = t[1], tz = t[2];
-        const pPos = part.pos, pNorm = part.norm, pCol = part.col, pMat = part.mat;
+        const pPos = part.pos, pNorm = part.norm, pCol = part.col, pMat = part.mat, pTex = part.tex;
         const vCount = part.vertCount;
         for (let i = 0; i < vCount; i++) {
           const i3 = i * 3, i4 = i * 4;
@@ -1903,6 +2020,12 @@ export class V4MeshRenderer {
           posed[o + 3] = wnx; posed[o + 4] = wny; posed[o + 5] = wnz;
           posed[o + 6] = pCol[i3]; posed[o + 7] = pCol[i3 + 1]; posed[o + 8] = pCol[i3 + 2];
           posed[o + 9] = pMat[i4]; posed[o + 10] = pMat[i4 + 1]; posed[o + 11] = pMat[i4 + 2]; posed[o + 12] = pMat[i4 + 3];
+          if (posedTex) {
+            const ot = cursor * 10;
+            posedTex[ot] = pTex[i4]; posedTex[ot + 1] = pTex[i4 + 1]; posedTex[ot + 2] = pTex[i4 + 2]; posedTex[ot + 3] = pTex[i4 + 3];
+            posedTex[ot + 4] = sx; posedTex[ot + 5] = sy; posedTex[ot + 6] = sz;
+            posedTex[ot + 7] = nsx; posedTex[ot + 8] = nsy; posedTex[ot + 9] = nsz;
+          }
           cursor++;
         }
       }
@@ -1947,6 +2070,8 @@ export class V4MeshRenderer {
           groundAlphaOnly: opts.groundAlphaOnly,
           captureGroundLayer: splitGroundLayer,
           skipFinalPost: useGpuPost,
+          procTexArray: this.procTexArray,
+          posedTex,
           bvhFlags: opts.ptFlags,
           // Ryan 23 Des: sel bolong kanopi = ½ voxel (5 cm @ ppv 10 cm)
           voxelCm: Math.max(0.005, (opts.voxelCm || 10) / 200),
@@ -2200,6 +2325,12 @@ export class V4MeshRenderer {
       gl.uniform1f(this.uni(mp, 'uLightRadius'), lightRadius);
       gl.uniform1f(this.uni(mp, 'uShadowSoft'), sunSoft);
       gl.uniform1i(this.uni(mp, 'uShadowTex'), 0);
+      if (this.procTexArray) {
+        gl.activeTexture(gl.TEXTURE1);
+        gl.bindTexture(gl.TEXTURE_2D_ARRAY, this.procTexArray);
+        gl.uniform1i(this.uni(mp, 'uTexArray'), 1);
+        gl.activeTexture(gl.TEXTURE0);
+      }
       gl.uniform1f(this.uni(mp, 'uGamma'), opts.gamma ?? 1.08);
       gl.uniform1i(this.uni(mp, 'uToneMap'), opts.toneMap === 'classic' ? 1 : 0);
 

@@ -195,6 +195,7 @@ export interface MatOpts {
   opacity?: number;
   roughness?: number;
   metalness?: number;
+  texture?: string | { kind: string; scale?: number; strength?: number; bump?: number };
   shading?: 'flat' | 'smooth';
   bevel?: number;
   radialSegments?: number;
@@ -217,6 +218,7 @@ export function material(color: string, o: MatOpts = {}): P {
     ...(o.emissive ? { emissive: true, emissiveIntensity: o.emissiveIntensity ?? 1.7 } : {}),
     ...(o.glass ? { glass: true, opacity: o.opacity ?? 0.55, roughness: 0.2 } : {}),
     ...(o.opacity !== undefined && !o.glass ? { opacity: o.opacity } : {}),
+    ...(o.texture !== undefined ? { texture: o.texture } : {}),
   };
 }
 
@@ -628,16 +630,16 @@ export class V4Kit {
   }
 
   /** Smooth sloped gable roof extruded along X (clean planes, not stepped boxes). */
-  slopedRoofX(part: string, cx: number, yBase: number, cz: number, width: number, depth: number, rise: number, color: string, o: { cap?: string; overhang?: number } = {}): void {
+  slopedRoofX(part: string, cx: number, yBase: number, cz: number, width: number, depth: number, rise: number, color: string, o: { cap?: string; overhang?: number; texture?: MatOpts['texture'] } = {}): void {
     const over = o.overhang ?? 0.35;
     const w = width + over * 2;
     const hd = (depth + over * 2) * 0.5;
-    this.polyExtrude(part, [[0, -hd], [0, hd], [rise, 0]], w, color, { axis: 'x', pos: [cx, yBase, cz], roughness: 0.7, metalness: 0.2 });
+    this.polyExtrude(part, [[0, -hd], [0, hd], [rise, 0]], w, color, { axis: 'x', pos: [cx, yBase, cz], roughness: 0.7, metalness: 0.2, texture: o.texture });
     this.box(part, cx, yBase + rise + 0.04, cz, w + 0.14, 0.12, 0.22, o.cap ?? this.colors.accent, { bevel: 0.03, metalness: 0.5, roughness: 0.4 });
   }
 
   /** Concave curved pagoda / sweeping eave roof extruded along X. */
-  pagodaRoofX(part: string, cx: number, yBase: number, cz: number, width: number, depth: number, rise: number, color: string, o: { cap?: string; overhang?: number; curve?: number } = {}): void {
+  pagodaRoofX(part: string, cx: number, yBase: number, cz: number, width: number, depth: number, rise: number, color: string, o: { cap?: string; overhang?: number; curve?: number; texture?: MatOpts['texture'] } = {}): void {
     const over = o.overhang ?? 0.45;
     const w = width + over * 2;
     const hd = (depth + over * 2) * 0.5;
@@ -649,12 +651,12 @@ export class V4Kit {
       [rise * c, hd * 0.55],
       [0, hd],
     ];
-    this.polyExtrude(part, contour, w, color, { axis: 'x', pos: [cx, yBase, cz], roughness: 0.68, metalness: 0.22 });
+    this.polyExtrude(part, contour, w, color, { axis: 'x', pos: [cx, yBase, cz], roughness: 0.68, metalness: 0.22, texture: o.texture });
     this.box(part, cx, yBase + rise + 0.05, cz, w + 0.18, 0.14, 0.24, o.cap ?? this.colors.accent, { bevel: 0.03, metalness: 0.55 });
   }
 
   /** Arched barrel-vault / Quonset / tent roof extruded along X. */
-  vaultRoofX(part: string, cx: number, yBase: number, cz: number, width: number, depth: number, rise: number, color: string, o: { segs?: number; overhang?: number } = {}): void {
+  vaultRoofX(part: string, cx: number, yBase: number, cz: number, width: number, depth: number, rise: number, color: string, o: { segs?: number; overhang?: number; texture?: MatOpts['texture'] } = {}): void {
     const over = o.overhang ?? 0.25;
     const w = width + over * 2;
     const hd = (depth + over * 2) * 0.5;
@@ -664,7 +666,7 @@ export class V4Kit {
       const a = (i / n) * Math.PI;
       contour.push([Math.sin(a) * rise, -Math.cos(a) * hd]);
     }
-    this.polyExtrude(part, contour, w, color, { axis: 'x', pos: [cx, yBase, cz], roughness: 0.72, metalness: 0.2 });
+    this.polyExtrude(part, contour, w, color, { axis: 'x', pos: [cx, yBase, cz], roughness: 0.72, metalness: 0.2, texture: o.texture });
   }
 
   /** Multi-section lofted hull/fuselage along Z (for vehicles, ships, aircraft, creatures). */

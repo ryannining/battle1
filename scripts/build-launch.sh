@@ -203,11 +203,22 @@ for f in launch/assets/VoxelGeneratorView-*.js launch/assets/BalanceLabView-*.js
 done
 
 echo "== Excluding unused assets =="
-rm -rf launch/audio launch/assets/aistudio
+rm -rf launch/audio launch/music launch/assets/aistudio
 rm -f launch/assets/command_citadel.json
-rm -f launch/voxelgenerator.html launch/voxelgenerator4.html launch/atlas-inspector.html
 rm -f launch/forgev4.json launch/forgev4_ref.voxel.json
-rm -f launch/hulk_trial.voxel.json launch/hulk_trial_copy.html
+rm -f launch/hulk_trial.voxel.json
+# Keep only in-game HTML pages (index.html + panduan.html); strip standalone tools
+# such as battleforge.html, terrainv3.html, v4tree.html, voxeltree.html, etc.
+for f in launch/*.html; do
+  [ -e "$f" ] || continue
+  case "$(basename "$f")" in
+    index.html|panduan.html) ;;
+    *)
+      echo "  removing standalone page: $f"
+      rm -f "$f"
+      ;;
+  esac
+done
 
 echo "== Sanity checks =="
 [ -f launch/index.html ] || { echo "ERROR: launch/index.html missing" >&2; exit 1; }

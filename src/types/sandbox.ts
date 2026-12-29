@@ -73,7 +73,7 @@ export interface SandboxSceneData {
   splines: LandscapeSpline[];
   structures: PlacedStructure[];
   trees: LandscapeTree[]; // engine trees carry hp/maxHp/collapsed since 23 Des (tree destruction)
-  scatters: Array<{ x: number; y: number; kind: 'grass_tuft' | 'grass_tall' | 'rock_small' | 'rock_cluster' | 'rock_boulder'; tint: number }>;
+  scatters: Array<{ x: number; y: number; kind: 'grass_tuft' | 'grass_tall' | 'rock_small' | 'rock_cluster' | 'rock_boulder' | 'rock_slab' | 'rock_spire'; tint: number }>;
   groups: SandboxGroupSpec[];
 }
 

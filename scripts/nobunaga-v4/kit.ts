@@ -69,6 +69,23 @@ export const C = {
 export const MON = ['char.melee', 'char.guard', 'char.heavy_melee', 'char.ranged', 'char.precision_ranged',
   'char.explosive_ranged', 'char.special_ranged', 'char.fast_assault', 'char.mobile_skirmisher', 'support.field_medic'];
 
+const NB_AUTO_TEX: Record<string, NonNullable<MatOpts['texture']>> = {
+  [C.stone]:     { kind: 'stone', scale: 2.4, strength: 0.74, bump: 0.84 },
+  [C.stoneHi]:   { kind: 'stone', scale: 2.4, strength: 0.68, bump: 0.78 },
+  [C.stoneLo]:   { kind: 'stone', scale: 2.4, strength: 0.76, bump: 0.84 },
+  [C.plaster]:   { kind: 'plaster', scale: 2.2, strength: 0.46, bump: 0.52 },
+  [C.plasterLo]: { kind: 'plaster', scale: 2.2, strength: 0.54, bump: 0.58 },
+  [C.roof]:      { kind: 'roof_tile', scale: 1.5, strength: 0.72, bump: 0.86 },
+  [C.roofHi]:    { kind: 'roof_tile', scale: 1.5, strength: 0.68, bump: 0.82 },
+  [C.roofLo]:    { kind: 'roof_tile', scale: 1.5, strength: 0.74, bump: 0.86 },
+  [C.wood]:      { kind: 'wood_plank', scale: 2.0, strength: 0.64, bump: 0.68 },
+  [C.woodHi]:    { kind: 'wood_plank', scale: 2.0, strength: 0.60, bump: 0.64 },
+  [C.woodLo]:    { kind: 'wood_plank', scale: 2.0, strength: 0.68, bump: 0.70 },
+  [C.woodPale]:  { kind: 'wood_plank', scale: 2.0, strength: 0.60, bump: 0.62 },
+  [C.thatch]:    { kind: 'thatch', scale: 1.6, strength: 0.70, bump: 0.76 },
+  [C.thatchLo]:  { kind: 'thatch', scale: 1.6, strength: 0.72, bump: 0.78 },
+};
+
 /** Kit tema. Extend V4Kit dengan bentuk khas era Sengoku. */
 export class NobuKit extends V4Kit {
   constructor() {
@@ -77,6 +94,13 @@ export class NobuKit extends V4Kit {
       accent: C.gold, accentHi: C.goldHi, gold: C.gold,
       glow: C.fire, smoke: C.smoke, white: C.white, glassDark: C.water,
     });
+  }
+
+  override raw(part: string, kind: string, fields: P, color: string, o: MatOpts = {}): P {
+    const isArch = (kind === 'box' || kind === 'beveledBox' || kind === 'taperedBox' || kind === 'extrude' || kind === 'cylinder') &&
+      /wall|tower|gate|keep|castle|house|bridge|bastion|barracks|depot|granary|forge|workshop|market|camp|palace|hq|pad|floor|base|plinth|roof|barricade|fence|palisade/i.test(part);
+    const autoTex = isArch && !o.texture && !o.emissive && !o.glass ? NB_AUTO_TEX[color] : undefined;
+    return super.raw(part, kind, fields, color, autoTex ? { ...o, texture: autoTex } : o);
   }
 
   /** Atap kastil Jepang: eaves lebar, bidang melengkung bertingkat, ridge + shachihoko emas. Ridge sepanjang X. */

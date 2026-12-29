@@ -278,8 +278,8 @@ Bila ingin menentukan titik putar sendi secara presisi (disarankan untuk kavaler
 | `fauna.critter_small` | `scatter:fauna_lizard` | `prop` / `reptile`/`quadruped` | `~1.0 × 0.6 × 1.4` | `rest, move` | Rig bergerak wajib. |
 | `fauna.herbivore_med` | `scatter:fauna_deer` | `prop` / `quadruped` | `~1.0 × 1.6 × 1.4` | `rest, move` | Rig bergerak wajib. |
 | `fauna.bird_small` | `scatter:fauna_junglefowl` | `prop` / `bird_ground`/`bird_flying` | `~1.0 × 1.0 × 1.4` | `rest, move` | `v4IsFloating` true. |
-| `fx.fire` | `scatter:fx_fire` | `fx` / `prop_static` | `~0.8 × 1.2 × 0.8` | `idle` | Dukung `emissive`. |
-| `fx.smoke` | `scatter:fx_smoke` | `fx` / `prop_static` | `~0.8 × 1.0 × 0.8` | `idle` | Animasi naik `+Y`. |
+| `prop.rock.slab` | `scatter:rock_slab` | `prop` / `prop_static` | `~1.0 × 0.5 × 1.0` | `idle` statis | `minY ≈ 0` (batu pipih/datar). |
+| `prop.rock.spire` | `scatter:rock_spire` | `prop` / `prop_static` | `~0.9 × 1.5 × 0.9` | `idle` statis | `minY ≈ 0` (batu tegak/monolit). |
 
 ---
 

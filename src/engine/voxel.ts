@@ -3092,46 +3092,8 @@ export function buildAssetById(registryId: string): VoxelCharacter | null {
         },
       };
     }
-    case 'fx.fire': {
-      // 3D Voxel Flame Cluster (self-illuminated, zero ground shadow)
-      const g = createVoxelGrid(8, 12, 8, -4, 0, -4);
-      g.box(2, 0, 2, 5, 3, 5, '2');
-      g.box(3, 1, 3, 4, 4, 4, '1'); // bright hot core
-      g.box(2, 4, 2, 4, 7, 4, '2');
-      g.box(4, 3, 4, 5, 8, 5, '3');
-      g.box(3, 7, 3, 4, 10, 4, '2');
-      g.set(3, 11, 3, '3');
-      g.set(5, 6, 2, '3');
-      g.set(1, 3, 4, '3');
-      return {
-        name: 'Voxel Fire',
-        palette: { '1': '#FFF2A6', '2': '#FF8C24', '3': '#D93D1A' },
-        lights: { '1': { glow: 1.5 }, '2': { glow: 1.45 }, '3': { glow: 1.32 } },
-        parts: { fire: g.toPart([0, 0, 0]) },
-        animations: { rest: { duration: 1, loop: true, tracks: { fire: [[0, [0, 0, 0]]] } } },
-      };
-    }
-    case 'fx.smoke': {
-      // 3D Voxel Smoke Puff (soft ash-grey cloudlet, zero ground shadow)
-      const g = createVoxelGrid(10, 9, 10, -5, 0, -5);
-      for (let y = 0; y < 9; y++) {
-        for (let z = 0; z < 10; z++) {
-          for (let x = 0; x < 10; x++) {
-            const d1 = Math.hypot(x - 4.5, y - 4, z - 4.5);
-            const d2 = Math.hypot(x - 6, y - 5.5, z - 3.5);
-            if (d1 <= 3.6 || d2 <= 2.6) {
-              g.set(x, y, z, y >= 6 ? '3' : y <= 2 ? '2' : '1');
-            }
-          }
-        }
-      }
-      return {
-        name: 'Voxel Smoke',
-        palette: { '1': '#635E59', '2': '#45413D', '3': '#7D7770' },
-        parts: { smoke: g.toPart([0, 0, 0]) },
-        animations: { rest: { duration: 1, loop: true, tracks: { smoke: [[0, [0, 0, 0]]] } } },
-      };
-    }
+    case 'prop.rock.slab': return buildPropSample('rock');
+    case 'prop.rock.spire': return buildPropSample('boulder');
     default: return null;
   }
 }
@@ -6706,6 +6668,9 @@ let _shadowCellImg: ImageData | null = null;
 let _shadowCellU32: Uint32Array | null = null;
 let _ix0Scratch = new Int32Array(0);
 let _ix1Scratch = new Int32Array(0);
+let _shOutAScratch = new Uint8Array(0);
+let _shNextAScratch = new Uint8Array(0);
+let _shHasGroundScratch = new Uint8Array(0);
 const _IS_LE = new Uint8Array(new Uint32Array([1]).buffer)[0] === 1;
 
 function ensureShadowCellBuf(ctx: CanvasRenderingContext2D, w: number, h: number): { img: ImageData; u32: Uint32Array } {
@@ -7039,6 +7004,17 @@ export async function bakeSpritesheetNativePT(
                 ix1Arr[cx] = ix1 > sw ? sw : ix1;
               }
               const dd = img.data;
+              const cellN = cellW * cellH;
+              if (_shOutAScratch.length < cellN) {
+                _shOutAScratch = new Uint8Array(cellN);
+                _shNextAScratch = new Uint8Array(cellN);
+                _shHasGroundScratch = new Uint8Array(cellN);
+              }
+              const outA = _shOutAScratch.subarray(0, cellN);
+              const nextA = _shNextAScratch.subarray(0, cellN);
+              const hasG = _shHasGroundScratch.subarray(0, cellN);
+              outA.fill(0);
+              hasG.fill(0);
               for (let cy = 0; cy < cellH; cy++) {
                 const sy0 = cy * scaleRatio + offY;
                 const sy1 = sy0 + scaleRatio;
@@ -7065,16 +7041,77 @@ export async function bakeSpritesheetNativePT(
                   }
                   if (cnt > 0) {
                     let a = Math.round(sumA / cnt);
-                    // Footprint campuran (sampel ground + bagian kosong sisa crop sprite) -> gelapkan 2× untuk siluet kontak.
-                    if (miss > 0) a = a * 2 > 255 ? 255 : a * 2;
-                    if (a > 8) {
-                      if (_IS_LE) {
-                        u32[outRow + cx] = 0xff000000 | a;
-                      } else {
-                        const o = (outRow + cx) * 4;
-                        dd[o] = a; dd[o + 3] = 255;
+                    // Baris pertama (perbatasan crop sprite): gelapkan lembut (1.5×), lalu di-mix dengan sekelilingnya.
+                    if (miss > 0) a = a * 1.5 > 255 ? 255 : Math.round(a * 1.5);
+                    outA[outRow + cx] = a;
+                    hasG[outRow + cx] = miss > 0 ? 2 : 1;
+                  }
+                }
+              }
+              // Mix baris pertama (hasG === 2) dengan piksel ground sekelilingnya agar transisi halus.
+              nextA.set(outA);
+              for (let cy = 0; cy < cellH; cy++) {
+                const row = cy * cellW;
+                const y0 = cy > 0 ? cy - 1 : 0;
+                const y1 = cy + 1 < cellH ? cy + 1 : cellH - 1;
+                for (let cx = 0; cx < cellW; cx++) {
+                  const idx = row + cx;
+                  if (hasG[idx] !== 2) continue;
+                  const x0 = cx > 0 ? cx - 1 : 0;
+                  const x1 = cx + 1 < cellW ? cx + 1 : cellW - 1;
+                  let sumN = 0, cntN = 0;
+                  for (let yy = y0; yy <= y1; yy++) {
+                    const r2 = yy * cellW;
+                    for (let xx = x0; xx <= x1; xx++) {
+                      const nIdx = r2 + xx;
+                      if (nIdx !== idx && hasG[nIdx] > 0) {
+                        sumN += outA[nIdx];
+                        cntN++;
                       }
                     }
+                  }
+                  if (cntN > 0) {
+                    nextA[idx] = Math.round(outA[idx] * 0.5 + (sumN / cntN) * 0.5);
+                  }
+                }
+              }
+              outA.set(nextA);
+              // Dilasi ke dalam 2 piksel (tanpa blur/decay, hanya ke !hasG sisa crop sprite).
+              for (let pass = 0; pass < 2; pass++) {
+                nextA.set(outA);
+                for (let cy = 0; cy < cellH; cy++) {
+                  const row = cy * cellW;
+                  const y0 = cy > 0 ? cy - 1 : 0;
+                  const y1 = cy + 1 < cellH ? cy + 1 : cellH - 1;
+                  for (let cx = 0; cx < cellW; cx++) {
+                    const idx = row + cx;
+                    if (hasG[idx] || outA[idx] > 8) continue;
+                    const x0 = cx > 0 ? cx - 1 : 0;
+                    const x1 = cx + 1 < cellW ? cx + 1 : cellW - 1;
+                    let mx = 0;
+                    for (let yy = y0; yy <= y1; yy++) {
+                      const r2 = yy * cellW;
+                      for (let xx = x0; xx <= x1; xx++) {
+                        const v = outA[r2 + xx];
+                        if (v > mx) mx = v;
+                      }
+                    }
+                    if (mx > 8) nextA[idx] = mx;
+                  }
+                }
+                outA.set(nextA);
+              }
+              if (_IS_LE) {
+                for (let i = 0; i < cellN; i++) {
+                  const a = outA[i];
+                  if (a > 8) u32[i] = 0xff000000 | a;
+                }
+              } else {
+                for (let i = 0; i < cellN; i++) {
+                  const a = outA[i];
+                  if (a > 8) {
+                    const o = i * 4;
+                    dd[o] = a; dd[o + 3] = 255;
                   }
                 }
               }
@@ -7126,7 +7163,7 @@ export async function bakeSpritesheetNativePT(
             groundAlphaOnly: isShadowOnly && gshadowPT && !deathDirectGround,
             captureGroundLayer: deathDirectGround ? true : (isShadowOnly ? false : captureMain),
             // Mayat pose akhir tenggelam di bawah y=0; angkat 0.8 m supaya jadi caster.
-            liftY: deathDirectGround && job.anim === 'death' ? 0.8 : 0,
+            liftY: deathDirectGround && job.anim === 'death' ? 0 : 0,
             keepCanvasSize: true,
             skipCanvasSS: true,
             reuseCanvas1x: !deathDirectGround,
@@ -9398,6 +9435,106 @@ export async function bakeDefaultThemeAtlas(
     registryIds.push(p.def.id);
     await new Promise<void>((r) => setTimeout(r, 0));
     checkAborted();
+  }
+
+  // Aset internal ke-46 ("rumble"): 20 frame pecahan voxel acak ukuran 2–5 voxel,
+  // warna disampling dari sprite istana di atlas ini & di-bake dengan groundShadow menyatu (tidak di-crop).
+  if (!opts?.previewOnly && (!opts?.onlyRegistryIds || opts.onlyRegistryIds.includes('rumble'))) {
+    const palColors: string[] = [];
+    const palBlk = blocks.find((b) =>
+      b.destKeys.some((k) => k === 'struct_palace_0_0' || k === 'struct_palace_0' || k.startsWith('struct_palace_')),
+    );
+    if (palBlk && palBlk.sheet instanceof HTMLCanvasElement) {
+      const pctx = palBlk.sheet.getContext('2d', { willReadFrequently: true });
+      if (pctx && palBlk.frame.w > 0 && palBlk.frame.h > 0) {
+        const img = pctx.getImageData(palBlk.frame.x, palBlk.frame.y, palBlk.frame.w, palBlk.frame.h).data;
+        const seen = new Set<string>();
+        const step = Math.max(1, Math.floor((img.length / 4) / 240));
+        for (let pi = 0; pi < img.length; pi += 4 * step) {
+          const a = img[pi + 3];
+          if (a < 235) continue;
+          const r = img[pi], g = img[pi + 1], b = img[pi + 2];
+          if (r + g + b < 70) continue;
+          const hex = `#${((1 << 24) | (r << 16) | (g << 8) | b).toString(16).slice(1)}`;
+          if (!seen.has(hex)) {
+            seen.add(hex);
+            palColors.push(hex);
+            if (palColors.length >= 16) break;
+          }
+        }
+      }
+    }
+    if (palColors.length === 0) {
+      palColors.push('#8a867e', '#6f6b64', '#a39d92', '#5c4b3b', '#44413c');
+    }
+    const rumblePalette: Record<string, string> = {};
+    const pKeys = '123456789abcdefg';
+    for (let pi = 0; pi < Math.min(palColors.length, pKeys.length); pi++) {
+      rumblePalette[pKeys[pi]] = palColors[pi];
+    }
+    const pKeyCount = Object.keys(rumblePalette).length;
+    const rumblePpv = Math.max(1, bs.ppvBuilding ?? 1);
+    const rng = (seed: number) => {
+      const s = Math.sin(seed * 12.9898 + 78.233) * 43758.5453;
+      return s - Math.floor(s);
+    };
+    for (let rIdx = 0; rIdx < 20; rIdx++) {
+      const sx = 2 + Math.floor(rng(rIdx * 7 + 1) * 4); // 2..5
+      const sy = 2 + Math.floor(rng(rIdx * 7 + 2) * 3); // 2..4
+      const sz = 2 + Math.floor(rng(rIdx * 7 + 3) * 4); // 2..5
+      const g = createVoxelGrid(sx, sy, sz, -Math.floor(sx / 2), 0, -Math.floor(sz / 2));
+      let filled = 0;
+      for (let y = 0; y < sy; y++) {
+        for (let z = 0; z < sz; z++) {
+          for (let x = 0; x < sx; x++) {
+            const prob = y === 0 ? 0.85 : 0.45;
+            if (rng(rIdx * 97 + y * 31 + z * 13 + x * 5) < prob) {
+              const pk = pKeys[Math.floor(rng(rIdx * 53 + x * 17 + y * 23 + z * 11) * pKeyCount)];
+              g.set(x, y, z, pk);
+              filled++;
+            }
+          }
+        }
+      }
+      if (filled === 0) g.set(0, 0, 0, '1');
+      const rChar: VoxelCharacter = {
+        name: `rumble_${rIdx}`,
+        palette: rumblePalette,
+        parts: { body: g.toPart([0, 0, 0]) },
+        animations: { rest: { duration: 1, loop: true, tracks: { body: [[0, [0, 0, 0]]] } } },
+      };
+      const rumblePt = { ...pt, shadowDarkness: Math.max(2.8, (pt.shadowDarkness ?? 1) * 2.0) };
+      const rBaked = usePTForAtlas
+        ? await bakeSpritesheetNativePT(
+            rChar,
+            {
+              angles: [0],
+              anims: ['rest'],
+              framesPerClip: 1,
+              clipFrames: { rest: 1 },
+              pxPerVoxel: rumblePpv,
+              groundShadow: true,
+              groundShadowMode: 'combined',
+              bakeSettings: bs,
+              ptSettings: rumblePt,
+              terrainPalette: opts?.terrainPalette,
+            },
+            getPTRenderer()!,
+          )
+        : bakeSpritesheetNative(rChar, {
+            angles: [0],
+            anims: ['rest'],
+            framesPerClip: 1,
+            pxPerVoxel: rumblePpv,
+            groundShadow: true,
+            bakeSettings: bs,
+          });
+      const f = rBaked.manifest.frames[0];
+      if (f) {
+        collectSheet(rBaked.canvas, [{ srcKey: f.key, destKey: `rumble_${rIdx}`, frame: f, flipX: false }], rumblePpv);
+      }
+    }
+    registryIds.push('rumble');
   }
 
   checkAborted();

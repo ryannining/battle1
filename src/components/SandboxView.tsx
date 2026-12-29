@@ -119,7 +119,7 @@ type PanelTab = 'theme' | 'troops' | 'terrain' | 'groups';
 const UNIT_COUNTS = [1, 5, 10, 20, 50, 100];
 const WORLD_SIZES = [800, 1200, 1600, 2000];
 const FORMATIONS: FormationType[] = ['line', 'wedge', 'square', 'shield_wall', 'loose', 'siege_column'];
-const SCATTER_KINDS = ['grass_tuft', 'grass_tall', 'rock_small', 'rock_cluster', 'rock_boulder'] as const;
+const SCATTER_KINDS = ['grass_tuft', 'grass_tall', 'rock_small', 'rock_cluster', 'rock_boulder', 'rock_slab', 'rock_spire'] as const;
 
 interface BalloonProjection {
   id: string;

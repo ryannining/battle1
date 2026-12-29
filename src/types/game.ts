@@ -492,7 +492,7 @@ export interface MapTreeSpec {
 export interface MapScatterSpec {
   x: number;
   y: number;
-  kind: 'grass_tuft' | 'grass_tall' | 'rock_small' | 'rock_cluster' | 'rock_boulder';
+  kind: 'grass_tuft' | 'grass_tall' | 'rock_small' | 'rock_cluster' | 'rock_boulder' | 'rock_slab' | 'rock_spire';
   tint: number;
 }
 

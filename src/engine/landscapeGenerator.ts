@@ -305,7 +305,7 @@ export interface ContinuousLandscape {
   scatters: {
     x: number;
     y: number;
-    kind: 'grass_tuft' | 'grass_tall' | 'rock_small' | 'rock_cluster' | 'rock_boulder';
+    kind: 'grass_tuft' | 'grass_tall' | 'rock_small' | 'rock_cluster' | 'rock_boulder' | 'rock_slab' | 'rock_spire';
     tint: number;
   }[];
   townBounds: FortressBounds[];
@@ -1382,14 +1382,18 @@ export function buildContinuousLandscape(
     const roll = sh(i, 409);
     let kind: ContinuousLandscape['scatters'][number]['kind'];
     if (elev > 14 && roll < 0.52) {
-      kind = roll < 0.18 ? 'rock_boulder' : roll < 0.34 ? 'rock_cluster' : 'rock_small';
+      kind = roll < 0.14 ? 'rock_boulder' : roll < 0.26 ? 'rock_spire' : roll < 0.39 ? 'rock_cluster' : 'rock_small';
     } else if (grassness < 0.45) {
-      // Dirt/soil patches get more small pebbles & dry tufts
-      kind = roll < 0.56 ? 'rock_small' : roll < 0.72 ? 'rock_cluster' : 'grass_tuft';
-    } else if (roll < 0.16) {
+      // Dirt/soil patches get more small pebbles, flat slabs & dry tufts
+      kind = roll < 0.36 ? 'rock_small' : roll < 0.56 ? 'rock_slab' : roll < 0.72 ? 'rock_cluster' : 'grass_tuft';
+    } else if (roll < 0.12) {
       kind = 'rock_small';
+    } else if (roll < 0.18) {
+      kind = 'rock_slab';
     } else if (roll < 0.22) {
       kind = 'rock_cluster';
+    } else if (roll < 0.25) {
+      kind = 'rock_spire';
     } else if (roll < 0.72) {
       kind = 'grass_tuft';
     } else {

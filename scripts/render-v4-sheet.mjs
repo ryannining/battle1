@@ -24,6 +24,10 @@ function parseArgs(argv) {
     themePath: '',
     out: '',
     yaw: 0,
+    sunAzimuth: null,
+    sunElevation: null,
+    ambient: null,
+    useThemeSun: false,
     cell: 200,
     cols: 6,
     ss: 1,
@@ -44,6 +48,14 @@ function parseArgs(argv) {
       args.out = argv[++i];
     } else if (a === '--yaw' && argv[i + 1]) {
       args.yaw = Number(argv[++i]);
+    } else if (a === '--sun-az' && argv[i + 1]) {
+      args.sunAzimuth = Number(argv[++i]);
+    } else if (a === '--sun-el' && argv[i + 1]) {
+      args.sunElevation = Number(argv[++i]);
+    } else if (a === '--ambient' && argv[i + 1]) {
+      args.ambient = Number(argv[++i]);
+    } else if (a === '--use-theme-sun') {
+      args.useThemeSun = true;
     } else if (a === '--cell' && argv[i + 1]) {
       args.cell = Math.max(96, Math.round(Number(argv[++i])));
     } else if (a === '--cols' && argv[i + 1]) {
@@ -137,13 +149,13 @@ async function main() {
     sheet.height = sheetH;
     const ctx = sheet.getContext('2d');
     const isDark = cfg.bg === 'dark';
-    ctx.fillStyle = isDark ? '#181b22' : '#efe6d4';
+    ctx.fillStyle = isDark ? '#181b22' : '#b8bcc2';
     ctx.fillRect(0, 0, sheetW, sheetH);
 
     // Header bar
-    ctx.fillStyle = isDark ? '#252a34' : '#ded2bb';
+    ctx.fillStyle = isDark ? '#252a34' : '#a4a9b1';
     ctx.fillRect(0, 0, sheetW, headerH);
-    ctx.fillStyle = isDark ? '#f2eadc' : '#262119';
+    ctx.fillStyle = isDark ? '#f2eadc' : '#1b1e24';
     ctx.font = 'bold 16px system-ui, -apple-system, sans-serif';
     ctx.fillText(
       (theme.name || theme.id || 'V4 Theme') + ' — V4 WebGL2 Shadow Map (' + assets.length + ' aset, yaw ' + cfg.yaw + '°)',
@@ -172,9 +184,9 @@ async function main() {
       const y0 = headerH + pad + row * (cell + labelH + pad);
 
       // Card background
-      ctx.fillStyle = isDark ? '#232833' : '#f7f1e5';
+      ctx.fillStyle = isDark ? '#232833' : '#c9cdd4';
       ctx.fillRect(x0, y0, cell, cell + labelH);
-      ctx.strokeStyle = isDark ? '#3a4252' : '#c9bca3';
+      ctx.strokeStyle = isDark ? '#3a4252' : '#969ca6';
       ctx.lineWidth = 1;
       ctx.strokeRect(x0 + 0.5, y0 + 0.5, cell - 1, cell + labelH - 1);
 
@@ -216,13 +228,12 @@ async function main() {
       const out = renderer.bakeSprite(cfg.yaw, cfg.anim, cfg.time, {
         voxelCm: Number(cfg.voxelCm ?? 10),
         ss: cfg.ss,
-        sunAzimuth: Number(bs.sunAzimuth ?? 330),
-        sunElevation: Number(bs.sunElevation ?? 44),
-        sunIntensity: Number(bs.sunIntensity ?? 1.6),
-        ambientIntensity: Number(bs.ambientIntensity ?? 0.48),
-        mirrorX: true,
+        sunAzimuth: Number(cfg.sunAzimuth ?? (cfg.useThemeSun ? (bs.sunAzimuth ?? 55) : 55)),
+        sunElevation: Number(cfg.sunElevation ?? (cfg.useThemeSun ? (bs.sunElevation ?? 38) : 38)),
+        sunIntensity: Number(cfg.useThemeSun ? (bs.sunIntensity ?? 1.08) : 1.08),
+        ambientIntensity: Number(cfg.ambient ?? (cfg.useThemeSun ? (bs.ambientIntensity ?? 1.0) : 1.0)),
         softShadows: true,
-        gamma: Number(bs.gamma ?? 1.08),
+        gamma: Number(cfg.useThemeSun ? (bs.gamma ?? 1.15) : 1.15),
         toneMap: 'aces',
         usePT: false,
         keepCanvasSize: true,
@@ -268,12 +279,12 @@ async function main() {
       }
 
       // Label bar
-      ctx.fillStyle = isDark ? '#1c2029' : '#e6dac4';
+      ctx.fillStyle = isDark ? '#1c2029' : '#b2b7bf';
       ctx.fillRect(x0 + 1, y0 + cell, cell - 2, labelH - 1);
-      ctx.fillStyle = isDark ? '#d8dee9' : '#2b2419';
+      ctx.fillStyle = isDark ? '#d8dee9' : '#1b1e24';
       ctx.font = 'bold 11px system-ui, -apple-system, sans-serif';
       ctx.fillText(reg, x0 + 6, y0 + cell + 11, cell - 12);
-      ctx.fillStyle = isDark ? '#8f9bb0' : '#5e5240';
+      ctx.fillStyle = isDark ? '#8f9bb0' : '#3d434d';
       ctx.font = '10px system-ui, -apple-system, sans-serif';
       ctx.fillText(label, x0 + 6, y0 + cell + 22, cell - 12);
 
@@ -340,6 +351,10 @@ async function main() {
   const html = `<!doctype html><html><head><meta charset="utf-8"></head><body><script>
 window.__RENDER_CFG__ = ${JSON.stringify({
     yaw: args.yaw,
+    sunAzimuth: args.sunAzimuth,
+    sunElevation: args.sunElevation,
+    ambient: args.ambient,
+    useThemeSun: args.useThemeSun,
     cell: args.cell,
     cols: args.cols,
     ss: args.ss,
