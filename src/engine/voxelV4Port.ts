@@ -15,6 +15,7 @@
 
 import type { VoxelCharacter, VoxelPart } from '../types/voxel';
 import { tessellateV4Part } from '../standalone/v4MeshRenderer';
+import { expandDustforgeToForgeV4, isDustforgeAsset } from '../standalone/svgCadExpand';
 import { groundV4Source, resolveV4MirrorX, v4AssetScale } from '../standalone/voxelSources';
 
 const GLYPHS = '123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ!@#$%^&*()-_=+[]{};:,.<>?/~|';
@@ -61,6 +62,7 @@ export function voxelizeV4AssetFast(
   rawSrc: Record<string, unknown>,
   opts: VoxelizeV4FastOptions = {},
 ): VoxelizeV4FastResult {
+  if (isDustforgeAsset(rawSrc)) rawSrc = expandDustforgeToForgeV4(rawSrc);
   const src = groundV4Source(rawSrc);
   const rawStep = Math.max(0.05, (opts.voxelCm ?? 10) / 100);
   const scale = v4AssetScale(src);

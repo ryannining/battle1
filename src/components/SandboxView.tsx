@@ -228,7 +228,7 @@ export const SandboxView: React.FC<{ onBack?: () => void }> = ({ onBack }) => {
   const [splineWidth, setSplineWidth] = useState<number>(26);
   const [terrainSeed, setTerrainSeed] = useState<string>('studio');
   // PLAN-AIR-DALAM: opsi generator terrain (danau/laut/air dalam) + kepadatan hutan.
-  const [terrainGen, setTerrainGen] = useState<TerrainGenOptions>({ ...DEFAULT_TERRAIN_GEN, lakeCount: 1 });
+  const [terrainGen, setTerrainGen] = useState<TerrainGenOptions>({ ...DEFAULT_TERRAIN_GEN, lakeCount: 1, forestCount: 1 });
   const terrainGenRef = useRef(terrainGen);
   terrainGenRef.current = terrainGen;
   const [forestDensity, setForestDensity] = useState<number>(1);
@@ -2850,6 +2850,14 @@ export const SandboxView: React.FC<{ onBack?: () => void }> = ({ onBack }) => {
                   <label className="block space-y-1">
                     <span className="text-[10px] text-[#B6A489]">Kedalaman Danau/Laut: {terrainGen.lakeDepth ?? 12} unit ({((terrainGen.lakeDepth ?? 12) * 0.3).toFixed(1)} m)</span>
                     <input type="range" min={4} max={20} step={1} value={terrainGen.lakeDepth ?? 12} onChange={(e) => setTerrainGen((p) => ({ ...p, lakeDepth: Number(e.target.value) }))} className="w-full accent-[#59C4E6]" />
+                  </label>
+                  <label className="block space-y-1">
+                    <span className="text-[10px] text-[#B6A489]">Jumlah Hutan (poligon acak): {terrainGen.forestCount ?? 0}</span>
+                    <input type="range" min={0} max={6} step={1} value={terrainGen.forestCount ?? 0} onChange={(e) => setTerrainGen((p) => ({ ...p, forestCount: Number(e.target.value) }))} className="w-full accent-[#59C48A]" />
+                  </label>
+                  <label className="block space-y-1">
+                    <span className="text-[10px] text-[#B6A489]">Ukuran Hutan: {terrainGen.forestRadius ?? 175}</span>
+                    <input type="range" min={40} max={320} step={10} value={terrainGen.forestRadius ?? 175} onChange={(e) => setTerrainGen((p) => ({ ...p, forestRadius: Number(e.target.value) }))} className="w-full accent-[#59C48A]" />
                   </label>
                   <button
                     onClick={() => setTerrainGen((p) => ({ ...p, islandMode: !(p.islandMode ?? false) }))}

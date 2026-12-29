@@ -389,9 +389,19 @@ function offsetSinglePart(p: Record<string, unknown>, dp: Vec3, dr: Vec3): Recor
 export function isDustforgeAsset(src: Record<string, unknown>): boolean {
   if (Array.isArray(src.sketches) && src.sketches.length > 0) return true;
   if (Array.isArray(src.primitives)) {
-    return (src.primitives as Array<Record<string, unknown>>).some((p) =>
+    if ((src.primitives as Array<Record<string, unknown>>).some((p) =>
       p && ['svgExtrude', 'svgSweep', 'svgRevolve', 'mirror', 'copy', 'array', 'lathe', 'tube', 'beveledBox', 'taperedBox', 'box', 'extrude', 'frond'].includes(String(p.kind))
-    );
+    )) return true;
+  }
+  if (Array.isArray(src.parts)) {
+    return (src.parts as Array<Record<string, unknown>>).some((p) => {
+      if (!p) return false;
+      const k = String(p.kind || '');
+      if (['svgExtrude', 'svgSweep', 'svgRevolve', 'mirror', 'copy', 'array'].includes(k)) return true;
+      if (k === 'extrude' && typeof p.d === 'string') return true;
+      if (p.transform && typeof p.transform === 'object') return true;
+      return false;
+    });
   }
   return false;
 }
@@ -406,7 +416,40 @@ export function expandDustforgeToForgeV4(src: Record<string, unknown>): Record<s
     if (sk?.id) sketchMap.set(sk.id, sk);
   }
 
-  const rawPrims = (Array.isArray(src.primitives) ? src.primitives : []) as Array<Record<string, unknown>>;
+  const rawPrims: Array<Record<string, unknown>> = [];
+  if (Array.isArray(src.parts) && src.parts.length > 0) {
+    rawPrims.push(...(src.parts as Array<Record<string, unknown>>));
+  }
+  if (Array.isArray(src.primitives) && src.primitives.length > 0) {
+    rawPrims.push(...(src.primitives as Array<Record<string, unknown>>));
+  }
+
+  const resolveSketchSubpaths = (
+    p: Record<string, unknown>,
+    idKey: string,
+    dKey: string,
+  ): Vec2[][] => {
+    const idVal = p[idKey];
+    if (typeof idVal === 'string' && idVal && sketchMap.has(idVal)) {
+      return getSketchSubpaths(sketchMap.get(idVal));
+    }
+    const dVal = typeof p[dKey] === 'string' ? (p[dKey] as string) : (dKey !== 'd' && typeof p.d === 'string' ? (p.d as string) : '');
+    if (dVal.trim()) {
+      const inlineHoles = Array.isArray(p.holes) && typeof p.holes[0] === 'string' ? (p.holes as string[]) : undefined;
+      return getSketchSubpaths({
+        id: '_inline',
+        kind: 'path',
+        d: dVal,
+        holes: inlineHoles,
+        scale: typeof p.sketchScale === 'number' ? p.sketchScale : 1,
+        curveSegs: typeof p.curveSegs === 'number' ? p.curveSegs : 6,
+      });
+    }
+    if (idKey === 'profileId' && Array.isArray(p.profilePoints) && p.profilePoints.length >= 3) {
+      return [(p.profilePoints as Vec2[]).map((q) => [Number(q[0] ?? 0), Number(q[1] ?? 0)] as Vec2)];
+    }
+    return [];
+  };
   const byId = new Map<string, Array<Record<string, unknown>>>();
   const byGroup = new Map<string, Array<Record<string, unknown>>>();
   const expanded: Array<Record<string, unknown>> = [];
@@ -447,8 +490,8 @@ export function expandDustforgeToForgeV4(src: Record<string, unknown>): Record<s
       delete base.transform;
     }
 
-    if (kind === 'svgExtrude') {
-      const subs = getSketchSubpaths(sketchMap.get(String(p.sketchId || '')));
+    if (kind === 'svgExtrude' || (kind === 'extrude' && typeof p.d === 'string' && !Array.isArray(p.contour) && !Array.isArray(p.shape))) {
+      const subs = resolveSketchSubpaths(p, 'sketchId', 'd');
       if (!subs.length) return null;
       // Largest subpath by |area| is outer contour; others are cutout holes
       const sorted = subs.slice().sort((a, b) => Math.abs(signedArea(b)) - Math.abs(signedArea(a)));
@@ -461,7 +504,7 @@ export function expandDustforgeToForgeV4(src: Record<string, unknown>): Record<s
     }
 
     if (kind === 'svgRevolve') {
-      const subs = getSketchSubpaths(sketchMap.get(String(p.sketchId || '')));
+      const subs = resolveSketchSubpaths(p, 'sketchId', 'd');
       if (!subs.length) return null;
       const pts = subs[0];
       const rings = pts.map(([r, y]) => ({
@@ -470,43 +513,57 @@ export function expandDustforgeToForgeV4(src: Record<string, unknown>): Record<s
         rz: Math.max(0.004, Math.abs(r)),
       }));
       base.kind = 'lathe';
-      base.pos = [Number(p.cx ?? 0), Number(p.cy ?? 0), Number(p.cz ?? 0)];
+      if (!Array.isArray(base.pos)) {
+        base.pos = [Number(p.cx ?? 0), Number(p.cy ?? 0), Number(p.cz ?? 0)];
+      }
       base.rings = rings;
       base.radialSegments = typeof p.radialSegs === 'number' ? p.radialSegs : 10;
       return base;
     }
 
     if (kind === 'svgSweep') {
-      const profSubs = p.profileId ? getSketchSubpaths(sketchMap.get(String(p.profileId))) : [];
+      const profSubs = resolveSketchSubpaths(p, 'profileId', 'profileD');
       let baseR = 0.04;
+      let normProfile: Vec2[] | undefined;
       if (profSubs.length && profSubs[0].length) {
         let mx = 0;
         for (const [u, v] of profSubs[0]) mx = Math.max(mx, Math.hypot(u, v));
-        if (mx > 1e-4) baseR = mx;
+        if (mx > 1e-4) {
+          baseR = mx;
+          if (profSubs[0].length >= 3) {
+            normProfile = profSubs[0].map(([u, v]) => [+(u / mx).toFixed(5), +(v / mx).toFixed(5)] as Vec2);
+            if (signedArea(normProfile) < 0) normProfile.reverse();
+          }
+        }
       }
       const profScale = typeof p.profileScale === 'number' ? p.profileScale : 1;
       const rawPts = (Array.isArray(p.pathPoints) ? p.pathPoints : []) as Array<Record<string, unknown>>;
       if (rawPts.length >= 2) {
         const ctrl3: Vec3[] = rawPts.map((q) => [Number(q.x ?? 0), Number(q.y ?? 0), Number(q.z ?? 0)]);
-        const subdiv = Math.min(20, Math.max(rawPts.length, Number(p.subdivisions ?? 10)));
+        const subdiv = Math.min(28, Math.max(rawPts.length, Number(p.subdivisions ?? 10)));
         const sampled = p.smooth === false ? ctrl3 : sampleCatmullRom3(ctrl3, subdiv);
-        const lerpScale = (t: number, key: 'scale' | 'sx' | 'sy') => {
+        const lerpProp = (t: number, key: 'scale' | 'sx' | 'sy' | 'twist', fb: number) => {
           const f = t * (rawPts.length - 1);
           const i0 = Math.min(rawPts.length - 2, Math.floor(f));
           const frac = f - i0;
-          const v0 = Number(rawPts[i0][key] ?? rawPts[i0].scale ?? 1);
-          const v1 = Number(rawPts[i0 + 1][key] ?? rawPts[i0 + 1].scale ?? 1);
+          const v0 = Number(rawPts[i0][key] ?? (key === 'sx' || key === 'sy' ? rawPts[i0].scale : undefined) ?? fb);
+          const v1 = Number(rawPts[i0 + 1][key] ?? (key === 'sx' || key === 'sy' ? rawPts[i0 + 1].scale : undefined) ?? fb);
           return v0 + (v1 - v0) * frac;
         };
+        const totalTwist = Number(p.twist ?? 0);
         const tubePts = sampled.map((pt, idx) => {
           const t = sampled.length > 1 ? idx / (sampled.length - 1) : 0;
-          const rx = Math.max(0.004, baseR * profScale * lerpScale(t, 'sx'));
-          const rz = Math.max(0.004, baseR * profScale * lerpScale(t, 'sy'));
-          return { x: pt[0], y: pt[1], z: pt[2], rx, rz, r: Math.max(rx, rz) };
+          const rx = Math.max(0.004, baseR * profScale * lerpProp(t, 'sx', 1));
+          const rz = Math.max(0.004, baseR * profScale * lerpProp(t, 'sy', 1));
+          const tw = lerpProp(t, 'twist', 0) + totalTwist * t;
+          const out: Record<string, unknown> = { x: pt[0], y: pt[1], z: pt[2], rx, rz, r: Math.max(rx, rz) };
+          if (Math.abs(tw) > 1e-4) out.twist = tw;
+          return out;
         });
         base.kind = 'tube';
         base.points = tubePts;
-        base.radialSegments = 8;
+        if (normProfile) base.profile = normProfile;
+        base.radialSegments = typeof p.radialSegments === 'number' ? p.radialSegments : 8;
         return base;
       }
       return null;

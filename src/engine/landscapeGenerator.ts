@@ -283,6 +283,8 @@ export interface LandscapeTree {
   hp: number;
   maxHp: number;
   collapsed: boolean;
+  inForestZone?: boolean;
+  forestEdgeDist?: number;
 }
 
 export interface ContinuousLandscape {
@@ -429,6 +431,8 @@ export function buildContinuousLandscape(
   gen.lakeCount = Math.max(0, Math.min(6, Math.round(gen.lakeCount)));
   gen.lakeRadius = Math.max(40, Math.min(200, gen.lakeRadius));
   gen.lakeDepth = Math.max(4, Math.min(20, gen.lakeDepth));
+  gen.forestCount = Math.max(0, Math.min(6, Math.round(gen.forestCount)));
+  gen.forestRadius = Math.max(40, Math.min(320, gen.forestRadius));
   gen.islandWidth = Math.max(40, Math.min(300, gen.islandWidth));
   gen.hillHeight = Math.max(0, Math.min(2, gen.hillHeight));
   gen.riverCount = Math.max(0, Math.min(2, Math.round(gen.riverCount)));
@@ -710,9 +714,143 @@ export function buildContinuousLandscape(
   const moatGrid = new SplineSegmentGrid(sampledMoats, TREE_PATH_CLEARANCE);
   const trenchGrid = new SplineSegmentGrid(sampledTrenches, TREE_PATH_CLEARANCE);
   report(0.03);
-  const forestZones = splines
+  const splineForestZones = splines
     .filter((s) => s.kind === 'forest_zone' && s.points.length >= 3)
     .map((s) => sampleClosedSpline(s.points, 10));
+
+  // HUTAN ACAK: zona tidak bisa dilewati berbentuk poligon acak (segi berapapun),
+  // ditempatkan menjauhi kota, spawn, danau & jalur. Pohon di dalamnya diisi spiral
+  // dari dalam melingkar keluar pada tahap penanaman di bawah.
+  const procForestZones: SplinePoint[][] = [];
+  if (gen.forestCount > 0) {
+    const baseForestRadius = Math.min(gen.forestRadius, Math.max(60, worldSize * 0.22));
+    const edgePad = 16;
+    const clearOfPaths = (x: number, y: number, extra: number): boolean => {
+      for (const rv of sampledRivers) if (distanceAndWidthToSpline(x, y, rv.pts, rv.width).dist < rv.width * 0.5 + extra) return false;
+      for (const rd of sampledRoads) if (distanceAndWidthToSpline(x, y, rd.pts, rd.width).dist < rd.width * 0.5 + extra) return false;
+      for (const tr of sampledTrenches) if (distanceAndWidthToSpline(x, y, tr.pts, tr.width).dist < tr.width * 0.5 + extra) return false;
+      for (const mt of sampledMoats) if (distanceAndWidthToSpline(x, y, mt.pts, mt.width).dist < mt.width * 0.5 + extra) return false;
+      return true;
+    };
+    const inLake = (x: number, y: number, extra: number): boolean =>
+      lakes.some((lk) => lk.lobes.some((lb) => Math.hypot(x - lb.x, y - lb.y) < lb.r + extra));
+    const clearOfLandmarks = (x: number, y: number, r: number): boolean => {
+      if (x < edgePad + r * 0.35 || y < edgePad + r * 0.35 || x > worldSize - edgePad - r * 0.35 || y > worldSize - edgePad - r * 0.35) return false;
+      if (singleIsland && !lakeFitsIsland(x, y, r * 0.65)) return false;
+      for (const tb of townBounds) {
+        const tcx = (tb.minX + tb.maxX) / 2;
+        const tcy = (tb.minY + tb.maxY) / 2;
+        const tr = Math.max(tb.maxX - tb.minX, tb.maxY - tb.minY) / 2;
+        if (Math.hypot(x - tcx, y - tcy) < tr + r + 26) return false;
+      }
+      if (Math.hypot(x - map.attackerSpawn.x, y - map.attackerSpawn.y) < r + 36) return false;
+      if (Math.hypot(x - map.defenderSpawn.x, y - map.defenderSpawn.y) < r + 36) return false;
+      if (inLake(x, y, r * 0.25 + 16)) return false;
+      return true;
+    };
+    const makeForestPolygon = (cx: number, cy: number, radius: number, fi: number, attempt: number): SplinePoint[] | null => {
+      const rnd = (a: number, b: number) => sh(fi * 503 + attempt * 97 + a, b + 331);
+      const sides = 6 + Math.floor(rnd(1, 7) * 7); // 6..12 sisi acak
+      const rot = rnd(2, 11) * Math.PI * 2;
+      const stretchAng = rnd(3, 19) * Math.PI * 2;
+      const aspect = 1.0 + rnd(4, 23) * 0.36;
+      const cosS = Math.cos(stretchAng);
+      const sinS = Math.sin(stretchAng);
+      const lobeFreq = 2 + Math.floor(rnd(5, 29) * 3);
+      const lobePhase = rnd(6, 31) * Math.PI * 2;
+      const poly: SplinePoint[] = [];
+      for (let k = 0; k < sides; k++) {
+        const ang = rot + (k / sides) * Math.PI * 2 + (rnd(10 + k * 3, 13) - 0.5) * (Math.PI / sides) * 0.85;
+        const harmonic = 1 + 0.14 * Math.sin(ang * lobeFreq + lobePhase);
+        const rr = radius * harmonic * (0.64 + rnd(11 + k * 3, 17) * 0.50);
+        let lx = Math.cos(ang) * rr;
+        let ly = Math.sin(ang) * rr;
+        // Elongasi ringan sepanjang sumbu acak agar bentuk tidak selalu bulat
+        const sx = (lx * cosS + ly * sinS) * aspect;
+        const sy = -lx * sinS + ly * cosS;
+        lx = sx * cosS - sy * sinS;
+        ly = sx * sinS + sy * cosS;
+        const vx = cx + lx;
+        const vy = cy + ly;
+        if (vx < edgePad || vy < edgePad || vx > worldSize - edgePad || vy > worldSize - edgePad) return null;
+        if (!clearOfPaths(vx, vy, 14)) return null;
+        if (inLake(vx, vy, 14)) return null;
+        if (singleIsland && islandFieldAt(vx, vy) < 0.5) return null;
+        poly.push({ x: vx, y: vy });
+      }
+      // Titik tengah, titik interior & seperempat rusuk juga harus bebas jalur/air.
+      if (!clearOfPaths(cx, cy, Math.min(28, radius * 0.25))) return null;
+      for (let k = 0; k < sides; k++) {
+        const a = poly[k];
+        const b = poly[(k + 1) % sides];
+        for (const t of [0.25, 0.5, 0.75]) {
+          const mx = a.x + (b.x - a.x) * t;
+          const my = a.y + (b.y - a.y) * t;
+          if (!clearOfPaths(mx, my, 12) || inLake(mx, my, 12)) return null;
+        }
+        const ix = cx + (a.x - cx) * 0.45;
+        const iy = cy + (a.y - cy) * 0.45;
+        if (!clearOfPaths(ix, iy, 12) || inLake(ix, iy, 12)) return null;
+      }
+      return poly;
+    };
+    const overlapsZones = (poly: SplinePoint[], zones: SplinePoint[][], cx: number, cy: number): boolean => {
+      if (zones.some((z) => pointInPolygon(cx, cy, z))) return true;
+      for (let i = 0; i < poly.length; i++) {
+        const a = poly[i];
+        const b = poly[(i + 1) % poly.length];
+        if (zones.some((z) => pointInPolygon(a.x, a.y, z) || pointInPolygon((a.x + b.x) * 0.5, (a.y + b.y) * 0.5, z))) return true;
+      }
+      for (const z of zones) {
+        for (let i = 0; i < z.length; i++) {
+          const a = z[i];
+          const b = z[(i + 1) % z.length];
+          if (pointInPolygon(a.x, a.y, poly) || pointInPolygon((a.x + b.x) * 0.5, (a.y + b.y) * 0.5, poly)) return true;
+        }
+      }
+      return false;
+    };
+
+    // Urutan slot ukuran teracak deterministik agar variasi ukuran tersebar merata (sedang..besar)
+    const sizeSlots = Array.from({ length: gen.forestCount }, (_, idx) => idx);
+    for (let i = sizeSlots.length - 1; i > 0; i--) {
+      const j = Math.floor(sh(i * 197 + 13, 401) * (i + 1));
+      const tmp = sizeSlots[i];
+      sizeSlots[i] = sizeSlots[j];
+      sizeSlots[j] = tmp;
+    }
+
+    for (let fi = 0; fi < gen.forestCount; fi++) {
+      const sizeMul =
+        gen.forestCount <= 1
+          ? 1.05 + sh(fi * 313 + 7, 191) * 0.45
+          : 0.62 + ((sizeSlots[fi] + 0.15 + sh(fi * 313 + 7, 191) * 0.7) / gen.forestCount) * 0.93;
+      const targetRadius = Math.max(48, Math.min(worldSize * 0.25, baseForestRadius * sizeMul));
+
+      let placedPoly: SplinePoint[] | null = null;
+      for (const scale of [1.0, 0.86, 0.74, 0.62, 0.50, 0.38]) {
+        const r = Math.max(36, targetRadius * scale);
+        const centerMargin = Math.max(44, Math.min(r * 0.55, worldSize * 0.22));
+        const span = Math.max(40, worldSize - centerMargin * 2);
+        for (let attempt = 0; attempt < 220; attempt++) {
+          const cx = centerMargin + sh(fi * 419 + attempt * 53 + 3, 61) * span;
+          const cy = centerMargin + sh(fi * 419 + attempt * 53 + 3, 83) * span;
+          if (!clearOfLandmarks(cx, cy, r)) continue;
+          if (!clearOfPaths(cx, cy, Math.min(28, r * 0.25))) continue;
+          if (splineForestZones.some((z) => pointInPolygon(cx, cy, z))) continue;
+          if (procForestZones.some((z) => pointInPolygon(cx, cy, z))) continue;
+          const poly = makeForestPolygon(cx, cy, r, fi, attempt);
+          if (!poly) continue;
+          if (overlapsZones(poly, splineForestZones, cx, cy) || overlapsZones(poly, procForestZones, cx, cy)) continue;
+          placedPoly = poly;
+          break;
+        }
+        if (placedPoly) break;
+      }
+      if (placedPoly) procForestZones.push(placedPoly);
+    }
+  }
+  const forestZones: SplinePoint[][] = [...splineForestZones, ...procForestZones];
 
   const heightmap = new Float32Array(heightSize * heightSize);
   const terrainMasks = new Uint8Array(heightSize * heightSize * 4);
@@ -851,13 +989,110 @@ export function buildContinuousLandscape(
 
   // Lush dense forests (hutan) + riverbank sakura/willow belts + city courtyard gardens
   const trees: LandscapeTree[] = [];
-  /** Semua pohon lahir dengan HP penuh (TREE_MAX_HP ≈ 1/10 HP tembok istana). */
-  const pushTree = (t: { x: number; y: number; variant: number; flip: boolean; sizeTier: 0 | 1; tint: number }) => {
-    trees.push({ ...t, hp: TREE_MAX_HP, maxHp: TREE_MAX_HP, collapsed: false });
+  const TREE_GRID_CELL = 24;
+  const treeGridCols = Math.max(1, Math.ceil(worldSize / TREE_GRID_CELL));
+  const treeGridBuckets: LandscapeTree[][] = Array.from({ length: treeGridCols * treeGridCols }, () => []);
+  const hasTreeWithin = (tx: number, ty: number, minDist: number): boolean => {
+    const r2 = minDist * minDist;
+    const cx = Math.max(0, Math.min(treeGridCols - 1, Math.floor(tx / TREE_GRID_CELL)));
+    const cy = Math.max(0, Math.min(treeGridCols - 1, Math.floor(ty / TREE_GRID_CELL)));
+    const cr = Math.ceil(minDist / TREE_GRID_CELL);
+    const x0 = Math.max(0, cx - cr);
+    const x1 = Math.min(treeGridCols - 1, cx + cr);
+    const y0 = Math.max(0, cy - cr);
+    const y1 = Math.min(treeGridCols - 1, cy + cr);
+    for (let gy = y0; gy <= y1; gy++) {
+      const row = gy * treeGridCols;
+      for (let gx = x0; gx <= x1; gx++) {
+        const b = treeGridBuckets[row + gx];
+        for (let i = 0; i < b.length; i++) {
+          const tr = b[i];
+          const dx = tr.x - tx;
+          const dy = tr.y - ty;
+          if (dx * dx + dy * dy < r2) return true;
+        }
+      }
+    }
+    return false;
   };
+  /** Semua pohon lahir dengan HP penuh (TREE_MAX_HP ≈ 1/10 HP tembok istana). */
+  const pushTree = (t: {
+    x: number;
+    y: number;
+    variant: number;
+    flip: boolean;
+    sizeTier: 0 | 1;
+    tint: number;
+    inForestZone?: boolean;
+    forestEdgeDist?: number;
+  }) => {
+    const item: LandscapeTree = { ...t, hp: TREE_MAX_HP, maxHp: TREE_MAX_HP, collapsed: false };
+    trees.push(item);
+    const gx = Math.max(0, Math.min(treeGridCols - 1, Math.floor(item.x / TREE_GRID_CELL)));
+    const gy = Math.max(0, Math.min(treeGridCols - 1, Math.floor(item.y / TREE_GRID_CELL)));
+    treeGridBuckets[gy * treeGridCols + gx].push(item);
+  };
+
+  const distanceToPolyEdges = (px: number, py: number, poly: SplinePoint[]): number => {
+    let minD2 = Infinity;
+    for (let i = 0; i < poly.length; i++) {
+      const a = poly[i];
+      const b = poly[(i + 1) % poly.length];
+      const dx = b.x - a.x;
+      const dy = b.y - a.y;
+      const len2 = dx * dx + dy * dy;
+      const t = len2 > 1e-6 ? Math.max(0, Math.min(1, ((px - a.x) * dx + (py - a.y) * dy) / len2)) : 0;
+      const ex = a.x + dx * t - px;
+      const ey = a.y + dy * t - py;
+      const d2 = ex * ex + ey * ey;
+      if (d2 < minD2) minD2 = d2;
+    }
+    return Math.sqrt(minD2);
+  };
+
+  const forestZoneMeta = forestZones
+    .filter((poly) => poly.length >= 3)
+    .map((poly) => {
+      let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+      let cx = 0, cy = 0;
+      for (const p of poly) {
+        if (p.x < minX) minX = p.x;
+        if (p.y < minY) minY = p.y;
+        if (p.x > maxX) maxX = p.x;
+        if (p.y > maxY) maxY = p.y;
+        cx += p.x;
+        cy += p.y;
+      }
+      cx /= poly.length;
+      cy /= poly.length;
+      let maxR = 0;
+      for (const p of poly) maxR = Math.max(maxR, Math.hypot(p.x - cx, p.y - cy));
+      let maxEdgeDist = pointInPolygon(cx, cy, poly) ? distanceToPolyEdges(cx, cy, poly) : 0;
+      for (let gy = 0; gy < 12; gy++) {
+        const sy = minY + ((gy + 0.5) / 12) * (maxY - minY);
+        for (let gx = 0; gx < 12; gx++) {
+          const sx = minX + ((gx + 0.5) / 12) * (maxX - minX);
+          if (!pointInPolygon(sx, sy, poly)) continue;
+          const d = distanceToPolyEdges(sx, sy, poly);
+          if (d > maxEdgeDist) maxEdgeDist = d;
+        }
+      }
+      return { poly, minX, minY, maxX, maxY, cx, cy, maxR, maxEdgeDist: Math.max(20, maxEdgeDist) };
+    });
+
+  const findForestZoneEdgeDist = (px: number, py: number): number => {
+    for (let i = 0; i < forestZoneMeta.length; i++) {
+      const m = forestZoneMeta[i];
+      if (px < m.minX || px > m.maxX || py < m.minY || py > m.maxY) continue;
+      if (pointInPolygon(px, py, m.poly)) return distanceToPolyEdges(px, py, m.poly);
+    }
+    return -1;
+  };
+
   // Peta impor (pulau JSON): flora & scatter memakai posisi yang disimpan persis.
   if (Array.isArray(map.placedTrees) || Array.isArray(map.placedScatters)) {
     for (const t of map.placedTrees ?? []) {
+      const edgeDist = findForestZoneEdgeDist(t.x, t.y);
       pushTree({
         x: t.x,
         y: t.y,
@@ -865,6 +1100,7 @@ export function buildContinuousLandscape(
         flip: !!t.flip,
         sizeTier: t.sizeTier === 1 ? 1 : 0,
         tint: t.tint ?? 1,
+        ...(edgeDist >= 0 ? { inForestZone: true, forestEdgeDist: edgeDist } : {}),
       });
     }
     const scatters: ContinuousLandscape['scatters'] = (map.placedScatters ?? []).map((sc) => ({
@@ -953,7 +1189,7 @@ export function buildContinuousLandscape(
     ) {
       return false;
     }
-    if (trees.some((tr) => Math.hypot(tr.x - tx, tr.y - ty) < minTreeSpacing)) return false;
+    if (hasTreeWithin(tx, ty, minTreeSpacing)) return false;
     return true;
   };
 
@@ -990,6 +1226,7 @@ export function buildContinuousLandscape(
       const rad = Math.sqrt(sh(g * 97 + k, 53)) * forestRadius;
       const tx = gx + Math.cos(ang) * rad;
       const ty = gy + Math.sin(ang) * rad;
+      if (findForestZoneEdgeDist(tx, ty) >= 0) continue;
       if (!canPlaceTree(tx, ty, treeSpacing)) continue;
       const nearW = isNearWater(tx, ty);
       const variant = nearW ? 1 : sh(g * 97 + k, 223) < 0.78 ? groveVariant : (groveVariant + 2) % 4;
@@ -1010,6 +1247,7 @@ export function buildContinuousLandscape(
   for (let i = 0; i < outerAttempts; i++) {
     const tx = sh(i, 11) * span + margin;
     const ty = sh(i, 37) * span + margin;
+    if (findForestZoneEdgeDist(tx, ty) >= 0) continue;
     if (!canPlaceTree(tx, ty, 22)) continue;
     const nearW = isNearWater(tx, ty);
     const variant = nearW ? 1 : [0, 2, 0, 2, 3][i % 5];
@@ -1040,35 +1278,50 @@ export function buildContinuousLandscape(
   });
 
   report(0.73);
-  // Dense impassable forest groves inside closed forest_zone splines
-  for (let zi = 0; zi < forestZones.length; zi++) {
-    const poly = forestZones[zi];
-    let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
-    for (const p of poly) {
-      if (p.x < minX) minX = p.x;
-      if (p.y < minY) minY = p.y;
-      if (p.x > maxX) maxX = p.x;
-      if (p.y > maxY) maxY = p.y;
-    }
-    const step = treeDensity > 1 ? 15 / Math.sqrt(treeDensity) : 15;
+  // Dense impassable forest groves inside forest zones (spline + poligon acak).
+  // Loop spiral dari dalam melingkar keluar: semakin ke tengah semakin rapat (~1.3x rata-rata),
+  // hanya memakai tipe pinus (0), canopy (2), dan spreading (4) — tanpa bloom/pohon mati.
+  const FOREST_ZONE_VARIANTS = [0, 2, 4] as const;
+  for (let zi = 0; zi < forestZoneMeta.length; zi++) {
+    const meta = forestZoneMeta[zi];
+    const { poly, minX, minY, maxX, maxY, cx, cy, maxR, maxEdgeDist } = meta;
+    if (treeDensity <= 0) continue;
     const zoneKeep = Math.min(1, treeDensity);
-    for (let fy = Math.max(8, minY); fy <= Math.min(worldSize - 8, maxY); fy += step) {
-      for (let fx = Math.max(8, minX); fx <= Math.min(worldSize - 8, maxX); fx += step) {
-        const jx = fx + (sh(fx, fy + 17) - 0.5) * 11;
-        const jy = fy + (sh(fx + 31, fy) - 0.5) * 11;
-        if (!pointInPolygon(jx, jy, poly)) continue;
-        if (zoneKeep < 1 && sh(jx * 3 + zi, jy * 5) >= zoneKeep) continue;
-        if (!canPlaceTree(jx, jy, 10, false, true)) continue;
-        const roll = sh(jx + zi * 7, jy);
-        pushTree({
-          x: jx,
-          y: jy,
-          variant: roll < 0.25 ? 0 : roll < 0.5 ? 2 : roll < 0.66 ? 4 : roll < 0.82 ? 5 : roll < 0.93 ? 1 : 3,
-          flip: sh(jy, jx) > 0.5,
-          sizeTier: sh(jx * 2, jy * 2) > 0.4 ? 1 : 0,
-          tint: 0.86 + sh(jx, jy) * 0.16,
-        });
+    const densityMul = treeDensity > 1 ? 1 / Math.sqrt(treeDensity) : 1;
+    const rnd = (a: number, b: number) => sh(zi * 907 + a, b + zi * 29);
+    let theta = rnd(1, 7) * Math.PI * 2;
+    let r = 2.8 * densityMul;
+    for (let k = 0; k < 45000 && r <= maxR + 18; k++) {
+      const spiralT = Math.max(0, Math.min(1, 1 - r / Math.max(1, maxR)));
+      const baseStepAtR = (10.4 - 4.6 * Math.pow(spiralT, 0.75)) * densityMul;
+      const step = baseStepAtR * (0.74 + rnd(k, 31) * 0.52);
+      const jx = cx + Math.cos(theta) * r + (rnd(k, 37) - 0.5) * baseStepAtR * 0.72;
+      const jy = cy + Math.sin(theta) * r + (rnd(k, 41) - 0.5) * baseStepAtR * 0.72;
+      if (jx >= minX && jx <= maxX && jy >= minY && jy <= maxY && pointInPolygon(jx, jy, poly)) {
+        const edgeDist = distanceToPolyEdges(jx, jy, poly);
+        const centerT = Math.max(0, Math.min(1, edgeDist / maxEdgeDist));
+        const smoothT = Math.pow(centerT, 0.75);
+        const rimKeep = centerT < 0.14 ? 0.72 + 0.28 * (centerT / 0.14) : 1.0;
+        if ((zoneKeep >= 1 || rnd(k, 43) < zoneKeep) && (rimKeep >= 1 || rnd(k, 47) < rimKeep)) {
+          const localMinSpacing = (8.5 - 3.7 * smoothT) * densityMul;
+          if (canPlaceTree(jx, jy, localMinSpacing, false, true)) {
+            const vIdx = Math.min(2, Math.floor(rnd(k, 53) * 3));
+            pushTree({
+              x: jx,
+              y: jy,
+              variant: FOREST_ZONE_VARIANTS[vIdx],
+              flip: rnd(k, 59) > 0.5,
+              sizeTier: rnd(k, 61) < 0.46 + 0.28 * smoothT ? 1 : 0,
+              tint: (0.88 - 0.08 * smoothT) + rnd(k, 67) * 0.14,
+              inForestZone: true,
+              forestEdgeDist: edgeDist,
+            });
+          }
+        }
       }
+      const dTheta = step / Math.max(baseStepAtR * 0.5, r);
+      theta += dTheta;
+      r += baseStepAtR * (0.85 + rnd(k, 71) * 0.3) * (dTheta / (Math.PI * 2));
     }
   }
 
@@ -1088,6 +1341,7 @@ export function buildContinuousLandscape(
         const rad = 16 + Math.sqrt(sh(ri * 101 + ei * 53 + k, 73)) * 118;
         const tx = cx + Math.cos(ang) * rad;
         const ty = cy + Math.sin(ang) * rad;
+        if (findForestZoneEdgeDist(tx, ty) >= 0) continue;
         if (!canPlaceTree(tx, ty, 11, false, true)) continue;
         pushTree({
           x: tx,
@@ -1111,6 +1365,7 @@ export function buildContinuousLandscape(
     if (i % scatterProgressStep === 0) report(0.82 + 0.17 * (i / scatterAttempts));
     const sx = sh(i + 41, 211) * scatterSpan + scatterMargin;
     const sy = sh(i + 41, 307) * scatterSpan + scatterMargin;
+    if (findForestZoneEdgeDist(sx, sy) >= 0) continue;
     const ix = Math.max(0, Math.min(heightSize - 1, Math.floor((sx / worldSize) * (heightSize - 1))));
     const iy = Math.max(0, Math.min(heightSize - 1, Math.floor((sy / worldSize) * (heightSize - 1))));
     const mIdx = (iy * heightSize + ix) * 4;
@@ -1120,8 +1375,7 @@ export function buildContinuousLandscape(
     if (inTown) continue;
     const nearStruct = structures.some((st) => Math.hypot(st.x - sx, st.y - sy) < (st.type === 'rice_paddy' ? 42 : 28));
     if (nearStruct) continue;
-    const nearTree = trees.some((tr) => Math.hypot(tr.x - sx, tr.y - sy) < 12);
-    if (nearTree) continue;
+    if (hasTreeWithin(sx, sy, 12)) continue;
 
     const elev = heightmap[iy * heightSize + ix];
     const grassness = terrainMasks[mIdx + 3] / 255;

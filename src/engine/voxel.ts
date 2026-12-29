@@ -9522,9 +9522,14 @@ export function assetOwnsAtlasKey(slot: VoxelGameSlot, key: string): boolean {
   if (slot.kind === 'tree') {
     if (slot.variant >= 4) {
       // Ryan 27 Des: prefiks hi untuk varian 4..5 (sinkron atlas baru)
-      return key === `tree_hi${slot.variant}_breached` || key === `gshadow_tree_hi${slot.variant}_breached`;
+      const hi = `tree_hi${slot.variant}`;
+      return (
+        key === hi ||
+        key.startsWith(`${hi}_`) ||
+        key === `gshadow_${hi}` ||
+        key.startsWith(`gshadow_${hi}_`)
+      );
     }
-    if (key === 'tree_breached') return true;
     return [slot.variant, slot.variant + 4, slot.variant + 8, slot.variant + 12].some(
       (v) =>
         key === `tree_${v}` ||

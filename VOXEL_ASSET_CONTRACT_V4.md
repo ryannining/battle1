@@ -2,6 +2,8 @@
 
 Kontrak resmi untuk membuat tema aset **Battle2** dengan **format V4 mesh** (`forge-mesh-v4` / tema `battle2-theme-v4`, 45 aset generik registry). Kontrak terpisah untuk **data format Voxel** ada di [`VOXEL_ASSET_CONTRACT_VOXEL.md`](./VOXEL_ASSET_CONTRACT_VOXEL.md).
 
+Kontrak khusus **6 aset pohon flora** (`prop.flora.*`) beserta tool resminya (`scripts/tree-v4.mjs`) ada di [`TREE_ASSET_CONTRACT_V4.md`](./TREE_ASSET_CONTRACT_V4.md). Semua agen **WAJIB** memakai tool itu untuk membuat `prop.flora.*` (lihat §3.5).
+
 - Pilih **satu** format sesuai permintaan user; jangan mencampur data voxel dan V4 dalam satu tema. Jika user tidak menyebut format, pilih **V4**.
 - Kontrak ini hanya mengikat **format data, satuan meter, ukuran, orientasi, bone/rig, clip animasi, grounding, dan validasi**. Bentuk, siluet, proporsi bagian, detail, palet warna, tingkat kemiringan, dan gaya era **sepenuhnya ditentukan oleh agen berdasarkan prompt user/tema**.
 
@@ -24,6 +26,7 @@ Kontrak resmi untuk membuat tema aset **Battle2** dengan **format V4 mesh** (`fo
 - Mengimpor **hanya**:
   - `VOXEL_ASSET_REGISTRY`, `themeKindToGeneratorKind` dari `src/data/voxelAssetRegistry.ts`
   - Helper bersama V4: `scripts/v4/kit.ts` (`V4Kit`, `shade`, `mixHex`, `rng`, `material`, `steamPuffs`, `limbY`, dll.) dan `scripts/v4/contract.ts` (`CONTRACT_TARGET_M`, `measureV4Bounds`, `fitAndGround`, `v4IsFloating`).
+  - Tool resmi pohon: `scripts/tree-v4.mjs` (CLI atau import `generateV4Tree`, `TREE_PRESETS`, `makeEntry`, `fitAssetToTarget`) sesuai [`TREE_ASSET_CONTRACT_V4.md`](./TREE_ASSET_CONTRACT_V4.md).
 - Membuat helper khas tema di `scripts/<tema>-v4/` (boleh extend `V4Kit`), dan script generator di `scripts/gen-<tema>-v4.ts`.
 - Membaca `data/voxel-themes/_meta.json` dan file output tema Anda sendiri (atau file tema target jika user **secara eksplisit** meminta revisi).
 - Menjalankan tool engine (audit/render/parity/bake) tanpa membaca source code-nya.
@@ -80,6 +83,7 @@ Kontrak resmi untuk membuat tema aset **Battle2** dengan **format V4 mesh** (`fo
 - `category`: `character` untuk `char.*` & `support.field_medic`; `siege` untuk `siege.*`; `building` untuk `wall.*` & `structure.*`; `prop` untuk flora/fauna/scatter; `weapon`; `fx` untuk `fx.*`.
 - **Primitif yang didukung**: `box`, `beveledBox`, `taperedBox`, `ellipsoid`, `cylinder`, `cone`, `tube` (radius ujung wajib `>= 0.035 m`), `torus`, `lathe`, `extrude`, `blade`, `ribbon`, `frond`, `svgExtrude`, `svgSweep`, `svgRevolve`, `mirror`, `copy`, `array`.
 - **Opacity dither**: `opacity` (0..1; alias `density`/`dither`) untuk dither voxel deterministik.
+- **Kanopi pohon (`prop.flora.canopy` DAN semua part kanopi/daun pohon)**: WAJIB set `"opacity": 0.4` pada part kanopi/daun. Tanpa ini daun jadi padat dan pohon terlihat seperti lolipop (bola hijau mulus).
 
 ### 2.2 Hierarki Bone Standar & `partParents`
 
@@ -171,6 +175,7 @@ Bila ingin menentukan titik putar sendi secara presisi (disarankan untuk kavaler
 4. **Kebijakan grounding flora engine (`v4GroundPolicy`)**:
    - Engine menanam flora turun `0.2 m` dan membuang `bakeSettings.floraCropVox` lapisan bawah (default 2). Flora dengan `minY = 0` di JSON yang tampak sedikit tertanam saat voxelisasi adalah **normal**.
 5. **Primitif `tube`**: radius ujung `r >= 0.035 m` (mencegah segitiga degenerat/normal `NaN`).
+6. **Opacity kanopi pohon (anti-lolipop)**: semua part kanopi/daun pada pohon (minimal `prop.flora.canopy`) WAJIB set `"opacity": 0.4` (0.4, bukan 1.0). Opacity < 1 menyalakan dither sel deterministik di renderer V4 (`canopyNoise`) sehingga daun berlubang dan bercak, bukan bola hijau mulus berbentuk lolipop.
 
 ### 2.6 Tabel Target Meter (`CONTRACT_TARGET_M`)
 
@@ -259,7 +264,7 @@ Bila ingin menentukan titik putar sendi secara presisi (disarankan untuk kavaler
 | --- | --- | --- | --- | --- | --- |
 | `prop.flora.tall` | `tree:0` | `prop` / `vegetation` | `5.6 × 6.8 × 5.6` | `idle` | `minY ≈ 0`. |
 | `prop.flora.bloom` | `tree:1` | `prop` / `vegetation` | `5.6 × 6.8 × 5.6` | `idle` | `minY ≈ 0`. |
-| `prop.flora.canopy` | `tree:2` | `prop` / `vegetation` | `5.6 × 6.8 × 5.6` | `idle` | `minY ≈ 0`. |
+| `prop.flora.canopy` | `tree:2` | `prop` / `vegetation` | `5.6 × 6.8 × 5.6` | `idle` | `minY ≈ 0`. Semua part kanopi/daun WAJIB `"opacity": 0.4` (anti-lolipop). |
 | `prop.flora.dry` | `tree:3` | `prop` / `vegetation` | `5.6 × 6.0 × 5.6` | `idle` | `minY ≈ 0`. |
 | `prop.flora.spreading` | `tree:4` | `prop` / `vegetation` | `5.6 × 6.8 × 5.6` | `idle` | `minY ≈ 0`. |
 | `prop.flora.stalks` | `tree:5` | `prop` / `vegetation` | `4.8 × 6.4 × 4.8` | `idle` | `minY ≈ 0`. |

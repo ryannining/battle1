@@ -162,11 +162,12 @@ const DIFFICULTY_OPTIONS: { id: SkirmishDifficulty; label: string }[] = [
 // localStorage (~5MB). Cache hanya dipakai bila kunci konfigurasinya cocok
 // persis; kalau rusak/penuh, game tetap jalan (generate ulang, cache dilewati).
 // v2: rute jalan diubah (keluar gerbang lalu mengitari benteng) — cache lama dibuang.
-const MAP_CACHE_KEY = 'battle1_map_cache_v2';
+const MAP_CACHE_KEY = 'battle1_map_cache_v3';
 function mapConfigKey(cfg: {
   seed: string;
   biome: SkirmishBiome;
   lakeCount: number;
+  forestCount: number;
   battleTheme: BattleThemeId;
   playerSidePos: 'left' | 'right' | 'random';
   // factionId sengaja TIDAK masuk kunci: ia hanya mengubah label/warna pratinjau,
@@ -274,6 +275,7 @@ export default function App() {
   const [fortressTemplates, setFortressTemplates] = useState<FortressTemplate[]>(() => listFortressTemplates());
   const [biome, setBiome] = useState<SkirmishBiome>('river_valley');
   const [lakeCount, setLakeCount] = useState<number>(1);
+  const [forestCount, setForestCount] = useState<number>(1);
   const [seed, setSeed] = useState<string>('GUAN-208');
   // Kepadatan pohon 0..2 (slider 0..200%). Pratinjau di-debounce karena
   // buildContinuousLandscape ~1.3 dtk; battle memakai nilai akhir langsung.
@@ -503,6 +505,7 @@ export default function App() {
         seed,
         biome,
         lakeCount,
+        forestCount,
         battleTheme,
         playerSidePos,
         slots: battleSlots.map((sl) => ({
@@ -512,7 +515,7 @@ export default function App() {
         })),
         templateVersions: fortressTemplates.map((t) => `${t.id}@${t.updatedAt ?? 0}`).join(','),
       }),
-    [seed, biome, lakeCount, battleTheme, playerSidePos, battleSlots, fortressTemplates],
+    [seed, biome, lakeCount, forestCount, battleTheme, playerSidePos, battleSlots, fortressTemplates],
   );
   // Peta yang sedang dipakai: dari cache bila kuncinya cocok, kalau tidak
   // generate sekali lalu simpan ke cache. Ganti pengaturan di menu TIDAK
@@ -526,6 +529,7 @@ export default function App() {
       battleSlots,
       templatesById,
       lakeCount,
+      forestCount,
     });
     saveMapCache(pendingMapKey, fresh);
     return fresh;
@@ -544,6 +548,7 @@ export default function App() {
       seed: nextSeed,
       biome,
       lakeCount,
+      forestCount,
       battleTheme,
       playerSidePos,
       slots: battleSlots.map((sl) => ({
@@ -558,6 +563,7 @@ export default function App() {
       battleSlots,
       templatesById,
       lakeCount,
+      forestCount,
     });
     setCustomBattleMap(null);
     setImportedIslandName(null);
@@ -766,8 +772,41 @@ export default function App() {
       }
     }
 
-    // Draw ALL Fortress territories (2..4 fortresses on dynamic worldSize)
+    // Forest zones (impassable, dark green)
     const ws = landscape.worldSize;
+    if (landscape.forestZones?.length) {
+      for (const poly of landscape.forestZones) {
+        if (poly.length < 3) continue;
+        let cx = 0;
+        let cy = 0;
+        for (const p of poly) {
+          cx += p.x;
+          cy += p.y;
+        }
+        cx /= poly.length;
+        cy /= poly.length;
+        let maxR = 1;
+        for (const p of poly) maxR = Math.max(maxR, Math.hypot(p.x - cx, p.y - cy));
+        const gcx = (cx / ws) * w;
+        const gcy = (cy / ws) * h;
+        const grad = ctx.createRadialGradient(gcx, gcy, 0, gcx, gcy, maxR * (w / ws));
+        grad.addColorStop(0, '#041006F5');
+        grad.addColorStop(0.65, '#0C2A12E0');
+        grad.addColorStop(1, '#1E4620B3');
+        ctx.fillStyle = grad;
+        ctx.beginPath();
+        poly.forEach((p, i) => {
+          const px = (p.x / ws) * w;
+          const py = (p.y / ws) * h;
+          if (i === 0) ctx.moveTo(px, py);
+          else ctx.lineTo(px, py);
+        });
+        ctx.closePath();
+        ctx.fill();
+      }
+    }
+
+    // Draw ALL Fortress territories (2..4 fortresses on dynamic worldSize)
     const slotBySide = new Map(battleSlots.map((sl) => [sl.side, sl]));
     // Draw soft radial terrain blend preview around fortresses using a guest theme
     landscape.townBounds.forEach((tb, idx) => {
@@ -1559,6 +1598,22 @@ export default function App() {
 
                             <label className="flex items-center justify-between gap-3 text-xs text-[#D6C5AA]">
                               <span>
+                                {lang === 'id' ? 'Jumlah Hutan:' : 'Forests:'}{' '}
+                                <span className="font-mono-num text-[#59C48A]">{forestCount}</span>
+                              </span>
+                              <input
+                                type="range"
+                                min={0}
+                                max={6}
+                                step={1}
+                                value={forestCount}
+                                onChange={(e) => setForestCount(Number(e.target.value))}
+                                className="w-32 sm:w-40 accent-[#59C48A]"
+                              />
+                            </label>
+
+                            <label className="flex items-center justify-between gap-3 text-xs text-[#D6C5AA]">
+                              <span>
                                 {lang === 'id' ? 'Jumlah Pohon:' : 'Tree Density:'}{' '}
                                 <span className="font-mono-num text-[#F5DFAD]">{Math.round(treeDensity * 100)}%</span>
                               </span>
@@ -1615,6 +1670,7 @@ export default function App() {
                           battleSlots,
                           templatesById,
                           lakeCount,
+                          forestCount,
                         });
                         setCustomBattleMap(buildIslandSkirmishMap(island, base));
                         setImportedIslandName(island.name ?? 'pulau');

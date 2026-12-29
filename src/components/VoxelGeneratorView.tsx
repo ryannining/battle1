@@ -2424,10 +2424,36 @@ export function VoxelGeneratorView({ lang, onBack, initialThemeId, initialTab, o
       const atlasSize = typeof baseManifest.size === 'number' && baseManifest.size >= 512 ? baseManifest.size : 4096;
       const baseCanvas = await loadAtlasCanvasFromBlob(await imageRes.blob(), atlasSize);
       if (ctrl.signal.aborted) throw new DOMException('Bake aset dibatalkan.', 'AbortError');
+      // Aset yang sedang tampil di preview (current) dipakai kalau baris yang
+      // di-bake = slot preview — sama dengan preview WYSIWYG. Tanpa ini edit yang
+      // belum di-Apply ke Tema diabaikan dan atlas keluar identik (tidak berubah).
+      const useCurrentForThisAsset = canonicalSelectedSlot === registryId;
+      const existingEntry = library.find(
+        (e) => (resolveRegistryId(e.registryId) ?? e.registryId) === registryId,
+      );
+      const singleOverrides = useCurrentForThisAsset
+        ? [
+            ...library.filter((e) => (resolveRegistryId(e.registryId) ?? e.registryId) !== registryId),
+            {
+              ...(existingEntry ?? {
+                id: `${selectedThemeId}_${registryId}`,
+                at: Date.now(),
+                assetKind: 'prop' as const,
+              }),
+              registryId,
+              name: current.name ?? existingEntry?.name ?? registryId,
+              character: current,
+              themeId: selectedThemeId,
+            },
+          ]
+        : library;
+      console.info(
+        `[bake-single] mulai: theme=${selectedThemeId} aset=${registryId} sumber=${useCurrentForThisAsset ? 'preview/current' : 'library(theme)'} baseRects=${Object.keys(baseManifest.rects ?? {}).length} baseAssetsUpdatedAt=${baseManifest.assetsUpdatedAt ?? '-'} baseEntriesHash=${baseManifest.entriesHash ?? '-'}`,
+      );
       setAtlasBakeStatus(`bake · ${registryId}`);
       const single = await bakeDefaultThemeAtlas(
         1.0,
-        library,
+        singleOverrides,
         (done, total, id) => {
           setAtlasBakeStatus(`${done}/${total} · ${id}`);
         },
@@ -2443,19 +2469,45 @@ export function VoxelGeneratorView({ lang, onBack, initialThemeId, initialTab, o
         },
       );
       if (ctrl.signal.aborted) throw new DOMException('Bake aset dibatalkan.', 'AbortError');
+      const singleRectKeys = Object.keys(single.manifest.rects ?? {});
+      console.info(
+        `[bake-single] hasil bake aset: rects=${singleRectKeys.length} stats=${JSON.stringify(single.stats)} key=${JSON.stringify(singleRectKeys.slice(0, 12))}`,
+      );
       const merged = mergeSingleAssetAtlas({
         baseManifest,
         baseCanvas,
         single: { canvas: single.canvas, manifest: single.manifest },
         registryId,
       });
+      console.info(
+        `[bake-single] merge: replaced=${merged.replaced} added=${merged.added} totalRects=${Object.keys(merged.manifest.rects ?? {}).length} themeUpdatedAt=${merged.manifest.themeUpdatedAt ?? '-'} assetsUpdatedAt=${merged.manifest.assetsUpdatedAt ?? '-'}`,
+      );
       const webpDataUrl = merged.canvas.toDataURL('image/webp', 0.9);
-      await saveServerVoxelThemeAtlas(selectedThemeId, {
+      const savedAtlas = await saveServerVoxelThemeAtlas(selectedThemeId, {
         manifest: merged.manifest,
         webpDataUrl,
         activate: activeThemeId === selectedThemeId,
       });
+      console.info(
+        `[bake-single] PUT atlas ok: theme=${selectedThemeId} bytes=${savedAtlas.bytes} webpLen=${webpDataUrl.length}`,
+      );
       await refreshServerThemes(selectedThemeId);
+      try {
+        const verifyRes = await fetch(`/api/voxel-themes/${enc}/atlas.json`, { cache: 'no-store' });
+        const verifyMan = verifyRes.ok ? ((await verifyRes.json()) as ThemeAtlasManifest) : null;
+        const vRects = verifyMan?.rects ?? {};
+        const verifyDef = VOXEL_REGISTRY_BY_ID[registryId];
+        const verifySlot = verifyDef?.gameSlot;
+        const sampleKey =
+          verifySlot && verifySlot.kind === 'tree'
+            ? (verifySlot.variant >= 4 ? `tree_hi${verifySlot.variant}_0` : `tree_${verifySlot.variant}_0`)
+            : Object.keys(vRects).find((k) => k.startsWith('tree_')) ?? '';
+        console.info(
+          `[bake-single] verifikasi atlas server: ok=${verifyRes.ok} rects=${Object.keys(vRects).length} assetsUpdatedAt=${(verifyMan as unknown as { assetsUpdatedAt?: number })?.assetsUpdatedAt ?? '-'} entriesHash=${(verifyMan as unknown as { entriesHash?: string })?.entriesHash ?? '-'} sample=${sampleKey}:${JSON.stringify(vRects[sampleKey] ?? null)}`,
+        );
+      } catch (err) {
+        console.warn('[bake-single] verifikasi atlas gagal:', err);
+      }
       pushSystem(
         `${L('Bake 1 aset selesai', 'Single-asset bake done')}: ${registryId} → ${L('atlas tema', 'theme atlas')} "${selectedThemeName}" (${merged.added} ${L('rect baru', 'new rects')}, ${merged.replaced} ${L('rect lama diganti', 'old rects replaced')}, ${L('total', 'total')} ${Object.keys(merged.manifest.rects).length} rect, ${single.stats.baked} ${L('sheet dibake', 'sheets baked')}).`,
       );

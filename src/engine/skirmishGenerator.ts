@@ -73,6 +73,9 @@ export interface SkirmishGenerateOptions {
   lakeCount?: number;
   lakeRadius?: number;
   lakeDepth?: number;
+  /** Jumlah hutan prosedural berbentuk poligon acak (0..6). */
+  forestCount?: number;
+  forestRadius?: number;
 }
 
 const DEFAULT_SLOTS: BattleSlotSpec[] = [
@@ -574,45 +577,8 @@ export function generateSkirmishMap(
     points: riverPoints,
   });
 
-  // Helper to spawn lush forest_zone groves flanking river mouth/headwater banks at the map border
-  const addRiverEndForestGroves = (idPrefix: string, pt: { x: number; y: number }, flowDx: number, flowDy: number) => {
-    const len = Math.max(0.001, Math.hypot(flowDx, flowDy));
-    const ux = flowDx / len;
-    const uy = flowDy / len;
-    const nx = -uy;
-    const ny = ux;
-    const edgeX = Math.max(24, Math.min(worldSize - 24, pt.x));
-    const edgeY = Math.max(24, Math.min(worldSize - 24, pt.y));
-
-    for (const sideSign of [-1, 1]) {
-      const gx = Math.max(36, Math.min(worldSize - 36, edgeX - ux * 36 + nx * sideSign * (riverWidth + 52)));
-      const gy = Math.max(36, Math.min(worldSize - 36, edgeY - uy * 36 + ny * sideSign * (riverWidth + 52)));
-      // Keep groves well clear of fortresses & central approach roads
-      const nearFort = placedCenters.some((fc) => Math.hypot(gx - fc.x, gy - fc.y) < fc.radius + 135);
-      if (nearFort) continue;
-      const radX = 68 + rng() * 24;
-      const radY = 58 + rng() * 22;
-      const poly: SplinePoint[] = [];
-      for (let v = 0; v < 7; v++) {
-        const a = (v / 7) * Math.PI * 2;
-        const wob = 0.82 + rng() * 0.34;
-        poly.push({
-          x: Math.round(Math.max(4, Math.min(worldSize - 4, gx + Math.cos(a) * radX * wob))),
-          y: Math.round(Math.max(4, Math.min(worldSize - 4, gy + Math.sin(a) * radY * wob))),
-        });
-      }
-      splines.push({
-        id: `${idPrefix}_${sideSign > 0 ? 'a' : 'b'}`,
-        kind: 'forest_zone',
-        width: 24,
-        points: poly,
-      });
-    }
-  };
-
-  addRiverEndForestGroves('forest_river_head', riverPoints[0], -rDirX, -rDirY);
-  addRiverEndForestGroves('forest_river_tail', riverPoints[riverPoints.length - 1], rDirX, rDirY);
-
+  let tribTailPt: { x: number; y: number } | null = null;
+  let tribDir: { x: number; y: number } | null = null;
   // For 3+ factions in river_valley, add a secondary tributary arm extending cleanly to map border
   if (slots.length >= 3 && biome === 'river_valley') {
     const tribAng = perpAng + Math.PI * 0.5;
@@ -639,7 +605,8 @@ export function generateSkirmishMap(
       width: Math.round(riverWidth * 0.8),
       points: tribPts,
     });
-    addRiverEndForestGroves('forest_river_branch', tribPts[tribPts.length - 1], tDirX, tDirY);
+    tribTailPt = tribPts[tribPts.length - 1];
+    tribDir = { x: tDirX, y: tDirY };
   }
 
   // 5) Guaranteed Road Network Connecting Every Fortress to Central Hub & Enemy Fortresses
@@ -731,6 +698,80 @@ export function generateSkirmishMap(
     }
   }
 
+  // Helper to spawn lush forest_zone groves flanking river mouth/headwater banks at the map border
+  const isPointClearOfRiversAndRoads = (px: number, py: number): boolean => {
+    for (const s of splines) {
+      if (s.kind !== 'river' && s.kind !== 'road') continue;
+      const minClear = s.kind === 'river' ? s.width * 0.5 + 12 : (s.width ?? 20) * 0.5 + 14;
+      for (let i = 0; i < s.points.length - 1; i++) {
+        const a = s.points[i];
+        const b = s.points[i + 1];
+        if (segmentClearanceToPoint(a.x, a.y, b.x, b.y, px, py) < minClear) return false;
+      }
+    }
+    return true;
+  };
+  const addRiverEndForestGroves = (idPrefix: string, pt: { x: number; y: number }, flowDx: number, flowDy: number) => {
+    const len = Math.max(0.001, Math.hypot(flowDx, flowDy));
+    const ux = flowDx / len;
+    const uy = flowDy / len;
+    const nx = -uy;
+    const ny = ux;
+    const edgeX = Math.max(24, Math.min(worldSize - 24, pt.x));
+    const edgeY = Math.max(24, Math.min(worldSize - 24, pt.y));
+
+    for (const sideSign of [-1, 1]) {
+      const sizeScale = 0.68 + rng() * 1.28;
+      const baseRadX = (66 + rng() * 34) * sizeScale;
+      const baseRadY = (54 + rng() * 30) * sizeScale;
+      const sides = 6 + Math.floor(rng() * 5); // 6..10 sisi
+      const rotAng = rng() * Math.PI * 2;
+      const cosR = Math.cos(rotAng);
+      const sinR = Math.sin(rotAng);
+      const wobs = Array.from({ length: sides }, () => 0.74 + rng() * 0.44);
+
+      for (const shrink of [1.0, 0.78, 0.6]) {
+        const radX = baseRadX * shrink;
+        const radY = baseRadY * shrink;
+        const offsetOut = riverWidth * 0.6 + 34 + Math.max(radX, radY) * 0.62;
+        const gx = Math.max(36, Math.min(worldSize - 36, edgeX - ux * 36 + nx * sideSign * offsetOut));
+        const gy = Math.max(36, Math.min(worldSize - 36, edgeY - uy * 36 + ny * sideSign * offsetOut));
+        if (placedCenters.some((fc) => Math.hypot(gx - fc.x, gy - fc.y) < fc.radius + 115)) continue;
+        if (!isPointClearOfRiversAndRoads(gx, gy)) continue;
+
+        const poly: SplinePoint[] = [];
+        let ok = true;
+        for (let v = 0; v < sides; v++) {
+          const a = (v / sides) * Math.PI * 2;
+          const lx = Math.cos(a) * radX * wobs[v];
+          const ly = Math.sin(a) * radY * wobs[v];
+          const vx = Math.round(Math.max(4, Math.min(worldSize - 4, gx + lx * cosR - ly * sinR)));
+          const vy = Math.round(Math.max(4, Math.min(worldSize - 4, gy + lx * sinR + ly * cosR)));
+          if (placedCenters.some((fc) => Math.hypot(vx - fc.x, vy - fc.y) < fc.radius + 100) || !isPointClearOfRiversAndRoads(vx, vy)) {
+            ok = false;
+            break;
+          }
+          poly.push({ x: vx, y: vy });
+        }
+        if (ok) {
+          splines.push({
+            id: `${idPrefix}_${sideSign > 0 ? 'a' : 'b'}`,
+            kind: 'forest_zone',
+            width: 24,
+            points: poly,
+          });
+          break;
+        }
+      }
+    }
+  };
+
+  addRiverEndForestGroves('forest_river_head', riverPoints[0], -rDirX, -rDirY);
+  addRiverEndForestGroves('forest_river_tail', riverPoints[riverPoints.length - 1], rDirX, rDirY);
+  if (tribTailPt && tribDir) {
+    addRiverEndForestGroves('forest_river_branch', tribTailPt, tribDir.x, tribDir.y);
+  }
+
   const biomeLabel =
     biome === 'highland_pass'
       ? 'Highland Pass'
@@ -764,6 +805,8 @@ export function generateSkirmishMap(
       lakeCount: Math.max(0, Math.min(6, Math.round(opts.lakeCount ?? 0))),
       lakeRadius: Math.max(40, Math.min(200, opts.lakeRadius ?? 90)),
       lakeDepth: Math.max(4, Math.min(20, opts.lakeDepth ?? 12)),
+      forestCount: Math.max(0, Math.min(6, Math.round(opts.forestCount ?? 0))),
+      forestRadius: Math.max(40, Math.min(320, Math.round(opts.forestRadius ?? worldSize * 0.12))),
     },
   };
 }

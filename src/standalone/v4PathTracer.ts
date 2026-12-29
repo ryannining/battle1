@@ -111,17 +111,26 @@ interface BvhCacheEntry { key: string; bvh: BuiltWorldBvh; lastUse: number; }
 const bvhLRU: BvhCacheEntry[] = [];
 let bvhClock = 0;
 
-/** FNV-1a 32-bit atas bit mentah buffer posed (view Uint32Array — tanpa konversi). */
-function hashPosedBits(posed: Float32Array, vertCount: number): number {
-  let h = 0x811c9dc5 | 0;
+/** 64-bit mixed hash (2×32-bit dengan bit-shift) atas bit mentah buffer posed:
+ *  hindari FNV-1a murni karena bit tanda IEEE-754 (0x80000000) pada rotasi 180°
+ *  (x→-x, z→-z) saling meniadakan mod 2^32. */
+function hashPosedBits(posed: Float32Array, vertCount: number): string {
+  let h1 = 0x811c9dc5 | 0;
+  let h2 = 0x9e3779b9 | 0;
   const nFloats = Math.min(vertCount * 13, posed.length);
   const words = new Uint32Array(posed.buffer, posed.byteOffset, (nFloats * 4) >> 2);
   for (let i = 0; i < words.length; i++) {
-    h = (h ^ words[i]) | 0;
-    h = Math.imul(h, 0x01000193) | 0;
+    const w = words[i];
+    h1 = Math.imul((h1 ^ w) | 0, 0x85ebca6b) | 0;
+    h1 ^= h1 >>> 13;
+    h2 = Math.imul((h2 ^ w ^ i) | 0, 0xc2b2ae35) | 0;
+    h2 ^= h2 >>> 16;
   }
-  h = (h ^ vertCount) | 0;
-  return Math.imul(h, 0x01000193) | 0;
+  h1 = Math.imul((h1 ^ vertCount) | 0, 0x85ebca6b) | 0;
+  h1 ^= h1 >>> 16;
+  h2 = Math.imul((h2 ^ vertCount ^ h1) | 0, 0xc2b2ae35) | 0;
+  h2 ^= h2 >>> 13;
+  return `${(h1 >>> 0).toString(16)}_${(h2 >>> 0).toString(16)}`;
 }
 
 function bvhCacheGet(key: string): BuiltWorldBvh | null {
@@ -1318,7 +1327,7 @@ export class V4TrianglePathTracer {
   /** Scratch triData jalur legacy — dipakai ulang antar render (zero-GC). */
   private legacyTriScratch: Float32Array | null = null;
   /** Guard skip bufferData VBO: hash bit posed + vertCount terakhir. */
-  private lastPosedHash = 0;
+  private lastPosedHash = '';
   private lastPosedVerts = -1;
   private hasPosedUpload = false;
   /** State hasil trace terakhir untuk presentLayer() / presentDownsampled1x(). */

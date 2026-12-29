@@ -456,6 +456,10 @@ export interface TerrainGenOptions {
   lakeRadius?: number;
   /** Kedalaman galian danau/laut (unit, digali ke -nilai ini). Default 12 (-3,6 m). */
   lakeDepth?: number;
+  /** Jumlah hutan prosedural berbentuk poligon acak (0..6). Default 0. */
+  forestCount?: number;
+  /** Radius dasar hutan poligon (unit). Default 175. */
+  forestRadius?: number;
   /** Tepi peta = laut (mode pulau). Default false. */
   islandMode?: boolean;
   /** Lebar sabuk laut tepi peta (unit). Default 120. */
@@ -506,6 +510,8 @@ export const DEFAULT_TERRAIN_GEN: Required<TerrainGenOptions> = {
   lakeCount: 0,
   lakeRadius: 90,
   lakeDepth: 12,
+  forestCount: 0,
+  forestRadius: 175,
   islandMode: false,
   islandWidth: 120,
   archipelago: false,

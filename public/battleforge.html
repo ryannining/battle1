@@ -95,6 +95,9 @@
   #promptBox .pl{font-size:12px;color:#f8fafc;font-weight:500;margin-bottom:6px}
   #promptBox input{width:100%;background:#0f1218;border-color:#283040;font-size:12px;padding:6px 8px}
   #copyPanelBox{position:absolute;top:14px;left:50%;transform:translateX(-50%);z-index:20;width:360px;max-width:calc(100% - 24px);background:#161b24;border:1px solid rgba(229,154,60,.6);border-radius:8px;padding:12px 14px;box-shadow:0 10px 30px rgba(0,0,0,.5)}
+  #colorPickerBox{position:absolute;top:14px;left:50%;transform:translateX(-50%);z-index:22;width:250px;background:#161b24;border:1px solid rgba(229,154,60,.6);border-radius:8px;padding:10px 12px;box-shadow:0 10px 30px rgba(0,0,0,.5)}
+  #colorPickerBox .pl{font-size:12px;color:#f8fafc;font-weight:500;margin-bottom:6px}
+  #colorPickerBox input[type=color]{width:100%;height:34px;padding:2px;background:#0f1218;border:1px solid #283040;border-radius:6px;cursor:pointer}
   #hierPanel{position:absolute;top:124px;right:16px;z-index:12;width:340px;max-height:70%;display:none;flex-direction:column;background:rgba(20,24,32,.97);border:1px solid var(--border);border-radius:10px;overflow:hidden;box-shadow:0 10px 30px rgba(0,0,0,.5)}
   #hierPanel.open{display:flex}
   #hierPanel .hh{display:flex;align-items:center;gap:6px;padding:7px 10px;border-bottom:1px solid #1f2533;font-size:12px;font-weight:600}
@@ -215,6 +218,7 @@
     <div id="noticeHolder"></div>
     <div id="promptHolder"></div>
     <div id="copyPanelHolder"></div>
+    <div id="colorPickerHolder"></div>
     <div id="hierPanel"></div>
     <div id="dockWrap"></div>
   </div>
@@ -4484,9 +4488,14 @@ function compileAsset(asset, settings) {
     }
   };
 }
+function primitiveOpacityOf(rig, d) {
+  const raw = Number(rig?.asset?.primitives?.[d.primitiveIndex]?.opacity);
+  return Number.isFinite(raw) ? Math.max(0, Math.min(1, raw)) : 1;
+}
 function applyViewportDisplayMode(rig, mode) {
   rig.skeletonHelper.visible = mode === "rig";
   for (const d of rig.detailMeshes) {
+    const op = primitiveOpacityOf(rig, d);
     d.edgeLines.visible = mode === "gouraud_edges" && !d.isEmissive;
     if (mode === "parts") {
       d.mesh.material = d.partMat;
@@ -4494,10 +4503,16 @@ function applyViewportDisplayMode(rig, mode) {
       d.mesh.material = d.wireMat;
     } else {
       d.mesh.material = d.gouraudMat;
-      d.gouraudMat.transparent = mode === "rig";
-      d.gouraudMat.opacity = mode === "rig" ? 0.36 : 1;
-      d.gouraudMat.depthWrite = mode !== "rig";
+      d.gouraudMat.transparent = mode === "rig" || op < 0.999;
+      d.gouraudMat.opacity = (mode === "rig" ? 0.36 : 1) * op;
+      d.gouraudMat.depthWrite = mode !== "rig" && op >= 0.999;
     }
+    d.partMat.transparent = op < 0.999;
+    d.partMat.opacity = op;
+    d.partMat.depthWrite = op >= 0.999;
+    d.wireMat.transparent = op < 0.999;
+    d.wireMat.opacity = op;
+    d.wireMat.depthWrite = op >= 0.999;
   }
 }
 function applyIsolatedPart(rig, isolatedPart) {
@@ -5286,12 +5301,17 @@ function applyAnimationFrame(rig, animName, elapsedSec, externalCustomClip, opts
   const ghost = Boolean(opts?.ghostHidden);
   const parents = rig.asset.partParents;
   for (const d of rig.detailMeshes) {
+    const baseOp = primitiveOpacityOf(rig, d);
     const hidden = isPartEffectivelyHidden(d.partName, hiddenMap, parents);
     d.mesh.userData._hiddenInPose = hidden;
     d.mesh.visible = !hidden || ghost;
     if (hidden && ghost) {
       d.gouraudMat.transparent = true;
       d.gouraudMat.opacity = 0.2;
+      d.gouraudMat.depthWrite = false;
+    } else if (baseOp < 0.999) {
+      d.gouraudMat.transparent = true;
+      d.gouraudMat.opacity = baseOp;
       d.gouraudMat.depthWrite = false;
     } else {
       d.gouraudMat.transparent = false;
@@ -6562,7 +6582,10 @@ function computeV4Bbox(parts) {
   return {
     w: Math.max(0, maxX - minX),
     h: Math.max(0, maxY - minY),
-    d: Math.max(0, maxZ - minZ)
+    d: Math.max(0, maxZ - minZ),
+    cx: (minX + maxX) / 2,
+    cy: (minY + maxY) / 2,
+    cz: (minZ + maxZ) / 2
   };
 }
 function voxHeightOf(character) {
@@ -7502,6 +7525,88 @@ function rotatePrimitiveAt(asset, index, pivot, deltaQuat) {
   );
   return { ...asset, primitives };
 }
+function rotateAsset180Y(asset) {
+  if (!asset || !Array.isArray(asset.primitives) || asset.primitives.length === 0) return asset;
+  const bb = computeV4Bbox(asset.primitives);
+  const pivot = bb ? [bb.cx, 0, bb.cz] : [0, 0, 0];
+  const q = new THREE7.Quaternion(0, 1, 0, 0);
+  const primitives = asset.primitives.map((p) => rotatePrimitiveAroundPivot(p, q, pivot));
+  let next = { ...asset, primitives };
+  if (asset.bones && typeof asset.bones === "object") {
+    const bones = {};
+    for (const [name, b] of Object.entries(asset.bones)) {
+      if (b && Array.isArray(b.pivot) && b.pivot.length === 3 && b.pivot.every((v) => Number.isFinite(v))) {
+        const [x, y, z] = b.pivot;
+        bones[name] = { ...b, pivot: [round33(2 * pivot[0] - x), round33(y), round33(2 * pivot[2] - z)] };
+      } else {
+        bones[name] = b;
+      }
+    }
+    next = { ...next, bones };
+  }
+  return next;
+}
+function primitiveAnchorPoint(prim) {
+  const n8 = (v) => typeof v === "number" && Number.isFinite(v) ? v : 0;
+  const centroid = (arr) => {
+    let x = 0, y = 0, z = 0;
+    for (const pt of arr) { x += n8(pt?.x); y += n8(pt?.y); z += n8(pt?.z); }
+    return [x / arr.length, y / arr.length, z / arr.length];
+  };
+  if (Array.isArray(prim.points) && prim.points.length) return centroid(prim.points);
+  if (Array.isArray(prim.pathPoints) && prim.pathPoints.length) return centroid(prim.pathPoints);
+  if (typeof prim.cx === "number" || typeof prim.cy === "number" || typeof prim.cz === "number") {
+    return [n8(prim.cx), n8(prim.cy), n8(prim.cz)];
+  }
+  if (typeof prim.x === "number" || typeof prim.y === "number" || typeof prim.z === "number") {
+    return [n8(prim.x), n8(prim.y), n8(prim.z)];
+  }
+  if (typeof prim.x0 === "number" || typeof prim.y0 === "number" || typeof prim.z0 === "number" ||
+      typeof prim.x1 === "number" || typeof prim.y1 === "number" || typeof prim.z1 === "number") {
+    return [(n8(prim.x0) + n8(prim.x1)) * 0.5, (n8(prim.y0) + n8(prim.y1)) * 0.5, (n8(prim.z0) + n8(prim.z1)) * 0.5];
+  }
+  if (isVec3(prim.pos)) return [prim.pos[0], prim.pos[1], prim.pos[2]];
+  if (prim.transform && isVec3(prim.transform.pos)) return [prim.transform.pos[0], prim.transform.pos[1], prim.transform.pos[2]];
+  return [0, 0, 0];
+}
+function scalePrimitiveAroundPivot(prim, s, pivot) {
+  const [sx, sy, sz] = s;
+  if (Math.abs(sx - 1) < 1e-4 && Math.abs(sy - 1) < 1e-4 && Math.abs(sz - 1) < 1e-4) return prim;
+  const anchor = primitiveAnchorPoint(prim);
+  const scaledAnchor = [
+    pivot[0] + (anchor[0] - pivot[0]) * sx,
+    pivot[1] + (anchor[1] - pivot[1]) * sy,
+    pivot[2] + (anchor[2] - pivot[2]) * sz
+  ];
+  const dimScaled = applyGizmoDeltaToPrimitive(prim, {
+    mode: "scale", deltaPos: [0, 0, 0], deltaQuat: [0, 0, 0, 1], deltaScale: [sx, sy, sz]
+  });
+  return translatePrimitive(dimScaled, [
+    scaledAnchor[0] - anchor[0],
+    scaledAnchor[1] - anchor[1],
+    scaledAnchor[2] - anchor[2]
+  ]);
+}
+function scalePartPrimitives(asset, part, pivot, scale) {
+  const s = Array.isArray(scale) ? scale : [num3(scale, 1), num3(scale, 1), num3(scale, 1)];
+  if (Math.abs(s[0] - 1) < 1e-4 && Math.abs(s[1] - 1) < 1e-4 && Math.abs(s[2] - 1) < 1e-4) return asset;
+  let changed = false;
+  const primitives = asset.primitives.map((p) => {
+    if (p.part !== part) return p;
+    changed = true;
+    return scalePrimitiveAroundPivot(p, s, pivot);
+  });
+  return changed ? { ...asset, primitives } : asset;
+}
+function scalePrimitiveAt(asset, index, pivot, scale) {
+  if (index < 0 || index >= asset.primitives.length) return asset;
+  const s = Array.isArray(scale) ? scale : [num3(scale, 1), num3(scale, 1), num3(scale, 1)];
+  if (Math.abs(s[0] - 1) < 1e-4 && Math.abs(s[1] - 1) < 1e-4 && Math.abs(s[2] - 1) < 1e-4) return asset;
+  const primitives = asset.primitives.map(
+    (p, i) => i === index ? scalePrimitiveAroundPivot(p, s, pivot) : p
+  );
+  return { ...asset, primitives };
+}
 
 // src/lib/materializeMirror.ts
 var AXIS_INDEX = { x: 0, y: 1, z: 2 };
@@ -8396,9 +8501,13 @@ window.FORGE = {
   resolveForgeMirrorX,
   resolveHierarchyParent,
   rootParts,
+  rotateAsset180Y,
   rotatePartPrimitives,
   rotatePrimitiveAroundPivot,
   rotatePrimitiveAt,
+  scalePartPrimitives,
+  scalePrimitiveAroundPivot,
+  scalePrimitiveAt,
   secondsPerFrame,
   seedClipFromPreset,
   setPartHiddenAtClipFrame,
@@ -8593,8 +8702,8 @@ const vp = (() => {
   let camTransition = { active: false, pos: new THREE.Vector3(), target: new THREE.Vector3() };
   let simElapsed = 0, emissiveElapsed = 0, lastAnimKey = '';
   let gizmoDragging = false, justDraggedGizmo = false;
-  let dragStartAnchorPos = new THREE.Vector3(), dragSnapshots = [], dragVoxelScale = 1, dragPrimitiveIdx = null, dragActiveMode = 'translate';
-  let onPick = null, onDblPick = null;
+  let dragStartAnchorPos = new THREE.Vector3(), dragStartAnchorScale = new THREE.Vector3(1, 1, 1), dragSnapshots = [], dragVoxelScale = 1, dragPrimitiveIdx = null, dragActiveMode = 'translate';
+  let onPick = null, onDblPick = null, onMarqueeSel = null;
   const _ray = new THREE.Raycaster(), _ndc = new THREE.Vector2(), _box = new THREE.Box3(), _mb = new THREE.Box3();
   const _v = new THREE.Vector3(), _q = new THREE.Quaternion(), _qi = new THREE.Quaternion(), _s = new THREE.Vector3();
   const _mNeg = new THREE.Matrix4(), _mTr = new THREE.Matrix4(), _mDelta = new THREE.Matrix4(), _mWorld = new THREE.Matrix4(), _mLocal = new THREE.Matrix4();
@@ -8660,6 +8769,10 @@ const vp = (() => {
     gizmoAnchor = new THREE.Object3D(); scene.add(gizmoAnchor);
     tc = new TransformControls(camera, renderer.domElement);
     tc.setSize(0.75); tc.setSpace('world');
+    const updateRotateSnap = (e) => { tc.setRotationSnap(e.shiftKey ? Math.PI / 2 : null); };
+    window.addEventListener('keydown', updateRotateSnap);
+    window.addEventListener('keyup', updateRotateSnap);
+    window.addEventListener('blur', () => tc.setRotationSnap(null));
     gizmoHelper = tc.getHelper(); scene.add(gizmoHelper);
     tc.addEventListener('dragging-changed', onGizmoDraggingChanged);
     tc.addEventListener('change', onGizmoChange);
@@ -8667,6 +8780,39 @@ const vp = (() => {
     /* picking */
     let downX = 0, downY = 0, downTime = 0, valid = false, lastHover = 0;
     const pointers = new Set();
+    let marquee = null;
+    const marqueeEl = document.createElement('div');
+    marqueeEl.style.cssText = 'position:absolute;border:1px dashed #E59A3C;background:rgba(229,154,60,.14);pointer-events:none;display:none;z-index:5';
+    container.appendChild(marqueeEl);
+    function marqueePick(x0, y0, x1, y1) {
+      if (!rig) return [];
+      rig.rootGroup.updateMatrixWorld(true);
+      camera.updateMatrixWorld(true);
+      const rect = renderer.domElement.getBoundingClientRect();
+      const perPrim = new Map();
+      for (const d of rig.detailMeshes) {
+        if (!d.mesh.visible) continue;
+        if (d.originPrimitiveIndex !== undefined) continue;
+        const idx = d.primitiveIndex;
+        if (idx === null || idx === undefined || idx < 0) continue;
+        const pos = d.mesh.geometry?.attributes?.position;
+        if (!pos) continue;
+        let inside = true;
+        for (let i = 0; i < pos.count; i++) {
+          _v.fromBufferAttribute(pos, i).applyMatrix4(d.mesh.matrixWorld).project(camera);
+          if (_v.z < -1 || _v.z > 1) { inside = false; break; }
+          const sx = rect.left + (_v.x * 0.5 + 0.5) * rect.width;
+          const sy = rect.top + (-_v.y * 0.5 + 0.5) * rect.height;
+          if (sx < x0 || sx > x1 || sy < y0 || sy > y1) { inside = false; break; }
+        }
+        const prev = perPrim.get(idx);
+        perPrim.set(idx, prev === undefined ? inside : (prev && inside));
+      }
+      const out = [];
+      for (const [idx, inside] of perPrim) if (inside) out.push(idx);
+      out.sort((a2, b2) => a2 - b2);
+      return out;
+    }
     const clickable = () => {
       const out = [];
       if (rig) for (const d of rig.detailMeshes) if (d.mesh.visible) out.push(d.mesh);
@@ -8681,10 +8827,30 @@ const vp = (() => {
       pointers.add(e.pointerId);
       if (e.button !== 0 || tc.axis !== null || gizmoDragging) { valid = false; return; }
       if (pointers.size > 1) { valid = false; return; }
+      if (S.moveMode && S.movePerObject && e.shiftKey) {
+        const r = container.getBoundingClientRect();
+        marquee = { startX: e.clientX, startY: e.clientY, left: r.left, top: r.top, active: false };
+        marqueeEl.style.display = 'none';
+        controls.enabled = false;
+        valid = false;
+        return;
+      }
       downX = e.clientX; downY = e.clientY; downTime = performance.now(); valid = true;
     });
     renderer.domElement.addEventListener('pointerup', (e) => {
       const single = pointers.size <= 1; pointers.delete(e.pointerId);
+      if (marquee) {
+        const mq = marquee; marquee = null;
+        marqueeEl.style.display = 'none';
+        controls.enabled = true;
+        valid = false;
+        if (e.button !== 0) return;
+        const x0 = Math.min(mq.startX, e.clientX), x1 = Math.max(mq.startX, e.clientX);
+        const y0 = Math.min(mq.startY, e.clientY), y1 = Math.max(mq.startY, e.clientY);
+        const picked = (x1 - x0) < 6 && (y1 - y0) < 6 ? [] : marqueePick(x0, y0, x1, y1);
+        if (onMarqueeSel) onMarqueeSel(picked);
+        return;
+      }
       if (!valid || e.button !== 0 || justDraggedGizmo || gizmoDragging || !single) { valid = false; return; }
       valid = false;
       if (Math.hypot(e.clientX - downX, e.clientY - downY) > 5 || performance.now() - downTime > 1000) return;
@@ -8695,10 +8861,26 @@ const vp = (() => {
       onPick(info ?? null);
     });
     renderer.domElement.addEventListener('pointermove', (e) => {
+      if (marquee) {
+        const dx = e.clientX - marquee.startX, dy = e.clientY - marquee.startY;
+        if (!marquee.active && Math.hypot(dx, dy) > 6) marquee.active = true;
+        if (marquee.active) {
+          marqueeEl.style.display = 'block';
+          marqueeEl.style.left = (Math.min(marquee.startX, e.clientX) - marquee.left) + 'px';
+          marqueeEl.style.top = (Math.min(marquee.startY, e.clientY) - marquee.top) + 'px';
+          marqueeEl.style.width = Math.abs(dx) + 'px';
+          marqueeEl.style.height = Math.abs(dy) + 'px';
+        }
+        return;
+      }
       if (gizmoDragging || tc.axis !== null || e.buttons !== 0) { renderer.domElement.style.cursor = 'grabbing'; return; }
       const now = performance.now(); if (now - lastHover < 65) return; lastHover = now;
       setNdc(e); _ray.setFromCamera(_ndc, camera);
       renderer.domElement.style.cursor = _ray.intersectObjects(clickable(), false).length ? 'pointer' : 'grab';
+    });
+    renderer.domElement.addEventListener('pointercancel', () => {
+      if (!marquee) return;
+      marquee = null; marqueeEl.style.display = 'none'; controls.enabled = true; valid = false;
     });
     renderer.domElement.addEventListener('dblclick', (e) => {
       if (gizmoDragging || tc.axis !== null || !onDblPick) return;
@@ -8790,8 +8972,16 @@ const vp = (() => {
     _box.makeEmpty();
     rig.rootGroup.updateMatrixWorld(true);
     let found = false;
-    for (const d of rig.detailMeshes) {
-      if (d.primitiveIndex === primIdx) { _mb.setFromObject(d.mesh); if (!_mb.isEmpty()) { _box.union(_mb); found = true; } }
+    if (S.moveMode && S.movePerObject && S.moveObjectSelection.length) {
+      const sel = new Set(S.moveObjectSelection);
+      for (const d of rig.detailMeshes) {
+        if (d.originPrimitiveIndex !== undefined || !sel.has(d.primitiveIndex)) continue;
+        _mb.setFromObject(d.mesh); if (!_mb.isEmpty()) { _box.union(_mb); found = true; }
+      }
+    } else {
+      for (const d of rig.detailMeshes) {
+        if (d.primitiveIndex === primIdx) { _mb.setFromObject(d.mesh); if (!_mb.isEmpty()) { _box.union(_mb); found = true; } }
+      }
     }
     if (found && !_box.isEmpty()) { _box.getCenter(out); return true; }
     out.set(0, 0.5, 0); return false;
@@ -8894,6 +9084,7 @@ const vp = (() => {
     if (dragging) {
       justDraggedGizmo = true; camTransition.active = false;
       dragStartAnchorPos.copy(gizmoAnchor.position);
+      dragStartAnchorScale.copy(gizmoAnchor.scale);
       dragActiveMode = vs.gizmoMode; dragPrimitiveIdx = vs.selectedPrimitiveIndex; dragSnapshots = [];
       if (rig && dragPrimitiveIdx !== null) {
         dragVoxelScale = rig.asset.voxelScale > 0 ? rig.asset.voxelScale : 1;
@@ -8905,7 +9096,12 @@ const vp = (() => {
           const parentWorldQuat = new THREE.Quaternion(); parent.getWorldQuaternion(parentWorldQuat);
           dragSnapshots.push({ mesh: d.mesh, startPos: d.mesh.position.clone(), startQuat: d.mesh.quaternion.clone(), startScale: d.mesh.scale.clone(), startWorldMat: d.mesh.matrixWorld.clone(), parentWorldInv, parentWorldQuat });
         };
-        for (const d of rig.detailMeshes) if (d.primitiveIndex === dragPrimitiveIdx) snapMesh(d);
+        if (S.moveMode && S.movePerObject) {
+          const sel = new Set(S.moveObjectSelection.length ? S.moveObjectSelection : [dragPrimitiveIdx]);
+          for (const d of rig.detailMeshes) if (d.originPrimitiveIndex === undefined && sel.has(d.primitiveIndex)) snapMesh(d);
+        } else {
+          for (const d of rig.detailMeshes) if (d.primitiveIndex === dragPrimitiveIdx) snapMesh(d);
+        }
         if (!(S.moveMode && S.movePerObject) && dragSnapshots.length > 0) {
           const primaryBone = dragSnapshots[0].mesh.parent;
           if (primaryBone) {
@@ -8926,7 +9122,11 @@ const vp = (() => {
       const endLocal = rigLocal.rootGroup.worldToLocal(gizmoAnchor.position.clone()).multiplyScalar(invScale);
       const rootQ = new THREE.Quaternion(); rigLocal.rootGroup.getWorldQuaternion(rootQ);
       const qLocal = rootQ.clone().invert().multiply(gizmoAnchor.quaternion).multiply(rootQ).normalize();
-      const delta = { mode: dragActiveMode, deltaPos: [endLocal.x - startLocal.x, endLocal.y - startLocal.y, endLocal.z - startLocal.z], deltaQuat: [qLocal.x, qLocal.y, qLocal.z, qLocal.w], deltaScale: [1, 1, 1] };
+      const endS = gizmoAnchor.scale;
+      const deltaScale = dragActiveMode === 'scale'
+        ? [endS.x / (dragStartAnchorScale.x || 1), endS.y / (dragStartAnchorScale.y || 1), endS.z / (dragStartAnchorScale.z || 1)]
+        : [1, 1, 1];
+      const delta = { mode: dragActiveMode, deltaPos: [endLocal.x - startLocal.x, endLocal.y - startLocal.y, endLocal.z - startLocal.z], deltaQuat: [qLocal.x, qLocal.y, qLocal.z, qLocal.w], deltaScale };
       const pivot = [startLocal.x, startLocal.y, startLocal.z];
       const idx = dragPrimitiveIdx;
       for (const snap of dragSnapshots) { snap.mesh.position.copy(snap.startPos); snap.mesh.quaternion.copy(snap.startQuat); snap.mesh.scale.copy(snap.startScale); }
@@ -8989,7 +9189,7 @@ const vp = (() => {
     syncSelection() { applySelection(); },
     focusPart,
     setCameraPreset,
-    setHandlers(pick, dbl) { onPick = pick; onDblPick = dbl; },
+    setHandlers(pick, dbl, marquee) { onPick = pick; onDblPick = dbl; onMarqueeSel = marquee ?? null; },
   };
 })();
 
@@ -9130,10 +9330,17 @@ function renderDock() {
   }).join('');
 
   const modeBtns = `
-    <button class="btn ${S.moveMode ? 'on' : ''}" id="btnMoveMode" title="Pindah Part: geser/putar posisi rest part. R putar, T geser, Esc keluar">Pindah Part</button>
+    <button class="btn ${S.moveMode ? 'on' : ''}" id="btnMoveMode" title="Pindah Part: geser/putar/scale posisi rest part. T geser, R putar, S scale, C colorpicker, Esc keluar">Pindah Part</button>
     ${S.moveMode ? `
       <button class="btn ${S.moveFocusPart ? 'on' : ''}" id="btnFocusPart" title="Fokus Part: redupkan part lain + arahkan kamera">Fokus</button>
       <button class="btn ${S.movePerObject ? 'on' : ''}" id="btnPerObject" title="Per Objek: klik objek di viewport (bisa banyak)">Per Objek${S.movePerObject && S.moveObjectSelection.length ? ` (${S.moveObjectSelection.length})` : ''}</button>
+      <div class="seg" style="display:inline-flex">
+        <button class="${S.gizmoMode === 'translate' ? 'on' : ''}" data-gizmo="translate" title="Geser [T]">Geser</button>
+        <button class="${S.gizmoMode === 'rotate' ? 'on' : ''}" data-gizmo="rotate" title="Putar [R]">Putar</button>
+        <button class="${S.gizmoMode === 'scale' ? 'on' : ''}" data-gizmo="scale" title="Scale [S]">Scale</button>
+      </div>
+      <button class="btn" id="btnColorPicker" title="Tampilkan colorpicker untuk objek/part terpilih [C]">🎨 Warna</button>
+      <button class="btn" id="btnFlip180" title="Balik arah seluruh objek 180° (putar semua part + pivot tulang pada sumbu Y)">↻ 180°</button>
       ${S.movePerObject && S.moveObjectSelection.length ? `
         <button class="btn ${S.moveObjectSelection.every((i) => a.primitives[i]?.emissive === true) ? 'on' : 'warn'}" id="btnSetEmissive" title="Set Emisif per objek">Set Emisif</button>
         <button class="btn" id="btnMovePartPrompt" title="Pindah objek terpilih ke part ini/baru">Pindah Part…</button>` : ''}` : ''}
@@ -9228,9 +9435,11 @@ function renderDock() {
   bind('btnGrounded', () => App.grounded());
   bind('btnApply', () => App.applyAsset(sel?.meta.entryId ?? null));
   bind('btnMoveMode', () => App.toggleMoveMode());
+  bind('btnFlip180', () => App.flipAsset180());
   bind('btnFocusPart', () => { S.moveFocusPart = !S.moveFocusPart; renderAll(); if (S.moveFocusPart && selPart()) vp.focusPart(selPart()); });
   bind('btnPerObject', () => { S.movePerObject = !S.movePerObject; if (!S.movePerObject) S.moveObjectSelection = []; renderAll(); });
   bind('btnSetEmissive', () => App.setSelectedEmissive(S.moveObjectSelection));
+  bind('btnColorPicker', () => App.openColorPicker());
   bind('btnMovePartPrompt', () => {
     const first = a.primitives[S.moveObjectSelection[0]];
     S.namePrompt = { mode: 'movePart' }; S.namePromptDraft = first?.part ?? ''; renderPrompt();
@@ -9275,6 +9484,12 @@ function renderHierarchy() {
   const sel = selPart();
   const sug = S.autoSuggestions;
   const hiddenMap = fxHiddenAtFrame();
+  const partOpacityOf = (name) => {
+    const rows = a.primitives.filter((p) => p.part === name);
+    if (!rows.length) return 1;
+    const raw = Number(rows[0].opacity ?? 1);
+    return Number.isFinite(raw) ? Math.max(0, Math.min(1, raw)) : 1;
+  };
 
   const rowHtml = (name, depth) => {
     const row = byName.get(name); if (!row) return '';
@@ -9282,12 +9497,13 @@ function renderHierarchy() {
     const isSel = sel === name; const isRoot = !partParents[name];
     const selfHid = hiddenMap[name] === true;
     const effHid = F.isPartEffectivelyHidden ? F.isPartEffectivelyHidden(name, hiddenMap, partParents) : selfHid;
+    const opPct = Math.round(partOpacityOf(name) * 100);
     return `<div class="hrow ${isSel ? 'sel' : ''} ${effHid ? 'isHid' : ''}" draggable="true" data-part="${esc(name)}" style="margin-left:${depth * 12}px" title="Part &quot;${esc(name)}&quot;${partParents[name] ? ` — induk: ${esc(partParents[name])}` : ' — akar'}${effHid ? ' (tersembunyi di frame ini)' : ''}">
       <span style="color:#556074">⋮⋮</span>
       <span class="nm trunc ${isRoot ? 'b' : ''}">${esc(name)}</span>
       ${isRoot ? '<span class="hroot">akar</span>' : ''}
       <span class="cnt mono">${row.count}</span>
-      <button class="eyeBtn ${selfHid ? 'off' : ''}" data-togglehid="${esc(name)}" title="${selfHid ? 'Tampilkan part di frame ini' : 'Sembunyikan part di frame ini'}">${selfHid ? '🚫' : effHid ? '◌' : '👁'}</button>
+      <button class="eyeBtn ${opPct < 100 ? 'off' : ''}" data-opacity="${esc(name)}" title="Atur opacity part &quot;${esc(name)}&quot; (sekarang ${opPct}%)">◐ ${opPct}%</button>
     </div>` + kids.map((k) => rowHtml(k, depth + 1)).join('');
   };
 
@@ -9311,6 +9527,15 @@ function renderHierarchy() {
             </div>
           </div>
         </div>`) : ''}
+    ${S.opacityEdit ? (() => {
+      const pct = Math.round(partOpacityOf(S.opacityEdit) * 100);
+      return `<div id="opacityBox" style="padding:7px 10px;border-bottom:1px solid #1f2533;display:flex;align-items:center;gap:6px;font-size:11px">
+        <span class="trunc" style="max-width:86px">Opacity <b>${esc(S.opacityEdit)}</b></span>
+        <input id="opacityRange" type="range" min="0" max="100" step="1" value="${pct}" style="flex:1;min-width:0">
+        <span id="opacityVal" class="mono" style="width:34px;text-align:right">${pct}%</span>
+        <button class="btn" id="opacityReset" style="padding:1px 5px;font-size:10px">100%</button>
+      </div>`;
+    })() : ''}
     <div id="hierBody">
       <div class="hrow" id="hRootZone" style="justify-content:center;border:1px dashed #2c3546;color:var(--dim);font-size:11px">Seret part ke sini untuk melepas induk (jadi akar)</div>
       <div style="height:6px"></div>
@@ -9323,7 +9548,7 @@ function renderHierarchy() {
       ${S.splitMode && S.splitSelection.length ? `<button class="btn primary" id="hSplitGo">Pisahkan jadi part baru (${S.splitSelection.length})</button>` : ''}
     </div>
     ${S.splitMode ? `<div style="padding:0 10px 6px"><div class="warnBox" style="margin:0">Pisah Part: klik primitif di viewport (${S.splitSelection.length} dipilih) — klik lagi untuk batal</div></div>` : ''}
-    <div id="hierHint">Klik 👁 untuk sembunyi/tampil part di F${S.editFrame}. Seret part ke part lain = jadi anak. Klik baris = pilih part.</div>`;
+    <div id="hierHint">Klik tombol ◐ % untuk atur opacity part. Seret part ke part lain = jadi anak. Klik baris = pilih part.</div>`;
 
   panel.querySelector('#hClose').onclick = () => { S.hierarchyOpen = false; renderAll(); };
   panel.querySelector('#hAuto').onclick = () => App.autoHierarchy();
@@ -9332,7 +9557,14 @@ function renderHierarchy() {
   if (q('#hSugCancel')) q('#hSugCancel').onclick = () => { S.autoSuggestions = null; renderHierarchy(); };
   if (q('#hSugClose')) q('#hSugClose').onclick = () => { S.autoSuggestions = null; renderHierarchy(); };
   panel.querySelectorAll('[data-rmSug]').forEach((b) => { b.onclick = () => { S.autoSuggestions = (S.autoSuggestions ?? []).filter((s) => s.child !== b.dataset.rmsug); renderHierarchy(); }; });
-  panel.querySelectorAll('[data-togglehid]').forEach((b) => { b.onclick = (e) => { e.stopPropagation(); App.togglePartHidden(b.dataset.togglehid); }; });
+  panel.querySelectorAll('[data-opacity]').forEach((b) => { b.onclick = (e) => { e.stopPropagation(); S.opacityEdit = S.opacityEdit === b.dataset.opacity ? null : b.dataset.opacity; renderHierarchy(); }; });
+  const opRange = panel.querySelector('#opacityRange');
+  if (opRange) {
+    opRange.oninput = () => { const lbl = panel.querySelector('#opacityVal'); if (lbl) lbl.textContent = `${Number(opRange.value)}%`; };
+    opRange.onchange = () => { if (S.opacityEdit) App.setPartOpacity(S.opacityEdit, Number(opRange.value) / 100); };
+  }
+  const opReset = panel.querySelector('#opacityReset');
+  if (opReset) opReset.onclick = () => { if (S.opacityEdit) App.setPartOpacity(S.opacityEdit, 1); };
   q('#hEdit').onclick = () => { if (!sel) return; S.namePrompt = { mode: 'renamePart', part: sel }; S.namePromptDraft = sel; renderPrompt(); };
   q('#hDetach').onclick = () => { if (sel) App.setParent(sel, null); };
   q('#hSplit').onclick = () => App.toggleSplitMode();
@@ -9374,6 +9606,42 @@ function promptSave() {
   if (p.mode === 'movePart') return App.moveSelectedToPart(S.namePromptDraft);
   if (p.mode === 'renameClip') { App.renameClip(p.clipId, S.namePromptDraft); return true; }
   return App.splitPart(S.namePromptDraft);
+}
+function colorTargetIndices(a) {
+  if (!a) return [];
+  const valid = (i) => i >= 0 && i < a.primitives.length;
+  if (S.moveMode && S.movePerObject && S.moveObjectSelection.length) return S.moveObjectSelection.filter(valid);
+  const part = selPart();
+  if (part) {
+    const idx = a.primitives.map((p, i) => (p.part === part ? i : -1)).filter(valid);
+    if (idx.length) return idx;
+  }
+  if (S.selectedPrimitive && S.selectedPrimitive.assetId === a.id && valid(S.selectedPrimitive.primitiveIndex)) {
+    return [S.selectedPrimitive.primitiveIndex];
+  }
+  return [];
+}
+function renderColorPicker() {
+  const h = $('colorPickerHolder'); const cp = S.colorPicker;
+  if (!h) return;
+  if (!cp) { h.innerHTML = ''; return; }
+  const a = activeAsset();
+  const indices = colorTargetIndices(a);
+  if (!a || !indices.length) { S.colorPicker = null; h.innerHTML = ''; return; }
+  const color = /^#[0-9a-f]{6}$/i.test(cp.color || '') ? cp.color : '#ffffff';
+  const label = cp.label || (a.primitives[indices[0]]?.part ?? 'objek');
+  h.innerHTML = `<div id="colorPickerBox">
+    <div class="pl">Warna: <b>${esc(label)}</b> (${indices.length} objek)</div>
+    <input id="cpInput" type="color" value="${color}">
+    <div class="row" style="justify-content:space-between;margin-top:6px">
+      <span id="cpHex" class="mono" style="font-size:11px;color:#9aa6b8">${esc(color)}</span>
+      <button class="btn" id="cpClose" style="padding:2px 8px">Tutup</button>
+    </div>
+  </div>`;
+  const inp = $('cpInput');
+  inp.oninput = () => { cp.color = inp.value; const hx = $('cpHex'); if (hx) hx.textContent = inp.value; };
+  inp.onchange = () => { App.setPrimitiveColor(colorTargetIndices(activeAsset()), inp.value); };
+  $('cpClose').onclick = () => { S.colorPicker = null; renderColorPicker(); };
 }
 function renderCopyPanel() {
   const h = $('copyPanelHolder');
@@ -9653,14 +9921,13 @@ function renderAll() {
   else if (S.editFrame >= maxF) S.editFrame = maxF - 1;
   S.loadedEntryId = loadedThemeEntry()?.meta.entryId ?? null;
   renderThemeSelect(); renderCatFilters(); renderEntryList(); renderAssetInfo();
-  renderPoseEditor(); renderJson(); renderDock(); renderHierarchy(); renderPrompt(); renderCopyPanel();
+  renderPoseEditor(); renderJson(); renderDock(); renderHierarchy(); renderPrompt(); renderColorPicker(); renderCopyPanel();
   renderFloatBtns(); renderNotice();
   if (a) {
     const prevAsset = vp.currentAssetRef?.();
     vp.setAsset(a);
     vp.syncSelection();
     if (prevAsset !== a) { lastMetrics = null; updateTitleMetrics(null); }
-    if (S.moveMode && S.moveFocusPart && selPart()) vp.focusPart(selPart());
   } else updateTitleMetrics(null);
 }
 
@@ -9671,9 +9938,21 @@ const App = {
   loadEntry(entry) {
     if (!entry.asset) { toast('Aset ini hanya referensi registry — belum ada data V4 untuk diedit.'); return; }
     pushUndo();
-    if (!S.assets.some((a) => a.id === entry.asset.id)) S.assets = [entry.asset, ...S.assets];
-    setActiveAsset(entry.asset.id);
+    const fresh = clone(entry.asset);
+    if (S.assets.some((a) => a.id === fresh.id)) S.assets = S.assets.map((a) => (a.id === fresh.id ? fresh : a));
+    else S.assets = [fresh, ...S.assets];
+    setActiveAsset(fresh.id);
     S.selectedEntryId = entry.meta.entryId;
+    toast(`Aset "${fresh.nameId ?? entry.meta.entryId}" dimuat ulang dari tema asli — edit yang belum diterapkan dibatalkan.`);
+    renderAll();
+  },
+  flipAsset180() {
+    const a = activeAsset();
+    if (!a || !Array.isArray(a.primitives) || a.primitives.length === 0) { toast('Tidak ada objek untuk diputar balik.'); return; }
+    pushUndo();
+    const flipped = F.rotateAsset180Y(a);
+    S.assets = S.assets.map((x) => (x.id === a.id ? flipped : x));
+    toast('Seluruh objek diputar balik 180° — Terapkan untuk masuk draft.');
     renderAll();
   },
   selectTheme(id) {
@@ -9774,10 +10053,27 @@ const App = {
       if (!info) { S.moveObjectSelection = []; S.selectedPrimitive = null; renderAll(); return; }
       if (info.originPrimitiveIndex !== undefined) { toast('Itu salinan hasil mirror/copy — klik primitif aslinya.'); return; }
       const idx = info.primitiveIndex;
-      S.moveObjectSelection = S.moveObjectSelection.includes(idx) ? S.moveObjectSelection.filter((i) => i !== idx) : [...S.moveObjectSelection, idx];
-      S.selectedPrimitive = info; renderAll(); return;
+      const next = S.moveObjectSelection.includes(idx) ? S.moveObjectSelection.filter((i) => i !== idx) : [...S.moveObjectSelection, idx];
+      S.moveObjectSelection = next;
+      const a = activeAsset();
+      const lastIdx = next.length ? next[next.length - 1] : null;
+      const lp = lastIdx !== null ? a?.primitives[lastIdx] : null;
+      S.selectedPrimitive = lp ? { assetId: a.id, primitiveIndex: lastIdx, part: lp.part, kind: lp.kind, id: lp.id } : null;
+      renderAll(); return;
     }
     S.selectedPrimitive = info; renderAll();
+  },
+  selectFromMarquee(indices) {
+    if (!(S.moveMode && S.movePerObject)) return;
+    const a = activeAsset(); if (!a) return;
+    const list = Array.isArray(indices) ? indices.filter((i) => i >= 0 && i < a.primitives.length) : [];
+    S.moveObjectSelection = list;
+    if (list.length) {
+      const idx = list[list.length - 1]; const p = a.primitives[idx];
+      S.selectedPrimitive = { assetId: a.id, primitiveIndex: idx, part: p.part, kind: p.kind, id: p.id };
+      toast(`${list.length} objek dipilih lewat kotak`);
+    } else S.selectedPrimitive = null;
+    renderAll();
   },
   selectPrimitiveIndex(index) {
     const a = activeAsset(); if (!a) return;
@@ -9785,6 +10081,27 @@ const App = {
     const p = a.primitives[index];
     const sketchId = p.kind === 'svgExtrude' || p.kind === 'svgRevolve' ? p.sketchId : p.kind === 'svgSweep' ? (p.profileId || p.pathSketchId) : undefined;
     S.selectedPrimitive = { assetId: a.id, primitiveIndex: index, part: p.part, kind: p.kind, id: p.id, sketchId };
+    renderAll();
+  },
+
+  openColorPicker() {
+    const a = activeAsset(); const indices = colorTargetIndices(a);
+    if (!a || !indices.length) { toast('Pilih dulu objek/part untuk colorpicker (C).'); return; }
+    const first = a.primitives[indices[0]];
+    S.colorPicker = {
+      color: /^#[0-9a-f]{6}$/i.test(first?.color || '') ? first.color : '#ffffff',
+      label: first?.part ?? 'objek'
+    };
+    renderColorPicker();
+  },
+  setPrimitiveColor(indices, hex) {
+    const a = activeAsset(); if (!a || !Array.isArray(indices) || !indices.length) return;
+    if (!/^#[0-9a-f]{6}$/i.test(hex || '')) return;
+    const set = new Set(indices);
+    pushUndo();
+    updateAssets((x) => ({ ...x, primitives: x.primitives.map((p, i) => (set.has(i) ? { ...p, color: hex } : p)) }));
+    if (S.colorPicker) S.colorPicker.color = hex;
+    toast(`Warna ${indices.length} objek diubah ke ${hex} — Terapkan untuk masuk draft`);
     renderAll();
   },
 
@@ -10132,6 +10449,23 @@ const App = {
     const hiddenNow = fxHiddenAtFrame()[part] === true;
     App.setPartHidden(part, !hiddenNow);
   },
+  setPartOpacity(part, value) {
+    const a = activeAsset(); if (!a || !part) return;
+    const n = Number(value);
+    const op = Number.isFinite(n) ? Math.max(0, Math.min(1, n)) : 1;
+    pushUndo();
+    updateAssets((x) => ({
+      ...x,
+      primitives: x.primitives.map((p) => {
+        if (p.part !== part) return p;
+        const next = { ...p };
+        if (op >= 0.999) delete next.opacity; else next.opacity = op;
+        return next;
+      }),
+    }));
+    toast(`Opacity part "${part}" = ${Math.round(op * 100)}% — Terapkan untuk masuk draft`);
+    renderAll();
+  },
   clearClipHidden() {
     const clip = editedCustomClip(); if (!clip) return;
     pushUndo();
@@ -10173,12 +10507,28 @@ const App = {
     const part = S.selectedPrimitive?.part ?? a.primitives[primitiveIndex]?.part ?? null;
     if (!part) { toast('Pilih dulu part-nya (klik primitif di viewport).'); return; }
     const dpos = delta.deltaPos;
+    const objIdx = S.movePerObject
+      ? (S.moveObjectSelection.length ? S.moveObjectSelection.filter((i) => i >= 0 && i < a.primitives.length) : [primitiveIndex])
+      : null;
     const snapOnce = () => { if (!App._moveSnap) { pushUndo(); App._moveSnap = true; } };
+    if (delta.mode === 'scale') {
+      const ds = delta.deltaScale ?? [1, 1, 1];
+      if (Math.abs(ds[0] - 1) < 1e-4 && Math.abs(ds[1] - 1) < 1e-4 && Math.abs(ds[2] - 1) < 1e-4) return;
+      snapOnce();
+      const scaled = S.movePerObject
+        ? objIdx.reduce((acc, i) => F.scalePrimitiveAt(acc, i, pivot, ds), a)
+        : F.scalePartPrimitives(a, part, pivot, ds);
+      S.assets = S.assets.map((x) => (x.id === a.id ? scaled : x));
+      toast(S.movePerObject
+        ? `Objek #${primitiveIndex} di part "${part}" di-scale (${ds.map((v) => v.toFixed(2)).join(' × ')}) — Terapkan untuk masuk draft.`
+        : `Part "${part}" di-scale (${ds.map((v) => v.toFixed(2)).join(' × ')}) — Terapkan untuk masuk draft.`);
+      renderAll(); return;
+    }
     if (delta.mode === 'rotate') {
       const [qx, qy, qz, qw] = delta.deltaQuat;
       const sinHalf = Math.hypot(qx, qy, qz); if (sinHalf < 1e-5) return;
       snapOnce();
-      const rotated = S.movePerObject ? F.rotatePrimitiveAt(a, primitiveIndex, pivot, delta.deltaQuat) : F.rotatePartPrimitives(a, part, pivot, delta.deltaQuat);
+      const rotated = S.movePerObject ? objIdx.reduce((acc, i) => F.rotatePrimitiveAt(acc, i, pivot, delta.deltaQuat), a) : F.rotatePartPrimitives(a, part, pivot, delta.deltaQuat);
       S.assets = S.assets.map((x) => (x.id === a.id ? rotated : x));
       const deg = (2 * Math.atan2(sinHalf, Math.abs(qw)) * 180) / Math.PI;
       toast(S.movePerObject ? `Objek #${primitiveIndex} di part "${part}" diputar ${deg.toFixed(0)}° (rotasi rest) — Terapkan untuk masuk draft.` : `Part "${part}" diputar ${deg.toFixed(0)}° (rotasi rest) — Terapkan untuk masuk draft.`);
@@ -10189,9 +10539,11 @@ const App = {
     snapOnce();
     const mm = Math.hypot(dpos[0], dpos[1], dpos[2]) * 1000;
     if (S.movePerObject) {
-      const moved = F.translatePrimitiveAt(a, primitiveIndex, dpos);
+      const moved = objIdx.reduce((acc, i) => F.translatePrimitiveAt(acc, i, dpos), a);
       S.assets = S.assets.map((x) => (x.id === a.id ? moved : x));
-      toast(`Objek #${primitiveIndex} di part "${part}" digeser ${mm.toFixed(0)} mm (posisi rest) — Terapkan untuk masuk draft.`);
+      toast(objIdx.length > 1
+        ? `${objIdx.length} objek terpilih digeser ${mm.toFixed(0)} mm (posisi rest) — Terapkan untuk masuk draft.`
+        : `Objek #${primitiveIndex} di part "${part}" digeser ${mm.toFixed(0)} mm (posisi rest) — Terapkan untuk masuk draft.`);
       renderAll(); return;
     }
     if (F.isMirrorSourcePart(a, part)) {
@@ -10482,6 +10834,7 @@ window.addEventListener('keydown', (e) => {
   const lower = e.key.toLowerCase();
   if (lower === 'h') { S.dockExpanded = !S.dockExpanded; renderDock(); }
   else if (e.key === 'Escape') {
+    if (S.colorPicker) { S.colorPicker = null; renderColorPicker(); return; }
     if (S.namePrompt) { S.namePrompt = null; renderPrompt(); return; }
     if (S.copyAnimPanelOpen) { S.copyAnimPanelOpen = false; renderCopyPanel(); return; }
     if (S.moveMode) { S.moveMode = false; S.moveObjectSelection = []; renderAll(); return; }
@@ -10490,6 +10843,8 @@ window.addEventListener('keydown', (e) => {
   }
   else if ((S.animEditMode || S.moveMode) && lower === 'r') { S.gizmoMode = 'rotate'; renderAll(); }
   else if ((S.animEditMode || S.moveMode) && lower === 't') { S.gizmoMode = 'translate'; renderAll(); }
+  else if (S.moveMode && lower === 's') { S.gizmoMode = 'scale'; renderAll(); }
+  else if ((S.moveMode || S.animEditMode || S.selectedPrimitive) && lower === 'c') { App.openColorPicker(); }
   else if (S.animEditMode && lower === 's') { const part = selPart(); if (part) App.togglePartHidden(part); }
   else if (e.key === 'ArrowLeft') { const n = Math.max(1, editFrameCount()); S.playing = false; S.editFrame = (S.editFrame - 1 + n) % n; renderAll(); }
   else if (e.key === 'ArrowRight') { const n = Math.max(1, editFrameCount()); S.playing = false; S.editFrame = (S.editFrame + 1) % n; renderAll(); }
@@ -10503,7 +10858,7 @@ async function boot() {
   vp.init();
   vp.setHandlers((info) => App.selectFrom3D(info), (info) => {
     if (info?.part) { S.namePrompt = { mode: 'renamePart', part: info.part }; S.namePromptDraft = info.part; renderPrompt(); }
-  });
+  }, (indices) => App.selectFromMarquee(indices));
   renderCatFilters();
   renderEntryList();
   renderFloatBtns();

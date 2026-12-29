@@ -9,6 +9,7 @@
 
 import { V4TrianglePathTracer } from './v4PathTracer';
 import { groundV4Source, resolveV4MirrorX, v4AssetScale, type GreedyMeshResult } from './voxelSources';
+import { expandDustforgeToForgeV4, isDustforgeAsset } from './svgCadExpand';
 
 type Vec3 = [number, number, number];
 type Mat3 = [number, number, number, number, number, number, number, number, number];
@@ -160,7 +161,8 @@ function eulerXYZRad(rx: number, ry: number, rz: number): Mat3 {
   const mx: Mat3 = [1, 0, 0, 0, cx, -sx, 0, sx, cx];
   const my: Mat3 = [cy, 0, sy, 0, 1, 0, -sy, 0, cy];
   const mz: Mat3 = [cz, -sz, 0, sz, cz, 0, 0, 0, 1];
-  return mulMat3(mz, mulMat3(my, mx));
+  // THREE 'XYZ' (Battleforge `rot`): R = Rx * Ry * Rz.
+  return mulMat3(mx, mulMat3(my, mz));
 }
 
 function eulerDegToMat3(deg: Vec3): Mat3 {
@@ -653,19 +655,61 @@ function buildPrimitiveGeometry(p: Record<string, unknown>, dst: RawMeshBuilder)
         const center: Vec3 = [num(pt, 'x'), num(pt, 'y'), num(pt, 'z')];
         const rx = num(pt, 'rx', num(pt, 'r', 0.03));
         const rz = num(pt, 'rz', num(pt, 'r', rx));
+        const prof = Array.isArray(p.profile) && (p.profile as Array<[number, number]>).length >= 3
+          ? (p.profile as Array<[number, number]>)
+          : null;
         const ring: Vec3[] = [];
-        for (let i = 0; i <= segs; i++) {
-          const a = (i / segs) * Math.PI * 2;
-          const cs = Math.cos(a) * rx, sn = Math.sin(a) * rz;
-          ring.push([center[0] + curU[0] * cs + curV[0] * sn, center[1] + curU[1] * cs + curV[1] * sn, center[2] + curU[2] * cs + curV[2] * sn]);
+        if (prof) {
+          const tw = num(pt, 'twist', 0) * (Math.PI / 180);
+          const ct = Math.cos(tw), st = Math.sin(tw);
+          for (let i = 0; i <= prof.length; i++) {
+            const [pu, pv] = prof[i % prof.length];
+            const su = pu * rx, sv = pv * rz;
+            const tu = su * ct - sv * st;
+            const tv = su * st + sv * ct;
+            ring.push([
+              center[0] + curU[0] * tu + curV[0] * tv,
+              center[1] + curU[1] * tu + curV[1] * tv,
+              center[2] + curU[2] * tu + curV[2] * tv,
+            ]);
+          }
+        } else {
+          for (let i = 0; i <= segs; i++) {
+            const a = (i / segs) * Math.PI * 2;
+            const cs = Math.cos(a) * rx, sn = Math.sin(a) * rz;
+            ring.push([center[0] + curU[0] * cs + curV[0] * sn, center[1] + curU[1] * cs + curV[1] * sn, center[2] + curU[2] * cs + curV[2] * sn]);
+          }
         }
         rings.push(ring);
       }
+      const ringSegs = rings[0].length - 1;
       for (let r = 0; r < rings.length - 1; r++) {
         const cA = sampleVertColor(r / (rings.length - 1), bot, mid, top);
         const cB = sampleVertColor((r + 1) / (rings.length - 1), bot, mid, top);
-        for (let i = 0; i < segs; i++) {
+        for (let i = 0; i < ringSegs; i++) {
           pushQuad(tmp, rings[r][i], rings[r][i + 1], rings[r + 1][i + 1], rings[r + 1][i], cA, cA, cB, cB, mat);
+        }
+      }
+      if (p.capped !== false && rings.length >= 2) {
+        const prof = Array.isArray(p.profile) && (p.profile as Array<[number, number]>).length >= 3
+          ? (p.profile as Array<[number, number]>)
+          : null;
+        if (prof) {
+          const capTris = earClipTriangulate(prof);
+          const r0 = rings[0], r1 = rings[rings.length - 1];
+          for (const [i0, i1, i2] of capTris) {
+            pushTri(tmp, r0[i0], r0[i2], r0[i1], bot, bot, bot, mat);
+            pushTri(tmp, r1[i0], r1[i1], r1[i2], top, top, top, mat);
+          }
+        } else {
+          const p0 = pts[0], p1 = pts[pts.length - 1];
+          const c0: Vec3 = [num(p0, 'x'), num(p0, 'y'), num(p0, 'z')];
+          const c1: Vec3 = [num(p1, 'x'), num(p1, 'y'), num(p1, 'z')];
+          const r0 = rings[0], r1 = rings[rings.length - 1];
+          for (let i = 0; i < ringSegs; i++) {
+            pushTri(tmp, c0, r0[i + 1], r0[i], bot, bot, bot, mat);
+            pushTri(tmp, c1, r1[i], r1[i + 1], top, top, top, mat);
+          }
         }
       }
     }
@@ -805,6 +849,13 @@ export interface TessellatedV4Part {
 }
 export function tessellateV4Part(p: Record<string, unknown>): TessellatedV4Part {
   const dst: RawMeshBuilder = { pos: [], norm: [], col: [], mat: [] };
+  const k = String(p?.kind || '');
+  if (k === 'svgExtrude' || k === 'svgSweep' || k === 'svgRevolve' || (k === 'extrude' && typeof p.d === 'string' && !Array.isArray(p.contour) && !Array.isArray(p.shape))) {
+    const exp = expandDustforgeToForgeV4({ parts: [p] });
+    const list = Array.isArray(exp.parts) ? (exp.parts as Array<Record<string, unknown>>) : [];
+    for (const ep of list) buildPrimitiveGeometry(ep, dst);
+    return dst;
+  }
   buildPrimitiveGeometry(p, dst);
   return dst;
 }
@@ -1181,6 +1232,7 @@ export class V4MeshRenderer {
    */
   loadAsset(src: Record<string, unknown>, voxelAnims?: Record<string, unknown>): void {
     this.clear();
+    if (isDustforgeAsset(src)) src = expandDustforgeToForgeV4(src);
     // Grounding defensif: semua jalur render/bake V4 langsung (termasuk ruin,
     // merged weapon, localStorage, dan engine) melewati post-process yang sama.
     src = groundV4Source(src);
@@ -2472,4 +2524,4 @@ export function resolveV4SpriteSSAA(
   return out;
 }
 
-export { dot3 };
+export { dot3, expandDustforgeToForgeV4, isDustforgeAsset };

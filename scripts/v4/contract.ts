@@ -7,6 +7,7 @@
  * into the headless renderer.
  */
 export type P = Record<string, any>;
+import { expandDustforgeToForgeV4, isDustforgeAsset } from '../../src/standalone/svgCadExpand';
 
 export interface Bounds {
   mnX: number; mxX: number; mnY: number; mxY: number; mnZ: number; mxZ: number;
@@ -90,14 +91,45 @@ export function measureV4Bounds(parts: P[]): Bounds {
       const R = Number(p.radius ?? 0) + Number(p.tubeRadius ?? 0);
       ex(pos[0] - R, pos[1] - R, pos[2] - R); ex(pos[0] + R, pos[1] + R, pos[2] + R);
     } else if (k === 'tube' && Array.isArray(p.points)) {
-      for (const pt of p.points as Array<{ x: number; y: number; z: number; r?: number }>) {
-        const r = Number(pt.r ?? 0);
-        ex(pt.x - r, pt.y - r, pt.z - r); ex(pt.x + r, pt.y + r, pt.z + r);
+      const pts = p.points as Array<{ x: number; y: number; z: number; r?: number; rx?: number; rz?: number }>;
+      for (let i = 0; i < pts.length; i++) {
+        const pt = pts[i];
+        const prev = pts[Math.max(0, i - 1)];
+        const next = pts[Math.min(pts.length - 1, i + 1)];
+        const dx = next.x - prev.x, dy = next.y - prev.y, dz = next.z - prev.z;
+        const L = Math.hypot(dx, dy, dz);
+        const dX = L > 1e-9 ? dx / L : 0, dY = L > 1e-9 ? dy / L : 1, dZ = L > 1e-9 ? dz / L : 0;
+        const fX = Math.sqrt(Math.max(0, 1 - dX * dX));
+        const fY = Math.sqrt(Math.max(0, 1 - dY * dY));
+        const fZ = Math.sqrt(Math.max(0, 1 - dZ * dZ));
+        const r = Math.max(Number(pt.r ?? 0), Number(pt.rx ?? 0), Number(pt.rz ?? 0));
+        ex(pt.x - r * fX, pt.y - r * fY, pt.z - r * fZ);
+        ex(pt.x + r * fX, pt.y + r * fY, pt.z + r * fZ);
       }
     } else if (k === 'lathe' && Array.isArray(p.rings)) {
       for (const rg of p.rings as Array<{ y: number; rx: number; rz?: number }>) {
         const rx = Number(rg.rx), rz = Number(rg.rz ?? rg.rx);
         ex(pos[0] - rx, pos[1] + rg.y, pos[2] - rz); ex(pos[0] + rx, pos[1] + rg.y, pos[2] + rz);
+      }
+    } else if (k === 'extrude' && Array.isArray(p.contour ?? p.shape)) {
+      const poly = (p.contour ?? p.shape) as Array<[number, number]>;
+      const hd = Math.abs(Number(p.depth ?? 0.05)) * 0.5;
+      const axis = String(p.axis ?? 'z');
+      const [rx, ry, rz] = Array.isArray(p.rot) ? (p.rot as number[]) : [0, 0, 0];
+      const cx = Math.cos(rx), sx = Math.sin(rx);
+      const cy = Math.cos(ry), sy = Math.sin(ry);
+      const cz = Math.cos(rz), sz = Math.sin(rz);
+      const rotPt = (lx: number, ly: number, lz: number) => {
+        const y1 = ly * cx - lz * sx, z1 = ly * sx + lz * cx;
+        const x2 = lx * cy + z1 * sy, z2 = -lx * sy + z1 * cy;
+        const x3 = x2 * cz - y1 * sz, y3 = x2 * sz + y1 * cz;
+        return [pos[0] + x3, pos[1] + y3, pos[2] + z2];
+      };
+      for (const [u, v] of poly) {
+        for (const w of [-hd, hd]) {
+          const [wx, wy, wz] = axis === 'x' ? rotPt(w, u, v) : axis === 'y' ? rotPt(u, w, v) : rotPt(u, v, w);
+          ex(wx, wy, wz);
+        }
       }
     }
   }
@@ -111,7 +143,7 @@ function scalePartsY(parts: P[], dy: number): void {
     else if (k === 'ellipsoid' || k === 'box' || k === 'beveledBox' || k === 'taperedBox') { p.cy = Number(p.cy ?? 0) + dy; }
     else if (k === 'torus') { const [x, y, z] = (p.pos as [number, number, number]) ?? [0, 0, 0]; p.pos = [x, y + dy, z]; }
     else if (k === 'tube' && Array.isArray(p.points)) { for (const q of p.points as Array<{ y: number }>) q.y += dy; }
-    else if (k === 'lathe') { const [x, y, z] = (p.pos as [number, number, number]) ?? [0, 0, 0]; p.pos = [x, y + dy, z]; }
+    else if (k === 'lathe' || k === 'extrude') { const [x, y, z] = (p.pos as [number, number, number]) ?? [0, 0, 0]; p.pos = [x, y + dy, z]; }
   }
 }
 
@@ -163,8 +195,11 @@ export function fitAndGround(asset: P, target?: [number, number, number], opts: 
       p.pos = [tx(px), ty(py), tz(pz)];
       p.radius *= rr(1); p.tubeRadius *= rr(1);
     } else if (k === 'tube' && Array.isArray(p.points)) {
-      for (const q of p.points as Array<{ x: number; y: number; z: number; r?: number }>) {
-        q.x = tx(q.x); q.y = ty(q.y); q.z = tz(q.z); if (q.r !== undefined) q.r *= rr(1);
+      for (const q of p.points as Array<{ x: number; y: number; z: number; r?: number; rx?: number; rz?: number }>) {
+        q.x = tx(q.x); q.y = ty(q.y); q.z = tz(q.z);
+        if (q.r !== undefined) q.r *= rr(1);
+        if (q.rx !== undefined) q.rx *= rr(1);
+        if (q.rz !== undefined) q.rz *= rr(1);
       }
     } else if (k === 'lathe') {
       const [px, py, pz] = (p.pos as [number, number, number]) ?? [0, 0, 0];
@@ -174,6 +209,17 @@ export function fitAndGround(asset: P, target?: [number, number, number], opts: 
         rg.y = ty(py + rg.y) - ny;
         rg.rx *= sx; if (rg.rz !== undefined) rg.rz *= sz;
       }
+    } else if (k === 'extrude' && Array.isArray(p.contour ?? p.shape)) {
+      const [px, py, pz] = (p.pos as [number, number, number]) ?? [0, 0, 0];
+      p.pos = [tx(px), ty(py), tz(pz)];
+      const axis = String(p.axis ?? 'z');
+      const [su, sv, sw] = axis === 'x' ? [sy, sz, sx] : axis === 'y' ? [sx, sz, sy] : [sx, sy, sz];
+      if (p.depth !== undefined) p.depth = Number(p.depth) * sw;
+      const scalePoly = (poly: Array<[number, number]>) =>
+        poly.map(([u, v]) => [u * su, v * sv] as [number, number]);
+      if (Array.isArray(p.contour)) p.contour = scalePoly(p.contour as Array<[number, number]>);
+      if (Array.isArray(p.shape)) p.shape = scalePoly(p.shape as Array<[number, number]>);
+      if (Array.isArray(p.holes)) p.holes = (p.holes as Array<Array<[number, number]>>).map(scalePoly);
     }
   }
 

@@ -700,6 +700,16 @@ export function buildPixelSpriteAtlas(): PixelSpriteAtlas {
           if (man.shadowHeightEncoding === 'rgb_z_v1') {
             hasHeightEncodedGShadows = true;
           }
+          // Diag: tampilkan atlas yang benar-benar dimuat game (bandingkan dengan
+          // log [bake-single] di console setelah bake 1 aset).
+          const manRec = man as unknown as { assetsUpdatedAt?: number; entriesHash?: string };
+          const treeRects = Object.entries(man.rects ?? {})
+            .filter(([k]) => /^tree_(hi\d|\d+)(_0|_breached)?$/.test(k))
+            .slice(0, 8)
+            .map(([k, r]) => `${k}@${r.x},${r.y},${r.w}x${r.h}`);
+          console.info(
+            `[atlas] prebaked tema=${themeId ?? 'active'} rects=${Object.keys(man.rects).length} assetsUpdatedAt=${manRec.assetsUpdatedAt ?? '-'} themeUpdatedAt=${man.themeUpdatedAt ?? '-'} entriesHash=${manRec.entriesHash ?? '-'} stale=${staleReason ?? 'no'} treeRects=${treeRects.join(' ')}`,
+          );
           // Launch build menyimpan atlas sebagai .webp; coba ekstensi pasangannya
           // bila URL utama gagal (server/dev tetap pakai .png).
           const loadAtlasImage = (url: string): Promise<HTMLImageElement> =>
@@ -1235,7 +1245,8 @@ export function buildPixelSpriteAtlas(): PixelSpriteAtlas {
               if (!ch) continue;
               if (missingSprite) {
                 // Reruntuhan pakai ppv slider kategori yang sama (Karakter/Bangunan).
-                const breachTargetPpv = atlasPpvForSlot(themeBakeSettings, def.gameSlot, def.kind);
+                // Output reruntuhan = resolusi bake (ppv kategori) × resolusi runtuh.
+                const breachTargetPpv = atlasPpvForSlot(themeBakeSettings, def.gameSlot, def.kind) * themeBakeSettings.ruinVoxelPpv;
                 const { frames, canvas: rubbleCanvas, manifest: rubbleManifest } = await buildBreachedMappedFrames(
                   ch,
                   def.gameSlot,
@@ -1457,7 +1468,9 @@ export function buildPixelSpriteAtlas(): PixelSpriteAtlas {
                 }
                 // Ruins: bake a collapsed rubble variant for structures/walls/artillery/trees
                 // so breached objects render as debris (pohon runtuh — Ryan 23 Des).
+                // Output reruntuhan = resolusi bake (ppv kategori) × resolusi runtuh.
                 const extra: MappedGameFrame[] = [];
+                let rubblePart: { frames: MappedGameFrame[]; canvas: HTMLCanvasElement; manifest: BakeResult['manifest'] } | null = null;
                 if (
                   canonicalSlot &&
                   (canonicalSlot.kind === 'structure' ||
@@ -1465,17 +1478,14 @@ export function buildPixelSpriteAtlas(): PixelSpriteAtlas {
                     (canonicalSlot.kind === 'siege' &&
                       (canonicalSlot.id === 'heavy_artillery' || canonicalSlot.id === 'direct_artillery')))
                 ) {
-                  extra.push(
-                    ...(
-                      await buildBreachedMappedFrames(
-                        entry.character,
-                        canonicalSlot,
-                        canonicalRegId ?? entry.registryId ?? '',
-                        angles,
-                        bakePpv,
-                        cacheKey,
-                      )
-                    ).frames,
+                  const rubblePpv = targetPpv * themeBakeSettings.ruinVoxelPpv;
+                  rubblePart = await buildBreachedMappedFrames(
+                    entry.character,
+                    canonicalSlot,
+                    canonicalRegId ?? entry.registryId ?? '',
+                    angles,
+                    BAKE_PPV_DEFAULT * rubblePpv,
+                    cacheKey,
                   );
                 } else if (canonicalSlot?.kind === 'siege' && canonicalSlot.id === 'field_medic') {
                   for (const fr of baked.manifest.frames) {
@@ -1489,6 +1499,15 @@ export function buildPixelSpriteAtlas(): PixelSpriteAtlas {
                   }
                 }
                 applyVoxelEntry({ ...entryResolved, manifest: baked.manifest }, baked.canvas, extra, targetPpv);
+                if (rubblePart && rubblePart.frames.length) {
+                  const rubblePpv = targetPpv * themeBakeSettings.ruinVoxelPpv;
+                  applyVoxelEntry(
+                    { ...entryResolved, manifest: { ...rubblePart.manifest, frames: [] } },
+                    rubblePart.canvas,
+                    rubblePart.frames,
+                    rubblePpv,
+                  );
+                }
 
                 // Bake separated compact ground shadow sheet (1 rest frame per angle, lower ppv, no depth)
                 // Use WebGL2 Path Tracer when enabled for soft penumbra & ambient occlusion shadows!

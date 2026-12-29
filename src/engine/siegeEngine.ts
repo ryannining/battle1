@@ -821,9 +821,9 @@ export interface Projectile {
   launchAngleDeg?: number;
 }
 
-/** Klip attack bawaan: 4 frame pada 12 fps = 0,333 dtk. */
+/** Klip attack bawaan: 4 frame pada 7,2 fps (60% dari 12 fps) ≈ 0,556 dtk. */
 export const ATTACK_ANIM_FRAMES = 4;
-export const ATTACK_ANIM_FPS = 12;
+export const ATTACK_ANIM_FPS = 7.2;
 export const ATTACK_ANIM_BASE_SEC = ATTACK_ANIM_FRAMES / ATTACK_ANIM_FPS;
 
 // [anim-debug] Debug state animasi attack: track unit ber-id tertentu
@@ -965,10 +965,6 @@ function firePendingShot(sim: SiegeSimulation, s: Soldier): void {
 
 export const WORLD_UNIT_METERS = 0.30; // 100 world units = 30m; 175 world units = 52.5m
 
-/** Radius pohon utuh yang memperlambat unit: 5 meter (world unit = 0.30 m). */
-export const TREE_SLOW_RADIUS = 5 / WORLD_UNIT_METERS;
-/** Unit yang melewati radius pohon utuh melambat 20%. */
-export const TREE_SLOW_FACTOR = 0.8;
 /** Jalan mempercepat gerak unit +20%. */
 export const ROAD_SPEED_BONUS = 1.2;
 
@@ -1518,7 +1514,7 @@ export interface SiegeSimulation {
   battleTheme: BattleThemeId;
   map: FortressMapData;
   landscape: ContinuousLandscape;
-  /** Grid spasial pohon untuk cek perlambatan 20% dalan radius 5 m dari pohon utuh. */
+  /** Grid spasial pohon untuk cek kerusakan HP pohon di sekitar titik tempur. */
   treeGrid?: TreeProximityGrid;
   structures: PlacedStructure[];
   obstacleGrid: ObstacleGrid;
@@ -1990,43 +1986,17 @@ function roadSpeedFactorAt(sim: SiegeSimulation, wx: number, wy: number): number
 }
 
 function buildTreeProximityGrid(landscape: ContinuousLandscape): TreeProximityGrid {
-  const cell = Math.max(24, TREE_SLOW_RADIUS * 2);
+  const cell = 34;
   const cols = Math.max(1, Math.ceil(landscape.worldSize / cell));
   const buckets: LandscapeTree[][] = Array.from({ length: cols * cols }, () => []);
   for (let i = 0; i < landscape.trees.length; i++) {
     const t = landscape.trees[i];
+    if (t.inForestZone && (t.forestEdgeDist ?? 0) > 42) continue;
     const gx = Math.max(0, Math.min(cols - 1, Math.floor(t.x / cell)));
     const gy = Math.max(0, Math.min(cols - 1, Math.floor(t.y / cell)));
     buckets[gy * cols + gx].push(t);
   }
   return { cell, cols, buckets };
-}
-
-/** 0.8 bila unit berada dalam radius 5 m dari pohon yang masih utuh, selain itu 1. */
-function treeSlowFactorAt(sim: SiegeSimulation, wx: number, wy: number): number {
-  const grid = sim.treeGrid;
-  if (!grid) return 1;
-  const { cell, cols, buckets } = grid;
-  const cx = Math.max(0, Math.min(cols - 1, Math.floor(wx / cell)));
-  const cy = Math.max(0, Math.min(cols - 1, Math.floor(wy / cell)));
-  const r2 = TREE_SLOW_RADIUS * TREE_SLOW_RADIUS;
-  for (let oy = -1; oy <= 1; oy++) {
-    const gy = cy + oy;
-    if (gy < 0 || gy >= cols) continue;
-    for (let ox = -1; ox <= 1; ox++) {
-      const gx = cx + ox;
-      if (gx < 0 || gx >= cols) continue;
-      const list = buckets[gy * cols + gx];
-      for (let i = 0; i < list.length; i++) {
-        const t = list[i];
-        if (t.collapsed || t.hp <= 0) continue; // hanya pohon utuh
-        const dx = t.x - wx;
-        const dy = t.y - wy;
-        if (dx * dx + dy * dy <= r2) return TREE_SLOW_FACTOR;
-      }
-    }
-  }
-  return 1;
 }
 
 function createNavGrid(obstacleGrid: ObstacleGrid, landscape: ContinuousLandscape): NavGrid {
@@ -2874,6 +2844,13 @@ let _physPreY = new Float32Array(_physCap);
 let _physR = new Float32Array(_physCap);
 let _physInvM = new Float32Array(_physCap);
 let _physTouched = new Uint8Array(_physCap);
+let _physDue = new Uint8Array(_physCap);
+
+/** Antar unit collision dicek 1x per 50 tick per unit (49 tick bebas saling menyalip). */
+const PHYS_COLLISION_INTERVAL = 50;
+function physPhaseFor(id: number): number {
+  return (Math.imul(id, 2654435761) >>> 0) % PHYS_COLLISION_INTERVAL;
+}
 
 function ensurePhysScratchCap(n: number) {
   if (n <= _physCap) return;
@@ -2884,6 +2861,7 @@ function ensurePhysScratchCap(n: number) {
   _physR = new Float32Array(_physCap);
   _physInvM = new Float32Array(_physCap);
   _physTouched = new Uint8Array(_physCap);
+  _physDue = new Uint8Array(_physCap);
 }
 
 /**
@@ -2893,15 +2871,6 @@ function ensurePhysScratchCap(n: number) {
  */
 function resolveSoldierPhysicsCollisions(sim: SiegeSimulation, precomputedLiving?: Soldier[]) {
   const CELL = 20;
-  const gridCols = Math.max(1, Math.ceil(sim.landscape.worldSize / CELL) + 2);
-  const gridTotal = gridCols * gridCols;
-  if (_physCellHead.length < gridTotal) {
-    let cap = _physCellHead.length;
-    while (cap < gridTotal) cap *= 2;
-    _physCellHead = new Int32Array(cap);
-  }
-  _physCellHead.fill(-1, 0, gridTotal);
-
   const living = _physLivingScratch;
   living.length = 0;
 
@@ -2924,6 +2893,23 @@ function resolveSoldierPhysicsCollisions(sim: SiegeSimulation, precomputedLiving
   if (count < 2) return;
 
   ensurePhysScratchCap(count);
+  // Hanya unit yang jadwal ceknya jatuh di tick ini yang diproses.
+  let dueCount = 0;
+  for (let i = 0; i < count; i++) {
+    const due = (sim.tick + physPhaseFor(living[i].id)) % PHYS_COLLISION_INTERVAL === 0 ? 1 : 0;
+    _physDue[i] = due;
+    dueCount += due;
+  }
+  if (dueCount === 0) return;
+
+  const gridCols = Math.max(1, Math.ceil(sim.landscape.worldSize / CELL) + 2);
+  const gridTotal = gridCols * gridCols;
+  if (_physCellHead.length < gridTotal) {
+    let cap = _physCellHead.length;
+    while (cap < gridTotal) cap *= 2;
+    _physCellHead = new Int32Array(cap);
+  }
+  _physCellHead.fill(-1, 0, gridTotal);
   _physTouched.fill(0, 0, count);
 
   for (let i = 0; i < count; i++) {
@@ -2944,6 +2930,7 @@ function resolveSoldierPhysicsCollisions(sim: SiegeSimulation, precomputedLiving
   const maxPos = sim.landscape.worldSize - 45;
 
   for (let i = 0; i < count; i++) {
+    if (!_physDue[i]) continue;
     const a = living[i];
     const rA = _physR[i];
     const invMA = _physInvM[i];
@@ -2958,7 +2945,7 @@ function resolveSoldierPhysicsCollisions(sim: SiegeSimulation, precomputedLiving
       const rowOff = cy * gridCols;
       for (let cx = gx0; cx <= gx1; cx++) {
         for (let bIdx = _physCellHead[rowOff + cx]; bIdx !== -1; bIdx = _physNext[bIdx]) {
-          if (bIdx <= i) continue; // Symmetric pair: process each pair (a, b) once!
+          if (bIdx === i) continue;
           const b = living[bIdx];
 
           const rB = _physR[bIdx];
@@ -2981,11 +2968,11 @@ function resolveSoldierPhysicsCollisions(sim: SiegeSimulation, precomputedLiving
             ny = dy / dist;
           }
 
+          // Hanya unit yang sedang dicek (a) yang didorong; b menunggu gilirannya sendiri.
           const invMB = _physInvM[bIdx];
           const overlap = minDist - dist;
           const totalInv = invMA + invMB;
           const wA = invMA / totalInv;
-          const wB = invMB / totalInv;
           const isBig = invMA < 0.8 || invMB < 0.8;
           if (isBig) {
             const axA = _facing8Cos[a.angle];
@@ -2994,23 +2981,13 @@ function resolveSoldierPhysicsCollisions(sim: SiegeSimulation, precomputedLiving
             const stepA = projA * overlap * 0.25 * wA;
             a.wx += axA * stepA;
             a.wy += ayA * stepA;
-
-            const axB = _facing8Cos[b.angle];
-            const ayB = _facing8Sin[b.angle];
-            const projB = nx * axB + ny * ayB;
-            const stepB = projB * overlap * 0.25 * wB;
-            b.wx += axB * stepB;
-            b.wy += ayB * stepB;
           } else {
             const push = overlap * 0.35;
             a.wx -= nx * push * wA;
             a.wy -= ny * push * wA;
-            b.wx += nx * push * wB;
-            b.wy += ny * push * wB;
           }
 
           _physTouched[i] = 1;
-          _physTouched[bIdx] = 1;
         }
       }
     }
@@ -9680,7 +9657,6 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
         const cmdSpd =
           def.stats.speed * 0.78 * 0.25 * mods.speedMult * retreatBoost * leashThrottle *
           (sq.allyComradeBonus ?? 1) *
-          treeSlowFactorAt(sim, sq.centerX, sq.centerY) *
           roadSpeedFactorAt(sim, sq.centerX, sq.centerY);
         const step = Math.min(cDist, cmdSpd * dt);
         const next = resolveObstacleCollision(
@@ -10617,7 +10593,6 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
       // troops they scout for, so they visibly rocketed across the map.
       const scoutCruise =
         def.stats.speed * 0.78 * 0.25 * mods.speedMult * (sq.spdMult ?? 1) * 1.15 *
-        treeSlowFactorAt(sim, s.wx, s.wy) *
         roadSpeedFactorAt(sim, s.wx, s.wy);
       if (nearestEnemy && nearestD2 < 95 * 95) {
         const awayX = s.wx - nearestEnemy.wx;
@@ -10793,7 +10768,6 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
         (sq.allyComradeBonus ?? 1);
       const medicCruise =
         def.stats.speed * 0.78 * 0.25 * mods.speedMult * medicBoost *
-        treeSlowFactorAt(sim, s.wx, s.wy) *
         roadSpeedFactorAt(sim, s.wx, s.wy);
 
       if (!hasSupply) {
@@ -11681,7 +11655,6 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
         // permanently lag behind and oscillate around a point behind their slot.
         const baseSpd =
           def.stats.speed * 0.78 * 0.25 * mods.speedMult * spdBoost *
-          treeSlowFactorAt(sim, s.wx, s.wy) *
           roadSpeedFactorAt(sim, s.wx, s.wy);
         const slotSpeed = Math.hypot(sq.centerVx ?? 0, sq.centerVy ?? 0);
         const slowApproach = Number.isFinite(turnRate) && slotSpeed < baseSpd * 0.5;
@@ -13245,7 +13218,10 @@ export function buildWebGLFrameData(
       item.floor = undefined;
       item.footX = undefined;
       item.footY = undefined;
-      item.shadowMinCasterH = undefined;
+      item.receiveShadowLight = undefined;
+      item.shadowLightR = undefined;
+      item.shadowLightG = undefined;
+      item.shadowLightB = undefined;
       item.unitCasterShadow = undefined;
       item.atlasIndex = undefined;
       item.rot = undefined;
@@ -13342,66 +13318,175 @@ export function buildWebGLFrameData(
   const lines: LineDrawItem[] = [];
   const projLines: LineDrawItem[] = [];
   const torchesWorld: { x: number; y: number }[] = [];
-  // Ryan 24 Des: semua animasi aset dipercepat 3x (12fps tick).
+  // Semua animasi aset = 60% kecepatan lama: tick 7,2fps (dulu 12fps).
   // Tick MENTAH (tanpa % 8) agar getUnitSprite/getStructureSprite bisa modulo
-  // frame count aslinya. Dulu tick di-wrap % 8 dulu: aset 6 frame jadi
-  // 0,1,2,3,4,5,0,1 | 0,1,... (frame 0-1 dobel tiap siklus) — animasi patah.
-  const animTick = Math.floor(sim.timeAccumulator * 12);
+  // frame count aslinya.
+  const animTick = Math.floor(sim.timeAccumulator * 7.2);
   const animFrame = animTick % 8; // banner/tree: siklus tetap 8 tick
-  // Fauna (scatter 2 frame langkah) pakai tick 4fps: 2 frame bergantian tiap
-  // 0,25 dtk (siklus 0,5 dtk). Tick mentah; getScatterSprite yang modulo.
-  const scatterTick = Math.floor(sim.timeAccumulator * 4);
+  // Fauna (scatter 2 frame langkah) pakai tick 2,4fps (dulu 4fps).
+  // Tick mentah; getScatterSprite yang modulo.
+  const scatterTick = Math.floor(sim.timeAccumulator * 2.4);
   const viewWorldW = viewportW / Math.max(0.25, zoom);
   const viewWorldH = viewportH / Math.max(0.25, zoom);
   const uiScale = 1 + (zoom - 1) * 0.45;
   const skipFogCheck = Boolean(sim.sandboxMode || sim.fogOfWar === false);
 
   // 1. Animated multi-tree forest groves from continuous landscape (4-frame wind sway + spatial phase wave)
-  const treeBaseTick = Math.floor(sim.timeAccumulator * 4.2);
-  for (let i = 0; i < sim.landscape.trees.length; i++) {
-    const t = sim.landscape.trees[i] as (typeof sim.landscape.trees)[number] & { _ch?: number };
-    const flatIsoX = (t.x - t.y) * 1.12;
-    if (flatIsoX < camX - 80 || flatIsoX > camX + viewWorldW + 80) continue;
-    const flatIsoY = (t.x + t.y) * 0.56;
-    if (flatIsoY < camY - 80 || flatIsoY > camY + viewWorldH + 140) continue;
-    const h = t._ch ?? (t._ch = sampleHeightAt(sim.landscape, t.x, t.y));
-    const isoX = flatIsoX;
-    const isoY = flatIsoY - h * 1.25;
-    if (isoY < camY - 80 || isoY > camY + viewWorldH + 80) {
-      continue;
-    }
-    const treePhase = Math.abs(Math.floor(t.x * 0.09 + t.y * 0.05)) % 8;
-    const treeFrame = (treeBaseTick + treePhase) % 8;
-    const tTyped = t as typeof t & { _atlasIdx?: number };
-    const tAtlasIdx = tTyped._atlasIdx ?? (tTyped._atlasIdx = resolveWorldAtlasIdx(t.x, t.y));
-    const tAtlas = atlasFromIdx(tAtlasIdx);
-    const r = tAtlas.getTreeSprite(t.variant, t.flip, t.sizeTier, t.collapsed ? 0 : treeFrame, t.collapsed);
-    const tFog = skipFogCheck ? 255 : sampleFogAt(sim, t.x, t.y);
-    const tFogMul = tFog < 80 ? 0.24 : tFog < 180 ? 0.72 : 1.0;
-    const sp = allocSprite();
-    sp.sortY = isoY;
-    sp.depth = isoY + h * 1.70;
-    sp.x = isoX - r.w * r.anchorX;
-    sp.y = isoY - r.h * r.anchorY;
-    sp.w = r.w;
-    sp.h = r.h;
-    sp.u0 = r.u0;
-    sp.v0 = r.v0;
-    sp.u1 = r.u1;
-    sp.v1 = r.v1;
-    sp.tintR = t.tint * tFogMul;
-    sp.tintG = t.tint * tFogMul;
-    sp.tintB = t.tint * tFogMul;
-    sp.tintA = 1;
-    sp.emissive = 0;
-    sp.atlasIndex = tAtlasIdx;
-    if (atlasHasSepFromIdx(tAtlasIdx)) {
+  // Spatial isometric chunk cache + frustum culling + interior forest optimization:
+  // Pohon interior hutan (tidak dilewati pasukan) tidak perlu shadow quad & depth/X-ray pass (floor = true).
+  const treeBaseTick = Math.floor(sim.timeAccumulator * 2.52); // 60% dari 4,2fps
+  type CachedTreeEntry = {
+    tree: (typeof sim.landscape.trees)[number];
+    isoX: number;
+    isoY: number;
+    h: number;
+    depth: number;
+    phase: number;
+    atlasIdx: number;
+    forestInterior: boolean;
+    frames8: ReturnType<PixelSpriteAtlas['getTreeSprite']>[];
+    hasSepShadow: boolean;
+    normalShadowKey: string;
+  };
+  type TreeRenderChunk = {
+    minIsoX: number;
+    maxIsoX: number;
+    minIsoY: number;
+    maxIsoY: number;
+    items: CachedTreeEntry[];
+  };
+  type TreeRenderCache = {
+    landscape: ContinuousLandscape;
+    count: number;
+    first: unknown;
+    last: unknown;
+    atlas: PixelSpriteAtlas;
+    atlasVersion: number;
+    extraSig: string;
+    chunks: TreeRenderChunk[];
+  };
+  const simWithCache = sim as SiegeSimulation & { _treeRenderCache?: TreeRenderCache };
+  const treesArr = sim.landscape.trees;
+  const treesLen = treesArr.length;
+  const extraSig = extraAtlases ? extraAtlases.map((a) => `${a.version}`).join(',') : '';
+  let treeCache = simWithCache._treeRenderCache;
+  if (
+    !treeCache ||
+    treeCache.landscape !== sim.landscape ||
+    treeCache.count !== treesLen ||
+    treeCache.first !== treesArr[0] ||
+    treeCache.last !== treesArr[treesLen - 1] ||
+    treeCache.atlas !== atlas ||
+    treeCache.atlasVersion !== atlas.version ||
+    treeCache.extraSig !== extraSig
+  ) {
+    const CHUNK_ISO = 280;
+    const chunkMap = new Map<string, TreeRenderChunk>();
+    for (let i = 0; i < treesLen; i++) {
+      const t = treesArr[i];
+      const h = sampleHeightAt(sim.landscape, t.x, t.y);
+      const isoX = (t.x - t.y) * 1.12;
+      const isoY = (t.x + t.y) * 0.56 - h * 1.25;
+      const tAtlasIdx = resolveWorldAtlasIdx(t.x, t.y);
+      const tAtlas = atlasFromIdx(tAtlasIdx);
+      const frames8 = new Array(8);
+      for (let f = 0; f < 8; f++) {
+        frames8[f] = tAtlas.getTreeSprite(t.variant, t.flip, t.sizeTier, f, false);
+      }
+      const hasSepShadow = atlasHasSepFromIdx(tAtlasIdx);
       const v6 = Math.abs(t.variant) % 6;
       const shIdx = v6 >= 4 ? v6 : (Math.abs(t.variant) % 4) + (t.flip ? 4 : 0) + (t.sizeTier === 1 ? 8 : 0);
-      // Ryan 27 Des: varian 4..5 bayangan di-bake dengan prefiks hi (sinkron atlas)
-      const breachedShKey = v6 >= 4 ? `tree_hi${v6}_breached` : `tree_${v6}_breached`;
-      const shKey = t.collapsed && tAtlas.getGroundShadowSprite(breachedShKey) ? breachedShKey : v6 >= 4 ? `tree_hi${v6}` : `tree_${shIdx}`;
-      pushShadow(shKey, isoX, isoY, 1, 1, tAtlas, tAtlasIdx);
+      const normalShadowKey = v6 >= 4 ? `tree_hi${v6}` : `tree_${shIdx}`;
+      const forestInterior = Boolean(t.inForestZone && (t.forestEdgeDist ?? 0) > 26);
+
+      const cx = Math.floor(isoX / CHUNK_ISO);
+      const cy = Math.floor(isoY / CHUNK_ISO);
+      const cKey = `${cx},${cy}`;
+      let chunk = chunkMap.get(cKey);
+      if (!chunk) {
+        chunk = {
+          minIsoX: isoX - 96,
+          maxIsoX: isoX + 96,
+          minIsoY: isoY - 140,
+          maxIsoY: isoY + 80,
+          items: [],
+        };
+        chunkMap.set(cKey, chunk);
+      } else {
+        if (isoX - 96 < chunk.minIsoX) chunk.minIsoX = isoX - 96;
+        if (isoX + 96 > chunk.maxIsoX) chunk.maxIsoX = isoX + 96;
+        if (isoY - 140 < chunk.minIsoY) chunk.minIsoY = isoY - 140;
+        if (isoY + 80 > chunk.maxIsoY) chunk.maxIsoY = isoY + 80;
+      }
+      chunk.items.push({
+        tree: t,
+        isoX,
+        isoY,
+        h,
+        depth: isoY + h * 1.70,
+        phase: Math.abs(Math.floor(t.x * 0.09 + t.y * 0.05)) % 8,
+        atlasIdx: tAtlasIdx,
+        forestInterior,
+        frames8,
+        hasSepShadow,
+        normalShadowKey,
+      });
+    }
+    treeCache = {
+      landscape: sim.landscape,
+      count: treesLen,
+      first: treesArr[0],
+      last: treesArr[treesLen - 1],
+      atlas,
+      atlasVersion: atlas.version,
+      extraSig,
+      chunks: Array.from(chunkMap.values()),
+    };
+    simWithCache._treeRenderCache = treeCache;
+  }
+
+  const viewMaxX = camX + viewWorldW;
+  const viewMaxY = camY + viewWorldH;
+  const chunks = treeCache.chunks;
+  for (let ci = 0; ci < chunks.length; ci++) {
+    const ch = chunks[ci];
+    if (ch.maxIsoX < camX || ch.minIsoX > viewMaxX || ch.maxIsoY < camY || ch.minIsoY > viewMaxY) continue;
+    const items = ch.items;
+    for (let i = 0; i < items.length; i++) {
+      const entry = items[i];
+      if (entry.isoX < camX - 80 || entry.isoX > viewMaxX + 80) continue;
+      if (entry.isoY < camY - 80 || entry.isoY > viewMaxY + 80) continue;
+      const t = entry.tree;
+      const tAtlas = atlasFromIdx(entry.atlasIdx);
+      const r = t.collapsed
+        ? tAtlas.getTreeSprite(t.variant, t.flip, t.sizeTier, 0, true)
+        : entry.frames8[(treeBaseTick + entry.phase) & 7];
+      const tFog = skipFogCheck ? 255 : sampleFogAt(sim, t.x, t.y);
+      const tFogMul = tFog < 80 ? 0.24 : tFog < 180 ? 0.72 : 1.0;
+      const sp = allocSprite();
+      sp.sortY = entry.isoY;
+      sp.depth = entry.depth;
+      sp.x = entry.isoX - r.w * r.anchorX;
+      sp.y = entry.isoY - r.h * r.anchorY;
+      sp.w = r.w;
+      sp.h = r.h;
+      sp.u0 = r.u0;
+      sp.v0 = r.v0;
+      sp.u1 = r.u1;
+      sp.v1 = r.v1;
+      sp.tintR = t.tint * tFogMul;
+      sp.tintG = t.tint * tFogMul;
+      sp.tintB = t.tint * tFogMul;
+      sp.tintA = 1;
+      sp.emissive = 0;
+      sp.atlasIndex = entry.atlasIdx;
+      if (entry.forestInterior) sp.floor = true;
+      if (!entry.forestInterior && entry.hasSepShadow) {
+        const v6 = Math.abs(t.variant) % 6;
+        const breachedShKey = v6 >= 4 ? `tree_hi${v6}_breached` : `tree_${v6}_breached`;
+        const shKey = t.collapsed && tAtlas.getGroundShadowSprite(breachedShKey) ? breachedShKey : entry.normalShadowKey;
+        pushShadow(shKey, entry.isoX, entry.isoY, 1, 1, tAtlas, entry.atlasIdx);
+      }
     }
   }
 
@@ -13739,7 +13824,7 @@ export function buildWebGLFrameData(
     sp.xray = s.alive;
     sp.footX = isoX;
     sp.footY = footIsoY;
-    sp.shadowMinCasterH = 29 / 255;
+    sp.receiveShadowLight = true;
     sp.atlasIndex = sAtlasIdx;
     if (atlasHasSepFromIdx(sAtlasIdx)) {
       const uBase = `unit_${normalizeUnitTypeId(s.unitType)}_${s.angle}`;

@@ -708,7 +708,7 @@ const mnum = (p: MeshPart, k: string, fallback?: number): number => {
 };
 
 function eulerMat(rot: [number, number, number] | undefined): number[] {
-  // three.js default Euler order 'XYZ': R = Rz * Ry * Rx
+  // THREE 'XYZ' (Battleforge `rot`): R = Rx * Ry * Rz
   const [rx, ry, rz] = rot && rot.length === 3 ? rot : [0, 0, 0];
   const cx = Math.cos(rx), sx = Math.sin(rx);
   const cy = Math.cos(ry), sy = Math.sin(ry);
@@ -728,17 +728,17 @@ function eulerMat(rot: [number, number, number] | undefined): number[] {
     }
     return o;
   };
-  return mul(rzm, mul(rym, rxm));
+  return mul(rxm, mul(rym, rzm));
 }
 
-/** Ekstraksi Euler (konvensi eulerMat: R = Rz * Ry * Rx) dari matriks rotasi. */
+/** Ekstraksi Euler (konvensi eulerMat: R = Rx * Ry * Rz) dari matriks rotasi. */
 const matToEuler = (m: number[]): [number, number, number] => {
-  const sy = Math.max(-1, Math.min(1, -m[6])); // R20 = -sin(ry)
+  const sy = Math.max(-1, Math.min(1, m[2])); // R02 = sin(ry)
   const ry = Math.asin(sy);
   if (Math.abs(sy) < 0.99999) {
-    return [Math.atan2(m[7], m[8]), ry, Math.atan2(m[1], m[0])]; // rx = atan2(R21,R22), rz = atan2(R10,R00)
+    return [Math.atan2(-m[5], m[8]), ry, Math.atan2(-m[1], m[0])]; // rx = atan2(-R12,R22), rz = atan2(-R01,R00)
   }
-  return [Math.atan2(m[3], m[4]), ry, 0]; // gimbal lock: rz = 0
+  return [Math.atan2(m[3], m[4]) * (sy >= 0 ? 1 : -1), ry, 0]; // gimbal lock: rz = 0
 };
 
 /** Vektor eigen dominan via power iteration (kovarians 3x3 simetris). */
@@ -1274,13 +1274,20 @@ export function v4PartWorldYExtent(raw: MeshPart): [number, number] {
       ];
     }
     case 'tube': {
-      const pts = (q.points as Array<{ x: number; y: number; z: number; r?: number; rx?: number }> | undefined) ?? [];
+      const pts = (q.points as Array<{ x: number; y: number; z: number; r?: number; rx?: number; rz?: number }> | undefined) ?? [];
       if (pts.length) {
         let mn = Infinity, mx = -Infinity;
-        for (const pt of pts) {
-          const rr = (pt.r ?? pt.rx ?? 0.03) * rowLen;
-          const v = dot([pt.x, pt.y, pt.z]);
-          mn = Math.min(mn, v - rr); mx = Math.max(mx, v + rr);
+        for (let i = 0; i < pts.length; i++) {
+          const pt = pts[i];
+          const prev = pts[Math.max(0, i - 1)];
+          const next = pts[Math.min(pts.length - 1, i + 1)];
+          const dx = next.x - prev.x, dy = next.y - prev.y, dz = next.z - prev.z;
+          const L = Math.hypot(dx, dy, dz);
+          const d = L > 1e-9 ? [dx / L, dy / L, dz / L] : [0, 1, 0];
+          const rr = Math.max(pt.r ?? 0, pt.rx ?? 0, pt.rz ?? 0, 0.03);
+          const c = [pt.x, pt.y, pt.z];
+          mn = Math.min(mn, discMin(c, d, rr));
+          mx = Math.max(mx, discMax(c, d, rr));
         }
         return [pos[1] + mn, pos[1] + mx];
       }
@@ -1459,6 +1466,7 @@ export function groundV4Source(src: Record<string, unknown>): Record<string, unk
   if ((src as { __grounded?: boolean }).__grounded) return src;
   const hit = _groundedV4Cache.get(src);
   if (hit) return hit;
+  if (isDustforgeAsset(src)) src = expandDustforgeToForgeV4(src);
   const policy = v4GroundPolicy(src);
   const parts = Array.isArray(src.parts) ? (src.parts as MeshPart[]) : [];
   const prims = !parts.length && Array.isArray(src.primitives)
@@ -1726,7 +1734,7 @@ function convertCustomKeyframeAnimations(
     return o;
   };
   // Euler XYZ ala THREE (dipakai Battleforge & engine voxelPT): R = Rx * Ry * Rz.
-  // Beda dari eulerMat() milik normalisasi primitif (Rz * Ry * Rx).
+  // Sama dengan eulerMat() milik normalisasi primitif.
   const poseEulerMat = (rot: [number, number, number]): number[] => {
     const [rx, ry, rz] = rot;
     const cx = Math.cos(rx), sx = Math.sin(rx);
@@ -2817,10 +2825,15 @@ export function buildV4BoundsProxy(
         ex(px - rx, py + rg.y, pz - rz); ex(px + rx, py + rg.y, pz + rz);
       }
     } else {
-      const b = meshPartLocalBounds(p, 0);
-      const px = p.pos?.[0] ?? 0, py = p.pos?.[1] ?? 0, pz = p.pos?.[2] ?? 0;
-      ex(b.x0 + px, b.y0 + py, b.z0 + pz);
-      ex(b.x1 + px, b.y1 + py, b.z1 + pz);
+      const aabb = v4PartWorldAABB(p);
+      if (aabb) {
+        ex(aabb.x0, aabb.y0, aabb.z0); ex(aabb.x1, aabb.y1, aabb.z1);
+      } else {
+        const b = meshPartLocalBounds(p, 0);
+        const px = p.pos?.[0] ?? 0, py = p.pos?.[1] ?? 0, pz = p.pos?.[2] ?? 0;
+        ex(b.x0 + px, b.y0 + py, b.z0 + pz);
+        ex(b.x1 + px, b.y1 + py, b.z1 + pz);
+      }
     }
     const rawName = String(p.part || 'base');
     const target = MARS_PART_MAP[rawName] ?? rawName;
