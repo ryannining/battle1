@@ -4022,9 +4022,12 @@ export class WebGL25DRenderer {
     const pointInTri = (P: PP, A: PP, B: PP, C: PP): boolean => {
       const d = (B.x - A.x) * (C.y - A.y) - (C.x - A.x) * (B.y - A.y);
       const dd = d === 0 ? 1e-9 : d;
-      const s = ((C.x - A.x) * (P.y - A.y) - (C.y - A.y) * (P.x - A.x)) / dd;
-      const t = ((P.x - A.x) * (B.y - A.y) - (B.x - A.x) * (P.y - A.y)) / dd;
-      return s >= -1e-4 && t >= -1e-4 && s + t <= 1.0001;
+      // Barycentric (v = bobot C, w = bobot B). Dulu tandanya terbalik sehingga
+      // menguji segitiga cermin: ear yang valid diblokir, ear yang salah lolos ->
+      // sisa poligon macet dan danau besar bolong hitam.
+      const v = ((P.x - A.x) * (C.y - A.y) - (P.y - A.y) * (C.x - A.x)) / dd;
+      const w = ((B.x - A.x) * (P.y - A.y) - (B.y - A.y) * (P.x - A.x)) / dd;
+      return v >= -1e-4 && w >= -1e-4 && v + w <= 1.0001;
     };
     const triangulate = (poly: PP[]): number[] => {
       let area = 0;
@@ -4054,7 +4057,20 @@ export class WebGL25DRenderer {
           clipped = true;
           break;
         }
-        if (!clipped) break;
+        if (clipped) continue;
+        // Fallback: sisa poligon sliver (titik hampir segaris). Buang verteks
+        // dengan |cross| terkecil supaya semua area tetap tertutup (tanpa lubang).
+        let bi = 0;
+        let best = Infinity;
+        for (let i = 0; i < n; i++) {
+          const i0 = idxs[(i + n - 1) % n], i1 = idxs[i], i2 = idxs[(i + 1) % n];
+          const A = poly[i0], B = poly[i1], C = poly[i2];
+          const cr = (B.x - A.x) * (C.y - A.y) - (C.x - A.x) * (B.y - A.y);
+          if (cr > 0) { best = 0; bi = i; break; }
+          if (Math.abs(cr) < best) { best = Math.abs(cr); bi = i; }
+        }
+        tris.push(idxs[(bi + n - 1) % n], idxs[bi], idxs[(bi + 1) % n]);
+        idxs.splice(bi, 1);
       }
       if (idxs.length === 3) tris.push(idxs[0], idxs[1], idxs[2]);
       return tris;

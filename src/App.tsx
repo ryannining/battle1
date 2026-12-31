@@ -220,6 +220,14 @@ export default function App() {
   const [battleTheme, setBattleTheme] = useState<BattleThemeId>('three_kingdoms');
   const basePack = CAMPAIGN_PACKS[0];
   const [screen, setScreen] = useState<GameScreen>(INITIAL_URL_SCREEN);
+  // Kembali ke menu utama: bersihkan ?screen=... dari URL supaya refresh tidak
+  // membuka halaman tool lagi (Studio / Balance Lab / Battle Sandbox).
+  const backToTitle = () => {
+    if (typeof window !== 'undefined' && new URLSearchParams(window.location.search).has('screen')) {
+      window.history.replaceState(null, '', window.location.pathname);
+    }
+    setScreen('TITLE_MENU');
+  };
   const [lang, setLang] = useState<LanguageMode>('id');
   const [isFullscreen, setIsFullscreen] = useState<boolean>(false);
   const [initialJoinParams] = useState(() => {
@@ -1961,14 +1969,16 @@ export default function App() {
                       <Swords className="w-3.5 h-3.5 text-[#D4A13E]" />
                       <span>Balance Lab</span>
                     </a>
-                    <button
-                      type="button"
-                      onClick={() => setScreen('SANDBOX')}
+                    <a
+                      href="/?screen=sandbox"
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      onClick={() => soundFX.playClick()}
                       className="imperial-btn px-2.5 py-1 text-xs rounded-sm flex items-center gap-1.5"
                     >
                       <Swords className="w-3.5 h-3.5 text-[#D4A13E]" />
                       <span>Battle Sandbox</span>
-                    </button>
+                    </a>
                     <a
                       href="./panduan.html"
                       target="_blank"
@@ -2124,7 +2134,7 @@ export default function App() {
               <BalanceLabView
                 initialThemeId={activeVoxelThemeId}
                 lang={lang}
-                onBack={() => setScreen('TITLE_MENU')}
+                onBack={backToTitle}
               />
             </React.Suspense>
           ) : (
@@ -2137,7 +2147,7 @@ export default function App() {
         {/* 2c. BATTLE SANDBOX */}
         {screen === 'SANDBOX' && !LAUNCH_MODE && (
           <React.Suspense fallback={null}>
-            <SandboxView onBack={() => setScreen('TITLE_MENU')} />
+            <SandboxView onBack={backToTitle} />
           </React.Suspense>
         )}
 
@@ -2154,7 +2164,7 @@ export default function App() {
                   setCustomBattleMap(editedMap);
                   setScreen('SIEGE_BATTLE');
                 }}
-                onBack={() => setScreen('TITLE_MENU')}
+                onBack={backToTitle}
               />
             </React.Suspense>
           ) : (

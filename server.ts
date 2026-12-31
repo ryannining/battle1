@@ -320,6 +320,31 @@ async function readAtlasManifest(id: string): Promise<BakedAtlasManifestLike | n
   }
 }
 
+/** Sync non-pixel runtime fields (balance/text/ui/settings) into `<id>.atlas.json` if it exists. */
+async function syncAtlasRuntimeFields(
+  id: string,
+  fields: Record<string, unknown>,
+  themeUpdatedAt?: number,
+): Promise<void> {
+  const atlasPaths = resolveThemeAtlasPaths(id);
+  if (!atlasPaths) return;
+  try {
+    const raw = await fs.readFile(atlasPaths.jsonPath, 'utf8');
+    const man = JSON.parse(raw) as Record<string, unknown>;
+    const rt = man.runtime && typeof man.runtime === 'object' && !Array.isArray(man.runtime)
+      ? { ...(man.runtime as Record<string, unknown>), ...fields }
+      : { ...fields };
+    const nextMan: Record<string, unknown> = {
+      ...man,
+      ...(typeof themeUpdatedAt === 'number' ? { themeUpdatedAt } : {}),
+      runtime: rt,
+    };
+    await writeJsonAtomic(atlasPaths.jsonPath, nextMan);
+  } catch {
+    // Atlas JSON does not exist yet or cannot be updated; ignore.
+  }
+}
+
 /** Attach baked measurements/runtime data from atlas JSON to a theme API response. */
 async function withBakedThemeData(
   id: string,
@@ -879,6 +904,15 @@ async function startServer() {
     };
     try {
       await writeJsonAtomic(filePath, payload);
+      await syncAtlasRuntimeFields(
+        id,
+        {
+          updatedAt: payload.updatedAt,
+          textConfig: payload.textConfig,
+          ...(nextProjectiles ? { projectiles: nextProjectiles } : {}),
+        },
+        payload.updatedAt,
+      );
       return res.json({ ok: true, id: payload.id, updatedAt: payload.updatedAt, textConfig: payload.textConfig });
     } catch (err) {
       return res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
@@ -959,6 +993,17 @@ async function startServer() {
     };
     try {
       await writeJsonAtomic(filePath, payload);
+      await syncAtlasRuntimeFields(
+        id,
+        {
+          updatedAt: payload.updatedAt,
+          bakeSettings: payload.bakeSettings,
+          ...(payload.ptBakeSettings ? { ptBakeSettings: payload.ptBakeSettings } : {}),
+          ...(payload.uiTheme ? { uiTheme: payload.uiTheme } : {}),
+          ...(payload.terrainPalette ? { terrainPalette: payload.terrainPalette } : {}),
+        },
+        payload.updatedAt,
+      );
       return res.json({
         ok: true,
         id: payload.id,
@@ -1004,6 +1049,7 @@ async function startServer() {
     };
     try {
       await writeJsonAtomic(filePath, payload);
+      await syncAtlasRuntimeFields(id, { uiTheme: payload.uiTheme });
       return res.json({ ok: true, id: payload.id, uiTheme: payload.uiTheme });
     } catch (err) {
       return res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
@@ -1060,6 +1106,17 @@ async function startServer() {
     };
     try {
       await writeJsonAtomic(filePath, payload);
+      await syncAtlasRuntimeFields(
+        id,
+        {
+          updatedAt: payload.updatedAt,
+          ...(unitStats ? { unitStats } : {}),
+          ...(textConfig ? { textConfig } : {}),
+          ...(projectiles ? { projectiles } : {}),
+          ...(impactFx ? { impactFx } : {}),
+        },
+        payload.updatedAt,
+      );
       return res.json({ ok: true, id: payload.id, updatedAt: payload.updatedAt });
     } catch (err) {
       return res.status(500).json({ error: err instanceof Error ? err.message : String(err) });

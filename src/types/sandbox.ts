@@ -21,6 +21,7 @@ export type SandboxToolMode =
   | 'template'
   | 'river'
   | 'road'
+  | 'forest'
   | 'raise'
   | 'lower'
   | 'flatten'

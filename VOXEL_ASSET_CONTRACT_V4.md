@@ -387,6 +387,70 @@ Bila ingin menentukan titik putar sendi secara presisi (disarankan untuk kavaler
 }
 ```
 
+### 6.4 `bakeSettings` & `ptBakeSettings` (Standar Lighting & Bake Tema Baru)
+Semua tema baru **wajib** memakai setting lighting & path-tracer bake standar berikut (diambil dari `kerajaan_wei.json`; jangan mengarang nilai lighting sendiri):
+
+```json
+"bakeSettings": {
+  "sunIntensity": 1.12,
+  "ambientIntensity": 0.92,
+  "aoRays": 6,
+  "shareSkyVis": true,
+  "maxSupersample": 2,
+  "sharpen": true,
+  "gamma": 1.12,
+  "sunAzimuth": 320,
+  "sunElevation": 40,
+  "ruinHeightRatio": 0.38,
+  "wallRuinHeightRatio": 0.5,
+  "ruinSpread": 0.07,
+  "ruinScorch": 0,
+  "floraCropVox": 0,
+  "ruinVoxelPpv": 0.5,
+  "ppvBuilding": 1,
+  "ppvFlora": 1,
+  "ppvCharacter": 1.5,
+  "ppvShadow": 0.5,
+  "framesUnit": 4,
+  "framesStructure": 1,
+  "framesFlora": 2,
+  "phaseOffset": 0
+},
+"ptBakeSettings": {
+  "aoMode": "ray",
+  "shadowMode": "dome",
+  "maxDomeDist": 19,
+  "softShadows": true,
+  "sunSoftness": 0.015,
+  "giBounces": 2,
+  "giStrength": 1.65,
+  "shadowDarkness": 1.55,
+  "emissiveGI": true,
+  "specularStrength": 0.35,
+  "groundBounceStrength": 55,
+  "denoise": false,
+  "toneMap": "aces",
+  "aaFilter": "lanczos",
+  "renderer": "webgl2",
+  "voxelScale": 1,
+  "v4UsePT": true,
+  "v4RenderMode": "v4_pt",
+  "v4GreedyMesh": true,
+  "ptBvhEnabled": true,
+  "ptBvhSplit": "sah",
+  "ptBvhLeafSize": 2,
+  "ptPack3Texels": true,
+  "ptProgressive": true,
+  "ptSppPerPass": 4,
+  "ptQmcR2": true,
+  "ptRussianRoulette": true,
+  "ptAtrous": true,
+  "ptShadowAnyHit": true,
+  "ptMeshQuality": "balanced",
+  "gshadowPT": true
+}
+```
+
 ---
 
 ## 7. Validasi & Review Wajib
@@ -406,7 +470,7 @@ node scripts/render-v4-sheet.mjs data/voxel-themes/<id>.json --out /tmp/<id>_se.
 
 - [ ] `assetsV4.length === 45`, `entries.length === 45`, `registryId` & `gameSlot` persis registry.
 - [ ] Clean-room §0 dipatuhi; `src/` & `server.ts` tidak diubah.
-- [ ] `unitStats`/`projectiles`/`textConfig` sesuai baseline §6 (`balance:parity` OK).
+- [ ] `unitStats`/`projectiles`/`textConfig` sesuai baseline §6 (`balance:parity` OK); `bakeSettings` & `ptBakeSettings` sesuai §6.4.
 - [ ] Ukuran meter sesuai `CONTRACT_TARGET_M` (§2.6).
 - [ ] `structure.main_gate` bukaan bersih `>= 10 m`, lantai kosong.
 - [ ] Orientasi: `+Z` depan/serangan; semua bilah `weaponR` dominan `+Z` (`dz >= dy`); `shieldL` busur tegak.

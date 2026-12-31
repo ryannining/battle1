@@ -11,6 +11,7 @@ import {
   RotateCw,
   Save,
   Shield,
+  SlidersHorizontal,
   Sparkles,
   Square,
   Swords,
@@ -23,6 +24,8 @@ import {
 } from 'lucide-react';
 import {
   buildContinuousLandscape,
+  pointInPolygon,
+  sampleClosedSpline,
   terrainSeedFromString,
   TREE_MAX_HP,
 } from '../engine/landscapeGenerator';
@@ -32,6 +35,7 @@ import {
   applyThemeUnitStats,
   buildWebGLFrameData,
   createCustomSandboxSimulation,
+  getBaseUnitStats,
   getUnitStatsForSide,
   placeSandboxStructure,
   placeSandboxTemplate,
@@ -70,9 +74,15 @@ import {
   readLocalThemeTextConfig,
   readLocalThemeUnitStats,
   resolveThemeTerrainPalette,
+  saveServerVoxelThemeBalance,
+  writeLocalThemeTextConfig,
+  writeLocalThemeUnitStats,
   type ThemeTerrainPalette,
+  type ThemeUnitStats,
+  type ThemeUnitStatsEntry,
   type VoxelThemeData,
   type VoxelThemeSummary,
+  type VoxelThemeTextConfig,
 } from '../lib/voxelThemes';
 import { isIslandMapJson, islandMapToSandboxScene, parseIslandMapFile } from '../engine/islandMap';
 import { DEFAULT_TERRAIN_GEN } from '../types/game';
@@ -118,6 +128,20 @@ type PanelTab = 'theme' | 'troops' | 'terrain' | 'groups';
 
 const UNIT_COUNTS = [1, 5, 10, 20, 50, 100];
 const WORLD_SIZES = [800, 1200, 1600, 2000];
+// Autosave scene sandbox ke localStorage supaya edit (peta, pasukan, bangunan,
+// sungai/jalan, hutan) tetap ada setelah refresh.
+const SANDBOX_AUTOSAVE_KEY = 'battlesandbox_scene_autosave_v1';
+function loadAutosavedSandboxScene(): SandboxSceneData | null {
+  try {
+    const raw = localStorage.getItem(SANDBOX_AUTOSAVE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as SandboxSceneData;
+    if (!parsed || parsed.version !== 1 || !Array.isArray(parsed.groups)) return null;
+    return parsed;
+  } catch {
+    return null;
+  }
+}
 const FORMATIONS: FormationType[] = ['line', 'wedge', 'square', 'shield_wall', 'loose', 'siege_column'];
 const SCATTER_KINDS = ['grass_tuft', 'grass_tall', 'rock_small', 'rock_cluster', 'rock_boulder', 'rock_slab', 'rock_spire'] as const;
 
@@ -169,6 +193,9 @@ export const SandboxView: React.FC<{ onBack?: () => void }> = ({ onBack }) => {
   const atlasByThemeRef = useRef<Map<string, PixelSpriteAtlas>>(new Map());
   const themeDataRef = useRef<Map<string, VoxelThemeData>>(new Map());
   const splinesRef = useRef<LandscapeSpline[]>([]);
+  // Heightmap dasar (sebelum sungai/parit spline digali) supaya edit spline tidak
+  // mengulang galian atau menghapus danau/lembah hasil generate & sculpt.
+  const baseHeightmapRef = useRef<{ worldSize: number; heightSize: number; data: Float32Array } | null>(null);
   const activeSplinePtsRef = useRef<Array<{ x: number; y: number }>>([]);
   const hoverWorldRef = useRef<{ wx: number; wy: number } | null>(null);
   const dragSplineNodeRef = useRef<{ splineIdx: number; ptIdx: number } | null>(null);
@@ -188,11 +215,17 @@ export const SandboxView: React.FC<{ onBack?: () => void }> = ({ onBack }) => {
   const recordChunksRef = useRef<Blob[]>([]);
   const sceneFileInputRef = useRef<HTMLInputElement | null>(null);
   const snapshotRef = useRef<SandboxSceneData | null>(null);
+  // Scene tersimpan (autosave) — dipulihkan sekali setelah tema utama siap.
+  const [autosaveInitial] = useState<SandboxSceneData | null>(() => loadAutosavedSandboxScene());
+  const pendingAutosaveRef = useRef<SandboxSceneData | null>(autosaveInitial);
+  const hadAutosaveOnMountRef = useRef<boolean>(autosaveInitial !== null);
+  const lastAutosaveJsonRef = useRef<string>('');
+  const serializeSceneRef = useRef<(() => SandboxSceneData) | null>(null);
 
   const [panelOpen, setPanelOpen] = useState(true);
   const [tab, setTab] = useState<PanelTab>('troops');
   const [themes, setThemes] = useState<VoxelThemeSummary[]>([]);
-  const [mainThemeId, setMainThemeId] = useState<string>('kerajaan_nobunaga');
+  const [mainThemeId, setMainThemeId] = useState<string>(() => autosaveInitial?.mainThemeId || 'kerajaan_nobunaga');
   const [teamThemeIds, setTeamThemeIds] = useState<Partial<Record<FactionSide, string>>>({});
   const [teamNames, setTeamNames] = useState<Partial<Record<FactionSide, string>>>({});
   const teamNamesRef = useRef(teamNames);
@@ -203,7 +236,7 @@ export const SandboxView: React.FC<{ onBack?: () => void }> = ({ onBack }) => {
   const teamOrderPointsRef = useRef(teamOrderPoints);
   teamOrdersRef.current = teamOrders;
   teamOrderPointsRef.current = teamOrderPoints;
-  const [worldSize, setWorldSize] = useState<number>(1200);
+  const [worldSize, setWorldSize] = useState<number>(() => autosaveInitial?.worldSize || 1200);
   const [weather, setWeather] = useState<WeatherType>('clear');
   const [timeOfDay, setTimeOfDay] = useState<TimeOfDay>('noon');
   const [terrainBlendRadius, setTerrainBlendRadius] = useState<number>(220);
@@ -283,6 +316,13 @@ export const SandboxView: React.FC<{ onBack?: () => void }> = ({ onBack }) => {
   const savedGfxRef = useRef(loadSavedGfx());
   const [cinematicGfx, setCinematicGfx] = useState<boolean>(() => savedGfxRef.current.cinematicGfx ?? true);
   const [showGfxModal, setShowGfxModal] = useState(false);
+  // Tuning stat pasukan ringkas (versi sederhana Tuning & FX Balance Lab).
+  const [showTuning, setShowTuning] = useState(false);
+  const [tuningUnit, setTuningUnit] = useState<UnitTypeId>('shieldman');
+  const [tuningStats, setTuningStats] = useState<ThemeUnitStats>({});
+  const [tuningText, setTuningText] = useState<VoxelThemeTextConfig>({});
+  const [tuningDrafts, setTuningDrafts] = useState<Record<string, string>>({});
+  const [tuningSaving, setTuningSaving] = useState(false);
   const [resScale, setResScale] = useState<0.35 | 0.4 | 0.5 | 0.75 | 1>(() => savedGfxRef.current.resScale ?? 0.5);
   const [bilinearFilter, setBilinearFilter] = useState<boolean>(() => savedGfxRef.current.bilinearFilter ?? false);
   const [voxelTerrain, setVoxelTerrain] = useState<boolean>(() => savedGfxRef.current.voxelTerrain ?? false);
@@ -478,6 +518,122 @@ export const SandboxView: React.FC<{ onBack?: () => void }> = ({ onBack }) => {
     }
   }, []);
 
+  // ---- Tuning stat pasukan ringkas (versi sederhana Tuning & FX Balance Lab) ----
+  // Edit stat unit + kerapatan formasi + HP benteng + peluang mundur untuk tema
+  // utama Sandbox. Perubahan langsung dipakai (apply live) & disimpan di browser.
+  const buildTuningDraft = useCallback((themeId: string) => {
+    const data = themeDataRef.current.get(themeId) ?? null;
+    const localStats = readLocalThemeUnitStats(themeId);
+    const stats: ThemeUnitStats = {
+      ...((data?.unitStats ?? {}) as ThemeUnitStats),
+      ...((localStats ?? {}) as ThemeUnitStats),
+    };
+    const localText = readLocalThemeTextConfig(themeId);
+    const mergedProjectiles = {
+      ...(data?.projectiles ?? {}),
+      ...(data?.textConfig?.projectiles ?? {}),
+      ...(localText?.projectiles ?? {}),
+    };
+    const mergedImpactFx = {
+      ...(data?.impactFx ?? {}),
+      ...(data?.textConfig?.impactFx ?? {}),
+      ...(localText?.impactFx ?? {}),
+      ...(readLocalThemeImpactFx(themeId) ?? {}),
+    };
+    const text: VoxelThemeTextConfig = {
+      ...(data?.textConfig ?? {}),
+      ...(localText ?? {}),
+      buffs: { ...(data?.textConfig?.buffs ?? {}), ...(localText?.buffs ?? {}) },
+      units: { ...(data?.textConfig?.units ?? {}), ...(localText?.units ?? {}) },
+      ...(Object.keys(mergedProjectiles).length > 0 ? { projectiles: mergedProjectiles } : {}),
+      ...(Object.keys(mergedImpactFx).length > 0 ? { impactFx: mergedImpactFx } : {}),
+    };
+    return { stats, text, projectiles: mergedProjectiles, impactFx: mergedImpactFx };
+  }, []);
+
+  useEffect(() => {
+    if (!showTuning) return;
+    const d = buildTuningDraft(mainThemeId);
+    setTuningStats(d.stats);
+    setTuningText(d.text);
+    setTuningDrafts({});
+  }, [showTuning, mainThemeId, buildTuningDraft]);
+
+  const applySandboxTuning = useCallback((nextStats: ThemeUnitStats, nextText: VoxelThemeTextConfig) => {
+    writeLocalThemeUnitStats(mainThemeId, nextStats);
+    writeLocalThemeTextConfig(mainThemeId, nextText);
+    setTuningStats(nextStats);
+    setTuningText(nextText);
+    const sim = simRef.current;
+    if (sim) applyThemeDataToSim(sim, mainThemeId);
+  }, [mainThemeId, applyThemeDataToSim]);
+
+  const setTuningStatField = (unit: UnitTypeId, key: keyof ThemeUnitStatsEntry, raw: string) => {
+    const next: ThemeUnitStats = { ...tuningStats };
+    const entry: ThemeUnitStatsEntry = { ...(next[unit] ?? {}) };
+    if (raw.trim() === '') delete entry[key];
+    else {
+      const v = Number(raw);
+      if (!Number.isFinite(v)) return;
+      entry[key] = v;
+    }
+    if (Object.keys(entry).length === 0) delete next[unit];
+    else next[unit] = entry;
+    applySandboxTuning(next, tuningText);
+  };
+
+  const setTuningPowerPct = (unit: UnitTypeId, pctRaw: number) => {
+    const base = getBaseUnitStats(unit);
+    const pct = Math.max(5, Math.round(pctRaw));
+    const entry: ThemeUnitStatsEntry = {
+      ...(tuningStats[unit] ?? {}),
+      hp: Math.max(1, Math.round(((base.hp ?? 100) * pct) / 100)),
+      attack: Math.max(1, Math.round(((base.attack ?? 10) * pct) / 100)),
+    };
+    applySandboxTuning({ ...tuningStats, [unit]: entry }, tuningText);
+  };
+
+  const resetTuningUnit = (unit: UnitTypeId) => {
+    const next: ThemeUnitStats = { ...tuningStats };
+    delete next[unit];
+    setTuningDrafts((prev) => {
+      const out: Record<string, string> = {};
+      for (const [k, v] of Object.entries(prev)) if (!k.startsWith(`${unit}.`)) out[k] = v;
+      return out;
+    });
+    applySandboxTuning(next, tuningText);
+  };
+
+  const setTuningTextNumber = (
+    key: 'formationDensity' | 'structureHpMult' | 'retreatChancePct',
+    value: number | undefined,
+  ) => {
+    const next: VoxelThemeTextConfig = { ...tuningText };
+    if (value === undefined) delete next[key];
+    else next[key] = value;
+    applySandboxTuning(tuningStats, next);
+  };
+
+  const saveTuningToTheme = async () => {
+    setTuningSaving(true);
+    try {
+      const projectiles = tuningText.projectiles ?? {};
+      const impactFx = tuningText.impactFx ?? {};
+      const textConfig: VoxelThemeTextConfig = { ...tuningText, projectiles, impactFx };
+      await saveServerVoxelThemeBalance(mainThemeId, {
+        unitStats: tuningStats,
+        textConfig,
+        projectiles,
+        impactFx,
+      });
+      notify('Tuning pasukan tersimpan ke tema (server + browser)');
+    } catch (err) {
+      notify(`Tuning tersimpan di browser (server gagal: ${err instanceof Error ? err.message : String(err)})`);
+    } finally {
+      setTuningSaving(false);
+    }
+  };
+
   const resetSquadOrderState = useCallback((sq: {
     stuckCheckAt?: number;
     stuckCount?: number;
@@ -520,42 +676,166 @@ export const SandboxView: React.FC<{ onBack?: () => void }> = ({ onBack }) => {
     notify(`${sideMeta.label}: ${lbl} — klik peta untuk taruh titik ${lbl}`);
   }, [selectedSide, notify]);
 
+  /** Ambil heightmap dasar (tanpa galian sungai/parit) dari landscape yang ada. */
+  const deriveBaseHeightmap = useCallback((ls: SiegeSimulation['landscape']): Float32Array => {
+    const base = Float32Array.from(ls.heightmap);
+    const masks = ls.terrainMasks;
+    if (masks && masks.length === base.length * 4) {
+      for (let i = 0; i < base.length; i++) {
+        const rv = masks[i * 4] / 255;
+        if (rv > 0) {
+          const rd = masks[i * 4 + 1] / 255;
+          base[i] += rv * 2.0 * (1 - rd * 0.75);
+        }
+      }
+    }
+    return base;
+  }, []);
+
   const rebuildTerrain = useCallback((nextSplines?: LandscapeSpline[], seedOverride?: string, opts?: { regenNature?: boolean }) => {
     const sim = simRef.current;
     if (!sim) return;
+    const prevLs = sim.landscape;
+    const prevSplines = splinesRef.current;
     const splines = nextSplines ?? splinesRef.current;
+    const regen = !!opts?.regenNature;
+    // Edit spline (sungai/jalan/hutan) = pertahankan heightmap & danau yang ada.
+    const keepHeightmap = nextSplines !== undefined && seedOverride === undefined && !regen;
     splinesRef.current = splines;
-    const prevTrees = sim.landscape.trees;
-    const prevScatters = sim.landscape.scatters;
+    const prevTrees = prevLs.trees;
+    const prevScatters = prevLs.scatters;
     const useSeed = seedOverride ?? terrainSeed;
+    const ws = worldSize;
+    // Zona hutan prosedural lama dipertahankan (kecuali Generate Ulang) supaya
+    // menambah sungai/jalan tidak memindahkan hutan.
+    const prevSplineForestCount = prevSplines.filter((sp) => sp.kind === 'forest_zone' && sp.points.length >= 3).length;
+    const prevProcForests = regen ? [] : prevLs.forestZones.slice(prevSplineForestCount);
+    let baseHeight: Float32Array | null = null;
+    if (keepHeightmap) {
+      const cached = baseHeightmapRef.current;
+      if (cached && cached.worldSize === prevLs.worldSize && cached.heightSize === prevLs.heightSize) {
+        baseHeight = cached.data;
+      } else {
+        baseHeight = deriveBaseHeightmap(prevLs);
+        baseHeightmapRef.current = { worldSize: prevLs.worldSize, heightSize: prevLs.heightSize, data: baseHeight };
+      }
+    }
     const mapData = {
       id: `battlesandbox_${useSeed}`,
       title: 'Battle Sandbox',
       description: '',
       gridSize: 32,
-      worldSize,
+      worldSize: ws,
+      heightSize: prevLs.heightSize,
       terrain: [],
       structures: [],
-      attackerSpawn: { x: worldSize * 0.25, y: worldSize * 0.5 },
-      defenderSpawn: { x: worldSize * 0.75, y: worldSize * 0.5 },
-      townBounds: [],
+      attackerSpawn: { x: ws * 0.25, y: ws * 0.5 },
+      defenderSpawn: { x: ws * 0.75, y: ws * 0.5 },
+      // Samakan dengan createCustomSandboxSimulation supaya penempatan danau
+      // (menghindari spawn/town) sama seperti peta awal — dulu [] membuat danau pindah.
+      townBounds: [
+        { minX: ws * 0.25 - 65, minY: ws * 0.5 - 67, maxX: ws * 0.25 + 65, maxY: ws * 0.5 + 67, centerX: ws * 0.25, centerY: ws * 0.5 },
+        { minX: ws * 0.75 - 65, minY: ws * 0.5 - 67, maxX: ws * 0.75 + 65, maxY: ws * 0.5 + 67, centerX: ws * 0.75, centerY: ws * 0.5 },
+      ],
       splines,
       placedStructures: sim.structures,
       treeDensity: forestDensity,
+      ...(baseHeight ? { heightmap: Array.from(baseHeight) } : {}),
       // PLAN-AIR-DALAM: seed string -> integer (dulu seed cuma ganti id, terrain tidak berubah).
-      terrainGen: { ...terrainGen, seed: terrainSeedFromString(useSeed) },
+      terrainGen: { ...terrainGen, seed: terrainSeedFromString(useSeed), forestCount: regen ? terrainGen.forestCount : 0 },
     };
     const ls = buildContinuousLandscape(mapData);
-    if (!opts?.regenNature) {
-      ls.trees = prevTrees;
+    if (!regen) {
+      // Poligon hutan prosedural lama dipasang kembali; poligon spline (forest_zone)
+      // memakai hasil baru dari daftar splines saat ini.
+      const newSplineZones = ls.forestZones;
+      if (prevProcForests.length > 0) {
+        ls.forestZones = [...newSplineZones, ...prevProcForests];
+        if (prevLs.terrainMasks.length === ls.terrainMasks.length) {
+          // Pertahankan mask rumput (channel A) zona hutan lama.
+          for (let i = 0; i < ls.heightSize * ls.heightSize; i++) {
+            const a = prevLs.terrainMasks[i * 4 + 3];
+            if (a > ls.terrainMasks[i * 4 + 3]) ls.terrainMasks[i * 4 + 3] = a;
+          }
+        }
+      }
+      // Pohon di dalam poligon hutan spline dibangun ulang mengikuti poligon
+      // terbaru (tambah/edit/hapus polygon hutan); pohon lain dipertahankan.
+      const oldSplineZones = prevSplines
+        .filter((sp) => sp.kind === 'forest_zone' && sp.points.length >= 3)
+        .map((sp) => sampleClosedSpline(sp.points, 10));
+      const freshZoneTrees = ls.trees.filter((t) => t.inForestZone);
+      const keptTrees = prevTrees.filter((t) => {
+        for (const z of oldSplineZones) if (pointInPolygon(t.x, t.y, z)) return false;
+        for (const z of newSplineZones) if (pointInPolygon(t.x, t.y, z)) return false;
+        return true;
+      });
+      const cell = 24;
+      const gap2 = 7 * 7;
+      const grid = new Map<string, Array<{ x: number; y: number }>>();
+      const addToGrid = (t: { x: number; y: number }) => {
+        const key = `${Math.floor(t.x / cell)},${Math.floor(t.y / cell)}`;
+        const arr = grid.get(key);
+        if (arr) arr.push({ x: t.x, y: t.y });
+        else grid.set(key, [{ x: t.x, y: t.y }]);
+      };
+      for (const t of keptTrees) addToGrid(t);
+      const acceptedFresh: typeof freshZoneTrees = [];
+      for (const t of freshZoneTrees) {
+        const gx = Math.floor(t.x / cell);
+        const gy = Math.floor(t.y / cell);
+        let near = false;
+        for (let oy = -1; oy <= 1 && !near; oy++) {
+          for (let ox = -1; ox <= 1 && !near; ox++) {
+            const arr = grid.get(`${gx + ox},${gy + oy}`);
+            if (!arr) continue;
+            for (const p of arr) {
+              const dx = p.x - t.x;
+              const dy = p.y - t.y;
+              if (dx * dx + dy * dy < gap2) { near = true; break; }
+            }
+          }
+        }
+        if (near) continue;
+        acceptedFresh.push(t);
+        addToGrid(t);
+      }
+      ls.trees = [...keptTrees, ...acceptedFresh];
       ls.scatters = prevScatters;
     }
+    if (!keepHeightmap) baseHeightmapRef.current = null;
     sim.landscape = ls;
     // PLAN-AIR-DALAM: landscape baru = collider air dalam & zona hutan baru —
     // bangun ulang obstacle + nav grid (sebelumnya grid basi setelah rebuild).
     refreshSimObstacleGrids(sim);
     rendererRef.current?.uploadLandscape(ls);
-  }, [worldSize, terrainSeed, terrainGen, forestDensity]);
+  }, [worldSize, terrainSeed, terrainGen, forestDensity, deriveBaseHeightmap]);
+
+  const finishActiveSpline = useCallback(() => {
+    const pts = activeSplinePtsRef.current;
+    if (tool !== 'river' && tool !== 'road' && tool !== 'forest') return;
+    const kind = tool === 'forest' ? 'forest_zone' : tool === 'river' ? 'river' : 'road';
+    const minPts = kind === 'forest_zone' ? 3 : 2;
+    if (pts.length < minPts) {
+      notify(kind === 'forest_zone' ? 'Poligon hutan butuh minimal 3 titik' : 'Spline butuh minimal 2 titik');
+      return;
+    }
+    const next: LandscapeSpline[] = [
+      ...splinesRef.current,
+      {
+        id: `sbx_${kind}_${Date.now()}`,
+        kind,
+        width: splineWidth,
+        ...(kind === 'forest_zone' ? { closed: true } : {}),
+        points: [...pts],
+      },
+    ];
+    activeSplinePtsRef.current = [];
+    setActiveSplineCount(0);
+    setSplineCount(next.length);
+    rebuildTerrain(next);
+    notify(kind === 'forest_zone' ? 'Poligon hutan ditambahkan!' : `${kind === 'river' ? 'Sungai' : 'Jalan'} ditambahkan!`);
+  }, [tool, splineWidth, rebuildTerrain, notify]);
 
   const sculptTerrainAt = useCallback((wx: number, wy: number, mode: 'raise' | 'lower' | 'flatten') => {
     const sim = simRef.current;
@@ -584,6 +864,7 @@ export const SandboxView: React.FC<{ onBack?: () => void }> = ({ onBack }) => {
         if (d >= 1) continue;
         const falloff = (1 - d * d) * (1 - d * d);
         const idx = gy * hs + gx;
+        const prevH = hm[idx];
         if (mode === 'raise') {
           hm[idx] = Math.min(48, hm[idx] + sculptStrength * falloff);
         } else if (mode === 'lower') {
@@ -591,6 +872,9 @@ export const SandboxView: React.FC<{ onBack?: () => void }> = ({ onBack }) => {
         } else {
           hm[idx] = hm[idx] + (targetH - hm[idx]) * Math.min(1, falloff * 0.6);
         }
+        // Ikut ubah heightmap dasar supaya sculpt tidak hilang saat spline diedit.
+        const baseRef = baseHeightmapRef.current;
+        if (baseRef && baseRef.data.length === hm.length) baseRef.data[idx] += hm[idx] - prevH;
         // Ryan: sculpt TIDAK menulis mask air lagi — danau digenerate dari
         // bitmap kedalaman (h <= waterLevel) oleh renderer (water fill polygon).
         // Mask R di terrain data hanya milik sungai (spline) & parit benteng.
@@ -603,6 +887,7 @@ export const SandboxView: React.FC<{ onBack?: () => void }> = ({ onBack }) => {
   }, [sculptRadius, sculptStrength]);
 
   const initSim = useCallback((ws: number, themeId: string) => {
+    baseHeightmapRef.current = null;
     const sim = createCustomSandboxSimulation({
       worldSize: ws,
       battleTheme: battleThemeIdForVoxelTheme(themeId),
@@ -674,9 +959,10 @@ export const SandboxView: React.FC<{ onBack?: () => void }> = ({ onBack }) => {
         const startId = res.themes.some((t) => t.id === 'kerajaan_nobunaga')
           ? 'kerajaan_nobunaga'
           : res.activeThemeId || res.themes[0]?.id || 'kerajaan_nobunaga';
-        setMainThemeId(startId);
+        // Jangan timpa tema scene autosave yang sedang dipulihkan.
+        if (!hadAutosaveOnMountRef.current) setMainThemeId(startId);
         void precacheThemes(res.themes, {
-          priorityThemeId: startId,
+          priorityThemeId: hadAutosaveOnMountRef.current ? mainThemeId : startId,
           shouldCancel: () => cancelled,
         });
       })
@@ -705,6 +991,16 @@ export const SandboxView: React.FC<{ onBack?: () => void }> = ({ onBack }) => {
         setAtlasRev((r) => r + 1);
       }
       setCachedVariants(listCachedBakeVariants(mainThemeId));
+      const pending = pendingAutosaveRef.current;
+      if (pending && pending.mainThemeId === mainThemeId && (pending.worldSize || 1200) === worldSize) {
+        // Pulihkan scene terakhir (autosave) alih-alih generate peta baru.
+        pendingAutosaveRef.current = null;
+        loadSceneData(pending);
+        lastAutosaveJsonRef.current = '';
+        notify(`Scene terakhir dipulihkan (${pending.name || 'sandbox'})`);
+        return;
+      }
+      pendingAutosaveRef.current = null;
       initSim(worldSize, mainThemeId);
       notify(`Tema "${mainThemeId}" siap (${worldSize}×${worldSize})`);
     });
@@ -777,15 +1073,7 @@ export const SandboxView: React.FC<{ onBack?: () => void }> = ({ onBack }) => {
           return next;
         });
       } else if (e.key === 'Enter' && activeSplinePtsRef.current.length >= 2) {
-        const kind = tool === 'river' ? 'river' : 'road';
-        const next: LandscapeSpline[] = [
-          ...splinesRef.current,
-          { id: `sbx_${kind}_${Date.now()}`, kind, width: splineWidth, points: [...activeSplinePtsRef.current] },
-        ];
-        activeSplinePtsRef.current = [];
-        setActiveSplineCount(0);
-        rebuildTerrain(next);
-        notify(`${kind === 'river' ? 'Sungai' : 'Jalan'} ditambahkan!`);
+        finishActiveSpline();
       } else if (e.key === 'Escape') {
         activeSplinePtsRef.current = [];
         setActiveSplineCount(0);
@@ -820,7 +1108,7 @@ export const SandboxView: React.FC<{ onBack?: () => void }> = ({ onBack }) => {
       window.removeEventListener('keydown', onDown);
       window.removeEventListener('keyup', onUp);
     };
-  }, [tool, splineWidth, rebuildTerrain, notify]);
+  }, [tool, finishActiveSpline, notify]);
 
   // Main render loop
   useEffect(() => {
@@ -979,13 +1267,14 @@ export const SandboxView: React.FC<{ onBack?: () => void }> = ({ onBack }) => {
         // Hide all river/road spline editing lines & handles while playing or recording
         const zPreview = zRender;
         const isRecActive = recorderRef.current?.state === 'recording';
-        if (sim.paused && !isRecActive && (tool === 'river' || tool === 'road' || tool === 'select')) {
+        if (sim.paused && !isRecActive && (tool === 'river' || tool === 'road' || tool === 'forest' || tool === 'select')) {
           for (let si = 0; si < splinesRef.current.length; si++) {
             const sp = splinesRef.current[si];
             const isRiver = sp.kind === 'river';
-            const cr = isRiver ? 0.25 : 0.92;
-            const cg = isRiver ? 0.85 : 0.74;
-            const cb = isRiver ? 1.0 : 0.36;
+            const isForest = sp.kind === 'forest_zone';
+            const cr = isForest ? 0.34 : isRiver ? 0.25 : 0.92;
+            const cg = isForest ? 0.9 : isRiver ? 0.85 : 0.74;
+            const cb = isForest ? 0.45 : isRiver ? 1.0 : 0.36;
             for (let pi = 0; pi < sp.points.length; pi++) {
               const p = sp.points[pi];
               const h = sampleHeightAt(sim.landscape, p.x, p.y);
@@ -1010,14 +1299,33 @@ export const SandboxView: React.FC<{ onBack?: () => void }> = ({ onBack }) => {
                 });
               }
             }
+            if (isForest && sp.points.length >= 3) {
+              const first = sp.points[0];
+              const last = sp.points[sp.points.length - 1];
+              const fh = sampleHeightAt(sim.landscape, first.x, first.y);
+              const lh = sampleHeightAt(sim.landscape, last.x, last.y);
+              const fiso = worldToIso25D(first.x, first.y, fh);
+              const liso = worldToIso25D(last.x, last.y, lh);
+              lines.push({
+                x0: (liso.x - cx) * zPreview,
+                y0: (liso.y - cy) * zPreview,
+                x1: (fiso.x - cx) * zPreview,
+                y1: (fiso.y - cy) * zPreview,
+                r: cr,
+                g: cg,
+                b: cb,
+                a: 0.7,
+              });
+            }
           }
         }
         const activePts = activeSplinePtsRef.current;
-        if (sim.paused && !isRecActive && activePts.length > 0 && (tool === 'river' || tool === 'road')) {
+        if (sim.paused && !isRecActive && activePts.length > 0 && (tool === 'river' || tool === 'road' || tool === 'forest')) {
           const isRiver = tool === 'river';
-          const cr = isRiver ? 0.22 : 0.90;
-          const cg = isRiver ? 0.78 : 0.72;
-          const cb = isRiver ? 0.98 : 0.34;
+          const isForest = tool === 'forest';
+          const cr = isForest ? 0.34 : isRiver ? 0.22 : 0.90;
+          const cg = isForest ? 0.9 : isRiver ? 0.78 : 0.72;
+          const cb = isForest ? 0.45 : isRiver ? 0.98 : 0.34;
           for (let i = 0; i < activePts.length; i++) {
             const p = activePts[i];
             const h = sampleHeightAt(sim.landscape, p.x, p.y);
@@ -1040,6 +1348,25 @@ export const SandboxView: React.FC<{ onBack?: () => void }> = ({ onBack }) => {
                 a: 0.95,
               });
             }
+          }
+          // Penutup polygon hutan (titik terakhir -> titik pertama).
+          if (isForest && activePts.length >= 3) {
+            const firstPt = activePts[0];
+            const lastPt = activePts[activePts.length - 1];
+            const fh = sampleHeightAt(sim.landscape, firstPt.x, firstPt.y);
+            const lh = sampleHeightAt(sim.landscape, lastPt.x, lastPt.y);
+            const fiso = worldToIso25D(firstPt.x, firstPt.y, fh);
+            const liso = worldToIso25D(lastPt.x, lastPt.y, lh);
+            lines.push({
+              x0: (liso.x - cx) * zPreview,
+              y0: (liso.y - cy) * zPreview,
+              x1: (fiso.x - cx) * zPreview,
+              y1: (fiso.y - cy) * zPreview,
+              r: cr,
+              g: cg,
+              b: cb,
+              a: 0.7,
+            });
           }
           // Rubber-band line from last spline point to cursor
           if (hoverWorldRef.current) {
@@ -1148,11 +1475,12 @@ export const SandboxView: React.FC<{ onBack?: () => void }> = ({ onBack }) => {
             const sxp = (hiso.x - cx) * zPreview;
             const syp = (hiso.y - cy) * zPreview;
             rects.push({ x: sxp - rad, y: syp - rad * 0.5, w: rad * 2, h: rad, r: 0.42, g: 0.92, b: 0.48, a: 0.36, circle: true });
-          } else if (tool === 'river' || tool === 'road') {
+          } else if (tool === 'river' || tool === 'road' || tool === 'forest') {
             const isRiver = tool === 'river';
+            const isForest = tool === 'forest';
             const sxp = (hiso.x - cx) * zPreview;
             const syp = (hiso.y - cy) * zPreview;
-            rects.push({ x: sxp - 5, y: syp - 5, w: 10, h: 10, r: isRiver ? 0.22 : 0.9, g: isRiver ? 0.78 : 0.72, b: isRiver ? 0.98 : 0.34, a: 0.8, circle: true });
+            rects.push({ x: sxp - 5, y: syp - 5, w: 10, h: 10, r: isForest ? 0.34 : isRiver ? 0.22 : 0.9, g: isForest ? 0.9 : isRiver ? 0.78 : 0.72, b: isForest ? 0.45 : isRiver ? 0.98 : 0.34, a: 0.8, circle: true });
           } else if (tool === 'team_point') {
             const rad = 16 * zPreview;
             const sxp = (hiso.x - cx) * zPreview;
@@ -1579,10 +1907,11 @@ export const SandboxView: React.FC<{ onBack?: () => void }> = ({ onBack }) => {
         soundFX.playSubBassPunch(0.6, 0);
         notify(`Pasang benteng "${tpl.name}" (${sideMeta.label} · ${rotation * 90}°${placeBreached ? ' · rubuh' : ''})${cleared > 0 ? ` · ${cleared} pohon dibersihkan` : ''}`);
       }
-    } else if (tool === 'river' || tool === 'road') {
+    } else if (tool === 'river' || tool === 'road' || tool === 'forest') {
       activeSplinePtsRef.current.push({ x: wx, y: wy });
       setActiveSplineCount(activeSplinePtsRef.current.length);
-      notify(`Titik ${tool} #${activeSplinePtsRef.current.length} (Klik kanan/Enter selesai)`);
+      const lbl = tool === 'forest' ? 'Hutan' : tool;
+      notify(`Titik ${lbl} #${activeSplinePtsRef.current.length} (${tool === 'forest' ? 'min 3 titik · ' : ''}Klik kanan/Enter selesai)`);
     } else if (tool === 'tree') {
       const ws = sim.landscape.worldSize;
       const margin = 14;
@@ -1840,6 +2169,7 @@ export const SandboxView: React.FC<{ onBack?: () => void }> = ({ onBack }) => {
       version: 1,
       name: `sandbox-${mainThemeId}`,
       worldSize,
+      heightSize: sim?.landscape.heightSize,
       mainThemeId,
       weather,
       timeOfDay,
@@ -1861,8 +2191,34 @@ export const SandboxView: React.FC<{ onBack?: () => void }> = ({ onBack }) => {
       groups: groups.map((g) => ({ ...g })),
     };
   };
+  serializeSceneRef.current = serializeScene;
+
+  // Autosave scene (hanya saat paused/edit) supaya refresh tidak menghilangkan
+  // peta, pasukan, bangunan, spline, pohon & jalan.
+  useEffect(() => {
+    const saveNow = () => {
+      const sim = simRef.current;
+      const serialize = serializeSceneRef.current;
+      if (!sim || !sim.paused || !serialize) return;
+      try {
+        const json = JSON.stringify(serialize());
+        if (json === lastAutosaveJsonRef.current) return;
+        localStorage.setItem(SANDBOX_AUTOSAVE_KEY, json);
+        lastAutosaveJsonRef.current = json;
+      } catch {
+        // localStorage penuh / tidak tersedia — autosave dilewati.
+      }
+    };
+    const timer = window.setInterval(saveNow, 1200);
+    window.addEventListener('pagehide', saveNow);
+    return () => {
+      window.clearInterval(timer);
+      window.removeEventListener('pagehide', saveNow);
+    };
+  }, []);
 
   const loadSceneData = (scene: SandboxSceneData) => {
+    baseHeightmapRef.current = null;
     setWorldSize(scene.worldSize || 1200);
     setWeather(scene.weather || 'clear');
     setTimeOfDay(scene.timeOfDay || 'noon');
@@ -1934,7 +2290,21 @@ export const SandboxView: React.FC<{ onBack?: () => void }> = ({ onBack }) => {
     voxelDebrisRef.current = [];
     breachedSetRef.current = new Set(sim.structures.filter((st) => st.breached || st.hp <= 0).map((st) => st.id));
     victoryPauseTimerRef.current = null;
-    rendererRef.current?.uploadLandscape(sim.landscape);
+    if (rendererRef.current) {
+      rendererRef.current.uploadLandscape(sim.landscape);
+    } else if (canvasRef.current && mainAtlasRef.current) {
+      rendererRef.current = new WebGL25DRenderer(canvasRef.current, mainAtlasRef.current, sim.landscape);
+      rendererRef.current.setBilinearFiltering(false);
+    }
+    {
+      const scWs = sim.landscape.worldSize;
+      const center = worldToIso25D(scWs * 0.5, scWs * 0.5, 0);
+      const cw = canvasRef.current?.clientWidth || 1280;
+      const ch = canvasRef.current?.clientHeight || 720;
+      camRef.current = { x: center.x - cw / 2, y: center.y - ch / 2 };
+      camTargetRef.current = { ...camRef.current };
+      camVelRef.current = { x: 0, y: 0 };
+    }
     const loadedTeamThemes: Partial<Record<FactionSide, string>> = { ...(scene.teamThemeIds || {}) };
     const safeGroups = Array.isArray(scene.groups) ? scene.groups : [];
     for (const g of safeGroups) {
@@ -2009,6 +2379,26 @@ export const SandboxView: React.FC<{ onBack?: () => void }> = ({ onBack }) => {
     if (patch.spdMult !== undefined) sq.spdMult = patch.spdMult;
   };
 
+  const tuningThemeName = themes.find((t) => t.id === mainThemeId)?.name ?? mainThemeId;
+  const tuningBase = getBaseUnitStats(tuningUnit);
+  const tuningEntry = tuningStats[tuningUnit] ?? {};
+  const tuningBaseHp = Math.max(1, tuningBase.hp ?? 100);
+  const tuningBaseAtk = Math.max(1, tuningBase.attack ?? 10);
+  const tuningHp = tuningEntry.hp ?? tuningBaseHp;
+  const tuningAtk = tuningEntry.attack ?? tuningBaseAtk;
+  const tuningPowerPct = Math.round(((tuningHp / tuningBaseHp + tuningAtk / tuningBaseAtk) * 0.5) * 100);
+  const tuningDensityPct = Math.round((tuningText.formationDensity ?? 1) * 100);
+  const tuningStructHpPct = Math.round((tuningText.structureHpMult ?? 1) * 100);
+  const tuningRetreatPct = Math.round(tuningText.retreatChancePct ?? 20);
+  const tuningStatFields: Array<[keyof ThemeUnitStatsEntry, string, number]> = [
+    ['hp', 'HP', 1],
+    ['attack', 'Serangan', 1],
+    ['defense', 'Pertahanan', 1],
+    ['speed', 'Kecepatan', 0.1],
+    ['range', 'Jangkauan', 1],
+    ['siegeDamage', 'Serangan Bangunan', 1],
+  ];
+
   return (
     <div className="relative w-screen h-screen overflow-hidden bg-[#140F0A] text-[#EDE0C8] select-none">
       {/* Full-screen WebGL 2.5D Battlefield */}
@@ -2017,21 +2407,12 @@ export const SandboxView: React.FC<{ onBack?: () => void }> = ({ onBack }) => {
         className="w-full h-full block cursor-crosshair"
         style={{ imageRendering: bilinearFilter ? 'auto' : 'pixelated' }}
         onMouseDown={(e) => {
-          if (e.button === 2 && activeSplinePtsRef.current.length >= 2) {
-            const kind = tool === 'river' ? 'river' : 'road';
-            const next: LandscapeSpline[] = [
-              ...splinesRef.current,
-              { id: `sbx_${kind}_${Date.now()}`, kind, width: splineWidth, points: [...activeSplinePtsRef.current] },
-            ];
-            activeSplinePtsRef.current = [];
-            setActiveSplineCount(0);
-            setSplineCount(next.length);
-            rebuildTerrain(next);
-            notify(`${kind === 'river' ? 'Sungai' : 'Jalan'} ditambahkan!`);
+          if (e.button === 2 && activeSplinePtsRef.current.length >= 2 && (tool === 'river' || tool === 'road' || tool === 'forest')) {
+            finishActiveSpline();
             return;
           }
-          // Hit-test existing spline node handles for dragging when in select/river/road mode
-          if (e.button === 0 && (tool === 'select' || tool === 'river' || tool === 'road') && simRef.current && canvasRef.current) {
+          // Hit-test existing spline node handles for dragging when in select/river/road/forest mode
+          if (e.button === 0 && (tool === 'select' || tool === 'river' || tool === 'road' || tool === 'forest') && simRef.current && canvasRef.current) {
             const { wx, wy } = clientToWorld(e.clientX, e.clientY);
             const hitRadius = Math.max(14, 22 / Math.max(0.4, zoomRef.current));
             let hit: { splineIdx: number; ptIdx: number } | null = null;
@@ -2325,6 +2706,13 @@ export const SandboxView: React.FC<{ onBack?: () => void }> = ({ onBack }) => {
             title="Pengaturan Grafis & Resolusi"
           >
             <Sparkles className="w-3 h-3" /> GFX {resScale}×
+          </button>
+          <button
+            onClick={() => setShowTuning((v) => !v)}
+            className={`px-2 py-1 text-[10px] rounded-sm flex items-center gap-1 ${showTuning ? 'imperial-btn-primary font-bold' : 'imperial-btn'}`}
+            title="Tuning stat pasukan, kerapatan formasi & HP benteng (otomatis tersimpan)"
+          >
+            <SlidersHorizontal className="w-3 h-3" /> Tuning
           </button>
           <button
             onClick={() => {
@@ -2744,6 +3132,9 @@ export const SandboxView: React.FC<{ onBack?: () => void }> = ({ onBack }) => {
                   <button onClick={() => setTool('road')} className={`py-2 rounded-sm flex items-center justify-center gap-1 ${tool === 'road' ? 'imperial-btn-primary font-bold' : 'imperial-btn'}`}>
                     Jalan
                   </button>
+                  <button onClick={() => setTool('forest')} className={`col-span-2 py-2 rounded-sm flex items-center justify-center gap-1 ${tool === 'forest' ? 'imperial-btn-primary font-bold' : 'imperial-btn'}`} title="Klik titik-titik sudut poligon hutan (min 3), klik kanan/Enter untuk selesai. Seret titik untuk edit.">
+                    <Trees className="w-3.5 h-3.5" /> Hutan (Poligon)
+                  </button>
                 </div>
                 <label className="block space-y-1">
                   <span className="text-[10px] text-[#B6A489]">Lebar Sungai/Jalan: {splineWidth}</span>
@@ -2751,29 +3142,21 @@ export const SandboxView: React.FC<{ onBack?: () => void }> = ({ onBack }) => {
                 </label>
                 {activeSplineCount > 0 && (
                   <button
-                    onClick={() => {
-                      const kind = tool === 'river' ? 'river' : 'road';
-                      const next: LandscapeSpline[] = [...splinesRef.current, { id: `sbx_${kind}_${Date.now()}`, kind, width: splineWidth, points: [...activeSplinePtsRef.current] }];
-                      activeSplinePtsRef.current = [];
-                      setActiveSplineCount(0);
-                      setSplineCount(next.length);
-                      rebuildTerrain(next);
-                      notify(`${kind} selesai (${next.length})`);
-                    }}
+                    onClick={() => finishActiveSpline()}
                     className="w-full imperial-btn-primary py-1.5 rounded-sm font-bold"
                   >
-                    Selesaikan Spline ({activeSplineCount} titik)
+                    {tool === 'forest' ? `Selesaikan Poligon Hutan (${activeSplineCount} titik)` : `Selesaikan Spline (${activeSplineCount} titik)`}
                   </button>
                 )}
                 {splineCount > 0 && (
                   <div className="flex items-center justify-between gap-1 text-[10px]">
-                    <span className="text-[#9BE6B5]">{splineCount} spline (seret titik untuk edit)</span>
+                    <span className="text-[#9BE6B5]">{splineCount} jalur/poligon (seret titik untuk edit)</span>
                     <button
                       onClick={() => {
                         const next = splinesRef.current.slice(0, -1);
                         setSplineCount(next.length);
                         rebuildTerrain(next);
-                        notify('Spline terakhir dihapus');
+                        notify('Spline/poligon terakhir dihapus');
                       }}
                       className="imperial-btn px-2 py-0.5 rounded-sm text-[#FF9B8A]"
                     >
@@ -3108,6 +3491,141 @@ export const SandboxView: React.FC<{ onBack?: () => void }> = ({ onBack }) => {
                 <span className="truncate">{label}</span><span className={gfxEffects[key] ? 'text-emerald-400 font-bold' : 'text-[#8C7B65]'}>{gfxEffects[key] ? 'ON' : 'OFF'}</span>
               </button>
             ))}
+          </div>
+        </div>
+      )}
+
+      {/* Compact Unit Tuning Popover (simplified Balance Lab tuning) */}
+      {showTuning && (
+        <div className="fixed top-14 right-2 z-40 w-[300px] max-h-[calc(100dvh-5.5rem)] overflow-y-auto imperial-panel p-2.5 rounded-sm space-y-2 text-[10px] shadow-2xl">
+          <div className="flex items-center justify-between gap-2 font-bold text-[#F5DFAD]">
+            <span className="flex items-center gap-1.5"><SlidersHorizontal className="w-3.5 h-3.5 text-[#E6BA64]" /> Tuning Pasukan</span>
+            <button onClick={() => setShowTuning(false)} className="imperial-btn px-1.5 py-0.5 rounded-sm">✕</button>
+          </div>
+          <div className="text-[9px] text-[#B6A489]">
+            Tema: <span className="text-[#F5DFAD] font-semibold">{tuningThemeName}</span> · perubahan langsung dipakai &amp; tersimpan di browser
+          </div>
+          <div className="flex items-center gap-1.5">
+            <select
+              value={tuningUnit}
+              onChange={(e) => setTuningUnit(e.target.value as UnitTypeId)}
+              className="flex-1 imperial-inset px-2 py-1 rounded-sm text-[#F5DFAD]"
+            >
+              {SANDBOX_UNIT_TYPES.map((u) => (
+                <option key={u.id} value={u.id}>{u.label}</option>
+              ))}
+            </select>
+            <button onClick={() => resetTuningUnit(tuningUnit)} className="imperial-btn px-2 py-1 rounded-sm text-[9px] text-[#B6A489]" title="Kembalikan unit ini ke default tema">
+              Reset Unit
+            </button>
+          </div>
+          <div className="flex items-center gap-1.5 imperial-inset rounded-sm p-1.5">
+            <span className="text-[#B6A489]">Power</span>
+            <button onClick={() => setTuningPowerPct(tuningUnit, tuningPowerPct - 5)} className="imperial-btn px-1.5 py-0.5 rounded-sm font-mono">-5%</button>
+            <span className="flex-1 text-center font-mono font-bold text-[#F5DFAD]">{tuningPowerPct}%</span>
+            <button onClick={() => setTuningPowerPct(tuningUnit, tuningPowerPct + 5)} className="imperial-btn px-1.5 py-0.5 rounded-sm font-mono">+5%</button>
+            <button onClick={() => setTuningPowerPct(tuningUnit, 100)} className="imperial-btn px-1.5 py-0.5 rounded-sm">100%</button>
+          </div>
+          <div className="grid grid-cols-2 gap-1.5">
+            {tuningStatFields.map(([key, label, step]) => (
+              <label key={key} className="space-y-0.5">
+                <span className="text-[9px] text-[#B6A489]">{label}</span>
+                <input
+                  type="number"
+                  step={step}
+                  min={0}
+                  value={
+                    tuningDrafts[`${tuningUnit}.${key}`] ??
+                    (tuningEntry[key] !== undefined ? String(tuningEntry[key]) : '')
+                  }
+                  placeholder={`${tuningBase[key] ?? 0}`}
+                  onChange={(e) => {
+                    const raw = e.target.value;
+                    const k = `${tuningUnit}.${key}`;
+                    setTuningDrafts((p) => ({ ...p, [k]: raw }));
+                    if (raw.trim() === '' || Number.isFinite(Number(raw))) {
+                      setTuningStatField(tuningUnit, key, raw);
+                    }
+                  }}
+                  onBlur={() => {
+                    const k = `${tuningUnit}.${key}`;
+                    setTuningDrafts((p) => {
+                      const out = { ...p };
+                      delete out[k];
+                      return out;
+                    });
+                  }}
+                  className="w-full imperial-inset px-1.5 py-1 rounded-sm font-mono text-right text-[#F5DFAD]"
+                />
+              </label>
+            ))}
+          </div>
+          <div className="border-t border-[#47331F] pt-2 space-y-1.5">
+            <div className="font-bold text-[#E6BA64]">Engine Global</div>
+            <label className="block space-y-0.5">
+              <span className="flex justify-between text-[9px] text-[#B6A489]">
+                <span>Kerapatan Formasi (semua unit)</span>
+                <span className="font-mono text-[#F5DFAD]">{tuningDensityPct}%</span>
+              </span>
+              <input
+                type="range"
+                min={50}
+                max={200}
+                step={5}
+                value={tuningDensityPct}
+                onChange={(e) => {
+                  const pct = Number(e.target.value);
+                  setTuningTextNumber('formationDensity', pct === 100 ? undefined : pct / 100);
+                }}
+                className="w-full accent-[#E6BA64]"
+              />
+            </label>
+            <label className="block space-y-0.5">
+              <span className="flex justify-between text-[9px] text-[#B6A489]">
+                <span>HP Benteng / Tembok</span>
+                <span className="font-mono text-[#F5DFAD]">{tuningStructHpPct}%</span>
+              </span>
+              <input
+                type="range"
+                min={100}
+                max={1000}
+                step={10}
+                value={tuningStructHpPct}
+                onChange={(e) => {
+                  const pct = Number(e.target.value);
+                  setTuningTextNumber('structureHpMult', pct === 100 ? undefined : pct / 100);
+                }}
+                className="w-full accent-[#E6BA64]"
+              />
+            </label>
+            <label className="block space-y-0.5">
+              <span className="flex justify-between text-[9px] text-[#B6A489]">
+                <span>Peluang Mundur (default)</span>
+                <span className="font-mono text-[#F5DFAD]">{tuningRetreatPct}%</span>
+              </span>
+              <input
+                type="range"
+                min={0}
+                max={100}
+                step={5}
+                value={tuningRetreatPct}
+                onChange={(e) => {
+                  const pct = Number(e.target.value);
+                  setTuningTextNumber('retreatChancePct', pct === 20 ? undefined : pct);
+                }}
+                className="w-full accent-[#E6BA64]"
+              />
+            </label>
+          </div>
+          <div className="flex items-center gap-1.5 border-t border-[#47331F] pt-2">
+            <button
+              onClick={() => void saveTuningToTheme()}
+              disabled={tuningSaving}
+              className="flex-1 imperial-btn-primary px-2 py-1 rounded-sm font-bold disabled:opacity-50"
+            >
+              {tuningSaving ? 'Menyimpan…' : 'Simpan ke Tema'}
+            </button>
+            <button onClick={() => setShowTuning(false)} className="imperial-btn px-2 py-1 rounded-sm">Tutup</button>
           </div>
         </div>
       )}
