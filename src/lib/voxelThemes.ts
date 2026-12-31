@@ -1269,8 +1269,8 @@ export async function saveServerVoxelThemeUiTheme(
 
 export async function saveServerVoxelThemeAtlas(
   id: string,
-  payload: { manifest: unknown; webpDataUrl: string; activate?: boolean },
-): Promise<{ ok: boolean; id: string; bytes: number }> {
+  payload: { manifest: unknown; webpDataUrl: string; shadowWebpDataUrl?: string; activate?: boolean },
+): Promise<{ ok: boolean; id: string; bytes: number; shadowBytes?: number }> {
   const res = await fetch(`/api/voxel-themes/${encodeURIComponent(id)}/atlas`, {
     method: 'PUT',
     headers: { 'Content-Type': 'application/json' },

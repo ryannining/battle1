@@ -1,5 +1,6 @@
 import { UNIT_DEFINITIONS } from '../data/campaigns';
 import { soundFX } from '../lib/audio';
+import { hashMixFloat, hashMixInt, nextMulberry32 } from '../net/deterministicRng';
 import {
   normalizeUnitTypeId,
   type BattleThemeId,
@@ -74,6 +75,55 @@ export function applyThemeUnitStats(overrides?: Record<string, unknown> | null):
 
 export function getBaseUnitStats(unitType: UnitTypeId): Record<string, number | undefined> {
   return { ...(BASE_UNIT_STATS[unitType] ?? UNIT_DEFINITIONS[unitType].stats) };
+}
+
+let _detSim: SiegeSimulation | null = null;
+
+/** Deterministic PRNG when `sim.deterministicMode` is active; falls back to `Math.random()`. */
+export function detRandom(): number {
+  if (_detSim && _detSim.deterministicMode) {
+    const { value, nextState } = nextMulberry32(_detSim.rngState ?? 0x12345678);
+    _detSim.rngState = nextState;
+    return value;
+  }
+  return Math.random();
+}
+
+/** Run `fn` with deterministic RNG bound to `sim` when `sim.deterministicMode` is enabled. */
+export function withDeterministicSim<T>(sim: SiegeSimulation, fn: () => T): T {
+  if (!sim.deterministicMode) return fn();
+  const prev = _detSim;
+  _detSim = sim;
+  try {
+    return fn();
+  } finally {
+    _detSim = prev;
+  }
+}
+
+/** Compute a deterministic state checksum for multiplayer desync detection. */
+export function computeSimChecksum(sim: SiegeSimulation): number {
+  let h = 2166136261 | 0;
+  h = hashMixInt(h, sim.tick);
+  h = hashMixInt(h, sim.rngState ?? 0);
+  h = hashMixInt(h, sim.nextSoldierId);
+  h = hashMixInt(h, sim.nextSquadSeq);
+  h = hashMixInt(h, sim.soldiers.length);
+  h = hashMixInt(h, sim.squads.length);
+  h = hashMixInt(h, sim.projectiles.length);
+  h = hashMixFloat(h, sim.playerEconomy.gold, 10);
+  h = hashMixFloat(h, sim.enemyEconomy.gold, 10);
+  h = hashMixFloat(h, sim.playerPalaceHp, 10);
+  h = hashMixFloat(h, sim.enemyPalaceHp, 10);
+  const step = Math.max(1, Math.floor(sim.soldiers.length / 32));
+  for (let i = 0; i < sim.soldiers.length; i += step) {
+    const s = sim.soldiers[i];
+    h = hashMixInt(h, s.id);
+    h = hashMixFloat(h, s.wx, 10);
+    h = hashMixFloat(h, s.wy, 10);
+    h = hashMixFloat(h, s.hp, 10);
+  }
+  return h >>> 0;
 }
 
 /** Exchange goods (grain) for gold using the theme's goodsPerGoldRate (default 2 goods = 1 gold). */
@@ -629,6 +679,8 @@ export interface Soldier {
   /** Short-lived obstacle-corner sidestep commitment (8-dir sprite facing). */
   cornerEscapeUntil?: number;
   cornerEscapeAngle?: FacingAngle8;
+  /** Committed 45°-quantized movement leg (shorter leg first, then re-evaluate). */
+  moveLeg?: MoveLegState;
   /** Siege vehicle reversing maneuver (backs straight at <=25% forward speed). */
   reversing?: boolean;
   reverseStartedAt?: number;
@@ -729,6 +781,8 @@ export interface Squad {
   formShiftTick?: number;
   formShiftX?: number;
   formShiftY?: number;
+  /** Committed 45°-quantized movement leg for the squad center. */
+  centerLeg?: MoveLegState;
 }
 
 export interface AmbientCitizen {
@@ -914,13 +968,13 @@ function firePendingShot(sim: SiegeSimulation, s: Soldier): void {
     progress: 0,
   });
   if (ps.sfx !== 'auto') {
-    if (ps.sfx !== 'none' && Math.random() < ps.sfxChance) {
+    if (ps.sfx !== 'none' && detRandom() < ps.sfxChance) {
       playUnitAttackSfx(ps.sfx, ps.sfxIntensity ?? 0.9);
     }
   } else {
     switch (ps.fallbackSfx) {
       case 'laser':
-        if (Math.random() < 0.14) soundFX.playLaserRifle(0.85);
+        if (detRandom() < 0.14) soundFX.playLaserRifle(0.85);
         break;
       case 'plasma':
         if (ps.projectile.unitType === 'heavy_artillery') soundFX.playSiegeImpact(0.75);
@@ -933,7 +987,7 @@ function firePendingShot(sim: SiegeSimulation, s: Soldier): void {
         soundFX.playDirectArtillery();
         break;
       case 'volley':
-        if (Math.random() < 0.04) soundFX.playVolley();
+        if (detRandom() < 0.04) soundFX.playVolley();
         break;
       case 'structure_artillery':
         if (ps.projectile.kind === 'plasma' || ps.projectile.kind === 'laser') soundFX.playPlasmaBlast();
@@ -944,7 +998,7 @@ function firePendingShot(sim: SiegeSimulation, s: Soldier): void {
         break;
     }
   }
-  if (ps.laserMuzzle && sim.particles.length < 600 && Math.random() < 0.45) {
+  if (ps.laserMuzzle && sim.particles.length < 600 && detRandom() < 0.45) {
     sim.particles.push({
       wx: s.wx,
       wy: s.wy,
@@ -1469,6 +1523,11 @@ export function isPlayerTeam(sim: SiegeSimulation, side: FactionSide): boolean {
   return getFaction(sim, side).teamId === sim.playerTeamId;
 }
 
+export function isLocalViewerTeam(sim: SiegeSimulation, side: FactionSide): boolean {
+  if (!sim.localViewerSide) return isPlayerTeam(sim, side);
+  return getFaction(sim, side).teamId === getFaction(sim, sim.localViewerSide).teamId;
+}
+
 function findNearestEnemyTown(sim: SiegeSimulation, mySide: FactionSide, wx: number, wy: number): FortressBounds {
   let bestAlive: FortressBounds | null = null;
   let bestAliveD2 = Infinity;
@@ -1511,25 +1570,25 @@ export interface BloodStain {
 function getStructureImpactHeight(type: StructureType): number {
   switch (type) {
     case 'palace':
-      return 14 + Math.random() * 10;
+      return 14 + detRandom() * 10;
     case 'watchtower':
-      return 13 + Math.random() * 9;
+      return 13 + detRandom() * 9;
     case 'gatehouse':
     case 'wall_h':
     case 'wall_v':
     case 'wall_corner':
-      return 8 + Math.random() * 6;
+      return 8 + detRandom() * 6;
     case 'barracks':
     case 'granary':
     case 'forge':
     case 'house':
     case 'market':
     case 'camp':
-      return 6 + Math.random() * 6;
+      return 6 + detRandom() * 6;
     case 'palisade':
-      return 3 + Math.random() * 3;
+      return 3 + detRandom() * 3;
     default:
-      return 4 + Math.random() * 4;
+      return 4 + detRandom() * 4;
   }
 }
 
@@ -1564,25 +1623,25 @@ function sampleImpactSurfaceColor(
   wy: number,
   hitStructType?: StructureType,
 ): [number, number, number] {
-  const j = (Math.random() - 0.5) * 0.08;
+  const j = (detRandom() - 0.5) * 0.08;
   const cl = (v: number) => Math.max(0.06, Math.min(0.95, v + j));
   if (hitStructType) {
-    const roll = Math.random();
+    const roll = detRandom();
     if (roll < 0.55) {
       // Masonry / stone / brick tones
-      const v = 0.42 + Math.random() * 0.22;
+      const v = 0.42 + detRandom() * 0.22;
       return [cl(v * 1.03), cl(v), cl(v * 0.94)];
     }
     if (roll < 0.80) {
       // Timber / roof wood tones
-      return [cl(0.46 + Math.random() * 0.12), cl(0.32 + Math.random() * 0.09), cl(0.20 + Math.random() * 0.06)];
+      return [cl(0.46 + detRandom() * 0.12), cl(0.32 + detRandom() * 0.09), cl(0.20 + detRandom() * 0.06)];
     }
     // Scorched / dark slate
-    const d = 0.22 + Math.random() * 0.12;
+    const d = 0.22 + detRandom() * 0.12;
     return [cl(d), cl(d * 0.96), cl(d * 0.92)];
   }
   if (sim.battleTheme === 'wars_on_mars') {
-    return [cl(0.56 + Math.random() * 0.16), cl(0.26 + Math.random() * 0.10), cl(0.15 + Math.random() * 0.07)];
+    return [cl(0.56 + detRandom() * 0.16), cl(0.26 + detRandom() * 0.10), cl(0.15 + detRandom() * 0.07)];
   }
   const { heightSize, worldSize, terrainMasks } = sim.landscape;
   const hx = Math.max(0, Math.min(heightSize - 1, Math.floor((wx / worldSize) * (heightSize - 1))));
@@ -1590,18 +1649,18 @@ function sampleImpactSurfaceColor(
   const idx = (hy * heightSize + hx) * 4;
   if (terrainMasks[idx] > 55 || terrainMasks[idx + 2] > 110) {
     // Water / wet mud
-    return [cl(0.36 + Math.random() * 0.10), cl(0.44 + Math.random() * 0.12), cl(0.46 + Math.random() * 0.12)];
+    return [cl(0.36 + detRandom() * 0.10), cl(0.44 + detRandom() * 0.12), cl(0.46 + detRandom() * 0.12)];
   }
   if (terrainMasks[idx + 1] > 70) {
     // Road / packed dirt
-    return [cl(0.48 + Math.random() * 0.12), cl(0.40 + Math.random() * 0.10), cl(0.28 + Math.random() * 0.08)];
+    return [cl(0.48 + detRandom() * 0.12), cl(0.40 + detRandom() * 0.10), cl(0.28 + detRandom() * 0.08)];
   }
   if (terrainMasks[idx + 3] > 60) {
     // Grass / turf / earth
-    return [cl(0.30 + Math.random() * 0.12), cl(0.36 + Math.random() * 0.12), cl(0.18 + Math.random() * 0.08)];
+    return [cl(0.30 + detRandom() * 0.12), cl(0.36 + detRandom() * 0.12), cl(0.18 + detRandom() * 0.08)];
   }
   // Dry soil / gravel
-  return [cl(0.46 + Math.random() * 0.14), cl(0.38 + Math.random() * 0.10), cl(0.25 + Math.random() * 0.09)];
+  return [cl(0.46 + detRandom() * 0.14), cl(0.38 + detRandom() * 0.10), cl(0.25 + detRandom() * 0.09)];
 }
 
 export interface FallenBanner {
@@ -1660,13 +1719,13 @@ function pushRubbleDebris(
     wx,
     wy,
     wz: sampleHeightAt(sim.landscape, wx, wy),
-    variant: variant ?? Math.floor(Math.random() * 20),
+    variant: variant ?? Math.floor(detRandom() * 20),
     r: Math.min(1.0, (0.45 + (rSrc / lum) * 0.48) * 0.78),
     g: Math.min(1.0, (0.45 + (gSrc / lum) * 0.48) * 0.78),
     b: Math.min(1.0, (0.45 + (bSrc / lum) * 0.48) * 0.78),
   };
   if (sim.rubbleDebris.length >= MAX_RUBBLE_DEBRIS) {
-    const victimIdx = Math.floor(Math.random() * sim.rubbleDebris.length);
+    const victimIdx = Math.floor(detRandom() * sim.rubbleDebris.length);
     sim.rubbleDebris[victimIdx] = item;
   } else {
     sim.rubbleDebris.push(item);
@@ -1725,16 +1784,18 @@ export interface SiegeSimulation {
   treeCollapseSfxAt?: number;
   fogSize: number;
   fogBytes: Uint8Array;
+  fogBytesByTeam?: Record<number, Uint8Array>;
   fogDirty: boolean;
   /** Ryan 26 Des: false = fog of war mati (seluruh peta terlihat). undefined = nyala. */
   fogOfWar?: boolean;
+  localViewerSide?: FactionSide;
   /** Ryan 26 Des: true = mayat tidak hilang karena umur dan tidak pudar. undefined = perilaku lama. */
   keepCorpses?: boolean;
   /** true = percikan & bercak darah aktif (default true). false = nonaktifkan efek darah. */
   gore?: boolean;
   /** Jumlah frame klip attack asli per unit|side (disinkronkan atlas via syncAttackClipFrames). */
   attackClipFrames?: Record<string, number>;
-  tempVisionZones: { wx: number; wy: number; radius: number; ttl: number }[];
+  tempVisionZones: { wx: number; wy: number; radius: number; ttl: number; teamId?: number }[];
   scoutRespawnTimers: number[];
   autoRepairPlayer: boolean;
   autoAttackRecruits: boolean;
@@ -1750,6 +1811,10 @@ export interface SiegeSimulation {
   aiWaveCount: number;
   tick: number;
   timeAccumulator: number;
+  rngState?: number;
+  deterministicMode?: boolean;
+  suppressAudio?: boolean;
+  multiplayerPvp?: boolean;
   paused: boolean;
   speedMultiplier: 1 | 2 | 3;
   attackerInitialCount: number;
@@ -3653,6 +3718,110 @@ export function faceSoldierToward(s: Soldier, dx: number, dy: number, dt: number
   applySoldierTurn(s, Math.atan2(dy, dx), dt);
 }
 
+export interface MoveLegState {
+  angle?: FacingAngle8;
+  remaining?: number;
+  lastX?: number;
+  lastY?: number;
+}
+
+function minLegForUnitType(unitType: UnitTypeId): number {
+  const cat = UNIT_DEFINITIONS[unitType]?.category;
+  return cat === 'siege' ? 3.5 : 0.8;
+}
+
+/**
+ * Decompose target vector `(dx, dy)` into the two bounding 45° sprite directions
+ * (`dirA`, `dirB`) such that `(dx, dy) = lenA * dirA + lenB * dirB`.
+ * Commit to the shorter leg first (`min(lenA, lenB)`); once that leg's distance
+ * is completed, re-evaluate so the remaining distance runs along a single direction
+ * without zig-zagging in the middle of the path.
+ */
+function advanceMoveLeg(
+  curX: number,
+  curY: number,
+  dx: number,
+  dy: number,
+  minLeg: number,
+  state: MoveLegState,
+): FacingAngle8 {
+  ensureFacing8Lut();
+
+  // Deduct actual forward progress made along the committed leg since the last tick.
+  if (
+    state.angle !== undefined &&
+    state.remaining !== undefined &&
+    state.lastX !== undefined &&
+    state.lastY !== undefined
+  ) {
+    const prog =
+      (curX - state.lastX) * _facing8Cos[state.angle] +
+      (curY - state.lastY) * _facing8Sin[state.angle];
+    if (prog > 0) state.remaining -= prog;
+  }
+
+  const twoPi = Math.PI * 2;
+  const theta = Math.atan2(dy, dx);
+  const thetaNorm = ((theta % twoPi) + twoPi) % twoPi;
+  const sector = Math.floor(thetaNorm / (Math.PI / 4)) & 7;
+  const dirA = sector as FacingAngle8;
+  const dirB = ((sector + 1) & 7) as FacingAngle8;
+  const cosA = _facing8Cos[dirA];
+  const sinA = _facing8Sin[dirA];
+  const cosB = _facing8Cos[dirB];
+  const sinB = _facing8Sin[dirB];
+
+  // Since dirB = dirA + 45°, det(dirA, dirB) = sin(45°) = 1 / sqrt(2).
+  const lenA = Math.max(0, (dx * sinB - dy * cosB) * Math.SQRT2);
+  const lenB = Math.max(0, (cosA * dy - sinA * dx) * Math.SQRT2);
+
+  // Keep the committed leg while it still has remaining distance and remains one
+  // of the two bounding 45° directions for the current target vector.
+  const legValid =
+    state.angle !== undefined &&
+    (state.remaining ?? 0) > 0.05 &&
+    (state.angle === dirA || state.angle === dirB);
+
+  if (!legValid) {
+    if (lenA <= minLeg && lenB <= minLeg) {
+      state.angle = lenA >= lenB ? dirA : dirB;
+      state.remaining = Math.max(lenA, lenB);
+    } else if (lenA <= minLeg) {
+      state.angle = dirB;
+      state.remaining = lenB;
+    } else if (lenB <= minLeg) {
+      state.angle = dirA;
+      state.remaining = lenA;
+    } else if (lenA <= lenB) {
+      state.angle = dirA;
+      state.remaining = lenA;
+    } else {
+      state.angle = dirB;
+      state.remaining = lenB;
+    }
+  }
+
+  state.lastX = curX;
+  state.lastY = curY;
+  return state.angle!;
+}
+
+/** Reset any committed 45° movement leg so the next move re-evaluates from scratch. */
+function clearSoldierMoveLeg(s: Soldier): void {
+  s.moveLeg = undefined;
+}
+
+function resolveMoveLegAngle(s: Soldier, dx: number, dy: number): FacingAngle8 {
+  return advanceMoveLeg(
+    s.wx,
+    s.wy,
+    dx,
+    dy,
+    minLegForUnitType(s.unitType),
+    (s.moveLeg ??= {}),
+  );
+}
+
 /** Steering for a moving soldier: returns the heading it is allowed to travel along this frame. */
 export function turnSoldierToward(s: Soldier, dx: number, dy: number, dt: number): number {
   const desired = Math.abs(dx) + Math.abs(dy) < 1e-6 ? (s.heading ?? 0) : Math.atan2(dy, dx);
@@ -3663,8 +3832,12 @@ export function turnSoldierToward(s: Soldier, dx: number, dy: number, dt: number
  *  sprite heading so NO unit may ever move sideways off its own facing vector. */
 export function soldierMoveVector(s: Soldier, dx: number, dy: number, dt: number): { x: number; y: number } {
   const d = Math.hypot(dx, dy);
-  if (d < 1e-6) return { x: 0, y: 0 };
-  turnSoldierToward(s, dx, dy, dt);
+  if (d < 1e-6) {
+    clearSoldierMoveLeg(s);
+    return { x: 0, y: 0 };
+  }
+  const legAngle = resolveMoveLegAngle(s, dx, dy);
+  applySoldierTurn(s, worldHeadingFromFacing8(legAngle), dt);
   const h8 = worldHeadingFromFacing8(s.angle);
   return { x: Math.cos(h8), y: Math.sin(h8) };
 }
@@ -3769,15 +3942,15 @@ function rollSquadTrait(): {
   spdMult: number;
   courage: number;
 } {
-  const base = SQUAD_TRAITS[Math.floor(Math.random() * SQUAD_TRAITS.length)];
-  const jitter = () => 0.94 + Math.random() * 0.12; // ±6% individual squad combat variance
+  const base = SQUAD_TRAITS[Math.floor(detRandom() * SQUAD_TRAITS.length)];
+  const jitter = () => 0.94 + detRandom() * 0.12; // ±6% individual squad combat variance
   return {
     traitId: base.id,
     traitLabel: base.labelId,
     atkMult: Number((base.atkMult * jitter()).toFixed(3)),
     defMult: Number((base.defMult * jitter()).toFixed(3)),
     spdMult: Number((base.spdMult * jitter()).toFixed(3)),
-    courage: Math.round(base.courage + (Math.random() - 0.5) * 8),
+    courage: Math.round(base.courage + (detRandom() - 0.5) * 8),
   };
 }
 
@@ -3850,7 +4023,7 @@ function killSoldierWithImpact(
   const dx0 = victim.wx - hitFromX;
   const dy0 = victim.wy - hitFromY;
   const dist = Math.hypot(dx0, dy0);
-  const fallbackAng = Math.random() * Math.PI * 2;
+  const fallbackAng = detRandom() * Math.PI * 2;
   const dx = dist > 0.05 ? dx0 / dist : Math.cos(fallbackAng);
   const dy = dist > 0.05 ? dy0 / dist : Math.sin(fallbackAng);
   const isSiege = UNIT_DEFINITIONS[victim.unitType].category === 'siege';
@@ -3867,7 +4040,7 @@ function killSoldierWithImpact(
       }
     }
     if (!anyAliveInSquad && !sim.fallenBanners.some((fb) => fb.squadId === victim.squadId)) {
-      const dirSign = Math.abs(dx) > 0.08 ? (dx >= 0 ? 1 : -1) : (Math.random() < 0.5 ? 1 : -1);
+      const dirSign = Math.abs(dx) > 0.08 ? (dx >= 0 ? 1 : -1) : (detRandom() < 0.5 ? 1 : -1);
       sim.fallenBanners.push({
         squadId: victimSquad.id,
         side: victimSquad.side,
@@ -3876,7 +4049,7 @@ function killSoldierWithImpact(
         wz: sampleHeightAt(sim.landscape, victim.wx, victim.wy),
         fallTime: sim.timeAccumulator,
         fallWallMs: Date.now(),
-        fallAngle: dirSign * (1.16 + Math.random() * 0.22),
+        fallAngle: dirSign * (1.16 + detRandom() * 0.22),
         atlasIndex: sim.sideAtlasIndex?.[victimSquad.side] ?? 0,
       });
     }
@@ -3922,30 +4095,30 @@ function killSoldierWithImpact(
       const puffCount = Math.min(14, Math.max(1, Math.round(5 * expScale)));
       for (let p = 0; p < puffCount; p++) {
         sim.particles.push({
-          wx: victim.wx + (Math.random() - 0.5) * 8,
-          wy: victim.wy + (Math.random() - 0.5) * 8,
-          wz: 2 + Math.random() * 4,
-          vx: (Math.random() - 0.5) * 14 * Math.max(0.7, expScale),
-          vy: (Math.random() - 0.5) * 14 * Math.max(0.7, expScale),
-          vz: 8 + Math.random() * 10,
-          life: 1.0 + Math.random() * 0.7,
+          wx: victim.wx + (detRandom() - 0.5) * 8,
+          wy: victim.wy + (detRandom() - 0.5) * 8,
+          wz: 2 + detRandom() * 4,
+          vx: (detRandom() - 0.5) * 14 * Math.max(0.7, expScale),
+          vy: (detRandom() - 0.5) * 14 * Math.max(0.7, expScale),
+          vz: 8 + detRandom() * 10,
+          life: 1.0 + detRandom() * 0.7,
           maxLife: 1.7,
           r: p < Math.ceil(puffCount * 0.4) && fx.explosionColor ? fx.explosionColor[0] : 1,
           g: p < Math.ceil(puffCount * 0.4) && fx.explosionColor ? fx.explosionColor[1] : 1,
           b: p < Math.ceil(puffCount * 0.4) && fx.explosionColor ? fx.explosionColor[2] : 1,
-          a: 0.72 + Math.random() * 0.25,
-          size: (1.0 + Math.random() * 0.45) * Math.min(1.8, Math.max(0.65, expScale)),
+          a: 0.72 + detRandom() * 0.25,
+          size: (1.0 + detRandom() * 0.45) * Math.min(1.8, Math.max(0.65, expScale)),
           spriteKind: p < Math.ceil(puffCount * 0.4) ? 'fire' : 'smoke',
         });
       }
       for (let s = 0; s < 4; s++) {
         sim.particles.push({
-          wx: victim.wx + (Math.random() - 0.5) * 6,
-          wy: victim.wy + (Math.random() - 0.5) * 6,
+          wx: victim.wx + (detRandom() - 0.5) * 6,
+          wy: victim.wy + (detRandom() - 0.5) * 6,
           wz: 3,
-          vx: (Math.random() - 0.5) * 26,
-          vy: (Math.random() - 0.5) * 26,
-          vz: 14 + Math.random() * 14,
+          vx: (detRandom() - 0.5) * 26,
+          vy: (detRandom() - 0.5) * 26,
+          vz: 14 + detRandom() * 14,
           life: 0.65,
           maxLife: 0.65,
           r: 0.42,
@@ -3978,25 +4151,25 @@ function killSoldierWithImpact(
 
   if (!isSiege && sim.gore !== false && bloodScale > 0) {
     // Persistent ground blood stains: 2-4 tiny semi-transparent squares with randomized red tones around fallen soldier.
-    const stainCount = 2 + Math.floor(Math.random() * 3);
+    const stainCount = 2 + Math.floor(detRandom() * 3);
     const stainCx = victim.wx + dx * 0.7;
     const stainCy = victim.wy + dy * 0.7;
     const stainScale = Math.min(1.5, Math.max(0.7, bloodScale));
     for (let k = 0; k < stainCount; k++) {
-      const ang = Math.random() * Math.PI * 2;
-      const distR = 0.5 + Math.random() * 2.2;
+      const ang = detRandom() * Math.PI * 2;
+      const distR = 0.5 + detRandom() * 2.2;
       const sx = stainCx + Math.cos(ang) * distR;
       const sy = stainCy + Math.sin(ang) * distR;
-      const redTone = Math.random();
+      const redTone = detRandom();
       sim.bloodStains.push({
         wx: sx,
         wy: sy,
         wz: sampleHeightAt(sim.landscape, sx, sy),
-        size: (0.4 + Math.random() * 0.4) * stainScale,
+        size: (0.4 + detRandom() * 0.4) * stainScale,
         r: 0.26 + redTone * 0.56,
-        g: 0.01 + Math.random() * (redTone > 0.65 ? 0.055 : 0.03),
-        b: 0.01 + Math.random() * 0.038,
-        a: 0.34 + Math.random() * 0.22,
+        g: 0.01 + detRandom() * (redTone > 0.65 ? 0.055 : 0.03),
+        b: 0.01 + detRandom() * 0.038,
+        a: 0.34 + detRandom() * 0.22,
       });
     }
   }
@@ -4008,17 +4181,17 @@ function killSoldierWithImpact(
       sim.particles.push({
         wx: victim.wx,
         wy: victim.wy,
-        wz: 2.5 + Math.random() * 2,
-        vx: dx * (10 + Math.random() * 16) * Math.max(0.6, Math.min(1.8, kbMult)) + (Math.random() - 0.5) * 14,
-        vy: dy * (10 + Math.random() * 16) * Math.max(0.6, Math.min(1.8, kbMult)) + (Math.random() - 0.5) * 14,
-        vz: 8 + Math.random() * 12,
-        life: 0.42 + Math.random() * 0.18,
+        wz: 2.5 + detRandom() * 2,
+        vx: dx * (10 + detRandom() * 16) * Math.max(0.6, Math.min(1.8, kbMult)) + (detRandom() - 0.5) * 14,
+        vy: dy * (10 + detRandom() * 16) * Math.max(0.6, Math.min(1.8, kbMult)) + (detRandom() - 0.5) * 14,
+        vz: 8 + detRandom() * 12,
+        life: 0.42 + detRandom() * 0.18,
         maxLife: 0.6,
         r: 0.68,
         g: 0.05,
         b: 0.05,
         a: 0.95,
-        size: (0.55 + Math.random() * 0.3) * Math.min(1.75, Math.max(0.65, bloodScale)),
+        size: (0.55 + detRandom() * 0.3) * Math.min(1.75, Math.max(0.65, bloodScale)),
       });
     }
     if (bloodScale >= 0.35) {
@@ -4030,13 +4203,13 @@ function killSoldierWithImpact(
         vx: 0,
         vy: 0,
         vz: 0,
-        life: 4.0 + Math.random() * 2.0,
+        life: 4.0 + detRandom() * 2.0,
         maxLife: 6.0,
         r: 0.42,
         g: 0.03,
         b: 0.03,
         a: 0.72,
-        size: (0.9 + Math.random() * 0.5) * Math.min(2.1, Math.max(0.55, bloodScale)),
+        size: (0.9 + detRandom() * 0.5) * Math.min(2.1, Math.max(0.55, bloodScale)),
       });
     }
   }
@@ -4085,7 +4258,7 @@ function getFortressGuardPost(sim: SiegeSimulation, side: FactionSide, salt = 0)
 
 function pushBattleLog(sim: SiegeSimulation, text: string, tone: 'info' | 'alert' | 'victory') {
   sim.logs.unshift({
-    id: `log_${sim.tick}_${Math.random().toString(36).slice(2, 6)}`,
+    id: `log_${sim.tick}_${detRandom().toString(36).slice(2, 6)}`,
     text,
     tone,
   });
@@ -4201,7 +4374,7 @@ function spawnSquadInternal(
       vy: 0,
       hp: def.stats.hp,
       maxHp: def.stats.hp,
-      cooldown: Math.random() * 1.0,
+      cooldown: detRandom() * 1.0,
       arrowsLeft: def.stats.ammo ?? 0,
       offsetX: ox,
       offsetY: oy,
@@ -4240,8 +4413,8 @@ function addSquadSoldier(
   // Jitter menyebar di dalam bangunan (deterministik per index) supaya prajurit
   // tidak menumpuk di satu titik — TIDAK di-resolve terhadap obstacle supaya
   // prajurit benar-benar berada di dalam gedung saat "lahir".
-  const jx = (((formationIndex % 7) - 3) * 2.2) + (Math.random() - 0.5) * 3;
-  const jy = ((((formationIndex * 3) % 5) - 2) * 2.2) + (Math.random() - 0.5) * 3;
+  const jx = (((formationIndex % 7) - 3) * 2.2) + (detRandom() - 0.5) * 3;
+  const jy = ((((formationIndex * 3) % 5) - 2) * 2.2) + (detRandom() - 0.5) * 3;
   const pos = { x: spot.spawnX + jx, y: spot.spawnY + jy };
   const fromBuilding = spot.doorX !== spot.exitX || spot.doorY !== spot.exitY || spot.hx > 0;
   const faceX = fromBuilding ? spot.doorX - pos.x : squad.targetX - pos.x;
@@ -4259,7 +4432,7 @@ function addSquadSoldier(
     vy: 0,
     hp: def.stats.hp,
     maxHp: def.stats.hp,
-    cooldown: Math.random() * 1.0,
+    cooldown: detRandom() * 1.0,
     arrowsLeft: def.stats.ammo ?? 0,
     offsetX: ox,
     offsetY: oy,
@@ -4297,7 +4470,15 @@ export function createInitialSiegeSimulation(
   difficulty: SkirmishDifficulty = 'normal',
   battleTheme: BattleThemeId = 'three_kingdoms',
   unitSpacing?: Partial<Record<UnitTypeId, number>>,
+  deterministicSeed?: number,
 ): SiegeSimulation {
+  const prevDet = _detSim;
+  const initDet =
+    deterministicSeed !== undefined
+      ? ({ deterministicMode: true, rngState: deterministicSeed | 0 } as SiegeSimulation)
+      : null;
+  if (initDet) _detSim = initDet;
+  try {
   const landscape = buildContinuousLandscape(sourceMap);
   const structures = derivePlacedStructuresFromMap(sourceMap).map((s) => ({
     ...s,
@@ -4305,7 +4486,7 @@ export function createInitialSiegeSimulation(
     repairBlockedByEnemy: false,
     rebuildCooldown: 0,
     rebuildCooldownMax: 0,
-    towerCooldown: Math.random() * 1.2,
+    towerCooldown: detRandom() * 1.2,
   }));
   const ws = landscape.worldSize;
 
@@ -4755,6 +4936,7 @@ export function createInitialSiegeSimulation(
     playerColor,
     enemyColor,
     playerTeamId,
+    localViewerSide: _playerSide,
     factions,
     factionMap,
     playerTown,
@@ -4867,8 +5049,15 @@ export function createInitialSiegeSimulation(
     spawnScoutSoldier(sim, i);
   }
   updateFogOfWar(sim);
+  if (initDet) {
+    sim.deterministicMode = true;
+    sim.rngState = initDet.rngState;
+  }
 
   return sim;
+  } finally {
+    _detSim = prevDet;
+  }
 }
 
 export function addTempVision(
@@ -4877,17 +5066,18 @@ export function addTempVision(
   wy: number,
   radius: number,
   ttl = 3.5,
+  teamId?: number,
 ): void {
   for (let i = 0; i < sim.tempVisionZones.length; i++) {
     const z = sim.tempVisionZones[i];
-    if ((z.wx - wx) ** 2 + (z.wy - wy) ** 2 <= 35 * 35) {
+    if (z.teamId === teamId && (z.wx - wx) ** 2 + (z.wy - wy) ** 2 <= 35 * 35) {
       z.radius = Math.max(z.radius, radius);
       z.ttl = Math.max(z.ttl, ttl);
       return;
     }
   }
   if (sim.tempVisionZones.length < 40) {
-    sim.tempVisionZones.push({ wx, wy, radius, ttl });
+    sim.tempVisionZones.push({ wx, wy, radius, ttl, ...(teamId !== undefined ? { teamId } : {}) });
   }
 }
 
@@ -4898,20 +5088,23 @@ export function sampleFogAt(sim: SiegeSimulation, wx: number, wy: number): numbe
   return sim.fogBytes[gy * fs + gx];
 }
 
+export function sampleTeamFogAt(sim: SiegeSimulation, teamId: number, wx: number, wy: number): number {
+  const buf = sim.fogBytesByTeam?.[teamId] ?? sim.fogBytes;
+  const fs = sim.fogSize;
+  const gx = Math.max(0, Math.min(fs - 1, Math.floor((wx / sim.landscape.worldSize) * fs)));
+  const gy = Math.max(0, Math.min(fs - 1, Math.floor((wy / sim.landscape.worldSize) * fs)));
+  return buf[gy * fs + gx];
+}
+
 const _fogRevealedScratch = new Set<number>();
 
-function updateFogOfWar(sim: SiegeSimulation, livingSoldiers?: Soldier[]): void {
+function updateFogGridForTeam(
+  sim: SiegeSimulation,
+  fog: Uint8Array,
+  teamId: number,
+  livingSoldiers?: Soldier[],
+): void {
   const fs = sim.fogSize;
-  const fog = sim.fogBytes;
-  // Ryan 26 Des: fog of war mati (config) = seluruh peta terlihat, sama
-  // seperti sandboxMode. undefined = nyala (perilaku lama).
-  if (sim.sandboxMode || sim.fogOfWar === false) {
-    if (fog[0] !== 255 || fog[fog.length - 1] !== 255) {
-      fog.fill(255);
-      sim.fogDirty = true;
-    }
-    return;
-  }
   const ws = sim.landscape.worldSize;
   const cellW = ws / fs;
 
@@ -4929,7 +5122,6 @@ function updateFogOfWar(sim: SiegeSimulation, livingSoldiers?: Soldier[]): void 
     const x1 = Math.min(fs - 1, cx + rCells);
     const y0 = Math.max(0, cy - rCells);
     const y1 = Math.min(fs - 1, cy + rCells);
-    // Only iterate the cells inside the circle (row span via sqrt), not its bounding square.
     for (let gy = y0; gy <= y1; gy++) {
       const py = (gy + 0.5) * cellW - wy;
       const rem = r2 - py * py;
@@ -4944,7 +5136,6 @@ function updateFogOfWar(sim: SiegeSimulation, livingSoldiers?: Soldier[]): void 
     }
   };
 
-  // Dense formations put many soldiers in the same fog cell; reveal each center+radius once.
   const revealed = _fogRevealedScratch;
   revealed.clear();
   const revealOnce = (wx: number, wy: number, radius: number) => {
@@ -4956,35 +5147,68 @@ function updateFogOfWar(sim: SiegeSimulation, livingSoldiers?: Soldier[]): void 
   };
 
   for (const f of sim.factions) {
-    if (f.teamId === sim.playerTeamId) {
+    if (f.teamId === teamId) {
       revealOnce(f.town.centerX, f.town.centerY, 185);
     }
   }
   for (let i = 0; i < sim.structures.length; i++) {
     const st = sim.structures[i];
-    if (!st.ownerSide || !isPlayerTeam(sim, st.ownerSide) || st.breached || st.hp <= 0) continue;
+    if (!st.ownerSide || getFaction(sim, st.ownerSide).teamId !== teamId || st.breached || st.hp <= 0) continue;
     const rad = st.type === 'palace' ? 190 : st.type === 'watchtower' ? 175 : 135;
     revealOnce(st.x, st.y, rad);
   }
   const fogSoldiers = livingSoldiers ?? sim.soldiers;
   for (let i = 0; i < fogSoldiers.length; i++) {
     const s = fogSoldiers[i];
-    if (!s.alive || !isPlayerTeam(sim, s.side)) continue;
-    // Once fighting (attack), vision temporarily expands to illuminate the battleground
+    if (!s.alive || getFaction(sim, s.side).teamId !== teamId) continue;
     const rad = s.isScout ? 145 : s.animState === 'attack' ? 155 : 105;
     revealOnce(s.wx, s.wy, rad);
   }
   for (let i = 0; i < sim.tempVisionZones.length; i++) {
     const z = sim.tempVisionZones[i];
+    if (z.teamId !== undefined && z.teamId !== teamId) continue;
     revealOnce(z.wx, z.wy, z.radius);
+  }
+}
+
+function updateFogOfWar(sim: SiegeSimulation, livingSoldiers?: Soldier[]): void {
+  const fs = sim.fogSize;
+  const fog = sim.fogBytes;
+  if (sim.sandboxMode) {
+    if (fog[0] !== 255 || fog[fog.length - 1] !== 255) {
+      fog.fill(255);
+      sim.fogDirty = true;
+    }
+    return;
+  }
+
+  const viewerTeamId = sim.localViewerSide ? getFaction(sim, sim.localViewerSide).teamId : sim.playerTeamId;
+  if (sim.multiplayerPvp) {
+    if (!sim.fogBytesByTeam) sim.fogBytesByTeam = {};
+    for (const f of sim.factions) {
+      if (!sim.fogBytesByTeam[f.teamId]) {
+        sim.fogBytesByTeam[f.teamId] = new Uint8Array(fs * fs);
+      }
+    }
+    for (const tidStr of Object.keys(sim.fogBytesByTeam)) {
+      const tid = Number(tidStr);
+      updateFogGridForTeam(sim, sim.fogBytesByTeam[tid], tid, livingSoldiers);
+    }
+    const viewerBuf = sim.fogBytesByTeam[viewerTeamId];
+    if (viewerBuf) {
+      fog.set(viewerBuf);
+    }
+  } else {
+    updateFogGridForTeam(sim, fog, viewerTeamId, livingSoldiers);
   }
   sim.fogDirty = true;
 }
 
-function pickScoutTarget(sim: SiegeSimulation, _s: Soldier): { x: number; y: number } {
+function pickScoutTarget(sim: SiegeSimulation, s: Soldier): { x: number; y: number } {
   const fs = sim.fogSize;
   const ws = sim.landscape.worldSize;
-  const fog = sim.fogBytes;
+  const sTeam = getFaction(sim, s.side).teamId;
+  const fog = sim.fogBytesByTeam?.[sTeam] ?? sim.fogBytes;
 
   // Pick a random unscouted (0) cell across the map; if all scouted, pick a random patrol point
   const unscouted: number[] = [];
@@ -4997,7 +5221,7 @@ function pickScoutTarget(sim: SiegeSimulation, _s: Soldier): { x: number; y: num
     }
   }
   if (unscouted.length > 0) {
-    const pick = unscouted[Math.floor(Math.random() * unscouted.length)];
+    const pick = unscouted[Math.floor(detRandom() * unscouted.length)];
     const gx = pick % fs;
     const gy = Math.floor(pick / fs);
     return {
@@ -5006,8 +5230,8 @@ function pickScoutTarget(sim: SiegeSimulation, _s: Soldier): { x: number; y: num
     };
   }
   return {
-    x: 90 + Math.random() * (ws - 180),
-    y: 90 + Math.random() * (ws - 180),
+    x: 90 + detRandom() * (ws - 180),
+    y: 90 + detRandom() * (ws - 180),
   };
 }
 
@@ -5324,10 +5548,10 @@ export function placeCityStructure(
       sim.particles.push({
         wx: st.x + Math.cos(ang) * 10,
         wy: st.y + Math.sin(ang) * 8,
-        wz: 2 + Math.random() * 6,
+        wz: 2 + detRandom() * 6,
         vx: Math.cos(ang) * 10,
         vy: Math.sin(ang) * 8,
-        vz: 8 + Math.random() * 6,
+        vz: 8 + detRandom() * 6,
         life: 0.75,
         maxLife: 0.75,
         r: 0.86,
@@ -5396,7 +5620,7 @@ function stepAICityBuilder(sim: SiegeSimulation, aiFaction: FactionRuntimeState)
   }
   if (!pick) return;
 
-  const angleOffset = Math.random() * Math.PI * 2;
+  const angleOffset = detRandom() * Math.PI * 2;
   const rings = [58, 88, 118, 148, 178, 208, 236];
   for (let ri = 0; ri < rings.length; ri++) {
     const r = rings[ri];
@@ -5643,12 +5867,18 @@ function getSquadRegroupPoint(sim: SiegeSimulation, sq: Squad): { x: number; y: 
   );
 }
 
-export function setPlayerRallyPoint(sim: SiegeSimulation, wx: number, wy: number) {
+export function setPlayerRallyPoint(sim: SiegeSimulation, wx: number, wy: number, side: FactionSide = 'attacker') {
   const maxPos = sim.landscape.worldSize - 70;
-  sim.playerRallyPoint = {
+  const clamped = {
     x: Math.max(70, Math.min(maxPos, wx)),
     y: Math.max(70, Math.min(maxPos, wy)),
   };
+  if (side === 'attacker') {
+    sim.playerRallyPoint = clamped;
+  } else {
+    const f = getFaction(sim, side);
+    f.rallyPoint = clamped;
+  }
   // Re-route any squads currently OTW to the rally flag — including ones the
   // stuck monitor parked as rally_ready at the nearest point of an unreachable
   // flag (rallyUnreachable): moving the flag must move them too. Squads
@@ -5656,7 +5886,7 @@ export function setPlayerRallyPoint(sim: SiegeSimulation, wx: number, wy: number
   for (let i = 0; i < sim.squads.length; i++) {
     const sq = sim.squads[i];
     if (
-      sq.side === 'attacker' &&
+      sq.side === side &&
       (sq.aiMode === 'rally_gather' || (sq.aiMode === 'rally_ready' && sq.rallyUnreachable))
     ) {
       const slot = computeRallySlot(sim, sq.unitType, i);
@@ -5681,12 +5911,13 @@ export function setPlayerRallyPoint(sim: SiegeSimulation, wx: number, wy: number
   soundFX.playDrum();
 }
 
-export function launchRallyWave(sim: SiegeSimulation): number {
-  const rx = sim.playerRallyPoint.x;
-  const ry = sim.playerRallyPoint.y;
+export function launchRallyWave(sim: SiegeSimulation, side: FactionSide = 'attacker'): number {
+  const rp = side === 'attacker' ? sim.playerRallyPoint : getFaction(sim, side).rallyPoint;
+  const rx = rp.x;
+  const ry = rp.y;
   let launched = 0;
   for (const sq of sim.squads) {
-    if (sq.side !== 'attacker') continue;
+    if (sq.side !== side) continue;
     // Gather squads still OTW are skipped by the readiness check below — except
     // one whose center already reached the flag (<=60u), which launches even
     // if a straggler is still on the way.
@@ -5983,8 +6214,8 @@ function computeProductionExit(
       ? town.maxX + 64
       : town.minX - 64;
   const rawSpawnY = producer
-    ? producer.y + 20 + (Math.random() - 0.5) * 16
-    : town.centerY + (Math.random() - 0.5) * 36;
+    ? producer.y + 20 + (detRandom() - 0.5) * 16
+    : town.centerY + (detRandom() - 0.5) * 36;
   const safeSpawn = resolveObstacleCollision(
     sim.obstacleGrid,
     Math.max(70, Math.min(maxPos, rawSpawnX)),
@@ -6310,7 +6541,7 @@ function pickMedicSupportTarget(
     ? candidates.find((c) => c.ally.id === sq.attackTargetSquadId)
     : undefined;
   const randomPick =
-    candidates.length > 0 ? candidates[Math.floor(Math.random() * candidates.length)] : null;
+    candidates.length > 0 ? candidates[Math.floor(detRandom() * candidates.length)] : null;
   const chosen = needingHelp[0] ?? existingFollow ?? randomPick;
 
   if (chosen) {
@@ -6681,6 +6912,7 @@ export function selectSquadAtWorld(
   wx: number,
   wy: number,
   maxDist = 20,
+  side: FactionSide = 'attacker',
 ): Squad | null {
   const aliveBySq = new Map<string, number>();
   let bestPlayerSq: Squad | null = null;
@@ -6707,7 +6939,7 @@ export function selectSquadAtWorld(
     const sq = sqById.get(s.squadId);
     if (!sq) continue;
     const d2 = (s.wx - wx) ** 2 + (s.wy - wy) ** 2;
-    if (sq.side === 'attacker' && d2 < bestPlayerD2) {
+    if (sq.side === side && d2 < bestPlayerD2) {
       bestPlayerD2 = d2;
       bestPlayerSq = sq;
     }
@@ -6720,7 +6952,7 @@ export function selectSquadAtWorld(
   for (const sq of sim.squads) {
     if ((aliveBySq.get(sq.id) ?? 0) <= 0) continue;
     const d2 = (sq.centerX - wx) ** 2 + (sq.centerY - wy) ** 2;
-    if (sq.side === 'attacker' && d2 < bestPlayerD2) {
+    if (sq.side === side && d2 < bestPlayerD2) {
       bestPlayerD2 = d2;
       bestPlayerSq = sq;
     }
@@ -6740,9 +6972,10 @@ export function selectSquadAtWorld(
 export function promoteSquadToAttack(
   sim: SiegeSimulation,
   squadId: string,
+  side: FactionSide = 'attacker',
 ): { ok: boolean; changed: boolean; squadName: string } {
   const sq = sim.squads.find((s) => s.id === squadId);
-  if (!sq || sq.side !== 'attacker') {
+  if (!sq || sq.side !== side) {
     return { ok: false, changed: false, squadName: '' };
   }
   const alreadyAttacking =
@@ -6772,14 +7005,15 @@ export function setSquadCommandMode(
   sim: SiegeSimulation,
   squadId: string,
   mode: 'attack' | 'defend' | 'hold' | 'retreat' | 'rally',
+  side: FactionSide = 'attacker',
 ): boolean {
-  const sq = sim.squads.find((s) => s.id === squadId && s.side === 'attacker');
+  const sq = sim.squads.find((s) => s.id === squadId && s.side === side);
   if (!sq) return false;
   sq.orderMoveTimer = 0;
   sq.autoRetreatRally = false;
   sq.manualRetreat = false;
   if (mode === 'attack') {
-    promoteSquadToAttack(sim, squadId);
+    promoteSquadToAttack(sim, squadId, side);
     return true;
   }
   if (mode === 'defend') {
@@ -6868,12 +7102,13 @@ export function commandScreenSquads(
   sim: SiegeSimulation,
   cam: ScreenCommandCamera,
   mode: 'attack' | 'defend' | 'rally',
+  side: FactionSide = 'attacker',
 ): number {
   const margin = 56;
   const visibleIds = new Set<string>();
   for (let i = 0; i < sim.soldiers.length; i++) {
     const s = sim.soldiers[i];
-    if (!s.alive || s.side !== 'attacker') continue;
+    if (!s.alive || s.side !== side) continue;
     const iso = worldToIso25D(s.wx, s.wy, sampleHeightAt(sim.landscape, s.wx, s.wy));
     const sx = (iso.x - cam.camX) * cam.zoom;
     const sy = (iso.y - cam.camY) * cam.zoom;
@@ -6885,7 +7120,7 @@ export function commandScreenSquads(
   let commanded = 0;
   for (let idx = 0; idx < sim.squads.length; idx++) {
     const sq = sim.squads[idx];
-    if (sq.side !== 'attacker' || !visibleIds.has(sq.id)) continue;
+    if (sq.side !== side || !visibleIds.has(sq.id)) continue;
     // Skip skuad tanpa prajurit hidup (bangkai skuad tak perlu diperintah)
     let living = 0;
     for (let i = 0; i < sim.soldiers.length; i++) {
@@ -7143,8 +7378,8 @@ export function setSelectedSquadsStance(sim: SiegeSimulation, stance: TacticalSt
       const playerIsWest = sim.playerTown.centerX <= sim.enemyTown.centerX;
       const safeRetreat = resolveObstacleCollision(
         sim.obstacleGrid,
-        (playerIsWest ? sim.playerTown.maxX + 74 : sim.playerTown.minX - 74) + (Math.random() - 0.5) * 34,
-        sim.playerTown.centerY + (Math.random() - 0.5) * 48,
+        (playerIsWest ? sim.playerTown.maxX + 74 : sim.playerTown.minX - 74) + (detRandom() - 0.5) * 34,
+        sim.playerTown.centerY + (detRandom() - 0.5) * 48,
         12,
         'attacker',
       );
@@ -7584,43 +7819,43 @@ function spawnTreeCollapseFx(sim: SiegeSimulation, wx: number, wy: number, scorc
   const leafB = scorched ? 0.26 : 0.24;
   // Rambutan daun berhamburan dari mahkota
   for (let k = 0; k < 9; k++) {
-    const ang = (k / 9) * Math.PI * 2 + Math.random() * 0.6;
-    const spd = 6 + Math.random() * 12;
+    const ang = (k / 9) * Math.PI * 2 + detRandom() * 0.6;
+    const spd = 6 + detRandom() * 12;
     sim.particles.push({
       wx: wx + Math.cos(ang) * 4,
       wy: wy + Math.sin(ang) * 4,
-      wz: 8 + Math.random() * 10,
+      wz: 8 + detRandom() * 10,
       vx: Math.cos(ang) * spd,
       vy: Math.sin(ang) * spd,
-      vz: 8 + Math.random() * 10,
-      life: 0.9 + Math.random() * 0.6,
+      vz: 8 + detRandom() * 10,
+      life: 0.9 + detRandom() * 0.6,
       maxLife: 1.5,
       r: leafR,
       g: leafG,
       b: leafB,
       a: 0.75,
-      size: 1.1 + Math.random() * 0.8,
+      size: 1.1 + detRandom() * 0.8,
       spriteKind: 'smoke',
     });
   }
   // Serpihan kayu pecah dari batang
   for (let k = 0; k < 6; k++) {
-    const ang = Math.random() * Math.PI * 2;
-    const spd = 10 + Math.random() * 14;
+    const ang = detRandom() * Math.PI * 2;
+    const spd = 10 + detRandom() * 14;
     sim.particles.push({
-      wx: wx + (Math.random() - 0.5) * 8,
-      wy: wy + (Math.random() - 0.5) * 8,
-      wz: 4 + Math.random() * 6,
+      wx: wx + (detRandom() - 0.5) * 8,
+      wy: wy + (detRandom() - 0.5) * 8,
+      wz: 4 + detRandom() * 6,
       vx: Math.cos(ang) * spd,
       vy: Math.sin(ang) * spd,
-      vz: 12 + Math.random() * 12,
-      life: 0.55 + Math.random() * 0.3,
+      vz: 12 + detRandom() * 12,
+      life: 0.55 + detRandom() * 0.3,
       maxLife: 0.85,
       r: scorched ? 0.30 : 0.46,
       g: scorched ? 0.25 : 0.33,
       b: scorched ? 0.22 : 0.20,
       a: 0.95,
-      size: 1.6 + Math.random() * 1.0,
+      size: 1.6 + detRandom() * 1.0,
     });
   }
   // Debu tanah saat batang menghantam tanah
@@ -7680,9 +7915,9 @@ function applyStructureDamage(sim: SiegeSimulation, st: PlacedStructure, amount:
     // 1) Extra permanent 2.5D rumble debris clustered around the building's outer perimeter
     const groundCount = isMajor ? 16 : 10;
     for (let k = 0; k < groundCount; k++) {
-      const ang = (k / groundCount) * Math.PI * 2 + (Math.random() - 0.5) * 0.4;
-      const rx = ext.hx * (1.02 + Math.random() * 0.35);
-      const ry = ext.hy * (1.02 + Math.random() * 0.35);
+      const ang = (k / groundCount) * Math.PI * 2 + (detRandom() - 0.5) * 0.4;
+      const rx = ext.hx * (1.02 + detRandom() * 0.35);
+      const ry = ext.hy * (1.02 + detRandom() * 0.35);
       const dx = sxCenter + Math.cos(ang) * rx;
       const dy = syCenter + Math.sin(ang) * ry;
       const dc = sampleImpactSurfaceColor(sim, dx, dy, st.type);
@@ -7693,55 +7928,55 @@ function applyStructureDamage(sim: SiegeSimulation, st: PlacedStructure, amount:
     if (sim.particles.length < 820) {
       const dustCount = isMajor ? 40 : 28;
       for (let k = 0; k < dustCount; k++) {
-        const ang = (k / dustCount) * Math.PI * 2 + Math.random() * 0.5;
-        const spread = 0.15 + Math.random() * 0.85;
+        const ang = (k / dustCount) * Math.PI * 2 + detRandom() * 0.5;
+        const spread = 0.15 + detRandom() * 0.85;
         const px = sxCenter + Math.cos(ang) * ext.hx * spread;
         const py = syCenter + Math.sin(ang) * ext.hy * spread;
-        const spd = 5 + Math.random() * 14;
-        const brown = 0.34 + Math.random() * 0.18;
+        const spd = 5 + detRandom() * 14;
+        const brown = 0.34 + detRandom() * 0.18;
         sim.particles.push({
           wx: px,
           wy: py,
-          wz: 1.5 + Math.random() * (maxH * 0.65),
+          wz: 1.5 + detRandom() * (maxH * 0.65),
           vx: Math.cos(ang) * spd,
           vy: Math.sin(ang) * spd,
-          vz: 0.5 + Math.random() * 3.5,
+          vz: 0.5 + detRandom() * 3.5,
           gravity: 16,
-          life: 2.6 + Math.random() * 1.0,
+          life: 2.6 + detRandom() * 1.0,
           maxLife: 3.6,
           r: brown * 1.10,
           g: brown * 0.88,
           b: brown * 0.62,
-          a: 0.90 + Math.random() * 0.10,
-          size: 2.8 + Math.random() * 1.6,
+          a: 0.90 + detRandom() * 0.10,
+          size: 2.8 + detRandom() * 1.6,
           spriteKind: 'smoke',
           drag: 1.4,
-          swirlPhase: Math.random() * Math.PI * 2,
-          swirlSpeed: (Math.random() < 0.5 ? -1 : 1) * 0.6,
+          swirlPhase: detRandom() * Math.PI * 2,
+          swirlSpeed: (detRandom() < 0.5 ? -1 : 1) * 0.6,
         });
       }
       const chunkCount = isMajor ? 14 : 9;
       for (let k = 0; k < chunkCount; k++) {
-        const ang = (k / chunkCount) * Math.PI * 2 + (Math.random() - 0.5) * 0.5;
-        const spd = 7 + Math.random() * 12;
+        const ang = (k / chunkCount) * Math.PI * 2 + (detRandom() - 0.5) * 0.5;
+        const spd = 7 + detRandom() * 12;
         const dc = sampleImpactSurfaceColor(sim, sxCenter, syCenter, st.type);
         sim.particles.push({
-          wx: sxCenter + Math.cos(ang) * ext.hx * (0.3 + Math.random() * 0.5),
-          wy: syCenter + Math.sin(ang) * ext.hy * (0.3 + Math.random() * 0.5),
-          wz: 3 + Math.random() * maxH,
+          wx: sxCenter + Math.cos(ang) * ext.hx * (0.3 + detRandom() * 0.5),
+          wy: syCenter + Math.sin(ang) * ext.hy * (0.3 + detRandom() * 0.5),
+          wz: 3 + detRandom() * maxH,
           vx: Math.cos(ang) * spd,
           vy: Math.sin(ang) * spd,
-          vz: 16 + Math.random() * 22,
+          vz: 16 + detRandom() * 22,
           life: 2.4,
           maxLife: 2.4,
           r: dc[0],
           g: dc[1],
           b: dc[2],
           a: 0.95,
-          size: 2.0 + Math.random() * 1.4,
+          size: 2.0 + detRandom() * 1.4,
           gravity: 115,
           leaveRumble: true,
-          rumbleVariant: Math.floor(Math.random() * 20),
+          rumbleVariant: Math.floor(detRandom() * 20),
         });
       }
     }
@@ -8073,9 +8308,9 @@ function stepEnemyAI(sim: SiegeSimulation, aiFaction: FactionRuntimeState) {
   for (const sq of sim.squads) {
     if (sq.side === side && (sq.role === 'defend' || sq.aiMode === 'defend_base')) defendCount++;
   }
-  const wantDefend = enemyThreatNearBase || Math.random() < 0.28;
+  const wantDefend = enemyThreatNearBase || detRandom() < 0.28;
   const role: SquadRole = wantDefend && defendCount < 3 ? 'defend' : 'attack';
-  const roll = Math.random();
+  const roll = detRandom();
   let pick: UnitTypeId | null = null;
 
   if (econ.hasForge && econ.gold >= 360 && econ.grain >= 100 && roll < 0.16) pick = 'heavy_artillery';
@@ -8329,6 +8564,7 @@ const _townsScratch: FortressBounds[] = [];
 const _livingSoldierByIdScratch = new Map<number, Soldier>();
 const _livingSoldiersScratch: Soldier[] = [];
 let _lastSoldierArrayLen = -1;
+let _lastSoldierOwner: SiegeSimulation | null = null;
 const _baseThreatByTeam = new Map<number, Soldier | null>();
 const _facing8Cos = new Float32Array(8);
 const _facing8Sin = new Float32Array(8);
@@ -8349,6 +8585,9 @@ function ensureFacing8Lut(): void {
 
 export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
   if (sim.paused || (sim.winner && !sim.continueAfterWin) || (sim.sandboxMode && sim.sandboxStopped === true)) return;
+  const prevDet = _detSim;
+  if (sim.deterministicMode) _detSim = sim;
+  try {
   ensureFacing8Lut();
   const dt = Math.min(0.05, dtRaw) * sim.speedMultiplier;
   sim.tick += 1;
@@ -8464,11 +8703,13 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
   const soldierMoveVectorTick = (s: Soldier, dx: number, dy: number): { x: number; y: number } => {
     const d = Math.hypot(dx, dy);
     if (d < 1e-6) {
+      clearSoldierMoveLeg(s);
       _moveVecTick.x = 0;
       _moveVecTick.y = 0;
       return _moveVecTick;
     }
-    turnSoldierToward(s, dx, dy, dt);
+    const legAngle = resolveMoveLegAngle(s, dx, dy);
+    applySoldierTurn(s, worldHeadingFromFacing8(legAngle), dt);
     _moveVecTick.x = _facing8Cos[s.angle];
     _moveVecTick.y = _facing8Sin[s.angle];
     return _moveVecTick;
@@ -8492,6 +8733,7 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
     }
     arr.push(s);
   }
+  _lastSoldierOwner = sim;
   _lastSoldierArrayLen = sim.soldiers.length;
 
   // Fog of war update staggered off % 30 / % 20 and uses pre-filtered living list (skips corpses!)
@@ -8534,7 +8776,7 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
               if (!cand.alive) continue;
               const candTeam = teamBySide[cand.side] ?? (cand.side === 'attacker' ? 0 : 1);
               if (candTeam === ownerTeam) continue;
-              if (isPlayerTeam(sim, owner) && sampleFogAt(sim, cand.wx, cand.wy) < 165) continue;
+              if (isPlayerTeam(sim, owner) && sampleTeamFogAt(sim, ownerTeam, cand.wx, cand.wy) < 165) continue;
               const dxw = cand.wx - st.x;
               const dyw = cand.wy - st.y;
               const d2 = dxw * dxw + dyw * dyw;
@@ -8555,8 +8797,8 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
             : st.type === 'watchtower'
               ? 1.45
               : 1.85;
-          const tx = nearest.wx + (Math.random() - 0.5) * (isMarsTower ? 4 : 8);
-          const ty = nearest.wy + (Math.random() - 0.5) * (isMarsTower ? 4 : 8);
+          const tx = nearest.wx + (detRandom() - 0.5) * (isMarsTower ? 4 : 8);
+          const ty = nearest.wy + (detRandom() - 0.5) * (isMarsTower ? 4 : 8);
           const spec = resolveUnitProjectileSpec(sim, 'archer', {
             side: owner,
             kindOverride: isMarsTower ? 'laser' : 'arrow',
@@ -8586,7 +8828,7 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
             size: spec.size,
             launchAngleDeg: motion.launchAngleDeg,
           });
-          if (isMarsTower && Math.random() < 0.35) {
+          if (isMarsTower && detRandom() < 0.35) {
             soundFX.playLaserRifle(0.55);
           }
         } else {
@@ -8606,14 +8848,14 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
         const nextProg = Math.min(1, prevProg + dt / dur);
         st.buildProgress = nextProg;
         st.hp = Math.min(st.maxHp, st.hp + st.maxHp * 0.8 * (nextProg - prevProg));
-        if (Math.random() < 0.08 && sim.particles.length < 620) {
+        if (detRandom() < 0.08 && sim.particles.length < 620) {
           sim.particles.push({
-            wx: st.x + (Math.random() - 0.5) * 18,
-            wy: st.y + (Math.random() - 0.5) * 14,
-            wz: 6 + Math.random() * 8,
-            vx: (Math.random() - 0.5) * 5,
-            vy: (Math.random() - 0.5) * 5,
-            vz: 10 + Math.random() * 5,
+            wx: st.x + (detRandom() - 0.5) * 18,
+            wy: st.y + (detRandom() - 0.5) * 14,
+            wz: 6 + detRandom() * 8,
+            vx: (detRandom() - 0.5) * 5,
+            vy: (detRandom() - 0.5) * 5,
+            vz: 10 + detRandom() * 5,
             life: 0.5,
             maxLife: 0.5,
             r: 0.96,
@@ -8769,13 +9011,13 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
       st.hp = Math.min(st.maxHp, st.hp + healRate * dt * payRatio);
 
       // Warm golden construction sparks while repairing
-      if (Math.random() < 0.14 && sim.particles.length < 620) {
+      if (detRandom() < 0.14 && sim.particles.length < 620) {
         sim.particles.push({
-          wx: st.x + (Math.random() - 0.5) * 16,
-          wy: st.y + (Math.random() - 0.5) * 16,
-          wz: 10 + Math.random() * 10,
-          vx: (Math.random() - 0.5) * 6,
-          vy: (Math.random() - 0.5) * 6,
+          wx: st.x + (detRandom() - 0.5) * 16,
+          wy: st.y + (detRandom() - 0.5) * 16,
+          wz: 10 + detRandom() * 10,
+          vx: (detRandom() - 0.5) * 6,
+          vy: (detRandom() - 0.5) * 6,
           vz: 14,
           life: 0.55,
           maxLife: 0.55,
@@ -8894,7 +9136,7 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
     if (f.isPlayer || f.eliminated) continue;
     f.aiDecisionTimer -= dt;
     if (f.aiDecisionTimer <= 0 && !aiSteppedThisTick) {
-      f.aiDecisionTimer = aiInterval + Math.random() * 0.45;
+      f.aiDecisionTimer = aiInterval + detRandom() * 0.45;
       stepEnemyAI(sim, f);
       // Ryan 23 Des: koordinator gelombang berjalan bersama keputusan AI.
       stepAIAttackWaves(sim, f);
@@ -8925,7 +9167,8 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
   livingMembersBySquad.clear();
   const livingBySquad = _livingBySquadScratch;
   livingBySquad.clear();
-  if (sim.soldiers.length !== _lastSoldierArrayLen) {
+  if (sim !== _lastSoldierOwner || sim.soldiers.length !== _lastSoldierArrayLen) {
+    _lastSoldierOwner = sim;
     _livingSoldiersScratch.length = 0;
     _livingSoldierByIdScratch.clear();
     for (let i = 0; i < sim.soldiers.length; i++) {
@@ -8934,7 +9177,8 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
       _livingSoldiersScratch.push(s);
       _livingSoldierByIdScratch.set(s.id, s);
     }
-    _lastSoldierArrayLen = sim.soldiers.length;
+    _lastSoldierOwner = sim;
+  _lastSoldierArrayLen = sim.soldiers.length;
   }
   for (let i = 0; i < _livingSoldiersScratch.length; i++) {
     const s = _livingSoldiersScratch[i];
@@ -9578,13 +9822,19 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
 
   // Commander banner & tactical anchor updates (leashed to living troops + standard-bearer handoff)
   let squadAstarBudget = 2;
+  let astarCallBudget = 16;
   let astarDeadlineMs = 0;
   const consumeAstarBudget = (isSquad: boolean, urgent = false): boolean => {
-    const nowMs = performance.now();
-    if (astarDeadlineMs === 0) {
-      astarDeadlineMs = nowMs + 0.85; // strict <0.85ms A* ceiling per frame!
-    } else if (!urgent && nowMs >= astarDeadlineMs) {
-      return false;
+    if (sim.deterministicMode) {
+      if (!urgent && astarCallBudget <= 0) return false;
+      astarCallBudget--;
+    } else {
+      const nowMs = performance.now();
+      if (astarDeadlineMs === 0) {
+        astarDeadlineMs = nowMs + 0.85; // strict <0.85ms A* ceiling per frame!
+      } else if (!urgent && nowMs >= astarDeadlineMs) {
+        return false;
+      }
     }
     if (isSquad) {
       if (!urgent && squadAstarBudget <= 0) return false;
@@ -9778,6 +10028,7 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
     const prevCenterX = sq.centerX;
     const prevCenterY = sq.centerY;
     if (inHeavyCombat) {
+      sq.centerLeg = undefined;
       // Only pull squad center back to soldiers during heavy melee combat
       const pull = Math.min(1, dt * 2.5);
       const pulled = resolveObstacleCollision(
@@ -9853,10 +10104,32 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
           (sq.allyComradeBonus ?? 1) *
           roadSpeedFactorAt(sim, sq.centerX, sq.centerY);
         const step = Math.min(cDist, cmdSpd * dt);
+        const clearAhead =
+          Math.abs(steered.tx - gateSteered.tx) <= 0.5 &&
+          Math.abs(steered.ty - gateSteered.ty) <= 0.5 &&
+          hasClearNavLine(sim.navGrid, sq.side, sq.centerX, sq.centerY, activeWp.x, activeWp.y, true, 12);
+        let moveCx: number;
+        let moveCy: number;
+        if (!clearAhead) {
+          sq.centerLeg = undefined;
+          moveCx = cdx / cDist;
+          moveCy = cdy / cDist;
+        } else {
+          const legAngle = advanceMoveLeg(
+            sq.centerX,
+            sq.centerY,
+            cdx,
+            cdy,
+            minLegForUnitType(sq.unitType),
+            (sq.centerLeg ??= {}),
+          );
+          moveCx = _facing8Cos[legAngle];
+          moveCy = _facing8Sin[legAngle];
+        }
         const next = resolveObstacleCollision(
           sim.obstacleGrid,
-          sq.centerX + (cdx / cDist) * step,
-          sq.centerY + (cdy / cDist) * step,
+          sq.centerX + moveCx * step,
+          sq.centerY + moveCy * step,
           def.category === 'siege' ? 4.2 : 2.0,
           sq.side,
           1,
@@ -9865,6 +10138,7 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
           sq.centerX,
           sq.centerY,
         );
+        if (next.hitStructure !== null) sq.centerLeg = undefined;
         const safeNext = shiftCenterClearOfBuildings(
           sim.obstacleGrid,
           next.x,
@@ -9876,8 +10150,11 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
         );
         sq.centerX = Math.max(65, Math.min(maxCoord, safeNext.x));
         sq.centerY = Math.max(65, Math.min(maxCoord, safeNext.y));
-      } else if (sq.stance === 'retreat') {
-        sq.stance = 'hold';
+      } else {
+        sq.centerLeg = undefined;
+        if (sq.stance === 'retreat') {
+          sq.stance = 'hold';
+        }
       }
     }
     sq.centerVx = (sq.centerX - prevCenterX) / Math.max(dt, 1e-4);
@@ -10538,39 +10815,39 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
         sim.timeAccumulator - s.deathTime < 18 &&
         sim.particles.length < 700
       ) {
-        if (Math.random() < 0.08) {
+        if (detRandom() < 0.08) {
           sim.particles.push({
-            wx: s.wx + (Math.random() - 0.5) * 8,
-            wy: s.wy + (Math.random() - 0.5) * 8,
-            wz: 3 + Math.random() * 3,
-            vx: (Math.random() - 0.5) * 4,
-            vy: (Math.random() - 0.5) * 4,
-            vz: 4.5 + Math.random() * 4,
-            life: 1.1 + Math.random() * 0.7,
+            wx: s.wx + (detRandom() - 0.5) * 8,
+            wy: s.wy + (detRandom() - 0.5) * 8,
+            wz: 3 + detRandom() * 3,
+            vx: (detRandom() - 0.5) * 4,
+            vy: (detRandom() - 0.5) * 4,
+            vz: 4.5 + detRandom() * 4,
+            life: 1.1 + detRandom() * 0.7,
             maxLife: 1.8,
             r: 1,
             g: 1,
             b: 1,
-            a: 0.35 + Math.random() * 0.35,
-            size: 1.0 + Math.random() * 0.5,
+            a: 0.35 + detRandom() * 0.35,
+            size: 1.0 + detRandom() * 0.5,
             spriteKind: 'smoke',
           });
         }
-        if (Math.random() < 0.045) {
+        if (detRandom() < 0.045) {
           sim.particles.push({
-            wx: s.wx + (Math.random() - 0.5) * 6,
-            wy: s.wy + (Math.random() - 0.5) * 6,
-            wz: 2 + Math.random() * 3,
-            vx: (Math.random() - 0.5) * 2.5,
-            vy: (Math.random() - 0.5) * 2.5,
-            vz: 3.0 + Math.random() * 3,
-            life: 0.55 + Math.random() * 0.35,
+            wx: s.wx + (detRandom() - 0.5) * 6,
+            wy: s.wy + (detRandom() - 0.5) * 6,
+            wz: 2 + detRandom() * 3,
+            vx: (detRandom() - 0.5) * 2.5,
+            vy: (detRandom() - 0.5) * 2.5,
+            vz: 3.0 + detRandom() * 3,
+            life: 0.55 + detRandom() * 0.35,
             maxLife: 0.9,
             r: 1,
             g: 1,
             b: 1,
-            a: 0.65 + Math.random() * 0.3,
-            size: 0.9 + Math.random() * 0.4,
+            a: 0.65 + detRandom() * 0.3,
+            size: 0.9 + detRandom() * 0.4,
             spriteKind: 'fire',
           });
         }
@@ -10700,7 +10977,7 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
           cd2 <= nearestD2 &&
           (!sCheckFog ||
             (!sIsPlayer && cd2 <= 115 * 115) ||
-            sampleFogAt(sim, cached.wx, cached.wy) >= 165)
+            sampleTeamFogAt(sim, sTeam, cached.wx, cached.wy) >= 165)
         ) {
           nearestEnemy = cached;
           nearestD2 = cd2;
@@ -10757,8 +11034,8 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
             if (d2 < nearestD2) {
               // AI / ranged units must not snipe into unseen darkness (disabled in Balance Lab sandbox)
               if (sCheckFog) {
-                if (sIsPlayer && sampleFogAt(sim, other.wx, other.wy) < 165) continue;
-                if (!sIsPlayer && d2 > 115 * 115 && sampleFogAt(sim, s.wx, s.wy) < 165) continue;
+                if ((sIsPlayer || sim.multiplayerPvp) && sampleTeamFogAt(sim, sTeam, other.wx, other.wy) < 165) continue;
+                if (!sIsPlayer && !sim.multiplayerPvp && d2 > 115 * 115 && sampleFogAt(sim, s.wx, s.wy) < 165) continue;
               }
               nearestD2 = d2;
               nearestEnemy = other;
@@ -11031,12 +11308,12 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
           if (sim.particles.length < 700) {
             for (let hp = 0; hp < 3; hp++) {
               sim.particles.push({
-                wx: woundedAlly.wx + (Math.random() - 0.5) * 6,
-                wy: woundedAlly.wy + (Math.random() - 0.5) * 6,
-                wz: 2 + Math.random() * 4,
-                vx: (Math.random() - 0.5) * 3,
-                vy: (Math.random() - 0.5) * 3,
-                vz: 8 + Math.random() * 6,
+                wx: woundedAlly.wx + (detRandom() - 0.5) * 6,
+                wy: woundedAlly.wy + (detRandom() - 0.5) * 6,
+                wz: 2 + detRandom() * 4,
+                vx: (detRandom() - 0.5) * 3,
+                vy: (detRandom() - 0.5) * 3,
+                vz: 8 + detRandom() * 6,
                 life: 0.75,
                 maxLife: 0.75,
                 r: 0.32,
@@ -11207,8 +11484,8 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
             if (structTarget.distSq >= minRange * minRange) {
               const isDirectArtillery = s.unitType === 'direct_artillery';
               s.cooldown = isDirectArtillery ? 2.5 : 6.2;
-              const tx = st.x + (Math.random() - 0.5) * (isDirectArtillery ? 8 : 14);
-              const ty = st.y + (Math.random() - 0.5) * (isDirectArtillery ? 8 : 14);
+              const tx = st.x + (detRandom() - 0.5) * (isDirectArtillery ? 8 : 14);
+              const ty = st.y + (detRandom() - 0.5) * (isDirectArtillery ? 8 : 14);
               const spec = resolveUnitProjectileSpec(sim, s.unitType, {
                 side: s.side,
                 isFireBuff:
@@ -11269,13 +11546,13 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
             startAttackAnim(sim, s, s.cooldown);
             s.arrowsLeft = Math.max(0, (s.arrowsLeft ?? 0) - 1);
             applyStructureDamage(sim, st, def.stats.siegeDamage, def.name.en);
-            if (Math.random() < 0.4 && sim.particles.length < 620) {
+            if (detRandom() < 0.4 && sim.particles.length < 620) {
               sim.particles.push({
-                wx: st.x + (Math.random() - 0.5) * 10,
-                wy: st.y + (Math.random() - 0.5) * 10,
-                wz: 8 + Math.random() * 8,
-                vx: (Math.random() - 0.5) * 8,
-                vy: (Math.random() - 0.5) * 8,
+                wx: st.x + (detRandom() - 0.5) * 10,
+                wy: st.y + (detRandom() - 0.5) * 10,
+                wz: 8 + detRandom() * 8,
+                vx: (detRandom() - 0.5) * 8,
+                vy: (detRandom() - 0.5) * 8,
                 vz: 12,
                 life: 0.4,
                 maxLife: 0.4,
@@ -11303,13 +11580,13 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
                 : Math.max(8, def.stats.siegeDamage),
               def.name.en,
             );
-            if (def.category === 'siege' || Math.random() < 0.22) {
+            if (def.category === 'siege' || detRandom() < 0.22) {
               sim.particles.push({
                 wx: st.x,
                 wy: st.y,
                 wz: 8,
-                vx: (Math.random() - 0.5) * 14,
-                vy: (Math.random() - 0.5) * 14,
+                vx: (detRandom() - 0.5) * 14,
+                vy: (detRandom() - 0.5) * 14,
                 vz: 18,
                 life: 0.45,
                 maxLife: 0.45,
@@ -11412,7 +11689,7 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
 
       // Stagger initial bow draw when a ranged squad first enters range so arrows don't clump into 1 simultaneous blob
       if (!s.attackStaggerDone && def.category === 'ranged' && s.cooldown <= 0) {
-        s.cooldown = 0.06 + Math.random() * 1.15;
+        s.cooldown = 0.06 + detRandom() * 1.15;
         s.attackStaggerDone = true;
       }
 
@@ -11437,19 +11714,19 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
             ((def.category === 'ranged' || s.unitType === 'horse_archer') && (s.arrowsLeft ?? 0) > 0));
         if (canVolley) {
           if (s.unitType === 'heavy_artillery') {
-            s.cooldown = unitReloadSecondsFor(sim, s.side, s.unitType) * (0.9 + Math.random() * 0.2);
+            s.cooldown = unitReloadSecondsFor(sim, s.side, s.unitType) * (0.9 + detRandom() * 0.2);
           } else if (s.unitType === 'direct_artillery') {
-            s.cooldown = unitReloadSecondsFor(sim, s.side, s.unitType) * (0.9 + Math.random() * 0.2);
+            s.cooldown = unitReloadSecondsFor(sim, s.side, s.unitType) * (0.9 + detRandom() * 0.2);
           } else {
             s.arrowsLeft = (s.arrowsLeft ?? 0) - 1;
             const baseReload = unitReloadSecondsFor(sim, s.side, s.unitType);
             // Randomize per-shot cadence around base reload so volleys ripple continuously instead of syncing up
-            s.cooldown = baseReload * (0.74 + Math.random() * 0.54);
+            s.cooldown = baseReload * (0.74 + detRandom() * 0.54);
           }
           // Animasi attack mulai sekarang; proyektil dilepas setelah animasi selesai.
           const animDur = startAttackAnim(sim, s, s.cooldown);
           const releaseAt = sim.timeAccumulator + animDur;
-          if (Math.random() > mods.accuracyPenalty) {
+          if (detRandom() > mods.accuracyPenalty) {
             const isFire =
               s.unitType === 'fire_archer' ||
               (isPlayerTeam(sim, s.side) && sim.timeAccumulator < sim.activeBuffs.attackerFireBoostUntil);
@@ -11463,8 +11740,8 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
               typeof statScatter === 'number' && statScatter >= 0
                 ? statScatter
                 : spec.areaRadius >= 10 ? 20 : spec.speed >= 250 ? 6 : 16; // 38→20 (22 Des): batu HA tak pernah membunuh; override tema: unitStats.scatter
-            const tx = nearestEnemy.wx + (Math.random() - 0.5) * scatter;
-            const ty = nearestEnemy.wy + (Math.random() - 0.5) * scatter;
+            const tx = nearestEnemy.wx + (detRandom() - 0.5) * scatter;
+            const ty = nearestEnemy.wy + (detRandom() - 0.5) * scatter;
             const kind: Projectile['kind'] =
               s.unitType === 'heavy_artillery'
                 ? spec.blendMode === 'additive'
@@ -11478,7 +11755,7 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
             const motion = calcBallisticProjectile(
               Math.hypot(tx - s.wx, ty - s.wy),
               spec,
-              spec.weight >= 10 ? 1 : 0.92 + Math.random() * 0.16,
+              spec.weight >= 10 ? 1 : 0.92 + detRandom() * 0.16,
             );
             const fallbackSfx: PendingShotFallbackSfx =
               kind === 'laser'
@@ -11553,17 +11830,17 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
           nearestEnemy.hp -= dmg;
           const meleeSfx = resolveUnitAttackSfx(sim, s.unitType);
           if (meleeSfx !== 'auto') {
-            if (Math.random() < 0.35) playUnitAttackSfx(meleeSfx, 0.9);
+            if (detRandom() < 0.35) playUnitAttackSfx(meleeSfx, 0.9);
           } else if (s.unitType === 'heavy_artillery') {
             soundFX.playSiegeImpact(0.75);
           } else if (s.unitType === 'direct_artillery') {
             soundFX.playDirectArtillery();
-          } else if (Math.random() < 0.28) {
-            soundFX.playSwordClash(0.8 + Math.random() * 0.4);
+          } else if (detRandom() < 0.28) {
+            soundFX.playSwordClash(0.8 + detRandom() * 0.4);
           }
           // Ryan 19 Des: unit dengan attackSfx kustom = hanya suara itu yang
           // bunyi; jangan tumpuk grunt generik di atasnya.
-          if (meleeSfx === 'auto' && nearestEnemy.hp > 0 && Math.random() < 0.14) {
+          if (meleeSfx === 'auto' && nearestEnemy.hp > 0 && detRandom() < 0.14) {
             soundFX.playHitGrunt(0.85);
           }
           if (nearestEnemy.hp <= 0) {
@@ -11606,17 +11883,17 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
           nearestEnemy.hp -= dmg;
           const meleeSfx = resolveUnitAttackSfx(sim, s.unitType);
           if (meleeSfx !== 'auto') {
-            if (Math.random() < 0.35) playUnitAttackSfx(meleeSfx, 0.9);
+            if (detRandom() < 0.35) playUnitAttackSfx(meleeSfx, 0.9);
           } else if (s.unitType === 'heavy_artillery') {
             soundFX.playSiegeImpact(0.75);
           } else if (s.unitType === 'direct_artillery') {
             soundFX.playDirectArtillery();
-          } else if (Math.random() < 0.28) {
-            soundFX.playSwordClash(0.8 + Math.random() * 0.4);
+          } else if (detRandom() < 0.28) {
+            soundFX.playSwordClash(0.8 + detRandom() * 0.4);
           }
           // Ryan 19 Des: unit dengan attackSfx kustom = hanya suara itu yang
           // bunyi; jangan tumpuk grunt generik di atasnya.
-          if (meleeSfx === 'auto' && nearestEnemy.hp > 0 && Math.random() < 0.14) {
+          if (meleeSfx === 'auto' && nearestEnemy.hp > 0 && detRandom() < 0.14) {
             soundFX.playHitGrunt(0.85);
           }
           if (nearestEnemy.hp <= 0) {
@@ -11885,6 +12162,7 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
         let moveX: number;
         let moveY: number;
         if (reversing) {
+          clearSoldierMoveLeg(s);
           // Back straight along the sprite's facing axis (no sideways slide),
           // capped at 25% of forward speed.
           moveX = -_facing8Cos[s.angle];
@@ -11892,6 +12170,7 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
           spdUsed = baseSpd * 0.25;
           step = Math.min(dist, spdUsed * dt);
         } else if (escaping) {
+          clearSoldierMoveLeg(s);
           const ea = s.cornerEscapeAngle!;
           moveX = _facing8Cos[ea];
           moveY = _facing8Sin[ea];
@@ -12161,6 +12440,9 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
         s.vy = moveY * spdUsed;
         s.wx = next.x;
         s.wy = next.y;
+        if (next.hitStructure !== null || movedStep < step * 0.5) {
+          clearSoldierMoveLeg(s);
+        }
 
         // Detect corner pin / zero-progress stalls and trigger fast corner escape
         if (dist > 4 && (next.hitStructure !== null || movedStep < step * 0.3)) {
@@ -12189,6 +12471,7 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
             : 'rest';
         s.attackStaggerDone = false;
       } else {
+        clearSoldierMoveLeg(s);
         s.vx = 0;
         s.vy = 0;
         s.stuckFrames = 0;
@@ -12240,7 +12523,7 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
     p.wx = p.startX + (p.targetX - p.startX) * p.progress;
     p.wy = p.startY + (p.targetY - p.startY) * p.progress;
 
-    if ((p.trail || p.kind === 'boulder' || p.kind === 'fire_arrow' || p.kind === 'plasma') && Math.random() < 0.5) {
+    if ((p.trail || p.kind === 'boulder' || p.kind === 'fire_arrow' || p.kind === 'plasma') && detRandom() < 0.5) {
       // Ryan 19 Des: partikel trail harus tepat di ketinggian proyektil —
       // dulu hanya terrain + arc (tanpa lerp base height start→target + offset
       // 5..3), sehingga trail selalu tampak menggantung di bawah proyektil.
@@ -12270,9 +12553,20 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
 
     if (p.progress >= 1) {
       // Temporarily reveal area hit by weapons/projectiles (and enemy firing origin if hitting visible troops)
-      if (isPlayerTeam(sim, p.side) || sampleFogAt(sim, p.targetX, p.targetY) >= 140) {
+      if (sim.multiplayerPvp) {
+        const pTeamId = teamBySide[p.side] ?? (p.side === 'attacker' ? 0 : 1);
+        const hitRad = p.areaRadius >= 10 ? 95 : 72;
+        addTempVision(sim, p.targetX, p.targetY, hitRad, 3.5, pTeamId);
+        for (const f of sim.factions) {
+          if (f.teamId === pTeamId) continue;
+          if (sampleTeamFogAt(sim, f.teamId, p.targetX, p.targetY) >= 140) {
+            addTempVision(sim, p.targetX, p.targetY, hitRad, 3.5, f.teamId);
+            addTempVision(sim, p.startX, p.startY, 68, 3.0, f.teamId);
+          }
+        }
+      } else if (isLocalViewerTeam(sim, p.side) || sampleFogAt(sim, p.targetX, p.targetY) >= 140) {
         addTempVision(sim, p.targetX, p.targetY, p.areaRadius >= 10 ? 95 : 72, 3.5);
-        if (!isPlayerTeam(sim, p.side)) {
+        if (!isLocalViewerTeam(sim, p.side)) {
           addTempVision(sim, p.startX, p.startY, 68, 3.0);
         }
       }
@@ -12352,7 +12646,7 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
                 attackerSfx === 'auto' &&
                 impactSfx === 'auto' &&
                 victim.hp > 0 &&
-                Math.random() < 0.14
+                detRandom() < 0.14
               ) {
                 soundFX.playHitGrunt(0.8);
               }
@@ -12394,16 +12688,16 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
 
       // Subtle kinetic dust puff for small/light impacts (arrows, rifles, plasma bolts)
       if (expScale > 0 && p.areaRadius < 6 && p.siegeDamage < 25 && sim.particles.length < 720) {
-        if (Math.random() < 0.55) {
-          const dSz = (0.34 + Math.random() * 0.14) * energyScale * Math.min(1.4, expScale) * 0.8;
+        if (detRandom() < 0.55) {
+          const dSz = (0.34 + detRandom() * 0.14) * energyScale * Math.min(1.4, expScale) * 0.8;
           sim.particles.push({
-            wx: p.targetX + (Math.random() - 0.5) * 2.4,
-            wy: p.targetY + (Math.random() - 0.5) * 2.4,
+            wx: p.targetX + (detRandom() - 0.5) * 2.4,
+            wy: p.targetY + (detRandom() - 0.5) * 2.4,
             wz: 2,
-            vx: (pDirX * (5 + Math.random() * 5) + (Math.random() - 0.5) * 4) * 0.4,
-            vy: (pDirY * (5 + Math.random() * 5) + (Math.random() - 0.5) * 4) * 0.4,
-            vz: (4 + Math.random() * 4) * 0.4,
-            life: (0.42 + Math.random() * 0.25) * 2.0,
+            vx: (pDirX * (5 + detRandom() * 5) + (detRandom() - 0.5) * 4) * 0.4,
+            vy: (pDirY * (5 + detRandom() * 5) + (detRandom() - 0.5) * 4) * 0.4,
+            vz: (4 + detRandom() * 4) * 0.4,
+            life: (0.42 + detRandom() * 0.25) * 2.0,
             maxLife: 1.34,
             r: 0.82,
             g: 0.76,
@@ -12414,8 +12708,8 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
             windX: pDirX * 1.8,
             windY: pDirY * 1.8,
             drag: 1.1,
-            swirlPhase: Math.random() * Math.PI * 2,
-            swirlSpeed: (Math.random() < 0.5 ? -1 : 1) * (0.9 + Math.random() * 0.7),
+            swirlPhase: detRandom() * Math.PI * 2,
+            swirlSpeed: (detRandom() < 0.5 ? -1 : 1) * (0.9 + detRandom() * 0.7),
             shrinkFade: true,
           });
         }
@@ -12438,7 +12732,7 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
           p.siegeDamage < 25 &&
           resolveUnitAttackSfx(sim, p.unitType) === 'auto' &&
           impactSfxId === 'auto' &&
-          Math.random() < 0.2
+          detRandom() < 0.2
         ) {
           soundFX.playLaserImpact(0.7);
         }
@@ -12449,9 +12743,9 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
               wx: p.targetX,
               wy: p.targetY,
               wz: 4,
-              vx: (Math.random() - 0.5) * 22 * Math.max(0.7, expScale),
-              vy: (Math.random() - 0.5) * 22 * Math.max(0.7, expScale),
-              vz: 12 + Math.random() * 8,
+              vx: (detRandom() - 0.5) * 22 * Math.max(0.7, expScale),
+              vy: (detRandom() - 0.5) * 22 * Math.max(0.7, expScale),
+              vz: 12 + detRandom() * 8,
               life: 0.24,
               maxLife: 0.24,
               r: expRgb[0],
@@ -12504,24 +12798,24 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
           applyStructureDamage(sim, hitStruct, p.siegeDamage * pMult, p.kind === 'plasma' ? 'Artileri Plasma' : 'Artileri Berat');
         }
         if (expScale > 0 && sim.particles.length < 750) {
-          const impactWz = hitStruct ? getStructureImpactHeight(hitStruct.type) : 1.5 + Math.random() * 1.5;
+          const impactWz = hitStruct ? getStructureImpactHeight(hitStruct.type) : 1.5 + detRandom() * 1.5;
           const puffScale = Math.min(2.4, Math.max(0.65, expScale * energyScale)) * 0.8;
           const puffCount = Math.min(16, Math.max(3, Math.round((p.areaRadius >= 10 ? 6 : 4) * (puffScale / 0.8))));
           for (let f = 0; f < puffCount; f++) {
-            const ang = (f / puffCount) * Math.PI * 2 + Math.random() * 0.5;
-            const spd = (6 + Math.random() * 14) * Math.max(0.7, puffScale) * 0.5;
+            const ang = (f / puffCount) * Math.PI * 2 + detRandom() * 0.5;
+            const spd = (6 + detRandom() * 14) * Math.max(0.7, puffScale) * 0.5;
             const isFire = f < Math.ceil(puffCount * 0.45);
             // Dust puffs drift slowly along the projectile's direction of travel (0.8x area, 2x slower fade/drift).
-            const forwardBias = (isFire ? 3 : 8 + Math.random() * 6) * 0.4;
-            const lifeDur = (isFire ? 0.45 : 1.05 + 0.35 * energyScale) + Math.random() * 0.45;
+            const forwardBias = (isFire ? 3 : 8 + detRandom() * 6) * 0.4;
+            const lifeDur = (isFire ? 0.45 : 1.05 + 0.35 * energyScale) + detRandom() * 0.45;
             const dustCol = isFire ? expRgb : sampleImpactSurfaceColor(sim, p.targetX, p.targetY, hitStruct?.type);
             sim.particles.push({
-              wx: p.targetX + (Math.random() - 0.5) * 4.8 * Math.min(1.8, energyScale),
-              wy: p.targetY + (Math.random() - 0.5) * 4.8 * Math.min(1.8, energyScale),
-              wz: impactWz + (Math.random() - 0.5) * 2,
+              wx: p.targetX + (detRandom() - 0.5) * 4.8 * Math.min(1.8, energyScale),
+              wy: p.targetY + (detRandom() - 0.5) * 4.8 * Math.min(1.8, energyScale),
+              wz: impactWz + (detRandom() - 0.5) * 2,
               vx: Math.cos(ang) * spd + pDirX * forwardBias,
               vy: Math.sin(ang) * spd + pDirY * forwardBias,
-              vz: ((isFire ? 9 : 11) + Math.random() * 10 * Math.min(1.6, energyScale)) * 0.45,
+              vz: ((isFire ? 9 : 11) + detRandom() * 10 * Math.min(1.6, energyScale)) * 0.45,
               life: lifeDur * 2.0,
               maxLife: (isFire ? 0.8 : 1.45 + 0.35 * energyScale) * 2.0,
               r: isFire ? (impFx.explosionColor ? expRgb[0] : 1) : dustCol[0],
@@ -12533,8 +12827,8 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
               windX: pDirX * (isFire ? 1.25 : 3.25),
               windY: pDirY * (isFire ? 1.25 : 3.25),
               drag: isFire ? 0.9 : 1.05,
-              swirlPhase: Math.random() * Math.PI * 2,
-              swirlSpeed: (Math.random() < 0.5 ? -1 : 1) * (0.6 + Math.random() * 0.8),
+              swirlPhase: detRandom() * Math.PI * 2,
+              swirlSpeed: (detRandom() < 0.5 ? -1 : 1) * (0.6 + detRandom() * 0.8),
               shrinkFade: true,
             });
           }
@@ -12543,17 +12837,17 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
           const baseOutAng = hitStruct ? Math.atan2(p.targetY - hitStruct.y, p.targetX - hitStruct.x) : 0;
           for (let k = 0; k < debrisCount; k++) {
             const ang = hitStruct
-              ? baseOutAng + (Math.random() - 0.5) * 2.2
-              : Math.random() * Math.PI * 2;
-            const spd = (hitStruct ? 6 + Math.random() * 10 : 10 + Math.random() * 18) * Math.max(0.75, expScale);
+              ? baseOutAng + (detRandom() - 0.5) * 2.2
+              : detRandom() * Math.PI * 2;
+            const spd = (hitStruct ? 6 + detRandom() * 10 : 10 + detRandom() * 18) * Math.max(0.75, expScale);
             const dc = sampleImpactSurfaceColor(sim, p.targetX, p.targetY, hitStruct?.type);
             sim.particles.push({
-              wx: p.targetX + (Math.random() - 0.5) * 6,
-              wy: p.targetY + (Math.random() - 0.5) * 6,
+              wx: p.targetX + (detRandom() - 0.5) * 6,
+              wy: p.targetY + (detRandom() - 0.5) * 6,
               wz: impactWz,
               vx: Math.cos(ang) * spd + pDirX * 4,
               vy: Math.sin(ang) * spd + pDirY * 4,
-              vz: 14 + Math.random() * 22,
+              vz: 14 + detRandom() * 22,
               life: 2.2,
               maxLife: 2.2,
               r: dc[0],
@@ -12564,7 +12858,7 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
               gravity: 115,
               leaveStain: !hitStruct,
               leaveRumble: Boolean(hitStruct),
-              rumbleVariant: Math.floor(Math.random() * 20),
+              rumbleVariant: Math.floor(detRandom() * 20),
             });
           }
         }
@@ -12611,39 +12905,39 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
             wz: fz,
             vx: 0,
             vy: 0,
-            vz: 0.5 + Math.random() * 0.8,
-            life: 0.24 + Math.random() * 0.14,
+            vz: 0.5 + detRandom() * 0.8,
+            life: 0.24 + detRandom() * 0.14,
             maxLife: 0.38,
             r: 0.92,
-            g: 0.42 + Math.random() * 0.24,
+            g: 0.42 + detRandom() * 0.24,
             b: 0.08,
-            a: 0.28 + Math.random() * 0.16,
-            size: (1.25 + Math.random() * 0.75) * fireScale,
+            a: 0.28 + detRandom() * 0.16,
+            size: (1.25 + detRandom() * 0.75) * fireScale,
             spriteKind: 'fire',
           });
         }
-        if (Math.random() < 0.78) {
-          const ash = 0.13 + Math.random() * 0.10;
+        if (detRandom() < 0.78) {
+          const ash = 0.13 + detRandom() * 0.10;
           sim.particles.push({
             wx: fx,
             wy: fy,
             wz: fz + 1.2,
-            vx: (Math.random() - 0.5) * 1.4,
-            vy: (Math.random() - 0.5) * 1.4,
-            vz: (11.0 + Math.random() * 5.0) * (0.75 + 0.25 * smokeScale),
+            vx: (detRandom() - 0.5) * 1.4,
+            vy: (detRandom() - 0.5) * 1.4,
+            vz: (11.0 + detRandom() * 5.0) * (0.75 + 0.25 * smokeScale),
             windX: 4.5,
             windY: -2.8,
             drag: 0.25,
-            life: 3.8 + Math.random() * 1.4,
+            life: 3.8 + detRandom() * 1.4,
             maxLife: 5.2,
             r: ash,
             g: ash * 0.96,
             b: ash * 0.92,
-            a: 0.64 + Math.random() * 0.24,
-            size: (0.95 + Math.random() * 0.45) * smokeScale,
+            a: 0.64 + detRandom() * 0.24,
+            size: (0.95 + detRandom() * 0.45) * smokeScale,
             spriteKind: 'smoke',
-            swirlPhase: Math.random() * Math.PI * 2,
-            swirlSpeed: (Math.random() < 0.5 ? -1 : 1) * 0.6,
+            swirlPhase: detRandom() * Math.PI * 2,
+            swirlSpeed: (detRandom() < 0.5 ? -1 : 1) * 0.6,
           });
         }
       }
@@ -12664,38 +12958,38 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
         wz: 0.8,
         vx: 0,
         vy: 0,
-        vz: 0.4 + Math.random() * 0.6,
-        life: 0.22 + Math.random() * 0.12,
+        vz: 0.4 + detRandom() * 0.6,
+        life: 0.22 + detRandom() * 0.12,
         maxLife: 0.34,
         r: 0.90,
-        g: 0.42 + Math.random() * 0.22,
+        g: 0.42 + detRandom() * 0.22,
         b: 0.08,
-        a: 0.26 + Math.random() * 0.14,
-        size: (1.15 + Math.random() * 0.65) * artFireScale,
+        a: 0.26 + detRandom() * 0.14,
+        size: (1.15 + detRandom() * 0.65) * artFireScale,
         spriteKind: 'fire',
       });
-      if (Math.random() < 0.65) {
-        const ash = 0.16 + Math.random() * 0.12;
+      if (detRandom() < 0.65) {
+        const ash = 0.16 + detRandom() * 0.12;
         sim.particles.push({
           wx: fx,
           wy: fy,
           wz: 1.8,
-          vx: (Math.random() - 0.5) * 1.0,
-          vy: (Math.random() - 0.5) * 1.0,
-          vz: 9.5 + Math.random() * 4.0,
+          vx: (detRandom() - 0.5) * 1.0,
+          vy: (detRandom() - 0.5) * 1.0,
+          vz: 9.5 + detRandom() * 4.0,
           windX: 4.5,
           windY: -2.8,
           drag: 0.25,
-          life: 3.2 + Math.random() * 1.0,
+          life: 3.2 + detRandom() * 1.0,
           maxLife: 4.2,
           r: ash,
           g: ash * 0.96,
           b: ash * 0.92,
-          a: 0.48 + Math.random() * 0.22,
-          size: (0.80 + Math.random() * 0.35) * artSmokeScale,
+          a: 0.48 + detRandom() * 0.22,
+          size: (0.80 + detRandom() * 0.35) * artSmokeScale,
           spriteKind: 'smoke',
-          swirlPhase: Math.random() * Math.PI * 2,
-          swirlSpeed: (Math.random() < 0.5 ? -1 : 1) * 0.6,
+          swirlPhase: detRandom() * Math.PI * 2,
+          swirlSpeed: (detRandom() < 0.5 ? -1 : 1) * 0.6,
         });
       }
     }
@@ -12867,7 +13161,7 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
       const s = _livingSoldiersScratch[i];
       if (!s.alive || s.animState === 'rest') continue;
       // Enemy footprints must not reveal units hidden by fog of war.
-      if (!isPlayerTeam(sim, s.side) && sampleFogAt(sim, s.wx, s.wy) < 165) continue;
+      if (!isLocalViewerTeam(sim, s.side) && sampleFogAt(sim, s.wx, s.wy) < 165) continue;
       const tx = Math.max(1, Math.min(tSize - 2, Math.round(s.wx * invWorld)));
       const ty = Math.max(1, Math.min(tSize - 2, Math.round(s.wy * invWorld)));
       const idx = ty * tSize + tx;
@@ -12952,7 +13246,7 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
   if (sim.tick % 18 === 0 && activeMeleeFighters >= 6) {
     const crowdIntensity = Math.min(1.25, 0.55 + activeMeleeFighters / 65);
     soundFX.playSwordClash(crowdIntensity);
-    if (activeMeleeFighters >= 14 && Math.random() < 0.45) {
+    if (activeMeleeFighters >= 14 && detRandom() < 0.45) {
       soundFX.playBattleShout('clash', crowdIntensity);
     }
   }
@@ -13003,7 +13297,7 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
       if (corpses.length > MAX_CORPSES) {
         const toDrop = corpses.length - MAX_CORPSES;
         for (let k = 0; k < toDrop; k++) {
-          const pick = Math.floor(Math.random() * corpses.length);
+          const pick = Math.floor(detRandom() * corpses.length);
           const last = corpses.length - 1;
           if (pick !== last) corpses[pick] = corpses[last];
           corpses.pop();
@@ -13078,6 +13372,9 @@ export function stepSiegeSimulation(sim: SiegeSimulation, dtRaw: number) {
       pushBattleLog(sim, 'Pasukan KANAN menang — pasukan KIRI habis! Pertempuran selesai.', 'victory');
     }
     if (sim.sandboxStopped) soundFX.playHorn();
+  }
+  } finally {
+    _detSim = prevDet;
   }
 }
 
@@ -13524,6 +13821,7 @@ export function buildWebGLFrameData(
     } else {
       item.xray = undefined;
       item.floor = undefined;
+      item.forestBottomAlpha = undefined;
       item.footX = undefined;
       item.footY = undefined;
       item.receiveShadowLight = undefined;
@@ -13652,6 +13950,7 @@ export function buildWebGLFrameData(
     phase: number;
     atlasIdx: number;
     forestInterior: boolean;
+    forestBottomAlpha: number | undefined;
     frames8: ReturnType<PixelSpriteAtlas['getTreeSprite']>[];
     hasSepShadow: boolean;
     normalShadowKey: string;
@@ -13706,6 +14005,9 @@ export function buildWebGLFrameData(
       const shIdx = v6 >= 4 ? v6 : (Math.abs(t.variant) % 4) + (t.flip ? 4 : 0) + (t.sizeTier === 1 ? 8 : 0);
       const normalShadowKey = v6 >= 4 ? `tree_hi${v6}` : `tree_${shIdx}`;
       const forestInterior = Boolean(t.inForestZone && (t.forestEdgeDist ?? 0) > 26);
+      const forestBottomAlpha = t.inForestZone
+        ? 0.5 * (1 - Math.max(0, Math.min(1, (t.forestEdgeDist ?? 0) / 45)))
+        : undefined;
 
       const cx = Math.floor(isoX / CHUNK_ISO);
       const cy = Math.floor(isoY / CHUNK_ISO);
@@ -13735,6 +14037,7 @@ export function buildWebGLFrameData(
         phase: Math.abs(Math.floor(t.x * 0.09 + t.y * 0.05)) % 8,
         atlasIdx: tAtlasIdx,
         forestInterior,
+        forestBottomAlpha,
         frames8,
         hasSepShadow,
         normalShadowKey,
@@ -13789,6 +14092,7 @@ export function buildWebGLFrameData(
       sp.emissive = 0;
       sp.atlasIndex = entry.atlasIdx;
       if (entry.forestInterior) sp.floor = true;
+      if (entry.forestBottomAlpha !== undefined) sp.forestBottomAlpha = entry.forestBottomAlpha;
       if (!entry.forestInterior && entry.hasSepShadow) {
         const v6 = Math.abs(t.variant) % 6;
         const breachedShKey = v6 >= 4 ? `tree_hi${v6}_breached` : `tree_${v6}_breached`;
@@ -14087,7 +14391,7 @@ export function buildWebGLFrameData(
     if (flatIsoX < camX - 42 || flatIsoX > camX + viewWorldW + 42) return;
     const flatIsoY = (s.wx + s.wy) * 0.56;
     if (flatIsoY < camY - 60 || flatIsoY > camY + viewWorldH + 120) return;
-    if (!skipFogCheck && !isPlayerTeam(sim, s.side) && sampleFogAt(sim, s.wx, s.wy) < 165) {
+    if (!skipFogCheck && !isLocalViewerTeam(sim, s.side) && sampleFogAt(sim, s.wx, s.wy) < 165) {
       return;
     }
     let terrainH: number;
@@ -14147,8 +14451,8 @@ export function buildWebGLFrameData(
     const deadMul = 1;
     const drawH = r.h;
     const jAmp = !sim.paused && s.alive && s.hitShake && s.hitShake > 0 ? Math.min(0.9, (s.hitShakeMag ?? 0.4) * Math.min(1, s.hitShake / 0.12)) : 0;
-    const jx = jAmp > 0 ? (Math.random() - 0.5) * 2 * jAmp : 0;
-    const jy = jAmp > 0 ? (Math.random() - 0.5) * 2 * jAmp : 0;
+    const jx = jAmp > 0 ? (detRandom() - 0.5) * 2 * jAmp : 0;
+    const jy = jAmp > 0 ? (detRandom() - 0.5) * 2 * jAmp : 0;
     let spawnFade = 1;
     if (s.alive && s.buildingExit) {
       const bEx = s.buildingExit;
@@ -14267,7 +14571,7 @@ export function buildWebGLFrameData(
         if (bearer) sq.bannerSoldierId = bearer.id;
       }
       if (!bearer) continue;
-      if (!isPlayerTeam(sim, sq.side) && sampleFogAt(sim, bearer.wx, bearer.wy) < 165) continue;
+      if (!isLocalViewerTeam(sim, sq.side) && sampleFogAt(sim, bearer.wx, bearer.wy) < 165) continue;
 
       const isPlayer = sq.side === 'attacker';
       if (!isPlayer) continue;
@@ -14531,7 +14835,7 @@ export function buildWebGLFrameData(
     if (flatIsoX < camX - 40 || flatIsoX > camX + viewWorldW + 40) continue;
     const flatIsoY = (bearer.wx + bearer.wy) * 0.56;
     if (flatIsoY < camY - 60 || flatIsoY > camY + viewWorldH + 120) continue;
-    if (!skipFogCheck && !isPlayerTeam(sim, sq.side) && sampleFogAt(sim, bearer.wx, bearer.wy) < 165) continue;
+    if (!skipFogCheck && !isLocalViewerTeam(sim, sq.side) && sampleFogAt(sim, bearer.wx, bearer.wy) < 165) continue;
 
     const h = sampleHeightAt(sim.landscape, bearer.wx, bearer.wy);
     const isoX = flatIsoX;
@@ -14597,7 +14901,7 @@ export function buildWebGLFrameData(
       const flatIsoY = (fb.wx + fb.wy) * 0.56;
       if (flatIsoY < camY - 60 || flatIsoY > camY + viewWorldH + 120) continue;
       const fogV = skipFogCheck ? 255 : sampleFogAt(sim, fb.wx, fb.wy);
-      if (!skipFogCheck && !isPlayerTeam(sim, fb.side) && fogV < 80) continue;
+      if (!skipFogCheck && !isLocalViewerTeam(sim, fb.side) && fogV < 80) continue;
       const isoX = flatIsoX;
       const isoY = flatIsoY - fb.wz * 1.25;
       if (isoY < camY - 40 || isoY > camY + viewWorldH + 40) continue;
@@ -14759,7 +15063,7 @@ export function buildWebGLFrameData(
     if (pFlatX < camX - 70 || pFlatX > camX + viewWorldW + 70) continue;
     const pFlatY = (p.wx + p.wy) * 0.56;
     if (pFlatY < camY - 120 || pFlatY > camY + viewWorldH + 180) continue;
-    if (!skipFogCheck && !isPlayerTeam(sim, p.side) && sampleFogAt(sim, p.wx, p.wy) < 165) continue;
+    if (!skipFogCheck && !isLocalViewerTeam(sim, p.side) && sampleFogAt(sim, p.wx, p.wy) < 165) continue;
     const startH = sampleHeightAt(sim.landscape, p.startX, p.startY) + 5;
     const targetH = sampleHeightAt(sim.landscape, p.targetX, p.targetY) + 3;
     const baseZ = startH + (targetH - startH) * p.progress;

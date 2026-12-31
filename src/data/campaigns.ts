@@ -124,7 +124,7 @@ export const UNIT_DEFINITIONS: Record<UnitTypeId, UnitDefinition> = {
     },
     projectile: {
       shape: 'line',
-      speed: 760,
+      speed: 105,
       length: 15,
       weight: 0.025,
       areaRadius: 0,
@@ -172,7 +172,7 @@ export const UNIT_DEFINITIONS: Record<UnitTypeId, UnitDefinition> = {
     name: { en: 'Special Unit (Boss/General/King)', id: 'Unit Spesial (Bos/Jendral/Raja)' },
     role: { en: 'Boss / General / King / Specialist', id: 'Bos / Jendral / Raja / Khusus' },
     category: 'ranged',
-    cost: { gold: 1950, grain: 950, iron: 480, timber: 200, horses: 0 },
+    cost: { gold: 2400, grain: 1050, iron: 650, timber: 250, horses: 0 },
     stats: {
       hp: 100,
       attack: 34,
@@ -203,7 +203,7 @@ export const UNIT_DEFINITIONS: Record<UnitTypeId, UnitDefinition> = {
     name: { en: 'Fast Assault', id: 'Unit Serbu Cepat' },
     role: { en: 'High-Speed Shock Flank Unit', id: 'Penyerbu Sayap Kecepatan Tinggi' },
     category: 'cavalry',
-    cost: { gold: 1900, grain: 1100, iron: 750, timber: 150, horses: 90 },
+    cost: { gold: 2200, grain: 1100, iron: 750, timber: 150, horses: 90 },
     stats: {
       hp: 135,
       attack: 18,
@@ -255,7 +255,7 @@ export const UNIT_DEFINITIONS: Record<UnitTypeId, UnitDefinition> = {
     name: { en: 'Heavy Artillery', id: 'Artileri Berat' },
     role: { en: 'Long-Range Indirect Bombardment', id: 'Artileri Hantam Jarak Jauh' },
     category: 'siege',
-    cost: { gold: 2200, grain: 600, iron: 450, timber: 1400, horses: 0 },
+    cost: { gold: 4500, grain: 1100, iron: 1100, timber: 2400, horses: 0 },
     stats: {
       hp: 165,
       attack: 75, // batu 28 kg @34 m/s = crush massal; dulu 26 (tak pernah membunuh di tes mass)
@@ -307,7 +307,7 @@ export const UNIT_DEFINITIONS: Record<UnitTypeId, UnitDefinition> = {
     name: { en: 'Direct Artillery', id: 'Artileri Tembak Lurus' },
     role: { en: 'Piercing Direct-Fire Siege Weapon', id: 'Penembak Lurus Anti-Benteng' },
     category: 'siege',
-    cost: { gold: 1600, grain: 450, iron: 480, timber: 1100, horses: 0 },
+    cost: { gold: 3600, grain: 900, iron: 1200, timber: 1800, horses: 0 },
     stats: {
       hp: 140,
       attack: 48,

@@ -3,6 +3,7 @@ import crypto from 'crypto';
 import express from 'express';
 import fs from 'fs/promises';
 import http from 'http';
+import os from 'os';
 import path from 'path';
 import { fileURLToPath, pathToFileURL } from 'url';
 import { WebSocketServer, WebSocket } from 'ws';
@@ -85,20 +86,22 @@ function resolveThemePath(id: string): string | null {
   return resolved;
 }
 
-function resolveThemeAtlasPaths(id: string): { jsonPath: string; webpPath: string; pngPath: string } | null {
+function resolveThemeAtlasPaths(id: string): { jsonPath: string; webpPath: string; pngPath: string; shadowWebpPath: string } | null {
   const safeId = sanitizeThemeId(id);
   if (!safeId) return null;
   const jsonPath = path.resolve(THEMES_DIR, `${safeId}.atlas.json`);
   const webpPath = path.resolve(THEMES_DIR, `${safeId}.atlas.webp`);
   const pngPath = path.resolve(THEMES_DIR, `${safeId}.atlas.png`);
+  const shadowWebpPath = path.resolve(THEMES_DIR, `${safeId}.shadow.webp`);
   if (
     !jsonPath.startsWith(THEMES_DIR + path.sep) ||
     !webpPath.startsWith(THEMES_DIR + path.sep) ||
-    !pngPath.startsWith(THEMES_DIR + path.sep)
+    !pngPath.startsWith(THEMES_DIR + path.sep) ||
+    !shadowWebpPath.startsWith(THEMES_DIR + path.sep)
   ) {
     return null;
   }
-  return { jsonPath, webpPath, pngPath };
+  return { jsonPath, webpPath, pngPath, shadowWebpPath };
 }
 
 interface StoredThemeMeta {
@@ -1112,6 +1115,20 @@ async function startServer() {
     return sendThemeAtlasImage(id, res);
   });
 
+  // Atlas bayangan terpisah (grayscale gl.R8). 404 = tema lama, loader fallback ke atlas.webp.
+  app.get('/api/voxel-themes/:id/shadow.webp', async (req, res) => {
+    const id = sanitizeThemeId(req.params.id);
+    const atlasPaths = id ? resolveThemeAtlasPaths(id) : null;
+    if (!id || !atlasPaths) return res.status(400).json({ error: 'Invalid theme id' });
+    try {
+      const buf = await fs.readFile(atlasPaths.shadowWebpPath);
+      res.set('Cache-Control', 'no-cache');
+      return res.type('image/webp').send(buf);
+    } catch {
+      return res.status(404).json({ error: 'Shadow atlas not found' });
+    }
+  });
+
   const sendThemeMusic = async (id: string, slot: string, res: express.Response) => {
     const oggPath = resolveThemeMusicPath(id, slot, 'ogg');
     if (!oggPath) return res.status(400).json({ error: 'Invalid theme id or music slot' });
@@ -1176,7 +1193,7 @@ async function startServer() {
     const id = sanitizeThemeId(req.params.id);
     const atlasPaths = id ? resolveThemeAtlasPaths(id) : null;
     if (!id || !atlasPaths) return res.status(400).json({ error: 'Invalid theme id' });
-    const body = (req.body ?? {}) as { manifest?: unknown; webpDataUrl?: unknown; activate?: unknown };
+    const body = (req.body ?? {}) as { manifest?: unknown; webpDataUrl?: unknown; shadowWebpDataUrl?: unknown; activate?: unknown };
     if (!body.manifest || typeof body.manifest !== 'object' || typeof body.webpDataUrl !== 'string') {
       return res.status(400).json({ error: 'manifest and webpDataUrl required' });
     }
@@ -1191,6 +1208,19 @@ async function startServer() {
     const webpBuf = Buffer.from(body.webpDataUrl.slice(prefix.length), 'base64');
     if (webpBuf.length === 0 || webpBuf.length > 30 * 1024 * 1024) {
       return res.status(400).json({ error: 'WebP atlas size out of allowed bounds' });
+    }
+    // Opsional: atlas bayangan terpisah. Tema lama/klien lama tidak mengirim ini.
+    const hasShadowPayload = typeof body.shadowWebpDataUrl === 'string' && body.shadowWebpDataUrl.length > 0;
+    let shadowBuf: Buffer | null = null;
+    if (hasShadowPayload) {
+      const shadowPrefix = 'data:image/webp;base64,';
+      if (!(body.shadowWebpDataUrl as string).startsWith(shadowPrefix)) {
+        return res.status(400).json({ error: 'shadowWebpDataUrl must be a base64 WebP data URL' });
+      }
+      shadowBuf = Buffer.from((body.shadowWebpDataUrl as string).slice(shadowPrefix.length), 'base64');
+      if (shadowBuf.length === 0 || shadowBuf.length > 20 * 1024 * 1024) {
+        return res.status(400).json({ error: 'Shadow WebP atlas size out of allowed bounds' });
+      }
     }
     try {
       await ensureThemesDir();
@@ -1293,8 +1323,23 @@ async function startServer() {
         ...(stampedEntriesHash ? { entriesHash: stampedEntriesHash } : {}),
         ...(Object.keys(runtimeMeta).length > 0 ? { runtime: runtimeMeta } : {}),
       };
+      if (shadowBuf) {
+        if (typeof nextManifest.shadowImage !== 'string' || !nextManifest.shadowImage) {
+          nextManifest.shadowImage = 'shadow.webp';
+        }
+      } else {
+        // Tanpa payload bayangan: hapus penanda & file lama supaya loader fallback ke atlas.webp.
+        delete nextManifest.shadowImage;
+        delete nextManifest.shadowWidth;
+        delete nextManifest.shadowHeight;
+      }
       delete nextManifest.depthThemeUpdatedAt;
       await fs.writeFile(atlasPaths.webpPath, webpBuf);
+      if (shadowBuf) {
+        await fs.writeFile(atlasPaths.shadowWebpPath, shadowBuf);
+      } else {
+        await fs.unlink(atlasPaths.shadowWebpPath).catch(() => {});
+      }
       await fs.writeFile(atlasPaths.jsonPath, JSON.stringify(nextManifest), 'utf8');
       // WebP kanonik; hapus sisa atlas PNG lama supaya tidak dobel.
       await fs.unlink(atlasPaths.pngPath).catch(() => {});
@@ -1303,7 +1348,7 @@ async function startServer() {
       if (body.activate === true) {
         await writeThemeMeta({ activeThemeId: id });
       }
-      return res.json({ ok: true, id, bytes: webpBuf.length, themeUpdatedAt: stampedUpdatedAt, assetsUpdatedAt: stampedAssetsAt });
+      return res.json({ ok: true, id, bytes: webpBuf.length, shadowBytes: shadowBuf ? shadowBuf.length : 0, themeUpdatedAt: stampedUpdatedAt, assetsUpdatedAt: stampedAssetsAt });
     } catch (err) {
       return res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
     }
@@ -1324,6 +1369,7 @@ async function startServer() {
       await fs.unlink(atlasPaths.jsonPath).catch(() => {});
       await fs.unlink(atlasPaths.webpPath).catch(() => {});
       await fs.unlink(atlasPaths.pngPath).catch(() => {});
+      await fs.unlink(atlasPaths.shadowWebpPath).catch(() => {});
     }
     await fs.unlink(path.resolve(THEMES_DIR, `${id}.atlas.depth.png`)).catch(() => {});
     await fs.unlink(path.resolve(THEMES_DIR, `${id}.atlas.depth.webp`)).catch(() => {});
@@ -1349,6 +1395,80 @@ async function startServer() {
         status: r.status,
       })),
     );
+  });
+
+  app.get('/api/network-info', (_req, res) => {
+    const nets = os.networkInterfaces();
+    const lanIps: string[] = [];
+    for (const iface of Object.values(nets)) {
+      if (!iface) continue;
+      for (const addr of iface) {
+        if (addr.family === 'IPv4' && !addr.internal) {
+          lanIps.push(addr.address);
+        }
+      }
+    }
+    res.json({
+      lanIps,
+      defaultRelayPort: Number(process.env.PURR_RELAY_PORT ?? 5280),
+      httpPort: PORT,
+    });
+  });
+
+  // --- PurrNet Cheetah LAN Room Directory (1-click join) ---
+  interface MpRoomEntry {
+    code: string;
+    title: string;
+    relayUrl: string;
+    mode: 'lan' | 'online';
+    playerCount: number;
+    maxPlayers: number;
+    updatedAt: number;
+  }
+  const mpRooms = new Map<string, MpRoomEntry>();
+  const pruneMpRooms = () => {
+    const cutoff = Date.now() - 15 * 60 * 1000;
+    for (const [k, v] of mpRooms.entries()) {
+      if (v.updatedAt < cutoff) mpRooms.delete(k);
+    }
+  };
+
+  app.get('/api/mp-rooms', (_req, res) => {
+    pruneMpRooms();
+    res.json({
+      ok: true,
+      rooms: Array.from(mpRooms.values()).sort((a, b) => b.updatedAt - a.updatedAt),
+    });
+  });
+
+  app.post('/api/mp-rooms', (req, res) => {
+    pruneMpRooms();
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const code = String(body.code ?? '').trim().toUpperCase().slice(0, 16);
+    if (!code) {
+      return res.status(400).json({ ok: false, error: 'code required' });
+    }
+    const title = String(body.title ?? '').trim().slice(0, 48) || `Room ${code}`;
+    const relayUrl = String(body.relayUrl ?? '').trim().slice(0, 160);
+    const mode = body.mode === 'online' ? 'online' : 'lan';
+    const playerCount = Math.max(1, Math.min(2, Number(body.playerCount ?? 1) || 1));
+    const entry: MpRoomEntry = {
+      code,
+      title,
+      relayUrl,
+      mode,
+      playerCount,
+      maxPlayers: 2,
+      updatedAt: Date.now(),
+    };
+    mpRooms.set(code, entry);
+    res.json({ ok: true, room: entry });
+  });
+
+  app.delete('/api/mp-rooms/:code', (req, res) => {
+    const code = String(req.params.code ?? '').trim().toUpperCase();
+    mpRooms.delete(code);
+    res.json({ ok: true });
   });
 
   // ponytail: dev proxy for LLM providers that block browser CORS.
@@ -2116,6 +2236,43 @@ async function startServer() {
   server.listen(PORT, '0.0.0.0', () => {
     console.log(`Server listening on http://0.0.0.0:${PORT}`);
   });
+
+  if (process.env.DISABLE_PURR_RELAY !== '1') {
+    const relayPort = Number(process.env.PURR_RELAY_PORT ?? 5280);
+    const relayScript = path.resolve(__dirname, 'node_modules', '@purrnet', 'vite', 'bin', 'purr-relay.mjs');
+    try {
+      const relayChild = spawn(process.execPath, [relayScript], {
+        cwd: __dirname,
+        env: { ...process.env, PORT: String(relayPort) },
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+      relayChild.stdout?.on('data', (chunk: Buffer) => {
+        const line = chunk.toString('utf8').trim();
+        if (line) console.log(`[purr-relay] ${line}`);
+      });
+      relayChild.stderr?.on('data', (chunk: Buffer) => {
+        const line = chunk.toString('utf8').trim();
+        if (line) console.warn(`[purr-relay] ${line}`);
+      });
+      relayChild.on('error', (err) => {
+        console.warn(`[purr-relay] failed to start: ${err.message}`);
+      });
+      const stopRelay = () => {
+        if (!relayChild.killed) relayChild.kill('SIGTERM');
+      };
+      process.once('exit', stopRelay);
+      process.once('SIGINT', () => {
+        stopRelay();
+        process.exit(0);
+      });
+      process.once('SIGTERM', () => {
+        stopRelay();
+        process.exit(0);
+      });
+    } catch (err) {
+      console.warn('[purr-relay] skipped:', err instanceof Error ? err.message : String(err));
+    }
+  }
 }
 
 startServer();

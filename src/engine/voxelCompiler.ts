@@ -410,8 +410,11 @@ export function samplePose(
   const clip = asset.animations?.[clipName];
   if (!clip) return pose;
   const dur = Math.max(0.01, clip.duration || 1);
-  let t = timeSec / dur;
-  t = clip.loop ? ((t % 1) + 1) % 1 : clamp(t, 0, 1);
+  const rawT = timeSec / dur;
+  const hasEndKf = clip.loop && Object.values(clip.tracks || {}).some((keys) => Array.isArray(keys) && keys.some((k) => k[0] >= 1 - 1e-5));
+  const t = clip.loop
+    ? (hasEndKf && Math.abs(rawT - 1) <= 1e-6 ? 1 : ((rawT % 1) + 1) % 1)
+    : clamp(rawT, 0, 1);
 
   for (const part of Object.keys(clip.tracks || {})) {
     const keys = clip.tracks[part];

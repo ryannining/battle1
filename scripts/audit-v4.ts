@@ -9,6 +9,7 @@
 
 import fs from 'fs';
 import path from 'path';
+import { normalizeCustomMidiSong, type ThemeMusicSongInput } from '../src/lib/snesMidi';
 import { buildV4BoundsProxy } from '../src/standalone/voxelSources';
 import { CONTRACT_TARGET_M, measureV4Bounds } from './v4/contract';
 
@@ -136,13 +137,22 @@ function main() {
       }
     }
 
+    const combatKind = String(a.combatKind || '');
+    const isPoleOrStaff = reg === 'support.field_medic' || reg === 'char.heavy_melee' || combatKind === 'spear';
+    const isFirearm = combatKind === 'pistol' || combatKind === 'rifle';
     for (const p of parts) {
       if (p.part === 'weaponR' && (p.kind === 'cylinder' || p.kind === 'cone')) {
         const dy = Math.abs(Number(p.y1) - Number(p.y0));
         const dz = Number(p.z1) - Number(p.z0);
         const len = Math.hypot(Number(p.x1) - Number(p.x0), dy, dz);
-        if (len >= 0.4 && dz < dy) {
-          errors.push(`${reg}: weaponR (${p.kind}) mengarah dominan +Y/-Z (dy=${dy.toFixed(2)}, dz=${dz.toFixed(2)}) — rawan menembus bahu!`);
+        if (len >= 0.4) {
+          if (dz < -0.25) {
+            errors.push(`${reg}: weaponR (${p.kind}) mengarah ke belakang -Z (dz=${dz.toFixed(2)})!`);
+          } else if (isFirearm && dz < dy) {
+            errors.push(`${reg}: laras ${combatKind} weaponR (${p.kind}) harus mengarah dominan +Z (dy=${dy.toFixed(2)}, dz=${dz.toFixed(2)}).`);
+          } else if (!isPoleOrStaff && !isFirearm && dz < dy * 0.5) {
+            warnings.push(`${reg}: weaponR (${p.kind}) mengarah cukup tegak (dy=${dy.toFixed(2)}, dz=${dz.toFixed(2)}) — pastikan bilah tidak menembus bahu.`);
+          }
         }
       }
     }
@@ -161,6 +171,64 @@ function main() {
       else errors.push(`${reg}: buildV4BoundsProxy kosong`);
     } catch (err) {
       errors.push(`${reg}: buildV4BoundsProxy throw: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
+  // Validate music (4 slots) & sfx (8 slots) against engine schema (theme files only)
+  if (raw.assetsV4) {
+    const music = (raw.music ?? {}) as Record<string, unknown>;
+    for (const slot of ['menu', 'battle', 'victory', 'defeat'] as const) {
+      const rawSlot = music[slot] as ThemeMusicSongInput | undefined;
+      if (!rawSlot || typeof rawSlot !== 'object') {
+        errors.push(`music.${slot}: slot wajib tidak ada`);
+        continue;
+      }
+      if (typeof rawSlot.totalSteps !== 'number' || !Number.isFinite(rawSlot.totalSteps)) {
+        errors.push(`music.${slot}: wajib punya totalSteps (integer 16th note, bukan bars)`);
+      }
+      if (Array.isArray(rawSlot.channels) && rawSlot.channels.length > 8) {
+        errors.push(`music.${slot}: maksimal 8 channel (ditemukan ${rawSlot.channels.length})`);
+      }
+      const normalized = normalizeCustomMidiSong(rawSlot, `audit_${slot}`, slot === 'menu' || slot === 'battle');
+      if (!normalized) {
+        errors.push(`music.${slot}: format tidak valid (notes wajib tuple [step, midi, dur, vel])`);
+      }
+    }
+
+    const sfx = (raw.sfx ?? {}) as Record<string, unknown>;
+    for (const slot of ['ranged', 'melee', 'heavyArtillery', 'directArtillery', 'horn', 'drum', 'collapse', 'click'] as const) {
+      const patch = sfx[slot] as P | undefined;
+      if (!patch || typeof patch !== 'object') {
+        errors.push(`sfx.${slot}: slot wajib tidak ada`);
+        continue;
+      }
+      const sample = typeof patch.sample === 'string' ? patch.sample.trim() : '';
+      const layers = Array.isArray(patch.layers) ? (patch.layers as P[]) : [];
+      if (sample) {
+        const clean = sample.replace(/^\.?\//, '').replace(/^audio\//, '');
+        const samplePath = path.resolve('public/audio', clean);
+        if (!fs.existsSync(samplePath)) {
+          errors.push(`sfx.${slot}: sample "${sample}" tidak ditemukan di public/audio/`);
+        }
+      }
+      if (!sample && layers.length === 0) {
+        errors.push(`sfx.${slot}: wajib punya sample (public/audio/*.mp3) atau layers (1..6)`);
+      }
+      if (layers.length > 6) {
+        errors.push(`sfx.${slot}: maksimal 6 layer (ditemukan ${layers.length})`);
+      }
+      for (let li = 0; li < layers.length; li++) {
+        const l = layers[li];
+        if (!l || (l.kind !== 'tone' && l.kind !== 'noise')) {
+          errors.push(`sfx.${slot}.layers[${li}]: wajib punya kind: 'tone' | 'noise' (bukan type)`);
+        }
+        if (typeof l?.fStart !== 'number' || !Number.isFinite(l.fStart) || l.fStart <= 0) {
+          errors.push(`sfx.${slot}.layers[${li}]: wajib punya fStart > 0 (bukan freq/f0/cutoff)`);
+        }
+        if (typeof l?.dur !== 'number' || !Number.isFinite(l.dur) || l.dur <= 0) {
+          errors.push(`sfx.${slot}.layers[${li}]: wajib punya dur > 0`);
+        }
+      }
     }
   }
 

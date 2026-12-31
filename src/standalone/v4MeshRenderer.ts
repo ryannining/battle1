@@ -1640,7 +1640,10 @@ export class V4MeshRenderer {
     const clip = this.animations[clipName];
     if (!clip) return out;
     const rawT = timeSec / Math.max(0.01, clip.duration);
-    const tNorm = clip.loop ? ((rawT % 1) + 1) % 1 : Math.max(0, Math.min(1, rawT));
+    const hasEndKf = clip.loop && Object.values(clip.tracks).some((kfs) => kfs.some((k) => k.t >= 1 - 1e-5));
+    const tNorm = clip.loop
+      ? (hasEndKf && Math.abs(rawT - 1) <= 1e-6 ? 1 : ((rawT % 1) + 1) % 1)
+      : Math.max(0, Math.min(1, rawT));
     for (const [partName, kfs] of Object.entries(clip.tracks)) {
       if (!kfs.length) continue;
       let a = kfs[0], b = kfs[kfs.length - 1];
@@ -2032,6 +2035,12 @@ export class V4MeshRenderer {
       if (!Number.isFinite(mnX)) {
         mnX = -0.1; mnY = 0; mnZ = -0.1;
         mxX = 0.1; mxY = 0.2; mxZ = 0.1;
+      }
+      if (animName === 'death' && liftY === 0 && Number.isFinite(mnY) && mnY < -0.005) {
+        const autoLift = -mnY;
+        for (let k = 0; k < cursor; k++) posed[k * 13 + 1] += autoLift;
+        mxY += autoLift;
+        mnY = 0;
       }
       const useGpuPost = !!opts.skipCanvasSS && (opts.ptFlags ? opts.ptFlags.bvhEnabled : true) && totalVerts >= 3;
       if (useGpuPost) {

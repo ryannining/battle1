@@ -3831,8 +3831,11 @@ export function samplePose(char: VoxelCharacter, clipName: string, timeSec: numb
   const clip = resolveCharClip(char, clipName);
   if (!clip) return pose;
   const dur = Math.max(0.01, clip.duration || 1);
-  let t = timeSec / dur;
-  t = clip.loop ? ((t % 1) + 1) % 1 : Math.max(0, Math.min(1, t));
+  const rawT = timeSec / dur;
+  const hasEndKf = clip.loop && Object.values(clip.tracks ?? {}).some((keys) => keys.some((k) => k[0] >= 1 - 1e-5));
+  const t = clip.loop
+    ? (hasEndKf && Math.abs(rawT - 1) <= 1e-6 ? 1 : ((rawT % 1) + 1) % 1)
+    : Math.max(0, Math.min(1, rawT));
   for (const [part, keys] of Object.entries(clip.tracks ?? {})) {
     if (!keys.length) continue;
     const sorted = [...keys].sort((a, b) => a[0] - b[0]);
@@ -7162,8 +7165,8 @@ export async function bakeSpritesheetNativePT(
             usePT: isShadowOnly ? gshadowPT : useUnifiedPT,
             groundAlphaOnly: isShadowOnly && gshadowPT && !deathDirectGround,
             captureGroundLayer: deathDirectGround ? true : (isShadowOnly ? false : captureMain),
-            // Mayat pose akhir tenggelam di bawah y=0; angkat 0.8 m supaya jadi caster.
-            liftY: deathDirectGround && job.anim === 'death' ? 0 : 0,
+            // Auto-lift death dilakukan di V4MeshRenderer sebesar -mnY (bukan fixed 0.8).
+            liftY: 0,
             keepCanvasSize: true,
             skipCanvasSS: true,
             reuseCanvas1x: !deathDirectGround,
@@ -8293,6 +8296,10 @@ export interface ThemeAtlasManifest {
   shadowHeightEncoding?: 'rgb_z_v1';
   size: number;
   ppv: number;
+  /** Penanda atlas bayangan terpisah (<themeId>.shadow.webp, grayscale gl.R8). Bila ada, rect gshadow_* dibaca dari file ini. */
+  shadowImage?: string;
+  shadowWidth?: number;
+  shadowHeight?: number;
   themeUpdatedAt?: number;
   assetsUpdatedAt?: number;
   entriesHash?: string;
@@ -8489,6 +8496,24 @@ export function trimCanvasFrameRect(
   };
 }
 
+/** Encode kanvas atlas bayangan (RGBA hasil tempel rgb_z_v1: R=shadowAmt, A=coverage)
+ *  menjadi grayscale opaque R=G=B=shadowAmt, A=255 supaya kompresi WebP optimal dan
+ *  bisa di-upload sebagai tekstur gl.R8. */
+export function encodeShadowAtlasCanvas(canvas: HTMLCanvasElement): void {
+  const ctx = canvas.getContext('2d', { willReadFrequently: true });
+  if (!ctx) return;
+  const img = ctx.getImageData(0, 0, canvas.width, canvas.height);
+  const d = img.data;
+  for (let i = 0; i < d.length; i += 4) {
+    const amt = d[i + 3] < 2 ? 0 : d[i];
+    d[i] = amt;
+    d[i + 1] = amt;
+    d[i + 2] = amt;
+    d[i + 3] = 255;
+  }
+  ctx.putImageData(img, 0, 0);
+}
+
 export async function bakeDefaultThemeAtlas(
   ppv = 1.0,
   overrides?: { registryId?: string; character?: VoxelCharacter; name?: string }[],
@@ -8496,7 +8521,13 @@ export async function bakeDefaultThemeAtlas(
   bakeSettings?: Partial<VoxelBakeSettings>,
   themeUpdatedAt?: number,
   opts?: BakeAtlasOptions,
-): Promise<{ canvas: HTMLCanvasElement; manifest: ThemeAtlasManifest; stats: BakeAtlasStats; sheetKeys: string[] }> {
+): Promise<{
+  canvas: HTMLCanvasElement;
+  shadowCanvas: HTMLCanvasElement | null;
+  manifest: ThemeAtlasManifest;
+  stats: BakeAtlasStats;
+  sheetKeys: string[];
+}> {
   const checkAborted = () => {
     if (opts?.signal?.aborted) {
       throw new DOMException('Atlas bake dibatalkan.', 'AbortError');
@@ -8735,6 +8766,8 @@ export async function bakeDefaultThemeAtlas(
     variants: { scale: number; count: number; w: number; h: number }[];
     /** ppv absolut sheet ini (slider kategori, atau ppvShadow untuk bayangan). */
     ppv: number;
+    /** true = masuk ke kanvas shadow atlas terpisah (gshadow_*). */
+    isShadow?: boolean;
   }
   const usePTForAtlas = pt.renderer !== 'canvas2d' && getPTRenderer() !== null;
   const v4ModeAtlas = pt.v4RenderMode ?? (pt.v4UsePT ? 'v4_pt' : 'v4_fast');
@@ -8972,6 +9005,7 @@ export async function bakeDefaultThemeAtlas(
           rawH: shMaxY - shMinY,
           variants: Array.from(sSeen.values()).map((sc) => ({ scale: sc, count: 1, w: shMaxX - shMinX, h: shMaxY - shMinY })),
           ppv: shadowPpv, // bayangan: SATU nilai slider ppvShadow untuk semua gshadow_*
+          isShadow: true,
         });
       }
     }
@@ -9018,6 +9052,7 @@ export async function bakeDefaultThemeAtlas(
             rawH: shMaxY - shMinY,
             variants: Array.from(sSeen.values()).map((sc) => ({ scale: sc, count: 1, w: shMaxX - shMinX, h: shMaxY - shMinY })),
             ppv: shadowPpv, // bayangan reruntuhan: SATU nilai slider ppvShadow
+            isShadow: true,
           });
         }
       }
@@ -9030,36 +9065,53 @@ export async function bakeDefaultThemeAtlas(
   // dulu memicu auto-fit 0.42 yang salah). ppv tiap sheet SUDAH absolut dari
   // slider (ms.ppv) — testPpv tidak dipakai lagi untuk menurunkan apa pun.
   const fitsBestShelf = (_testPpv: number): { fits: boolean; nextY: number; placed: number; total: number; areaPct: number } => {
-    const boxes: { w: number; h: number }[] = [];
+    // Sprite utama & bayangan punya kanvas terpisah masing-masing SIZE×SIZE,
+    // jadi simulasikan packing keduanya secara independen.
+    const mainBoxes: { w: number; h: number }[] = [];
+    const shadowBoxes: { w: number; h: number }[] = [];
     let area = 0;
+    let total = 0;
     for (const ms of measured) {
       for (const v of ms.variants) {
         const cw = Math.max(1, Math.ceil(v.w * ms.ppv) + PAD);
         const ch = Math.max(1, Math.ceil(v.h * ms.ppv));
-        boxes.push({ w: Math.max(1, Math.round(cw * v.scale)), h: Math.max(1, Math.round(ch * v.scale)) });
-        area += Math.max(1, Math.round(cw * v.scale)) * Math.max(1, Math.round(ch * v.scale));
+        const box = { w: Math.max(1, Math.round(cw * v.scale)), h: Math.max(1, Math.round(ch * v.scale)) };
+        (ms.isShadow ? shadowBoxes : mainBoxes).push(box);
+        area += box.w * box.h;
+        total++;
       }
     }
-    boxes.sort((a, b) => (b.h - a.h) || (b.w - a.w));
-    const shelves: { h: number; cx: number }[] = [];
-    let nextY = PAD;
-    let placed = 0;
-    for (const b of boxes) {
-      let best: { h: number; cx: number } | null = null;
-      for (const s of shelves) {
-        if (s.cx + b.w <= maxW && b.h <= s.h && (!best || s.h - b.h < best.h - b.h)) best = s;
+    const simulate = (boxes: { w: number; h: number }[]) => {
+      boxes.sort((a, b) => (b.h - a.h) || (b.w - a.w));
+      const shelves: { h: number; cx: number }[] = [];
+      let nextY = PAD;
+      let placed = 0;
+      for (const b of boxes) {
+        let best: { h: number; cx: number } | null = null;
+        for (const s of shelves) {
+          if (s.cx + b.w <= maxW && b.h <= s.h && (!best || s.h - b.h < best.h - b.h)) best = s;
+        }
+        if (best) {
+          best.cx += b.w + PAD;
+          placed++;
+        } else {
+          if (nextY + b.h > maxH) return { fits: false, nextY, placed };
+          shelves.push({ h: b.h, cx: PAD + b.w + PAD });
+          nextY += b.h + PAD;
+          placed++;
+        }
       }
-      if (best) {
-        best.cx += b.w + PAD;
-        placed++;
-      } else {
-        if (nextY + b.h > maxH) return { fits: false, nextY, placed, total: boxes.length, areaPct: (area / (SIZE * SIZE)) * 100 };
-        shelves.push({ h: b.h, cx: PAD + b.w + PAD });
-        nextY += b.h + PAD;
-        placed++;
-      }
-    }
-    return { fits: true, nextY, placed, total: boxes.length, areaPct: (area / (SIZE * SIZE)) * 100 };
+      return { fits: true, nextY, placed };
+    };
+    const m = simulate(mainBoxes);
+    const s = simulate(shadowBoxes);
+    return {
+      fits: m.fits && s.fits,
+      nextY: Math.max(m.nextY, s.nextY),
+      placed: m.placed + s.placed,
+      total,
+      areaPct: (area / (SIZE * SIZE)) * 100,
+    };
   };
 
   // TIDAK ADA auto-fit yang menurunkan ppv (Ryan 20 Des 2026): dulu loop ini
@@ -9106,6 +9158,7 @@ export async function bakeDefaultThemeAtlas(
     ay: number;
     destKeys: string[];
     ppv: number;
+    isShadow: boolean;
   }
   const blocks: PackBlock[] = [];
   const registryIds: string[] = [];
@@ -9153,6 +9206,7 @@ export async function bakeDefaultThemeAtlas(
           ay: m.frame.anchorY,
           destKeys: [],
           ppv: assetPpv,
+          isShadow: m.destKey.startsWith('gshadow_'),
         };
         byVariant.set(vk, blk);
         blocks.push(blk);
@@ -9556,53 +9610,65 @@ export async function bakeDefaultThemeAtlas(
     blk.ay = trimmed.anchorY;
   }
 
-  // Sort tallest-first & place with Best-Fit Shelf Packing for tightest fit in 4096×4024
-  blocks.sort((a, b) => (b.dh - a.dh) || (b.dw - a.dw));
+  // Sort tallest-first & place with Best-Fit Shelf Packing. Sprite utama dan
+  // bayangan tanah (gshadow_*) di-pack ke kanvas terpisah: atlas warna bebas
+  // bercak bayangan, atlas bayangan di-encode grayscale opaque (gl.R8).
   const rects: ThemeAtlasManifest['rects'] = {};
-  const shelves: { y: number; h: number; cx: number }[] = [];
-  const placements: { blk: PackBlock; px: number; py: number }[] = [];
-  let nextY = PAD;
-  let usedW = 1;
-  let usedH = 1;
-
-  for (const blk of blocks) {
-    let best: { y: number; h: number; cx: number } | null = null;
-    for (const s of shelves) {
-      if (s.cx + blk.dw <= maxW && blk.dh <= s.h && (!best || s.h - blk.dh < best.h - blk.dh)) {
-        best = s;
+  const packBlockSet = (list: PackBlock[], isShadowSet: boolean): {
+    placements: { blk: PackBlock; px: number; py: number }[];
+    usedW: number;
+    usedH: number;
+  } => {
+    list.sort((a, b) => (b.dh - a.dh) || (b.dw - a.dw));
+    const shelves: { y: number; h: number; cx: number }[] = [];
+    const placements: { blk: PackBlock; px: number; py: number }[] = [];
+    let nextY = PAD;
+    let usedW = 1;
+    let usedH = 1;
+    for (const blk of list) {
+      let best: { y: number; h: number; cx: number } | null = null;
+      for (const s of shelves) {
+        if (s.cx + blk.dw <= maxW && blk.dh <= s.h && (!best || s.h - blk.dh < best.h - blk.dh)) {
+          best = s;
+        }
+      }
+      let px: number;
+      let py: number;
+      if (best) {
+        px = best.cx;
+        py = best.y;
+        best.cx += blk.dw + PAD;
+      } else {
+        if (nextY + blk.dh > maxH) {
+          throw new Error(`Atlas tema penuh (${SIZE}×${SIZE}, ppv=${effectivePpv}${isShadowSet ? ', bayangan' : ''})`);
+        }
+        px = PAD;
+        py = nextY;
+        shelves.push({ y: nextY, h: blk.dh, cx: PAD + blk.dw + PAD });
+        nextY += blk.dh + PAD;
+      }
+      if (px + blk.dw + PAD > usedW) usedW = px + blk.dw + PAD;
+      if (py + blk.dh + PAD > usedH) usedH = py + blk.dh + PAD;
+      placements.push({ blk, px, py });
+      for (const dk of blk.destKeys) {
+        rects[dk] = { x: px, y: py, w: blk.dw, h: blk.dh, anchorX: blk.ax, anchorY: blk.ay, ppv: blk.ppv };
       }
     }
-    let px: number;
-    let py: number;
-    if (best) {
-      px = best.cx;
-      py = best.y;
-      best.cx += blk.dw + PAD;
-    } else {
-      if (nextY + blk.dh > maxH) {
-        throw new Error(`Atlas tema penuh (${SIZE}×${SIZE}, ppv=${effectivePpv})`);
-      }
-      px = PAD;
-      py = nextY;
-      shelves.push({ y: nextY, h: blk.dh, cx: PAD + blk.dw + PAD });
-      nextY += blk.dh + PAD;
-    }
-    if (px + blk.dw + PAD > usedW) usedW = px + blk.dw + PAD;
-    if (py + blk.dh + PAD > usedH) usedH = py + blk.dh + PAD;
-    placements.push({ blk, px, py });
-    for (const dk of blk.destKeys) {
-      rects[dk] = { x: px, y: py, w: blk.dw, h: blk.dh, anchorX: blk.ax, anchorY: blk.ay, ppv: blk.ppv };
-    }
-  }
+    return { placements, usedW, usedH };
+  };
+  const mainBlocks = blocks.filter((b) => !b.isShadow);
+  const shadowBlocks = blocks.filter((b) => b.isShadow);
+  const mainPack = packBlockSet(mainBlocks, false);
+  const shadowPack = shadowBlocks.length ? packBlockSet(shadowBlocks, true) : null;
 
   if (isPreviewOnly) {
-    canvas.width = usedW;
-    canvas.height = usedH;
+    canvas.width = Math.max(1, mainPack.usedW);
+    canvas.height = Math.max(1, mainPack.usedH);
     ctx = canvas.getContext('2d')!;
     ctx.imageSmoothingEnabled = bs.maxSupersample > 1;
     if (bs.maxSupersample > 1) ctx.imageSmoothingQuality = 'high';
   }
-  for (const { blk, px, py } of placements) {
+  for (const { blk, px, py } of mainPack.placements) {
     if (blk.flipX) {
       ctx.save();
       ctx.translate(px + blk.dw, py);
@@ -9613,6 +9679,30 @@ export async function bakeDefaultThemeAtlas(
       ctx.drawImage(blk.sheet, blk.frame.x, blk.frame.y, blk.frame.w, blk.frame.h, px, py, blk.dw, blk.dh);
     }
   }
+
+  let shadowCanvas: HTMLCanvasElement | null = null;
+  if (shadowPack) {
+    shadowCanvas = document.createElement('canvas');
+    shadowCanvas.width = Math.max(1, shadowPack.usedW);
+    shadowCanvas.height = Math.max(1, shadowPack.usedH);
+    const sctx = shadowCanvas.getContext('2d', { willReadFrequently: true })!;
+    sctx.imageSmoothingEnabled = bs.maxSupersample > 1;
+    if (bs.maxSupersample > 1) sctx.imageSmoothingQuality = 'high';
+    sctx.fillStyle = '#000';
+    sctx.fillRect(0, 0, shadowCanvas.width, shadowCanvas.height);
+    for (const { blk, px, py } of shadowPack.placements) {
+      if (blk.flipX) {
+        sctx.save();
+        sctx.translate(px + blk.dw, py);
+        sctx.scale(-1, 1);
+        sctx.drawImage(blk.sheet, blk.frame.x, blk.frame.y, blk.frame.w, blk.frame.h, 0, 0, blk.dw, blk.dh);
+        sctx.restore();
+      } else {
+        sctx.drawImage(blk.sheet, blk.frame.x, blk.frame.y, blk.frame.w, blk.frame.h, px, py, blk.dw, blk.dh);
+      }
+    }
+    encodeShadowAtlasCanvas(shadowCanvas);
+  }
   if (pendingStores.length > 0) {
     await Promise.all(pendingStores);
   }
@@ -9620,13 +9710,17 @@ export async function bakeDefaultThemeAtlas(
   onProgress?.(preps.length, preps.length, 'done');
   return {
     canvas,
+    shadowCanvas,
     stats,
     // Every cache key used by THIS bake — the caller prunes stale siblings.
     sheetKeys: Array.from(usedSheetKeys),
     manifest: {
       schemaVersion: 10,
       shadowHeightEncoding: 'rgb_z_v1',
-      size: isPreviewOnly ? Math.max(usedW, usedH) : SIZE,
+      ...(shadowCanvas
+        ? { shadowImage: 'shadow.webp', shadowWidth: shadowCanvas.width, shadowHeight: shadowCanvas.height }
+        : {}),
+      size: isPreviewOnly ? Math.max(mainPack.usedW, mainPack.usedH) : SIZE,
       ppv: effectivePpv,
       ...(typeof themeUpdatedAt === 'number' ? { themeUpdatedAt } : {}),
       bakeSettings: bs,
@@ -9690,8 +9784,10 @@ export interface MergeSingleAssetAtlasInput {
   /** Manifest + gambar atlas server yang sekarang. */
   baseManifest: ThemeAtlasManifest;
   baseCanvas: CanvasImageSource;
+  /** Kanvas shadow atlas lama (bila baseManifest punya shadowImage). */
+  baseShadowCanvas?: CanvasImageSource | null;
   /** Hasil bakeDefaultThemeAtlas dengan onlyRegistryIds=[registryId]. */
-  single: { canvas: HTMLCanvasElement; manifest: ThemeAtlasManifest };
+  single: { canvas: HTMLCanvasElement; shadowCanvas?: HTMLCanvasElement | null; manifest: ThemeAtlasManifest };
   registryId: string;
 }
 
@@ -9699,9 +9795,11 @@ export interface MergeSingleAssetAtlasInput {
  * Gabungkan hasil bake 1 aset ke atlas lama: rect aset itu dibuang, semua rect
  * aset lain disalin apa adanya dari atlas lama, lalu seluruh blok dipacking
  * ulang dengan algoritma shelf yang sama → atlas baru berisi semua aset.
+ * Sprite utama & bayangan (gshadow_*) dipacking ke kanvas terpisah.
  */
 export function mergeSingleAssetAtlas(input: MergeSingleAssetAtlasInput): {
   canvas: HTMLCanvasElement;
+  shadowCanvas: HTMLCanvasElement | null;
   manifest: ThemeAtlasManifest;
   replaced: number;
   added: number;
@@ -9719,6 +9817,7 @@ export function mergeSingleAssetAtlas(input: MergeSingleAssetAtlasInput): {
     destKeys: string[];
     anchorX: number; anchorY: number;
     ppv?: number;
+    isShadow: boolean;
   }
   const blocks: MergeBlock[] = [];
   let replaced = 0;
@@ -9727,71 +9826,113 @@ export function mergeSingleAssetAtlas(input: MergeSingleAssetAtlasInput): {
     src: CanvasImageSource,
     key: string,
     r: { x: number; y: number; w: number; h: number; anchorX: number; anchorY: number; ppv?: number },
+    isShadow: boolean,
   ) => {
-    const rk = `${r.x},${r.y},${r.w},${r.h},${r.anchorX},${r.anchorY},${r.ppv ?? ''}`;
+    const rk = `${isShadow ? 's:' : 'm:'}${r.x},${r.y},${r.w},${r.h},${r.anchorX},${r.anchorY},${r.ppv ?? ''}`;
     let blk = map.get(rk);
     if (!blk) {
-      blk = { src, sx: r.x, sy: r.y, w: r.w, h: r.h, destKeys: [], anchorX: r.anchorX, anchorY: r.anchorY, ppv: r.ppv };
+      blk = { src, sx: r.x, sy: r.y, w: r.w, h: r.h, destKeys: [], anchorX: r.anchorX, anchorY: r.anchorY, ppv: r.ppv, isShadow };
       map.set(rk, blk);
       blocks.push(blk);
     }
     blk.destKeys.push(key);
   };
   const oldByRect = new Map<string, MergeBlock>();
+  // Tema lama (tanpa shadowImage) menyimpan gshadow_* di atlas warna.
+  const baseShadowSrc = input.baseShadowCanvas ?? (base.shadowImage ? null : input.baseCanvas);
   for (const [key, r] of Object.entries(base.rects ?? {})) {
     if (assetOwnsAtlasKey(def.gameSlot, key)) {
       replaced++;
       continue;
     }
-    addRect(oldByRect, input.baseCanvas, key, r);
+    const isShadow = key.startsWith('gshadow_');
+    if (isShadow && !baseShadowSrc) continue;
+    addRect(oldByRect, isShadow ? baseShadowSrc! : input.baseCanvas, key, r, isShadow);
   }
   const newByRect = new Map<string, MergeBlock>();
   for (const [key, r] of Object.entries(input.single.manifest.rects ?? {})) {
-    addRect(newByRect, input.single.canvas, key, r);
+    const isShadow = key.startsWith('gshadow_');
+    const src = isShadow ? (input.single.shadowCanvas ?? input.single.canvas) : input.single.canvas;
+    addRect(newByRect, src, key, r, isShadow);
   }
   const added = Object.keys(input.single.manifest.rects ?? {}).length;
 
-  blocks.sort((a, b) => b.h - a.h || b.w - a.w);
+  const rects: ThemeAtlasManifest['rects'] = {};
+  const packSet = (list: MergeBlock[]): {
+    placements: { blk: MergeBlock; px: number; py: number }[];
+    usedW: number;
+    usedH: number;
+  } => {
+    list.sort((a, b) => b.h - a.h || b.w - a.w);
+    const shelves: { y: number; h: number; cx: number }[] = [];
+    const placements: { blk: MergeBlock; px: number; py: number }[] = [];
+    let nextY = PAD;
+    let usedW = 1;
+    let usedH = 1;
+    for (const blk of list) {
+      let best: { y: number; h: number; cx: number } | null = null;
+      for (const s of shelves) {
+        if (s.cx + blk.w <= maxW && blk.h <= s.h && (!best || s.h - blk.h < best.h - blk.h)) best = s;
+      }
+      let px: number;
+      let py: number;
+      if (best) {
+        px = best.cx;
+        py = best.y;
+        best.cx += blk.w + PAD;
+      } else {
+        if (nextY + blk.h > maxH) {
+          throw new Error(`Atlas tema penuh (${SIZE}×${SIZE}) — tidak bisa menyisipkan ${input.registryId}`);
+        }
+        px = PAD;
+        py = nextY;
+        shelves.push({ y: nextY, h: blk.h, cx: PAD + blk.w + PAD });
+        nextY += blk.h + PAD;
+      }
+      if (px + blk.w + PAD > usedW) usedW = px + blk.w + PAD;
+      if (py + blk.h + PAD > usedH) usedH = py + blk.h + PAD;
+      placements.push({ blk, px, py });
+      for (const dk of blk.destKeys) {
+        rects[dk] = {
+          x: px,
+          y: py,
+          w: blk.w,
+          h: blk.h,
+          anchorX: blk.anchorX,
+          anchorY: blk.anchorY,
+          ...(blk.ppv !== undefined ? { ppv: blk.ppv } : {}),
+        };
+      }
+    }
+    return { placements, usedW, usedH };
+  };
+  const mainPack = packSet(blocks.filter((b) => !b.isShadow));
+  const shadowBlocks = blocks.filter((b) => b.isShadow);
+
   const canvas = document.createElement('canvas');
   canvas.width = SIZE; canvas.height = SIZE;
   const ctx = canvas.getContext('2d')!;
   ctx.imageSmoothingEnabled = false;
-  const rects: ThemeAtlasManifest['rects'] = {};
-  const shelves: { y: number; h: number; cx: number }[] = [];
-  let nextY = PAD;
-  for (const blk of blocks) {
-    let best: { y: number; h: number; cx: number } | null = null;
-    for (const s of shelves) {
-      if (s.cx + blk.w <= maxW && blk.h <= s.h && (!best || s.h - blk.h < best.h - blk.h)) best = s;
-    }
-    let px: number;
-    let py: number;
-    if (best) {
-      px = best.cx;
-      py = best.y;
-      best.cx += blk.w + PAD;
-    } else {
-      if (nextY + blk.h > maxH) {
-        throw new Error(`Atlas tema penuh (${SIZE}×${SIZE}) — tidak bisa menyisipkan ${input.registryId}`);
-      }
-      px = PAD;
-      py = nextY;
-      shelves.push({ y: nextY, h: blk.h, cx: PAD + blk.w + PAD });
-      nextY += blk.h + PAD;
-    }
+  for (const { blk, px, py } of mainPack.placements) {
     ctx.drawImage(blk.src, blk.sx, blk.sy, blk.w, blk.h, px, py, blk.w, blk.h);
-    for (const dk of blk.destKeys) {
-      rects[dk] = {
-        x: px,
-        y: py,
-        w: blk.w,
-        h: blk.h,
-        anchorX: blk.anchorX,
-        anchorY: blk.anchorY,
-        ...(blk.ppv !== undefined ? { ppv: blk.ppv } : {}),
-      };
-    }
   }
+
+  let shadowCanvas: HTMLCanvasElement | null = null;
+  if (shadowBlocks.length > 0) {
+    const shadowPack = packSet(shadowBlocks);
+    shadowCanvas = document.createElement('canvas');
+    shadowCanvas.width = Math.max(1, shadowPack.usedW);
+    shadowCanvas.height = Math.max(1, shadowPack.usedH);
+    const sctx = shadowCanvas.getContext('2d', { willReadFrequently: true })!;
+    sctx.imageSmoothingEnabled = false;
+    sctx.fillStyle = '#000';
+    sctx.fillRect(0, 0, shadowCanvas.width, shadowCanvas.height);
+    for (const { blk, px, py } of shadowPack.placements) {
+      sctx.drawImage(blk.src, blk.sx, blk.sy, blk.w, blk.h, px, py, blk.w, blk.h);
+    }
+    encodeShadowAtlasCanvas(shadowCanvas);
+  }
+
   const registryIds = Array.from(new Set([...(base.registryIds ?? []), input.registryId]));
   // Merge baked measurements for the re-baked unit/siege asset (other ids keep base values).
   const measurements: ThemeAtlasMeasurements = {
@@ -9824,6 +9965,9 @@ export function mergeSingleAssetAtlas(input: MergeSingleAssetAtlasInput): {
     ...base,
     schemaVersion: 10,
     shadowHeightEncoding: 'rgb_z_v1',
+    ...(shadowCanvas
+      ? { shadowImage: 'shadow.webp', shadowWidth: shadowCanvas.width, shadowHeight: shadowCanvas.height }
+      : {}),
     size: SIZE,
     ...(input.single.manifest.bakeSettings ? { bakeSettings: input.single.manifest.bakeSettings } : {}),
     ...(input.single.manifest.ptBakeSettings ? { ptBakeSettings: input.single.manifest.ptBakeSettings } : {}),
@@ -9835,7 +9979,12 @@ export function mergeSingleAssetAtlas(input: MergeSingleAssetAtlasInput): {
       : {}),
     rects,
   };
-  return { canvas, manifest, replaced, added };
+  if (!shadowCanvas) {
+    delete manifest.shadowImage;
+    delete manifest.shadowWidth;
+    delete manifest.shadowHeight;
+  }
+  return { canvas, shadowCanvas, manifest, replaced, added };
 }
 
 export interface MappedGameFrame {

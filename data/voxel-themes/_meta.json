@@ -1,5 +1,5 @@
 {
-  "activeThemeId": "kerajaan_nobunaga",
+  "activeThemeId": "kerajaan_doraemon",
   "defaultBakeSettings": {
     "sunIntensity": 1.05,
     "ambientIntensity": 0.9,
@@ -69,6 +69,6 @@
     "text": "#f5eedb",
     "textDim": "#bfb291"
   },
-  "defaultUpdatedAt": 1798376119993,
+  "defaultUpdatedAt": 1798676690545,
   "defaultAssetsUpdatedAt": 1798359941264
 }

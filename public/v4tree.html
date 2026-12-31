@@ -2027,7 +2027,7 @@ void main() {
             for (let k = 0; k < nFans; k++) {
               const node = samplePoly(sPts, 0.58 + 0.38 * (k / Math.max(1, nFans - 1)));
               const tAng = ang + (k % 2 ? 1 : -1) * (0.8 + r() * 0.5);
-              const padR = tp.leafSize * scaleH * (1.1 + 0.4 * tp.density);
+              const padR = tp.leafSize * scaleH * (2.4 + 0.9 * tp.density);
               const skId = addSketchPoly("bamboo_fan", makeFoliagePadPts(padR * 1.35, padR * 0.85, 5, Math.max(0.35, tp.jagged), leafRng));
               addFoliageExtrude(skId, node[0] + Math.cos(tAng) * padR * 0.55, node[1] + 0.12, node[2] + Math.sin(tAng) * padR * 0.55, padR * 0.45, "y", [0.22 * r(), tAng, 0.22 * r()]);
             }
@@ -2226,6 +2226,9 @@ void main() {
           const fRad = Math.max(0.036, bRad * (0.48 - 0.22 * v));
           const fPts = buildLimbPoints(anchor, [Math.cos(phi) * ext * 0.85, fRise, Math.sin(phi) * ext * 0.85], 4, 2, isWillow ? 0.18 : 0.02, 0, rng);
           addSweep(fPts, fRad, Math.max(V4_MIN_TUBE_R, fRad * 0.35), { subdivisions: 5 });
+          if (!isBare) {
+            crownAnchors.push({ pos: fPts[fPts.length - 1], ang: phi, u, reach: ext, isFork: true });
+          }
           if (isBare && tp.shoots > 0) {
             const sOrig = fPts[fPts.length - 1];
             const sLen = Math.max(h * 0.05, ext * 0.45) * twL;
@@ -2241,7 +2244,7 @@ void main() {
       if (isWillow) {
         for (let i = 0; i < Math.min(6, crownAnchors.length); i++) {
           const ca = crownAnchors[i];
-          const padR = Math.max(0.32, tp.leafSize * scaleH * (1.8 + 0.7 * tp.density));
+          const padR = Math.max(0.45, tp.leafSize * scaleH * (3.6 + 1.4 * tp.density));
           const skCap = addSketchPoly("willow_cap", makeFoliagePadPts(padR, padR * 0.9, 6, tp.jagged, leafRng));
           addFoliageExtrude(skCap, ca.pos[0], ca.pos[1] + 0.08, ca.pos[2], padR * 0.42, "y", [0.12 * r(), ca.ang, 0.12 * r()]);
           const maxDrop = Math.max(0.35, ca.pos[1] - 0.30);
@@ -2253,17 +2256,18 @@ void main() {
       }
 
       // Kanopi Broadleaf / Pine / Umbrella / Shrub: rak daun SVG bertingkat
-      const padBaseScale = isUmbrella ? 2.2 : isPine ? 1.85 : isShrub ? 1.75 : 2.05;
+      const padBaseScale = isUmbrella ? 4.8 : isPine ? 4.0 : isShrub ? 3.8 : 4.6;
       for (let i = 0; i < crownAnchors.length; i++) {
         const ca = crownAnchors[i];
-        const padR = Math.max(0.28, tp.leafSize * scaleH * padBaseScale * (0.78 + 0.42 * tp.density) * (0.85 + 0.3 * leafRng()));
+        const forkMul = ca.isFork ? 0.78 : 1.0;
+        const padR = Math.max(0.42, tp.leafSize * scaleH * padBaseScale * forkMul * (0.78 + 0.42 * tp.density) * (0.85 + 0.3 * leafRng()));
         const padD = isUmbrella
-          ? Math.max(0.16, padR * 0.28)
-          : Math.max(0.22, padR * (0.38 + 0.18 * tp.density));
+          ? Math.max(0.24, padR * 0.32)
+          : Math.max(0.32, padR * (0.42 + 0.18 * tp.density));
         const pitch = (0.08 + 0.16 * tp.droop) * (r() * 0.5 + 0.5);
         const skId = addSketchPoly("leaf_pad", makeFoliagePadPts(padR * 1.12, padR * 0.95, isPine ? 5 : 6, tp.jagged, leafRng));
         addFoliageExtrude(skId, ca.pos[0], ca.pos[1], ca.pos[2], padD, "y", [pitch * Math.sin(ca.ang), ca.ang, -pitch * Math.cos(ca.ang)]);
-        if (i % 2 === 0 && tp.shoots >= 2) {
+        if (!ca.isFork && i % 2 === 0 && tp.shoots >= 2) {
           const skTop = addSketchPoly("leaf_subcap", makeFoliagePadPts(padR * 0.72, padR * 0.65, 5, tp.jagged, leafRng));
           addFoliageExtrude(skTop, ca.pos[0] + r() * 0.08, ca.pos[1] + padD * 0.55, ca.pos[2] + r() * 0.08, padD * 0.72, "y", [0.06 * r(), ca.ang + 0.9, 0.06 * r()]);
         }

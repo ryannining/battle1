@@ -320,6 +320,33 @@ const loadAtlasCanvasFromBlob = (blob: Blob, size: number) =>
     img.src = url;
   });
 
+/** Decode blob gambar (mis. shadow.webp) ke kanvas dengan dimensi aslinya. */
+const loadImageCanvasFromBlob = (blob: Blob) =>
+  new Promise<HTMLCanvasElement>((resolve, reject) => {
+    const url = URL.createObjectURL(blob);
+    const img = new Image();
+    img.onload = () => {
+      const c = document.createElement('canvas');
+      c.width = Math.max(1, img.naturalWidth || img.width);
+      c.height = Math.max(1, img.naturalHeight || img.height);
+      const ctx = c.getContext('2d');
+      if (!ctx) {
+        URL.revokeObjectURL(url);
+        reject(new Error('canvas 2d tidak tersedia'));
+        return;
+      }
+      ctx.imageSmoothingEnabled = false;
+      ctx.drawImage(img, 0, 0);
+      URL.revokeObjectURL(url);
+      resolve(c);
+    };
+    img.onerror = () => {
+      URL.revokeObjectURL(url);
+      reject(new Error('gagal memuat gambar shadow atlas'));
+    };
+    img.src = url;
+  });
+
 interface PreviewAtlasRect {
   x: number; y: number; w: number; h: number;
   anchorX: number; anchorY: number;
@@ -388,8 +415,9 @@ function previewShadowKeysFor(slot: VoxelGameSlot, dir8: number, breached: boole
   return [];
 }
 
-/** Decode gshadow rgb_z_v1 (R=shadowAmt, A=coverage) seperti SHADOW_FS game → overlay gelap siap gambar. */
-function decodeShadowRect(atlas: HTMLCanvasElement, r: PreviewAtlasRect): HTMLCanvasElement {
+/** Decode gshadow rgb_z_v1 (R=shadowAmt, A=coverage) seperti SHADOW_FS game → overlay gelap siap gambar.
+ *  grayscaleR8=true: sumber = shadow atlas terpisah (R=shadowAmt, A=255). */
+function decodeShadowRect(atlas: HTMLCanvasElement, r: PreviewAtlasRect, grayscaleR8 = false): HTMLCanvasElement {
   const c = document.createElement('canvas');
   c.width = Math.max(1, r.w);
   c.height = Math.max(1, r.h);
@@ -400,8 +428,10 @@ function decodeShadowRect(atlas: HTMLCanvasElement, r: PreviewAtlasRect): HTMLCa
   // Game: lightMul = mix(1, shadowColor≈(0.15,0.18,0.24), pow(shadowAmt, 1.35)). Overlay hitam
   // dengan alpha ≈ pow(shadowAmt, 1.35) × (1 − rata-rata shadowColor) ≈ 0.81 × pow(shadowAmt, 1.35).
   for (let i = 0; i < d.length; i += 4) {
-    const cov = d[i + 3] / 255;
-    if (cov < 0.02) { d[i] = d[i + 1] = d[i + 2] = d[i + 3] = 0; continue; }
+    if (!grayscaleR8) {
+      const cov = d[i + 3] / 255;
+      if (cov < 0.02) { d[i] = d[i + 1] = d[i + 2] = d[i + 3] = 0; continue; }
+    }
     const amt = Math.pow(d[i] / 255, 1.35);
     d[i] = 0; d[i + 1] = 0; d[i + 2] = 0;
     d[i + 3] = Math.round(Math.max(0, Math.min(1, amt * 0.81)) * 255);
@@ -935,7 +965,10 @@ export function VoxelGeneratorView({ lang, onBack, initialThemeId, initialTab, o
             ? previewShadowKeysFor(slot, dir8, showBreachedPreview).find((k) => rects[k])
             : undefined;
           const shadowRect = shKey ? rects[shKey] : undefined;
-          const shadowCanvas = shadowRect ? decodeShadowRect(single.canvas, shadowRect) : undefined;
+          const shadowSource = single.shadowCanvas ?? single.canvas;
+          const shadowCanvas = shadowRect
+            ? decodeShadowRect(shadowSource, shadowRect, Boolean(single.shadowCanvas))
+            : undefined;
           const frames: AtlasPreviewData['frames'] = [];
           for (let f = 0; f < Math.max(1, meta.cols); f++) {
             const wanted = previewMainKeysFor(slot, dir8, meta.targetAnim, f, showBreachedPreview, meta.cols);
@@ -2272,7 +2305,7 @@ export function VoxelGeneratorView({ lang, onBack, initialThemeId, initialTab, o
       if (ctrl.signal.aborted) {
         throw new DOMException('Atlas bake dibatalkan.', 'AbortError');
       }
-      const { canvas, manifest, stats, sheetKeys } = await bakeDefaultThemeAtlas(
+      const { canvas, manifest, shadowCanvas: bakedShadowCanvas, stats, sheetKeys } = await bakeDefaultThemeAtlas(
         1.0,
         library,
         (done, total, id) => {
@@ -2317,13 +2350,16 @@ export function VoxelGeneratorView({ lang, onBack, initialThemeId, initialTab, o
         : lightingBaseline;
       setLightingBaseline(nextBaseline);
       const webpDataUrl = canvas.toDataURL('image/webp', 0.9);
+      const shadowWebpDataUrl = bakedShadowCanvas ? bakedShadowCanvas.toDataURL('image/webp', 0.9) : undefined;
       if (alsoDownloadLocal) {
         download(webpDataUrl, `${selectedThemeId}-atlas.webp`);
+        if (shadowWebpDataUrl) download(shadowWebpDataUrl, `${selectedThemeId}-shadow.webp`);
         downloadText(JSON.stringify(manifest, null, 2), `${selectedThemeId}-atlas.json`);
       } else {
         await saveServerVoxelThemeAtlas(selectedThemeId, {
           manifest,
           webpDataUrl,
+          ...(shadowWebpDataUrl ? { shadowWebpDataUrl } : {}),
           activate: true,
         });
         await refreshServerThemes(selectedThemeId);
@@ -2423,6 +2459,16 @@ export function VoxelGeneratorView({ lang, onBack, initialThemeId, initialTab, o
       const baseManifest = (await jsonRes.json()) as ThemeAtlasManifest;
       const atlasSize = typeof baseManifest.size === 'number' && baseManifest.size >= 512 ? baseManifest.size : 4096;
       const baseCanvas = await loadAtlasCanvasFromBlob(await imageRes.blob(), atlasSize);
+      // Shadow atlas lama (opsional; tema lama tanpa shadow.webp tetap fallback ke atlas warna).
+      let baseShadowCanvas: HTMLCanvasElement | null = null;
+      if (baseManifest.shadowImage) {
+        try {
+          const shadowRes = await fetch(`/api/voxel-themes/${enc}/shadow.webp`);
+          if (shadowRes.ok) baseShadowCanvas = await loadImageCanvasFromBlob(await shadowRes.blob());
+        } catch {
+          baseShadowCanvas = null;
+        }
+      }
       if (ctrl.signal.aborted) throw new DOMException('Bake aset dibatalkan.', 'AbortError');
       // Aset yang sedang tampil di preview (current) dipakai kalau baris yang
       // di-bake = slot preview — sama dengan preview WYSIWYG. Tanpa ini edit yang
@@ -2476,16 +2522,19 @@ export function VoxelGeneratorView({ lang, onBack, initialThemeId, initialTab, o
       const merged = mergeSingleAssetAtlas({
         baseManifest,
         baseCanvas,
-        single: { canvas: single.canvas, manifest: single.manifest },
+        baseShadowCanvas,
+        single: { canvas: single.canvas, shadowCanvas: single.shadowCanvas, manifest: single.manifest },
         registryId,
       });
       console.info(
-        `[bake-single] merge: replaced=${merged.replaced} added=${merged.added} totalRects=${Object.keys(merged.manifest.rects ?? {}).length} themeUpdatedAt=${merged.manifest.themeUpdatedAt ?? '-'} assetsUpdatedAt=${merged.manifest.assetsUpdatedAt ?? '-'}`,
+        `[bake-single] merge: replaced=${merged.replaced} added=${merged.added} totalRects=${Object.keys(merged.manifest.rects ?? {}).length} shadowAtlas=${merged.shadowCanvas ? `${merged.shadowCanvas.width}x${merged.shadowCanvas.height}` : 'none'} themeUpdatedAt=${merged.manifest.themeUpdatedAt ?? '-'} assetsUpdatedAt=${merged.manifest.assetsUpdatedAt ?? '-'}`,
       );
       const webpDataUrl = merged.canvas.toDataURL('image/webp', 0.9);
+      const shadowWebpDataUrl = merged.shadowCanvas ? merged.shadowCanvas.toDataURL('image/webp', 0.9) : undefined;
       const savedAtlas = await saveServerVoxelThemeAtlas(selectedThemeId, {
         manifest: merged.manifest,
         webpDataUrl,
+        ...(shadowWebpDataUrl ? { shadowWebpDataUrl } : {}),
         activate: activeThemeId === selectedThemeId,
       });
       console.info(
@@ -2546,8 +2595,14 @@ export function VoxelGeneratorView({ lang, onBack, initialThemeId, initialTab, o
           download(imgUrl, `${selectedThemeId}-atlas.${imageExt}`);
           setTimeout(() => URL.revokeObjectURL(imgUrl), 4000);
           downloadText(jsonText, `${selectedThemeId}-atlas.json`);
+          const shadowRes = await fetch(`/api/voxel-themes/${enc}/shadow.webp`).catch(() => null);
+          if (shadowRes && shadowRes.ok) {
+            const shadowUrl = URL.createObjectURL(await shadowRes.blob());
+            download(shadowUrl, `${selectedThemeId}-shadow.webp`);
+            setTimeout(() => URL.revokeObjectURL(shadowUrl), 4000);
+          }
           pushSystem(
-            `${L('Atlas server sudah tersedia — langsung diunduh', 'Server atlas is already baked — downloaded directly')} (${selectedThemeId}-atlas.${imageExt}/.json).`,
+            `${L('Atlas server sudah tersedia — langsung diunduh', 'Server atlas is already baked — downloaded directly')} (${selectedThemeId}-atlas.${imageExt}/.json${shadowRes && shadowRes.ok ? ` + -shadow.webp` : ''}).`,
           );
           soundFX.playClick();
           return;

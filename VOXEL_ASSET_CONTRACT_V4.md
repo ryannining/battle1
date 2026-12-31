@@ -42,10 +42,11 @@ Kontrak khusus **6 aset pohon flora** (`prop.flora.*`) beserta tool resminya (`s
   - `+Z` = depan (wajah karakter, pintu bangunan, laras/ujung lontar senjata, arah hadap unit)
 - **`voxelScale`** opsional di root aset (default `1`).
 - **Arah serangan vs massa (WAJIB)**:
-  1. `+Z` = arah moncong/ujung lontar/keluarnya proyektil; semua elemen menyerang menghadap `+Z`.
-  2. `-Z` = arah massa berat (pemberat, bak amunisi, penyeimbang).
-  3. Uji siluet samping (`yaw 90°`): arah tembak harus langsung terbaca.
-  4. `siege.heavy_artillery`: moncong/lengan ke atas-depan (`+Z`, elevasi tinggi). `siege.direct_artillery`: laras/panah lurus `+Z`.
+  1. `+Z` = arah tembak/keluarnya proyektil; semua elemen menyerang menembak ke `+Z`.
+  2. **Trebuchet / ketapel lengan ayun** (menembak ke `+Z`): **pemberat (counterweight) WAJIB di depan (`+Z`)** pada lengan pendek, sedangkan lengan lontar panjang + sling menjulur ke belakang (`-Z`) saat siap (`rest`/`cocked`) dan mengayun ke atas-depan (`+Z`) saat melempar (`attack`). **Jangan** taruh pemberat di `-Z`!
+  3. **Mortar / meriam / ballista** (menembak ke `+Z`): moncong/laras/busur ke depan (`+Z`); pangkal/breech/bak amunisi/penyeimbang di belakang (`-Z`).
+  4. Uji siluet samping (`yaw 90°`): arah tembak harus langsung terbaca (trebuchet: pemberat di sisi `+Z`, lengan panjang mengarah ke `-Z` saat siap).
+  5. `siege.heavy_artillery`: trebuchet (pemberat di `+Z`, lengan ke `-Z` → ayun ke `+Z`) atau mortar/howitzer elevasi tinggi ke `+Z`. `siege.direct_artillery`: laras/panah lurus `+Z`.
 - **Orientasi modul peta/tembok**:
   - `wall.perimeter_h`, `wall.barricade`, `structure.main_gate`, `structure.bridge`: memanjang di **sumbu X**, muka menghadap `+Z`.
   - `wall.perimeter_v`: memanjang di **sumbu Z**, muka menghadap `+X`.
@@ -81,6 +82,7 @@ Kontrak khusus **6 aset pohon flora** (`prop.flora.*`) beserta tool resminya (`s
 ```
 
 - `category`: `character` untuk `char.*` & `support.field_medic`; `siege` untuk `siege.*`; `building` untuk `wall.*` & `structure.*`; `prop` untuk flora/fauna/scatter; `weapon`; `fx` untuk `fx.*`.
+- **Cara membangun geometri**: Gunakan helper `V4Kit` (`scripts/v4/kit.ts`, panduan di `scripts/v4/README.md`) — `polyExtrude`, `polySweep`, `polyLathe`, `loftHull`, `slopedRoofX`, `pagodaRoofX`, `vaultRoofX` — lalu `k.finish(...)` untuk menghasilkan JSON `forge-mesh-v4` di atas (jangan menulis JSON primitif kotak-kotak mentah secara manual).
 - **Primitif yang didukung**: `box`, `beveledBox`, `taperedBox`, `ellipsoid`, `cylinder`, `cone`, `tube` (radius ujung wajib `>= 0.035 m`), `torus`, `lathe`, `extrude`, `blade`, `ribbon`, `frond`, `svgExtrude`, `svgSweep`, `svgRevolve`, `mirror`, `copy`, `array`.
 - **Opacity dither**: `opacity` (0..1; alias `density`/`dither`) untuk dither voxel deterministik.
 - **Kanopi pohon (`prop.flora.canopy` DAN semua part kanopi/daun pohon)**: WAJIB set `"opacity": 0.4` pada part kanopi/daun. Tanpa ini daun jadi padat dan pohon terlihat seperti lolipop (bola hijau mulus).
@@ -130,20 +132,25 @@ Gunakan nama `part` standar dan deklarasikan rantai `partParents` (`Record<part,
 3. **`loop: false`** wajib untuk `attack` dan `death`.
    - Pada `attack`, frame 1 (`t = 0.0`) **tidak boleh sama** dengan frame 4 (`t = 1.0`); frame 4 adalah pose akhir ayunan/tebasan.
 4. Satuan rotasi part dalam **radian**, `rootPos` dalam **meter**.
+5. **Konvensi tanda `rotX` (right-handed, menghadap `+Z`)**:
+   - `armL`/`armR`/`legL`/`legR`: `rotX < 0` mengayun ke **depan/atas** (`+Z`/`+Y`), `rotX > 0` mengayun ke **belakang/bawah** (`-Z`).
+   - `forearmL`/`forearmR`: `rotX < 0` menekuk siku ke depan/atas.
+   - `shinL`/`shinR`: `rotX > 0` menekuk lutut ke belakang.
+   - `pelvis` saat `death`: `rotX < 0` (`0 → -0.75 → -1.52`) merebahkan unit ke **belakang** (`-Z`).
 
-Contoh valid `customAnimations` (4 keyframe):
+Contoh valid `customAnimations` (4 keyframe, libatkan `torso`, `forearmR`, `armL`, dan `legL/R` agar tidak kaku):
 ```json
 "customAnimations": [
   {
     "id": "attack",
-    "duration": 0.7,
+    "duration": 0.72,
     "loop": false,
     "frames": 4,
     "keyframes": [
-      { "t": 0.0,  "rootPos": [0, 0, 0],     "parts": { "armR": [-1.2, 0, 0], "weaponR": [-0.3, 0, 0] } },
-      { "t": 0.33, "rootPos": [0, 0.03, 0],  "parts": { "armR": [-0.2, 0, 0], "weaponR": [0.1, 0, 0] } },
-      { "t": 0.67, "rootPos": [0, 0.01, 0.05],"parts": { "armR": [0.65, 0, 0], "weaponR": [0.45, 0, 0] } },
-      { "t": 1.0,  "rootPos": [0, 0, 0.02],  "parts": { "armR": [0.95, 0, 0], "weaponR": [0.60, 0, 0] } }
+      { "t": 0.0,  "rootPos": [0, 0, -0.04], "parts": { "torso": [-0.08, -0.25, 0], "armR": [-1.4, 0.15, -0.15], "forearmR": [-0.5, 0, 0], "weaponR": [-0.25, 0, 0], "armL": [-0.3, 0.1, 0.2], "legL": [-0.15, 0, 0], "legR": [0.15, 0, 0] } },
+      { "t": 0.33, "rootPos": [0, 0.03, 0.02], "parts": { "torso": [0.05, 0.1, 0], "armR": [-0.35, 0, 0], "forearmR": [-0.2, 0, 0], "weaponR": [0.1, 0, 0], "armL": [0.1, 0, 0.15], "legL": [-0.25, 0, 0], "legR": [0.22, 0, 0] } },
+      { "t": 0.67, "rootPos": [0, 0, 0.10], "parts": { "torso": [0.28, 0.35, 0], "armR": [0.65, -0.15, 0.1], "forearmR": [-0.05, 0, 0], "weaponR": [0.45, 0, 0], "armL": [0.35, -0.1, 0.2], "legL": [-0.35, 0, 0], "legR": [0.3, 0, 0] } },
+      { "t": 1.0,  "rootPos": [0, -0.02, 0.08], "parts": { "torso": [0.38, 0.42, 0], "armR": [0.95, -0.15, 0.1], "forearmR": [0.05, 0, 0], "weaponR": [0.60, 0, 0], "armL": [0.45, -0.15, 0.18], "legL": [-0.38, 0, 0], "legR": [0.32, 0, 0] } }
     ]
   }
 ]
@@ -164,13 +171,16 @@ Bila ingin menentukan titik putar sendi secara presisi (disarankan untuk kavaler
 ### 2.5 Aturan Teknis & Anti-Bug V4
 
 1. **Orientasi senjata (`weaponR`/`shieldL`)**:
-   - Semua bilah/laras senjata pada `weaponR` — **apa pun primitifnya (`cylinder`, `cone`, `box`, `blade`, `tube`)** — wajib memiliki vektor arah dominan ke depan **`+Z`** pada *rest pose* (`dz >= dy` bila panjang `>= 0.4 m`).
-   - Busur (`combatKind: "bow"`) dipasang tegak vertikal di `shieldL`.
+   - **Senjata tembak/laras (`pistol`/`rifle`)**: wajib mengarah dominan ke depan **`+Z`** (`dz >= dy` bila panjang `>= 0.4 m`).
+   - **Pedang/kapak/palu**: bilah tipis di `X` (lebar/tinggi di `Y-Z`, agar tebasan `rotX` mengenai mata bilah, bukan sisi datar) dan mengarah ke depan (`+Z` / diagonal `+Y+Z`, tidak ke `-Z`).
+   - **Tongkat medic (`support.field_medic`), tombak/halberd (`spear`), & panji**: boleh dipegang tegak atau condong ke depan (`+Y/+Z`, `dz >= 0`) — **jangan** dipaksa horizontal seperti tongsis.
+   - **Busur (`combatKind: "bow"`)**: dipasang tegak vertikal di `shieldL`.
 2. **Unit penunggang/kavaleri**:
    - 4 kaki tunggangan wajib dipisah sebagai `mountLegFL`, `mountLegFR`, `mountLegBL`, `mountLegBR` (anak `horseBody`), bukan digabung ke `pelvis`.
-3. **Grounding (`minY ≈ 0`)**:
-   - Semua `prop.flora.*`, `prop.scatter.*`, `prop.grass.*`, `structure.*`, `wall.*`, dan unit darat wajib punya `minY` dalam ±0.05 m.
+3. **Grounding (`minY ≈ 0`) & Proporsi**:
+   - Semua `prop.flora.*`, `prop.scatter.*`, `prop.grass.*`, `structure.*`, `wall.*`, dan unit/fauna darat wajib punya `minY` dalam ±0.05 m.
    - Wajib gunakan `measureV4Bounds()` dan `fitAndGround()` dari `scripts/v4/contract.ts`.
+   - **Khusus flora (`prop.flora.*`), fauna (`fauna.*`), dan `siege.*` ber-rig**: panggil `fitAndGround(asset)` **tanpa** argumen `target` agar tidak ter-stretch non-uniform (bentuk pohon/hewan tetap proporsional dan pivot `bones` tidak bergeser). `CONTRACT_TARGET_M` untuk flora/siege hanyalah **acuan skala** (~±45%), bukan kotak stretch paksa.
    - Fauna terbang (`fauna.aerial_scout`, `fauna.bird_small`) memakai `rigKind: "bird_flying"` dan dikecualikan dari grounding via `v4IsFloating()`.
 4. **Kebijakan grounding flora engine (`v4GroundPolicy`)**:
    - Engine menanam flora turun `0.2 m` dan membuang `bakeSettings.floraCropVox` lapisan bawah (default 2). Flora dengan `minY = 0` di JSON yang tampak sedikit tertanam saat voxelisasi adalah **normal**.
@@ -229,7 +239,7 @@ Bila ingin menentukan titik putar sendi secara presisi (disarankan untuk kavaler
 
 | `registryId` | `gameSlot` | `category` / `rigKind` | Ukuran target | Klip wajib (`customAnimations`) | Syarat fungsional |
 | --- | --- | --- | --- | --- | --- |
-| `siege.heavy_artillery` | `siege:heavy_artillery` | `siege` / `vehicle_wheeled` atau `vehicle_hover` | `4.0 × 5.2 × 5.6 m` | `rest, move, attack` | Moncong/lengan elevasi tinggi ke `+Z`; massa di `-Z`; recoil saat `attack`. |
+| `siege.heavy_artillery` | `siege:heavy_artillery` | `siege` / `vehicle_wheeled` atau `vehicle_hover` | `4.0 × 5.2 × 5.6 m` | `rest, move, attack` | **Trebuchet**: pemberat di `+Z` (depan), lengan lontar ke `-Z` saat siap lalu mengayun ke `+Z` saat `attack`. **Mortar/howitzer**: moncong elevasi tinggi ke `+Z`, pangkal/amunisi di `-Z`, recoil saat `attack`. |
 | `siege.direct_artillery` | `siege:direct_artillery` | `siege` / `vehicle_wheeled` atau `vehicle_hover` | `4.0 × 2.4 × 5.0 m` | `rest, move, attack` | Laras lurus `+Z`; massa di `-Z`; recoil saat `attack`. |
 | `support.field_medic` | `siege:field_medic` | `character` / `biped` | `~2.0 m` (`<= 2.4 m`) | `rest, move, attack, death` | **Wajib humanoid**; `attack` = heal. |
 
@@ -297,8 +307,21 @@ Bila ingin menentukan titik putar sendi secara presisi (disarankan untuk kavaler
 
 ## 5. Kontrak Audio (`music` & `sfx`)
 
-- **`music`**: 4 slot wajib (`menu`, `battle`, `victory`, `defeat`), maksimal 8 channel/lagu. 13 instrumen: `brass`, `strings`, `lead`, `arp`, `pad`, `bass`, `plucked`, `flute`, `synth_lead`, `kick`, `snare`, `hat`, `taiko`.
-- **`sfx`**: 8 slot wajib (`ranged`, `melee`, `heavyArtillery`, `directArtillery`, `horn`, `drum`, `collapse`, `click`), maksimal 6 layer/patch (`tone` | `noise`).
+- **`music`**: 4 slot wajib (`menu`, `battle`, `victory`, `defeat`), maksimal 8 channel/lagu.
+  - 13 instrumen valid: `brass`, `strings`, `lead`, `arp`, `pad`, `bass`, `plucked`, `flute`, `synth_lead`, `kick`, `snare`, `hat`, `taiko`.
+  - **Skema JSON wajib (`SnesMidiSong`):**
+    - `bpm` (number, `40..240`), `totalSteps` (integer dalam 16th note, `16..1024`, mis. `64` = 4 bar atau `128` = 8 bar; **bukan** `bars`), `loop` (`true` untuk `menu`/`battle`, `false` untuk `victory`/`defeat`), `echoWet` (`0..0.8`).
+    - `channels`: array objek `{ instrument, pan (-1..1), gain (0.02..0.6), notes }`.
+    - `notes`: **array tuple 4 angka `[step16th, midiNote, dur16th, velocity0_127]`** (mis. `[0, 62, 4, 96]`). **Jangan** memakai object `{ t, dur, midi, vel }` atau string `'C4 E4'`, karena akan ditolak parser dan fallback ke lagu default!
+- **`sfx`**: 8 slot wajib (`ranged`, `melee`, `heavyArtillery`, `directArtillery`, `horn`, `drum`, `collapse`, `click`). Setiap slot boleh memakai **sample MP3 dari `public/audio/`** dan/atau **synth `layers` Web Audio** (maksimal 6 layer):
+  - **Pakai sample `public/audio/` (disarankan untuk suara realistis):** set `"sample": "<nama>.mp3"` (file tersedia di `public/audio/`, mis. `explosion.mp3`, `arrow_shot.mp3`, `sword_clash.mp3`, `war_horn.mp3`, `war_drum.mp3`, `collapse.mp3`, `ui_click.mp3`, `arrow_hit.mp3`, `sword_swing.mp3`, `horn_charge.mp3`, `build_hammer.mp3`, `select_unit.mp3`).
+  - **Pakai synth `layers` (atau sebagai fallback saat sample masih loading):** setiap layer **wajib** memakai field:
+    - `kind`: `'tone' | 'noise'` (**bukan** `type`!)
+    - `fStart`: frekuensi awal dalam Hz (`20..16000`, **bukan** `freq`/`f0`/`cutoff`!)
+    - `fEnd`: frekuensi akhir dalam Hz (opsional, default = `fStart`)
+    - `dur`: durasi detik (`0.02..1.2`), `delay` (`0..0.6`), `gain` (`0.005..0.45`)
+    - Untuk `kind: 'tone'`: `wave` (`'sine' | 'square' | 'sawtooth' | 'triangle'`), opsional `filter` & `q`.
+    - Untuk `kind: 'noise'`: `filter` (`'lowpass' | 'highpass' | 'bandpass'`), `q` (`0.4..12`).
 
 ---
 
@@ -324,13 +347,16 @@ Bila ingin menentukan titik putar sendi secara presisi (disarankan untuk kavaler
 ```
 
 ### 6.2 `projectiles` (key combat wajib sama)
+`speed` dihitung langsung dalam **meter/detik (m/s)** oleh engine balistik (`g = 9.81 m/s²`):
+- Referensi kecepatan realistis: panah busur `~45–60 m/s`, panah berkuda `~65–80 m/s`, crossbow/balista `~90–120 m/s`, batu ketapel/trebuchet `~35–45 m/s`, meriam/artileri langsung `~70–140 m/s`, senapan api/laser `~400–920 m/s` (panah tidak boleh supersonik > 343 m/s).
+
 ```json
 {
   "archer":           { "speed": 50,  "weight": 0.1,   "areaRadius": 0,  "blendMode": "normal" },
-  "crossbowman":      { "speed": 760, "weight": 0.025, "areaRadius": 0,  "blendMode": "normal" },
+  "crossbowman":      { "speed": 105, "weight": 0.025, "areaRadius": 0,  "blendMode": "normal" },
   "fire_archer":      { "speed": 50,  "weight": 0.3,   "areaRadius": 4,  "blendMode": "additive" },
   "special_unit":     { "speed": 920, "weight": 0.35,  "areaRadius": 0,  "blendMode": "normal" },
-  "horse_archer":     { "speed": 520, "weight": 0.015, "areaRadius": 0,  "blendMode": "normal" },
+  "horse_archer":     { "speed": 75,  "weight": 0.015, "areaRadius": 0,  "blendMode": "normal" },
   "direct_artillery": { "speed": 70,  "weight": 6.5,   "areaRadius": 6,  "blendMode": "normal" },
   "heavy_artillery":  { "speed": 40,  "weight": 30,    "areaRadius": 14, "blendMode": "normal" },
   "laser_rifle":      { "speed": 920, "weight": 0.35,  "areaRadius": 0,  "blendMode": "normal" }
@@ -367,9 +393,11 @@ Bila ingin menentukan titik putar sendi secara presisi (disarankan untuk kavaler
 
 ```bash
 npx tsx scripts/gen-<tema>-v4.ts --theme <id> --name "<Nama>" --out data/voxel-themes/<id>.json
-npx tsx scripts/audit-v4.ts data/voxel-themes/<id>.json --svg /tmp/<id>_audit.svg   # wajib 0 error
-npm run balance:parity                                                               # wajib OK
-node scripts/render-v4-sheet.mjs data/voxel-themes/<id>.json --out /tmp/<id>_sheet.png --yaw 35 --cols 6 --cell 220 --ss 2
+npx tsx scripts/audit-v4.ts data/voxel-themes/<id>.json                              # wajib 0 error (review visual pakai render-v4-sheet.mjs di bawah)
+# Baseline unitStats/projectiles/textConfig cukup salin dari §6 (atau jalankan `node scripts/check-theme-balance-parity.mjs --fix` bila perlu; jangan tuning manual).
+node scripts/render-v4-sheet.mjs data/voxel-themes/<id>.json --out /tmp/<id>_sheet.png --yaw 0 --cols 6 --cell 220 --ss 2
+node scripts/render-v4-sheet.mjs data/voxel-themes/<id>.json --out /tmp/<id>_se.png --yaw 90 --filter char. --cols 5 --cell 220 --ss 2
+# Gunakan yaw kanonik game (`0` = SW, `90` = SE, `-90` = NW, `180` = NE); JANGAN pakai sudut sembarang seperti `--yaw 35`.
 ```
 
 ---
@@ -378,7 +406,7 @@ node scripts/render-v4-sheet.mjs data/voxel-themes/<id>.json --out /tmp/<id>_she
 
 - [ ] `assetsV4.length === 45`, `entries.length === 45`, `registryId` & `gameSlot` persis registry.
 - [ ] Clean-room §0 dipatuhi; `src/` & `server.ts` tidak diubah.
-- [ ] `npm run balance:parity` OK (§6).
+- [ ] `unitStats`/`projectiles`/`textConfig` sesuai baseline §6 (`balance:parity` OK).
 - [ ] Ukuran meter sesuai `CONTRACT_TARGET_M` (§2.6).
 - [ ] `structure.main_gate` bukaan bersih `>= 10 m`, lantai kosong.
 - [ ] Orientasi: `+Z` depan/serangan; semua bilah `weaponR` dominan `+Z` (`dz >= dy`); `shieldL` busur tegak.

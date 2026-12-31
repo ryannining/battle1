@@ -30,7 +30,9 @@ import {
 
 import { BuildConfigPanel } from './components/BuildConfigPanel';
 import { OfficerPortrait } from './components/HistoricalArt';
+import { MultiplayerLobbyModal, type MultiplayerLaunchPayload } from './components/MultiplayerLobbyModal';
 import { SiegeBattleView } from './components/SiegeBattleView';
+import { leaveCheetahRoom } from './net/cheetahBridge';
 import { CAMPAIGN_PACKS } from './data/campaigns';
 import { buildContinuousLandscape, type ContinuousLandscape } from './engine/landscapeGenerator';
 import { buildIslandSkirmishMap, parseIslandMapFile } from './engine/islandMap';
@@ -220,6 +222,50 @@ export default function App() {
   const [screen, setScreen] = useState<GameScreen>(INITIAL_URL_SCREEN);
   const [lang, setLang] = useState<LanguageMode>('id');
   const [isFullscreen, setIsFullscreen] = useState<boolean>(false);
+  const [initialJoinParams] = useState(() => {
+    if (typeof window === 'undefined') return { join: '', relay: '' };
+    const sp = new URLSearchParams(window.location.search);
+    return {
+      join: sp.get('join') ?? '',
+      relay: sp.get('relay') ?? '',
+    };
+  });
+  const [mpLobbyOpen, setMpLobbyOpen] = useState<boolean>(() => Boolean(initialJoinParams.join));
+  const [mpLaunch, setMpLaunch] = useState<MultiplayerLaunchPayload | null>(null);
+  const mpBattleMap = useMemo(() => {
+    if (!mpLaunch) return null;
+    const mpMap = generateSkirmishMap(
+      String(mpLaunch.seed),
+      'river_valley',
+      battleThemeIdForVoxelTheme(mpLaunch.attackerTheme),
+      { lakeCount: 1, forestCount: 3, playerSidePos: 'left' },
+    );
+    mpMap.battleSlots = [
+      {
+        side: 'attacker',
+        teamId: 0,
+        factionId: 'attacker',
+        name: 'Player 1',
+        tag: 'P1',
+        color: '#c0392b',
+        actorName: 'P1',
+        isPlayer: true,
+        themeId: mpLaunch.attackerTheme,
+      },
+      {
+        side: 'defender',
+        teamId: 1,
+        factionId: 'defender',
+        name: 'Player 2',
+        tag: 'P2',
+        color: '#2980b9',
+        actorName: 'P2',
+        isPlayer: true,
+        themeId: mpLaunch.defenderTheme,
+      },
+    ];
+    return mpMap;
+  }, [mpLaunch]);
 
   useEffect(() => {
     const syncFs = () => {
@@ -1733,6 +1779,17 @@ export default function App() {
                           : (lang === 'id' ? 'Mulai Skirmish' : 'Start Skirmish')}
                       </span>
                     </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        soundFX.playClick();
+                        setMpLobbyOpen(true);
+                      }}
+                      className="imperial-btn w-full sm:w-auto justify-center px-4 py-2.5 text-xs rounded-sm flex items-center gap-2 font-semibold shrink-0"
+                    >
+                      <Globe className="w-3.5 h-3.5 text-[#E6BA64]" />
+                      <span>{lang === 'id' ? 'Multiplayer 1v1' : '1v1 Multiplayer'}</span>
+                    </button>
                     {LAUNCH_MODE ? (
                       <a
                         href="./panduan.html"
@@ -2034,22 +2091,27 @@ export default function App() {
         {/* 2. REAL-TIME TWIN-FORTRESS SKIRMISH RTS */}
         {screen === 'SIEGE_BATTLE' && (
           <SiegeBattleView
-            map={activeMap}
+            map={mpBattleMap ?? activeMap}
             playerColor={playerFaction.color}
             enemyColor={enemyFaction.color}
             playerHanzi={playerFaction.hanzi}
             enemyHanzi={enemyFaction.hanzi}
             officers={playerOfficers}
-            difficulty={difficulty}
-            initialWeather={weather}
-            initialTime={timeOfDay}
-            voxelThemeId={activeVoxelThemeId}
-            battleTheme={battleTheme}
+            difficulty={mpLaunch ? 'normal' : difficulty}
+            initialWeather={mpLaunch?.weather ?? weather}
+            initialTime={mpLaunch?.timeOfDay ?? timeOfDay}
+            voxelThemeId={mpLaunch ? mpLaunch.attackerTheme : activeVoxelThemeId}
+            battleTheme={mpLaunch ? battleThemeIdForVoxelTheme(mpLaunch.attackerTheme) : battleTheme}
             themeBalanceMode={themeBalanceMode}
             terrainBlendRadius={terrainBlendRadius}
             lang={lang}
+            multiplayerConfig={mpLaunch}
             onExitBattle={() => {
               soundFX.stopMusic();
+              if (mpLaunch) {
+                setMpLaunch(null);
+                void leaveCheetahRoom();
+              }
               setScreen('TITLE_MENU');
             }}
           />
@@ -2101,6 +2163,23 @@ export default function App() {
             </div>
           )
         )}
+        <MultiplayerLobbyModal
+          open={mpLobbyOpen}
+          language={lang}
+          defaultMapId={activeMap.id}
+          defaultWeather={weather}
+          defaultTimeOfDay={timeOfDay}
+          defaultThemeId={activeVoxelThemeId}
+          initialJoinCode={initialJoinParams.join}
+          initialRelayUrl={initialJoinParams.relay}
+          onClose={() => setMpLobbyOpen(false)}
+          onLaunchBattle={(payload) => {
+            setMpLobbyOpen(false);
+            setMpLaunch(payload);
+            soundFX.playHorn();
+            setScreen('SIEGE_BATTLE');
+          }}
+        />
       </div>
     </AppErrorBoundary>
   );

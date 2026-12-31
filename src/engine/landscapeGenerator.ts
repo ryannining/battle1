@@ -1287,7 +1287,8 @@ export function buildContinuousLandscape(
     const { poly, minX, minY, maxX, maxY, cx, cy, maxR, maxEdgeDist } = meta;
     if (treeDensity <= 0) continue;
     const zoneKeep = Math.min(1, treeDensity);
-    const densityMul = treeDensity > 1 ? 1 / Math.sqrt(treeDensity) : 1;
+    // Kurangi kerapatan ~15% di hutan (jarak linier x1.085 -> area per pohon ~1.18x)
+    const densityMul = (treeDensity > 1 ? 1 / Math.sqrt(treeDensity) : 1) * 1.085;
     const rnd = (a: number, b: number) => sh(zi * 907 + a, b + zi * 29);
     let theta = rnd(1, 7) * Math.PI * 2;
     let r = 2.8 * densityMul;

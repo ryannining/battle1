@@ -13,7 +13,7 @@ It is kept separate from temporary and per-theme scripts.
 3. Per-theme builders live in `scripts/<theme>-v4/` and extend `V4Kit`.
    Example: `scripts/nobunaga-v4/kit.ts` + `scripts/nobunaga-v4/structures.ts`.
 4. Do not copy `gen-halo-marine-v4.ts` or `gen-kerajaan-gorila-v4.ts` (legacy, hardcoded).
-5. Always call `fitAndGround(asset, CONTRACT_TARGET_M[registryId])` for static buildings/walls/siege/flora (pass `{ ground: false }` only for flying units).
+5. Call `fitAndGround(asset, CONTRACT_TARGET_M[registryId])` only for static `wall.*` / `structure.*` when fitting a blueprint; for **flora (`prop.flora.*`), ground fauna (`fauna.*`), and rigged `siege.*`**, call `fitAndGround(asset)` **without** `target` so natural proportions and `bones` pivots are never distorted (do not call `fitAndGround` on flying fauna `v4IsFloating`).
 
 ---
 
@@ -133,20 +133,24 @@ node scripts/tree-v4.mjs --preset "English Oak" --out tree.json
 node scripts/tree-v4.mjs --preset "Japanese Black Pine" --slot "prop.flora.tall|0" --theme my_theme --entry --params '{"bark":"#4a382c","leaf":"#2a5c4a","tips":"#7cc49e"}' --out pine_entry.json
 ```
 
-Or import directly inside a theme generator script (`scripts/<theme>-v4/nature.ts`) and expand + ground via `contract.ts`:
+Or import directly inside a theme generator script (`scripts/<theme>-v4/nature.ts`) with the shared helper `scripts/v4/tree.ts` (recommended — it runs `generateV4Tree` → `expandDustforgeToForgeV4` → `fitAndGround` → `makeEntry` in one call):
 
 ```ts
-import { TREE_PRESETS, generateV4Tree } from '../tree-v4.mjs';
-import { CONTRACT_TARGET_M, fitAndGround } from '../v4/contract.ts';
-import { expandDustforgeToForgeV4 } from '../../src/standalone/svgCadExpand.ts';
+import { buildV4TreeEntry } from '../v4/tree.ts';
 
-const preset = { ...TREE_PRESETS['English Oak'], slot: 'prop.flora.canopy|2', bark: '#5e4b3c', leaf: '#2d6a4f', tips: '#74c69d' };
-const { asset } = generateV4Tree(preset);
-const treeAsset = expandDustforgeToForgeV4(asset);
-treeAsset.id = 'my_theme_prop_flora_canopy';
-treeAsset.name = 'Oak Canopy';
-fitAndGround(treeAsset, CONTRACT_TARGET_M['prop.flora.canopy']);
+const { asset, entry } = buildV4TreeEntry({
+  themeId: 'my_theme', registryId: 'prop.flora.canopy', preset: 'English Oak', name: 'Oak Canopy',
+  params: { bark: '#5e4b3c', leaf: '#2d6a4f', tips: '#74c69d' }, // optional overrides
+});
 ```
+
+> Note: `fitAssetToTarget` inside `tree-v4.mjs` (`--fit`) only handles raw `tube`/`ellipsoid` parts and crashes on the generated `svgSweep` parts. Always expand with `expandDustforgeToForgeV4` first (done by `scripts/v4/tree.ts`), then `fitAndGround`.
+
+## Siege orientation (trebuchet)
+
+- `+Z` is the firing/advance direction for every unit and engine.
+- A trebuchet (`siege.heavy_artillery`) rests in the **cocked** pose: the raised counterweight hangs at the **front (`+Z`)**, the long throwing arm with sling+stone folds down to the **rear (`-Z`)**. `attack` swings the arm up/forward and drops the counterweight. Do not put the counterweight at `-Z`.
+- Ballista/crossbow engines keep the bolt/barrel pointing `+Z` with the ammo chest/rear mass at `-Z`.
 
 ### 6. Muzzle Flash & Per-Keyframe Part Visibility (`hiddenParts` / `partsVisible`)
 
@@ -229,7 +233,7 @@ Available texture kinds (implemented in `src/standalone/v4ProceduralTex.ts`):
 ## Contract Checklist (Must Pass `audit-v4.ts`)
 
 - **Orientation**: `+Y` = up, `+Z` = front (doors, muzzles, unit faces, `weaponR` blades/barrels).
-- **Weapon direction**: Any `weaponR` part with length `>= 0.4 m` MUST point dominantly `+Z` (`dz >= dy`) at rest pose.
+- **Weapon direction**: Firearms (`pistol`/`rifle`) MUST point dominantly `+Z` (`dz >= dy`); melee weapons point `+Z`/diagonal `+Y+Z`; staves (`support.field_medic`) and polearms/spears may be held upright or angled forward (`dz >= 0`). Never point `weaponR` backward (`-Z`).
 - **Grounding**: Static structures/walls/flora MUST have `minY ≈ 0.00 m` (use `fitAndGround(asset, CONTRACT_TARGET_M[reg])`).
 - **Tube radius**: Keep `tube` / `polySweep` end radius `>= 0.035 m` where possible so 10 cm voxelization never drops thin tips.
 - **Deterministic**: Use `rng(seed)` from `kit.ts`, never `Math.random()`.
@@ -238,7 +242,7 @@ Available texture kinds (implemented in `src/standalone/v4ProceduralTex.ts`):
 
 ```bash
 npx tsx scripts/gen-<theme>-v4.ts --theme <id> --name "<Name>" --out data/voxel-themes/<id>.json
-npx tsx scripts/audit-v4.ts data/voxel-themes/<id>.json --svg /tmp/<id>_audit.svg
+npx tsx scripts/audit-v4.ts data/voxel-themes/<id>.json
 node scripts/render-v4-sheet.mjs data/voxel-themes/<id>.json --out /tmp/<id>_sheet.png --yaw 0 --cols 6 --cell 220 --ss 2
 ```
 > Note: Do not spend time tuning or validating `balance:parity` manually; copy the baseline `unitStats`/`projectiles`/`textConfig` from §6 (or run `node scripts/check-theme-balance-parity.mjs --fix` if needed).
@@ -250,8 +254,8 @@ node scripts/render-v4-sheet.mjs data/voxel-themes/<id>.json --out /tmp/<id>_she
 - **Render focused sheets for large or detailed assets** using `--filter` and `--cell 260` so gate openings, roofs, and tree canopies are clearly readable:
 
 ```bash
-# Units & siege from SE (verify +Z facing & weapon direction)
-node scripts/render-v4-sheet.mjs data/voxel-themes/<id>.json --out /tmp/<id>_units_se.png --yaw 90 --filter char. --cols 5 --cell 220 --ss 2
+# Units, medic & siege from SE (verify +Z facing, trebuchet counterweight at +Z, & weapon direction)
+node scripts/render-v4-sheet.mjs data/voxel-themes/<id>.json --out /tmp/<id>_units_se.png --yaw 90 --filter "char.|siege.|support." --cols 4 --cell 220 --ss 2
 
 # Buildings, walls & gates (verify main_gate opening & roof silhouettes)
 node scripts/render-v4-sheet.mjs data/voxel-themes/<id>.json --out /tmp/<id>_structures.png --yaw 0 --filter structure. --cols 4 --cell 260 --ss 2

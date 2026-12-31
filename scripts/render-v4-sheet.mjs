@@ -38,6 +38,7 @@ function parseArgs(argv) {
     time: 0,
     voxelCm: 10,
     sharp: true,
+    pt: false,
     timeoutMs: 60000,
   };
   for (let i = 0; i < argv.length; i++) {
@@ -79,6 +80,8 @@ function parseArgs(argv) {
     } else if (a === '--game-res') {
       args.sharp = false;
       args.voxelCm = 10;
+    } else if (a === '--pt') {
+      args.pt = true;
     } else if (a === '--timeout' && argv[i + 1]) {
       args.timeoutMs = Math.max(10000, Number(argv[++i]));
     }
@@ -109,6 +112,7 @@ function findChromeBinary() {
 async function bundleClientCode(repoRoot) {
   const entryCode = `
 import { V4MeshRenderer } from './src/standalone/v4MeshRenderer.ts';
+import { buildV4BoundsProxy } from './src/standalone/voxelSources.ts';
 import { measureV4Bounds } from './scripts/v4/contract.ts';
 
 async function main() {
@@ -190,7 +194,11 @@ async function main() {
       ctx.lineWidth = 1;
       ctx.strokeRect(x0 + 0.5, y0 + 0.5, cell - 1, cell + labelH - 1);
 
-      renderer.loadAsset(a);
+      let anims;
+      try {
+        anims = buildV4BoundsProxy(a, { voxelCm: 10 }).animations;
+      } catch { /* fallback to static */ }
+      renderer.loadAsset(a, anims);
       // Compute exact world AABB + isometric projection of all 8 corners so NO asset
       // (flat resource_field, long bridge, hovering aerial_scout, etc.) ever gets cropped!
       const bParts = Array.isArray(a.parts) ? a.parts : [];
@@ -235,7 +243,10 @@ async function main() {
         softShadows: true,
         gamma: Number(cfg.useThemeSun ? (bs.gamma ?? 1.15) : 1.15),
         toneMap: 'aces',
-        usePT: false,
+        usePT: Boolean(cfg.pt),
+        spp: cfg.pt ? 16 : undefined,
+        bounces: cfg.pt ? 2 : undefined,
+        giStrength: cfg.pt ? 1.5 : undefined,
         keepCanvasSize: true,
         frameOverride: {
           wRaw,
@@ -365,6 +376,7 @@ window.__RENDER_CFG__ = ${JSON.stringify({
     time: args.time,
     voxelCm: args.voxelCm,
     sharp: args.sharp,
+    pt: args.pt,
   })};
 </script><script src="/bundle.js"></script></body></html>`;
 

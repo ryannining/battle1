@@ -102,6 +102,10 @@ export interface PixelSpriteAtlas {
   width: number;
   height: number;
   version: number;
+  /** Versi kanvas shadow terpisah (gl.R8); naik saat shadow atlas berubah. */
+  shadowVersion: number;
+  /** Kanvas atlas bayangan terpisah (grayscale, R=shadowAmt, A=255), atau null bila tema lama. */
+  getShadowImage: () => HTMLCanvasElement | null;
   getUnitSprite: (
     unitType: UnitTypeId,
     side: FactionSide,
@@ -202,6 +206,13 @@ export function buildPixelSpriteAtlas(): PixelSpriteAtlas {
   const unitSpriteCache = new Map<string, AtlasSpriteRect>();
   let hasSeparatedGShadows = false;
   let hasHeightEncodedGShadows = false;
+  let shadowCanvas: HTMLCanvasElement | null = null;
+  let shadowCtx: CanvasRenderingContext2D | null = null;
+  let shadowWidth = width;
+  let shadowHeight = height;
+  let hasSeparateShadowAtlas = false;
+  let shadowShelves: { y: number; h: number; cx: number }[] = [];
+  let shadowNextShelfY = 2;
   let loadInfo: { themeId: string; serverEntries: number; source: 'server_prebaked' | 'static_prebaked' | 'baked' | 'missing_atlas' | 'pending'; staleReason?: string } = {
     themeId: 'kerajaan_nobunaga',
     serverEntries: 0,
@@ -227,11 +238,14 @@ export function buildPixelSpriteAtlas(): PixelSpriteAtlas {
     if (ppvOverride !== undefined && ppvOverride > 0) {
       rectPpvs.set(key, ppvOverride);
     }
+    const useShadowDims = hasSeparateShadowAtlas && key.startsWith('gshadow_');
+    const uw = useShadowDims ? shadowWidth : width;
+    const uh = useShadowDims ? shadowHeight : height;
     rects.set(key, {
-      u0: x / width,
-      v0: y / height,
-      u1: (x + texW) / width,
-      v1: (y + texH) / height,
+      u0: x / uw,
+      v0: y / uh,
+      u1: (x + texW) / uw,
+      v1: (y + texH) / uh,
       w: worldW,
       h: worldH,
       anchorX,
@@ -420,6 +434,10 @@ export function buildPixelSpriteAtlas(): PixelSpriteAtlas {
     width,
     height,
     version: 1,
+    shadowVersion: 0,
+    getShadowImage() {
+      return hasSeparateShadowAtlas ? shadowCanvas : null;
+    },
     getUnitSprite(unitType, side, angle, anim, frame) {
       // LCM(1..8)=840, jadi frame % 840 menentukan frame % N untuk semua N<=8.
       const phase = ((frame % 840) + 840) % 840;
@@ -602,12 +620,15 @@ export function buildPixelSpriteAtlas(): PixelSpriteAtlas {
         worldH: number;
       }[] = [];
       for (const [key, r] of rects.entries()) {
+        const isSepShadow = hasSeparateShadowAtlas && key.startsWith('gshadow_');
+        const uw = isSepShadow ? shadowWidth : width;
+        const uh = isSepShadow ? shadowHeight : height;
         out.push({
           key,
-          pxX: Math.round(r.u0 * width),
-          pxY: Math.round(r.v0 * height),
-          pxW: Math.max(1, Math.round((r.u1 - r.u0) * width)),
-          pxH: Math.max(1, Math.round((r.v1 - r.v0) * height)),
+          pxX: Math.round(r.u0 * uw),
+          pxY: Math.round(r.v0 * uh),
+          pxW: Math.max(1, Math.round((r.u1 - r.u0) * uw)),
+          pxH: Math.max(1, Math.round((r.v1 - r.v0) * uh)),
           worldW: r.w,
           worldH: r.h,
         });
@@ -669,6 +690,7 @@ export function buildPixelSpriteAtlas(): PixelSpriteAtlas {
         expectedAssetsUpdatedAt?: number,
         expectedEntriesHash?: string,
         expectedBakeSettings?: VoxelBakeSettings,
+        shadowUrl?: string,
       ): Promise<{ ok: boolean; reason?: string; staleReason?: string }> => {
         try {
           const res = await fetch(manUrl, { cache: 'no-store' });
@@ -676,6 +698,9 @@ export function buildPixelSpriteAtlas(): PixelSpriteAtlas {
           const man = (await res.json()) as {
             schemaVersion?: number;
             shadowHeightEncoding?: string;
+            shadowImage?: string;
+            shadowWidth?: number;
+            shadowHeight?: number;
             size?: number;
             ppv?: number;
             themeUpdatedAt?: number;
@@ -741,9 +766,48 @@ export function buildPixelSpriteAtlas(): PixelSpriteAtlas {
           const img = await loadAtlasImage(pngUrl);
           ctx.imageSmoothingEnabled = false;
           ctx.drawImage(img, 0, 0);
+          // Atlas bayangan terpisah (gl.R8): hanya bila manifest menandai
+          // shadowImage dan file bayangan berhasil dimuat. Kalau tidak, fallback
+          // perilaku lama (gshadow_* dibaca dari atlas.webp).
+          let shadowImg: HTMLImageElement | null = null;
+          if (man.shadowImage && shadowUrl) {
+            try {
+              shadowImg = await loadAtlasImage(shadowUrl);
+            } catch {
+              shadowImg = null;
+            }
+          }
+          let maxShadowBottom = 0;
+          if (shadowImg) {
+            const sw = Math.max(1, shadowImg.naturalWidth || shadowImg.width || man.shadowWidth || 1);
+            const sh = Math.max(1, shadowImg.naturalHeight || shadowImg.height || man.shadowHeight || 1);
+            if (!shadowCanvas) shadowCanvas = document.createElement('canvas');
+            shadowCanvas.width = sw;
+            shadowCanvas.height = sh;
+            shadowCtx = shadowCanvas.getContext('2d', { willReadFrequently: true });
+            if (shadowCtx) {
+              shadowCtx.imageSmoothingEnabled = false;
+              shadowCtx.drawImage(shadowImg, 0, 0, sw, sh);
+            }
+            shadowWidth = sw;
+            shadowHeight = sh;
+            hasSeparateShadowAtlas = true;
+            atlasObj.shadowVersion += 1;
+          } else {
+            hasSeparateShadowAtlas = false;
+            shadowCanvas = null;
+            shadowCtx = null;
+            shadowWidth = width;
+            shadowHeight = height;
+          }
           let maxBottom = 0;
           for (const [key, r] of Object.entries(man.rects)) {
-            maxBottom = Math.max(maxBottom, r.y + r.h);
+            const isSepShadow = hasSeparateShadowAtlas && key.startsWith('gshadow_');
+            if (isSepShadow) {
+              maxShadowBottom = Math.max(maxShadowBottom, r.y + r.h);
+            } else {
+              maxBottom = Math.max(maxBottom, r.y + r.h);
+            }
             // Buildings and separated ground shadows may be baked at lower ppv; keep exact world scale.
             const effPpv = r.ppv || man.ppv || 1;
             const worldScale = WORLD_RENDER_PPV / effPpv;
@@ -764,6 +828,8 @@ export function buildPixelSpriteAtlas(): PixelSpriteAtlas {
             shelves.length = 0;
             nextShelfY = maxBottom + PAD;
           }
+          shadowShelves = [];
+          shadowNextShelfY = maxShadowBottom > 0 ? maxShadowBottom + PAD : PAD;
           return { ok: true, ...(staleReason ? { staleReason } : {}) };
         } catch {
           return { ok: false, reason: 'missing' };
@@ -877,6 +943,71 @@ export function buildPixelSpriteAtlas(): PixelSpriteAtlas {
         }
       };
 
+      const allocShadowRect = (rw: number, rh: number): { x: number; y: number } | null => {
+        const maxX = shadowWidth - PAD;
+        const maxY = shadowHeight - PAD;
+        let best: { y: number; h: number; cx: number } | null = null;
+        for (const s of shadowShelves) {
+          if (s.cx + rw <= maxX && rh <= s.h && (!best || s.h - rh < best.h - rh)) best = s;
+        }
+        if (best) {
+          const x = best.cx;
+          best.cx += rw + PAD;
+          return { x, y: best.y };
+        }
+        if (shadowNextShelfY + rh > maxY) return null;
+        const y = shadowNextShelfY;
+        shadowShelves.push({ y, h: rh, cx: PAD + rw + PAD });
+        shadowNextShelfY += rh + PAD;
+        return { x: PAD, y };
+      };
+
+      const ensureShadowCanvas = (): CanvasRenderingContext2D | null => {
+        if (!shadowCanvas) {
+          shadowCanvas = document.createElement('canvas');
+          shadowCanvas.width = ATLAS_SIZE;
+          shadowCanvas.height = ATLAS_SIZE;
+          shadowCtx = shadowCanvas.getContext('2d', { willReadFrequently: true });
+          if (shadowCtx) {
+            shadowCtx.imageSmoothingEnabled = false;
+            shadowCtx.fillStyle = '#000';
+            shadowCtx.fillRect(0, 0, ATLAS_SIZE, ATLAS_SIZE);
+          }
+          shadowWidth = ATLAS_SIZE;
+          shadowHeight = ATLAS_SIZE;
+          shadowShelves = [];
+          shadowNextShelfY = PAD;
+        }
+        if (!hasSeparateShadowAtlas) {
+          hasSeparateShadowAtlas = true;
+          atlasObj.shadowVersion += 1;
+        }
+        return shadowCtx;
+      };
+
+      let shadowScratchCanvas: HTMLCanvasElement | null = null;
+      const encodeShadowFrame = (src: CanvasImageSource, frame: BakeManifestFrame, dw: number, dh: number): HTMLCanvasElement | null => {
+        if (!shadowScratchCanvas) shadowScratchCanvas = document.createElement('canvas');
+        shadowScratchCanvas.width = dw;
+        shadowScratchCanvas.height = dh;
+        const sc = shadowScratchCanvas.getContext('2d', { willReadFrequently: true });
+        if (!sc) return null;
+        sc.imageSmoothingEnabled = false;
+        sc.clearRect(0, 0, dw, dh);
+        sc.drawImage(src, frame.x, frame.y, frame.w, frame.h, 0, 0, dw, dh);
+        const img = sc.getImageData(0, 0, dw, dh);
+        const d = img.data;
+        for (let i = 0; i < d.length; i += 4) {
+          const amt = d[i + 3] < 2 ? 0 : d[i];
+          d[i] = amt;
+          d[i + 1] = amt;
+          d[i + 2] = amt;
+          d[i + 3] = 255;
+        }
+        sc.putImageData(img, 0, 0);
+        return shadowScratchCanvas;
+      };
+
       const applyShadowEntry = (
         mapped: MappedGameFrame[],
         source: CanvasImageSource,
@@ -914,14 +1045,27 @@ export function buildPixelSpriteAtlas(): PixelSpriteAtlas {
           uv.destKeys.push(m.destKey);
         }
         const sorted = Array.from(unique.values()).sort((a, b) => (b.dh - a.dh) || (b.dw - a.dw));
+        // Tema lama yang gshadow_*-nya ada di atlas warna (tanpa shadow.webp)
+        // tetap memakai jalur lama supaya UV-nya tidak tercampur dua kanvas.
+        const useSeparateShadow = !hasSeparatedGShadows || hasSeparateShadowAtlas;
+        const sctx = useSeparateShadow ? ensureShadowCanvas() : null;
         ctx.imageSmoothingEnabled = false;
+        if (sctx) sctx.imageSmoothingEnabled = false;
+        let drewShadow = false;
         for (const item of sorted) {
-          const slot = allocRect(item.dw, item.dh);
+          const slot = useSeparateShadow ? allocShadowRect(item.dw, item.dh) : allocRect(item.dw, item.dh);
           if (!slot) {
             console.warn(`[voxel-atlas] shadow "${item.destKeys[0]}" tidak muat di atlas ${width}×${height}.`);
             continue;
           }
-          ctx.drawImage(source, item.frame.x, item.frame.y, item.frame.w, item.frame.h, slot.x, slot.y, item.dw, item.dh);
+          if (useSeparateShadow) {
+            const enc = sctx ? encodeShadowFrame(source, item.frame, item.dw, item.dh) : null;
+            if (!sctx || !enc) continue;
+            sctx.drawImage(enc, 0, 0, item.dw, item.dh, slot.x, slot.y, item.dw, item.dh);
+            drewShadow = true;
+          } else {
+            ctx.drawImage(source, item.frame.x, item.frame.y, item.frame.w, item.frame.h, slot.x, slot.y, item.dw, item.dh);
+          }
           for (const dk of item.destKeys) {
             registerRect(
               dk,
@@ -937,6 +1081,7 @@ export function buildPixelSpriteAtlas(): PixelSpriteAtlas {
             );
           }
         }
+        if (useSeparateShadow && drewShadow) atlasObj.shadowVersion += 1;
       };
 
       void (async () => {
@@ -1305,6 +1450,7 @@ export function buildPixelSpriteAtlas(): PixelSpriteAtlas {
               themeAssetsUpdatedAt,
               themeEntriesHash,
               themeBakeSettings,
+              `/api/voxel-themes/${encodeURIComponent(activeThemeId)}/shadow.webp`,
             );
             if (serverPrebaked.ok) {
               loadInfo = {
@@ -1330,6 +1476,7 @@ export function buildPixelSpriteAtlas(): PixelSpriteAtlas {
               undefined,
               undefined,
               undefined,
+              staticThemeUrl(`${activeThemeId}.shadow.webp`),
             );
             if (staticPrebaked.ok) {
               loadInfo = {

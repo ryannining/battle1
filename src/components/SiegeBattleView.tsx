@@ -116,7 +116,24 @@ import {
 } from '../engine/battleReplay';
 import { saveReplayToIndexedDB } from '../engine/replayStore';
 import { characterFootprintVoxels } from '../engine/voxel';
-import { applySquadFormation, applyThemeStructureHp, applyThemeUnitStats, tradeGoodsForGold, unitSpacingFromVoxelBbox } from '../engine/siegeEngine';
+import {
+  applySquadFormation,
+  applyThemeStructureHp,
+  applyThemeUnitStats,
+  computeSimChecksum,
+  tradeGoodsForGold,
+  unitSpacingFromVoxelBbox,
+  withDeterministicSim,
+} from '../engine/siegeEngine';
+import {
+  NetOrderKind,
+  restartCheetahBattle,
+  sendCheetahOrder,
+  setBridgeMatchCallbacks,
+  subscribeCheetahStatus,
+  type CheetahBridgeState,
+} from '../net/cheetahBridge';
+import type { MultiplayerLaunchPayload } from './MultiplayerLobbyModal';
 import {
   DEFAULT_ZBUFFER_EFFECTS,
   sampleHeightAt,
@@ -159,6 +176,7 @@ interface SiegeBattleViewProps {
   themeBalanceMode?: ThemeBalanceMode;
   terrainBlendRadius?: number;
   lang: LanguageMode;
+  multiplayerConfig?: MultiplayerLaunchPayload | null;
   onExitBattle: (winner: FactionSide | null) => void;
 }
 
@@ -379,9 +397,19 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
   themeBalanceMode = 'composite',
   terrainBlendRadius = 220,
   lang,
+  multiplayerConfig = null,
   onExitBattle,
 }) => {
-  const playerSide: FactionSide = 'attacker';
+  const playerSide: FactionSide = multiplayerConfig?.localSide ?? 'attacker';
+  const pendingNetOrdersRef = useRef<
+    Array<{ tick: number; playerSlot: number; kind: number; a: number; b: number; c: number; d: number; text: string }>
+  >([]);
+  const [netState, setNetState] = useState<CheetahBridgeState | null>(null);
+  const mpSeedRef = useRef<number>(multiplayerConfig?.seed ?? 1337);
+  const mpMatchTickRef = useRef<number>(0);
+  useEffect(() => {
+    if (multiplayerConfig) mpSeedRef.current = multiplayerConfig.seed;
+  }, [multiplayerConfig]);
   const mainCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const minimapRef = useRef<HTMLCanvasElement | null>(null);
   const minimapBgRef = useRef<{ key: string; canvas: HTMLCanvasElement } | null>(null);
@@ -657,17 +685,17 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
       simRef.current.fogOfWar = fogOfWar;
     }
   }, [fogOfWar]);
-  // Ryan 26 Des: Biarkan Mayat — terapkan ke sim yang sedang jalan.
+  // Ryan 26 Des: Biarkan Mayat — terapkan ke sim yang sedang jalan (terkunci di multiplayer).
   useEffect(() => {
     if (simRef.current) {
-      simRef.current.keepCorpses = keepCorpses;
+      simRef.current.keepCorpses = multiplayerConfig ? false : keepCorpses;
     }
-  }, [keepCorpses]);
+  }, [keepCorpses, multiplayerConfig]);
   useEffect(() => {
     if (simRef.current) {
-      simRef.current.gore = gore;
+      simRef.current.gore = multiplayerConfig ? true : gore;
     }
-  }, [gore]);
+  }, [gore, multiplayerConfig]);
   // On small screens the command drawer starts closed so the map is visible
   // first; on desktop it keeps the old default-open behaviour.
   const [commandDrawerOpen, setCommandDrawerOpen] = useState<boolean>(
@@ -881,6 +909,17 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
     const sim = simRef.current;
     const canvas = mainCanvasRef.current;
     if (!sim || !canvas) return 0;
+    if (multiplayerConfig) {
+      sendCheetahOrder(
+        NetOrderKind.ScreenSquads,
+        camRef.current.x,
+        camRef.current.y,
+        zoomRef.current,
+        canvas.clientWidth,
+        `${canvas.clientHeight}|${mode}`,
+      );
+      return 1;
+    }
     return commandScreenSquads(
       sim,
       {
@@ -891,6 +930,7 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
         viewH: canvas.clientHeight,
       },
       mode,
+      playerSide,
     );
   };
   const commandVisibleRef = useRef(commandVisibleSquads);
@@ -923,13 +963,21 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
       difficulty,
       battleTheme,
       undefined,
+      multiplayerConfig ? mpSeedRef.current : undefined,
     );
     simRef.current = sim;
+    if (multiplayerConfig) {
+      sim.deterministicMode = true;
+      sim.rngState = mpSeedRef.current | 0;
+      sim.multiplayerPvp = true;
+      pendingNetOrdersRef.current = [];
+      mpMatchTickRef.current = 0;
+    }
     // Ryan 26 Des: Fog of War dari config (default nyala).
     sim.fogOfWar = loadSavedRenderSettings().fogOfWar ?? true;
-    // Ryan 26 Des: Biarkan Mayat dari config (default mati).
-    sim.keepCorpses = loadSavedRenderSettings().keepCorpses ?? false;
-    sim.gore = loadSavedRenderSettings().gore ?? true;
+    // Ryan 26 Des: Biarkan Mayat dari config (terkunci di multiplayer agar sinkron).
+    sim.keepCorpses = multiplayerConfig ? false : (loadSavedRenderSettings().keepCorpses ?? false);
+    sim.gore = multiplayerConfig ? true : (loadSavedRenderSettings().gore ?? true);
     // HP benteng mengikuti multiplier tema sejak awal (idempoten — dipanggil lagi
     // saat tema lokal/server selesai dimuat).
     applyThemeStructureHp(sim);
@@ -953,7 +1001,7 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
 
     const activeThemeKey = voxelThemeId && voxelThemeId !== 'default' ? voxelThemeId : 'kerajaan_nobunaga';
     const targetTheme = `${activeThemeKey}:${battleTheme}`;
-    const localInitialStats = readLocalThemeUnitStats(activeThemeKey);
+    const localInitialStats = multiplayerConfig ? null : readLocalThemeUnitStats(activeThemeKey);
     if (localInitialStats) {
       themeUnitStatsRef.current = localInitialStats;
       applyThemeUnitStats(themeUnitStatsRef.current);
@@ -966,14 +1014,16 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
         }
       }
     }
-    const localInitialImpact = readLocalThemeImpactFx(activeThemeKey);
-    const localInitial = readLocalThemeTextConfig(activeThemeKey);
+    const localInitialImpact = multiplayerConfig ? null : readLocalThemeImpactFx(activeThemeKey);
+    const localInitial = multiplayerConfig ? null : readLocalThemeTextConfig(activeThemeKey);
     if (localInitial) {
       sim.themeTextConfig = localInitial;
       applyThemeStructureHp(sim); // HP benteng mengikuti multiplier tema
       if (localInitial.projectiles) sim.unitProjectiles = localInitial.projectiles;
       if (localInitial.formationDensity != null) {
-        for (const q of sim.squads) applySquadFormation(sim, q.id, q.formation);
+        if (!multiplayerConfig) {
+          for (const q of sim.squads) applySquadFormation(sim, q.id, q.formation);
+        }
       }
     }
     if (localInitialImpact || localInitial?.impactFx) {
@@ -1008,36 +1058,38 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
         );
         themeTerrainPaletteRef.current = mergedPalette;
         themeEntriesRef.current = (data?.entries ?? []) as typeof themeEntriesRef.current;
-        const mergedStats = {
-          ...((data?.unitStats ?? {}) as Record<string, unknown>),
-          ...((readLocalThemeUnitStats(activeThemeKey) ?? {}) as Record<string, unknown>),
-        };
-        themeUnitStatsRef.current = (Object.keys(mergedStats).length > 0 ? mergedStats : null) as typeof themeUnitStatsRef.current;
-        applyThemeUnitStats(themeUnitStatsRef.current);
-        if (simRef.current) {
-          // Use baked unit footprints from atlas.json; only fall back to theme
-          // entries for old/unbaked themes.
-          const spacingEntries = data?.unitFootprints
-            ? Object.entries(data.unitFootprints).map(
-                ([id, bbox]) => [id, unitSpacingFromVoxelBbox(bbox)] as const,
-              )
-            : (data?.entries ?? []).flatMap((e) => {
-                const gs = e.gameSlot;
-                if (!gs || (gs.kind !== 'unit' && gs.kind !== 'siege') || !gs.id || !e.character) {
-                  return [];
-                }
-                return [[gs.id, unitSpacingFromVoxelBbox(characterFootprintVoxels(e.character))] as const];
-              });
-          simRef.current.unitSpacing = Object.fromEntries(spacingEntries);
-          // Existing squads were spawned before the async theme fetch; rescale
-          // their HP to the theme override now that it is applied.
-          for (const s of simRef.current.soldiers) {
-            if (!s.alive) continue;
-            const nextMax = UNIT_DEFINITIONS[s.unitType].stats.hp;
-            if (s.maxHp !== nextMax) {
-              const ratio = s.maxHp > 0 ? s.hp / s.maxHp : 1;
-              s.maxHp = nextMax;
-              s.hp = Math.max(1, Math.min(nextMax, nextMax * ratio));
+        if (!multiplayerConfig) {
+          const mergedStats = {
+            ...((data?.unitStats ?? {}) as Record<string, unknown>),
+            ...((readLocalThemeUnitStats(activeThemeKey) ?? {}) as Record<string, unknown>),
+          };
+          themeUnitStatsRef.current = (Object.keys(mergedStats).length > 0 ? mergedStats : null) as typeof themeUnitStatsRef.current;
+          applyThemeUnitStats(themeUnitStatsRef.current);
+          if (simRef.current) {
+            // Use baked unit footprints from atlas.json; only fall back to theme
+            // entries for old/unbaked themes.
+            const spacingEntries = data?.unitFootprints
+              ? Object.entries(data.unitFootprints).map(
+                  ([id, bbox]) => [id, unitSpacingFromVoxelBbox(bbox)] as const,
+                )
+              : (data?.entries ?? []).flatMap((e) => {
+                  const gs = e.gameSlot;
+                  if (!gs || (gs.kind !== 'unit' && gs.kind !== 'siege') || !gs.id || !e.character) {
+                    return [];
+                  }
+                  return [[gs.id, unitSpacingFromVoxelBbox(characterFootprintVoxels(e.character))] as const];
+                });
+            simRef.current.unitSpacing = Object.fromEntries(spacingEntries);
+            // Existing squads were spawned before the async theme fetch; rescale
+            // their HP to the theme override now that it is applied.
+            for (const s of simRef.current.soldiers) {
+              if (!s.alive) continue;
+              const nextMax = UNIT_DEFINITIONS[s.unitType].stats.hp;
+              if (s.maxHp !== nextMax) {
+                const ratio = s.maxHp > 0 ? s.hp / s.maxHp : 1;
+                s.maxHp = nextMax;
+                s.hp = Math.max(1, Math.min(nextMax, nextMax * ratio));
+              }
             }
           }
         }
@@ -1081,12 +1133,16 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
         };
         setThemeTextConfig(merged);
         if (simRef.current) {
-          simRef.current.themeTextConfig = merged;
-          applyThemeStructureHp(simRef.current); // HP benteng mengikuti multiplier tema
+          if (!multiplayerConfig) {
+            simRef.current.themeTextConfig = merged;
+            applyThemeStructureHp(simRef.current); // HP benteng mengikuti multiplier tema
+          }
           simRef.current.unitProjectiles = merged.projectiles;
           simRef.current.unitImpactFx = merged.impactFx;
           if (merged.formationDensity != null) {
-            for (const q of simRef.current.squads) applySquadFormation(simRef.current, q.id, q.formation);
+            if (!multiplayerConfig) {
+              for (const q of simRef.current.squads) applySquadFormation(simRef.current, q.id, q.formation);
+            }
           }
         }
       })
@@ -1143,7 +1199,7 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
         const nextTownPalettes: Array<ThemeTerrainPalette | undefined> = [];
         const nextTownAtlasIndex: number[] = [];
 
-        const mainLocalStats = readLocalThemeUnitStats(activeThemeKey) as Record<string, unknown> | undefined;
+        const mainLocalStats = multiplayerConfig ? undefined : (readLocalThemeUnitStats(activeThemeKey) as Record<string, unknown> | undefined);
 
         battleSlots.forEach((sl, idx) => {
           const tid = sl.themeId?.trim();
@@ -1192,6 +1248,7 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
           }
         });
 
+        if (multiplayerConfig) return;
         townPalettesRef.current = nextTownPalettes;
         curSim.sideThemeIds = nextSideThemeIds;
         curSim.sideAtlasIndex = nextSideAtlasIndex;
@@ -1293,9 +1350,11 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
       }
     }
 
-    const playerIsWest = sim.playerTown.centerX <= sim.enemyTown.centerX;
-    const startX = playerIsWest ? sim.playerTown.maxX + 45 : sim.playerTown.minX - 45;
-    const startY = sim.playerTown.centerY - 45;
+    const localTown = getFaction(sim, playerSide).town;
+    const enemyTownFocus = playerSide === 'attacker' ? sim.enemyTown : sim.playerTown;
+    const playerIsWest = localTown.centerX <= enemyTownFocus.centerX;
+    const startX = playerIsWest ? localTown.maxX + 45 : localTown.minX - 45;
+    const startY = localTown.centerY - 45;
     focusCameraWorld(startX, startY);
   };
 
@@ -1303,6 +1362,143 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
     initBattle();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [map, difficulty, voxelThemeId, battleTheme]);
+
+  useEffect(() => {
+    if (!multiplayerConfig) return;
+    const unsubStatus = subscribeCheetahStatus(setNetState);
+    const applyOrder = (
+      sim: SiegeSimulation,
+      ev: { playerSlot: number; kind: number; a: number; b: number; c: number; d: number; text: string },
+    ) => {
+      const side: FactionSide = ev.playerSlot === 2 ? 'defender' : 'attacker';
+      withDeterministicSim(sim, () => {
+        switch (ev.kind) {
+          case NetOrderKind.Recruit: {
+            const [uType, rRole] = ev.text.split('|');
+            if (uType) {
+              recruitSkirmishSquad(
+                sim,
+                side,
+                uType as UnitTypeId,
+                (rRole as 'attack' | 'defend' | 'rally') || 'attack',
+              );
+            }
+            break;
+          }
+          case NetOrderKind.SetRally:
+            setPlayerRallyPoint(sim, ev.a, ev.b, side);
+            break;
+          case NetOrderKind.LaunchRally:
+            launchRallyWave(sim, side);
+            break;
+          case NetOrderKind.CityBuild:
+            if (ev.text) {
+              placeCityStructure(sim, side, ev.text as CityBuildType, ev.a, ev.b, ev.c);
+            }
+            break;
+          case NetOrderKind.RepairAt:
+            clickRepairStructure(sim, side, ev.a, ev.b);
+            break;
+          case NetOrderKind.TradeGoods:
+            tradeGoodsForGold(sim, side, ev.a || 100);
+            break;
+          case NetOrderKind.SquadMode: {
+            const [sqId, sqMode] = ev.text.split('|');
+            if (sqId && (sqMode === 'attack' || sqMode === 'defend' || sqMode === 'hold' || sqMode === 'rally')) {
+              setSquadCommandMode(sim, sqId, sqMode, side);
+            }
+            break;
+          }
+          case NetOrderKind.PromoteAttack: {
+            if (ev.text) promoteSquadToAttack(sim, ev.text, side);
+            break;
+          }
+          case NetOrderKind.CancelQueue: {
+            if (ev.text) cancelProductionQueueItem(sim, ev.text);
+            break;
+          }
+          case NetOrderKind.TacticalBuff: {
+            if (ev.text === 'fire' || ev.text === 'speed' || ev.text === 'defense') {
+              activateTacticalBuff(sim, ev.text);
+            }
+            break;
+          }
+          case NetOrderKind.ScreenSquads: {
+            const [vhStr, modeStr] = ev.text.split('|');
+            const viewH = Number(vhStr) || 600;
+            if (modeStr === 'attack' || modeStr === 'defend' || modeStr === 'rally') {
+              commandScreenSquads(
+                sim,
+                { camX: ev.a, camY: ev.b, zoom: ev.c || 1, viewW: ev.d || 800, viewH },
+                modeStr,
+                side,
+              );
+            }
+            break;
+          }
+          case NetOrderKind.SetSpeed:
+            sim.speedMultiplier = ev.a === 3 ? 3 : ev.a === 2 ? 2 : 1;
+            break;
+          case NetOrderKind.SetPaused:
+            sim.paused = ev.a !== 0;
+            console.info('[MP-PAUSE]', {
+              matchTick: mpMatchTickRef.current,
+              simTick: sim.tick,
+              rng: sim.rngState,
+              sol: sim.soldiers.length,
+              g1: Math.round(sim.playerEconomy.gold),
+              g2: Math.round(sim.enemyEconomy.gold),
+              hex: computeSimChecksum(sim).toString(16).toUpperCase(),
+            });
+            break;
+          default:
+            break;
+        }
+      });
+    };
+
+    setBridgeMatchCallbacks({
+      onMatchRestart: (newSeed) => {
+        mpSeedRef.current = newSeed;
+        pendingNetOrdersRef.current = [];
+        setShowRestartConfirm(false);
+        initBattle();
+      },
+      onOrder: (ev) => {
+        pendingNetOrdersRef.current.push(ev);
+      },
+      onTick: (verifiedTick) => {
+        const sim = simRef.current;
+        if (!sim) return;
+        let steps = 0;
+        while (mpMatchTickRef.current < verifiedTick && steps < 4) {
+          const targetTick = mpMatchTickRef.current + 1;
+          const queue = pendingNetOrdersRef.current;
+          if (queue.length > 0) {
+            const due: typeof queue = [];
+            const later: typeof queue = [];
+            for (const item of queue) {
+              if (item.tick <= targetTick) due.push(item);
+              else later.push(item);
+            }
+            if (due.length > 0) {
+              due.sort((x, y) => x.tick - y.tick || x.playerSlot - y.playerSlot);
+              for (const ev of due) applyOrder(sim, ev);
+            }
+            pendingNetOrdersRef.current = later;
+          }
+          stepSiegeSimulation(sim, 1 / 30);
+          mpMatchTickRef.current = targetTick;
+          steps++;
+        }
+      },
+    });
+
+    return () => {
+      unsubStatus();
+      setBridgeMatchCallbacks({});
+    };
+  }, [multiplayerConfig]);
 
   useEffect(() => {
     return () => {
@@ -1342,7 +1538,8 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
 
       if (e.code === 'Space') {
         e.preventDefault();
-        focusCameraWorld(sim.playerTown.centerX, sim.playerTown.centerY);
+        const localTown = getFaction(sim, playerSide).town;
+        focusCameraWorld(localTown.centerX, localTown.centerY);
       } else if (lower === 'y') {
         e.preventDefault();
         setPlacingRallyFlag((prev) => {
@@ -1470,10 +1667,12 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
       const canvas = mainCanvasRef.current;
 
       if (sim && renderer && atlas && canvas && atlasReadyRef.current) {
-        // Sinkronkan jumlah frame klip attack asli (sekali, setelah atlas siap).
-        if (!sim.attackClipFrames) syncAttackClipFrames(sim, atlas);
+        // Sinkronkan jumlah frame klip attack asli (sekali, setelah atlas siap — skip di multiplayer agar timing identik).
+        if (!sim.attackClipFrames && !multiplayerConfig) syncAttackClipFrames(sim, atlas);
         const tSim0 = performance.now();
-        stepSiegeSimulation(sim, dt);
+        if (!multiplayerConfig) {
+          stepSiegeSimulation(sim, dt);
+        }
 
         // Ryan 24 Des: kamera follow skuad terpilih (F / ikon Ikuti). Berhenti
         // otomatis saat skuad habis atau sudah tidak ada.
@@ -1532,7 +1731,11 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
             sim.trailDirty = false;
           }
           if (sim.fogDirty) {
-            renderer.uploadFog(sim.fogBytes, sim.fogSize);
+            if (sim.fogOfWar === false) {
+              renderer.uploadFog(new Uint8Array(sim.fogSize * sim.fogSize).fill(255), sim.fogSize);
+            } else {
+              renderer.uploadFog(sim.fogBytes, sim.fogSize);
+            }
             sim.fogDirty = false;
           }
 
@@ -1583,7 +1786,7 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
             if (hover) {
               const valid = canPlaceCityStructure(sim, playerSide, activeBuildType, hover.wx, hover.wy);
               const cost = getCityBuildCost(sim, playerSide, activeBuildType);
-              const econ = sim.playerEconomy;
+              const econ = getFaction(sim, playerSide).economy;
               const affordable = econ.gold >= cost.gold && econ.grain >= cost.grain && !cost.atCap;
               const ok = valid.ok && affordable;
               const pAtlasIdx = sim.sideAtlasIndex?.[playerSide] ?? 0;
@@ -1833,30 +2036,30 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
             activePlayerSquads,
             retreatingSquads,
             defendingSquads,
-            playerPalaceHp: sim.playerPalaceHp,
-            playerPalaceMaxHp: sim.playerPalaceMaxHp,
-            enemyPalaceHp: sim.enemyPalaceHp,
-            enemyPalaceMaxHp: sim.enemyPalaceMaxHp,
-            gold: Math.floor(sim.playerEconomy.gold),
-            grain: Math.floor(sim.playerEconomy.grain),
-            incomeGold: sim.playerEconomy.incomeGold,
-            incomeGoldGross: sim.playerEconomy.incomeGoldGross,
-            upkeepGold: sim.playerEconomy.upkeepGold,
-            repairGold: sim.playerEconomy.repairGoldRate,
-            incomeGrain: sim.playerEconomy.incomeGrain,
-            civilianPop: Math.floor(sim.playerEconomy.civilianPop),
-            militaryPop: sim.playerEconomy.militaryPop,
-            totalPop: sim.playerEconomy.totalPop,
-            popCap: sim.playerEconomy.popCap,
-            popGrowthRate: sim.playerEconomy.popGrowthRate,
-            playerMorale: Math.round(sim.playerMorale),
+            playerPalaceHp: getFaction(sim, playerSide).palaceHp,
+            playerPalaceMaxHp: getFaction(sim, playerSide).palaceMaxHp,
+            enemyPalaceHp: playerSide === 'attacker' ? sim.enemyPalaceHp : sim.playerPalaceHp,
+            enemyPalaceMaxHp: playerSide === 'attacker' ? sim.enemyPalaceMaxHp : sim.playerPalaceMaxHp,
+            gold: Math.floor(getFaction(sim, playerSide).economy.gold),
+            grain: Math.floor(getFaction(sim, playerSide).economy.grain),
+            incomeGold: getFaction(sim, playerSide).economy.incomeGold,
+            incomeGoldGross: getFaction(sim, playerSide).economy.incomeGoldGross,
+            upkeepGold: getFaction(sim, playerSide).economy.upkeepGold,
+            repairGold: getFaction(sim, playerSide).economy.repairGoldRate,
+            incomeGrain: getFaction(sim, playerSide).economy.incomeGrain,
+            civilianPop: Math.floor(getFaction(sim, playerSide).economy.civilianPop),
+            militaryPop: getFaction(sim, playerSide).economy.militaryPop,
+            totalPop: getFaction(sim, playerSide).economy.totalPop,
+            popCap: getFaction(sim, playerSide).economy.popCap,
+            popGrowthRate: getFaction(sim, playerSide).economy.popGrowthRate,
+            playerMorale: Math.round(getFaction(sim, playerSide).morale),
             playerKills: sim.playerKills,
             playerLosses: sim.playerLosses,
             fireBuffRem: Math.max(0, sim.activeBuffs.attackerFireBoostUntil - sim.timeAccumulator),
             speedBuffRem: Math.max(0, sim.activeBuffs.attackerSpeedBoostUntil - sim.timeAccumulator),
             defenseBuffRem: Math.max(0, sim.activeBuffs.attackerDefenseBoostUntil - sim.timeAccumulator),
-            hasBarracks: sim.playerEconomy.hasBarracks,
-            hasForge: sim.playerEconomy.hasForge,
+            hasBarracks: getFaction(sim, playerSide).economy.hasBarracks,
+            hasForge: getFaction(sim, playerSide).economy.hasForge,
             autoRepair: sim.autoRepairPlayer,
             damagedSafe: sim.damagedFriendlySafe,
             damagedBlocked: sim.damagedFriendlyBlocked,
@@ -1993,12 +2196,18 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
 
     if (buildModeRef.current) {
       const bType = buildModeRef.current;
+      if (multiplayerConfig) {
+        sendCheetahOrder(NetOrderKind.CityBuild, wx, wy, buildRotationRef.current, 0, bType);
+        if (!keepBuildMode) setBuildMode(null);
+        soundFX.playClick();
+        return;
+      }
       const res = placeCityStructure(sim, playerSide, bType, wx, wy, buildRotationRef.current);
       if (res.ok) {
         setHudState((h) => ({
           ...h,
-          gold: Math.floor(sim.playerEconomy.gold),
-          grain: Math.floor(sim.playerEconomy.grain),
+          gold: Math.floor(getFaction(sim, playerSide).economy.gold),
+          grain: Math.floor(getFaction(sim, playerSide).economy.grain),
           cityBuilds: {
             house: getCityBuildCost(sim, playerSide, 'house'),
             rice_paddy: getCityBuildCost(sim, playerSide, 'rice_paddy'),
@@ -2022,6 +2231,12 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
     }
 
     if (placingRallyFlagRef.current) {
+      if (multiplayerConfig) {
+        sendCheetahOrder(NetOrderKind.SetRally, wx, wy);
+        setPlacingRallyFlag(false);
+        showNotice(lang === 'en' ? 'Rally Flag order sent.' : 'Perintah Bendera Kumpul dikirim.');
+        return;
+      }
       setPlayerRallyPoint(sim, wx, wy);
       setPlacingRallyFlag(false);
       setRecruitRole('rally');
@@ -2070,6 +2285,10 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
     }
 
     // 2. Otherwise check quick left-click on a damaged friendly structure to repair
+    if (multiplayerConfig) {
+      sendCheetahOrder(NetOrderKind.RepairAt, wx, wy);
+      return;
+    }
     const repairRes = clickRepairStructure(sim, playerSide, wx, wy);
     if (repairRes.status === 'started') {
       showNotice(lang === 'en' ? 'Repairing structure...' : 'Memperbaiki struktur...');
@@ -2259,12 +2478,16 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
       return;
     }
 
-    const hitSq = selectSquadAtWorld(sim, wx, wy, 22);
+    const hitSq = selectSquadAtWorld(sim, wx, wy, 22, playerSide);
     if (!hitSq) return;
 
     selectedSquadIdRef.current = hitSq.id;
-    if (hitSq.side === 'attacker') {
-      const res = promoteSquadToAttack(sim, hitSq.id);
+    if (hitSq.side === playerSide) {
+      if (multiplayerConfig) {
+        sendCheetahOrder(NetOrderKind.PromoteAttack, 0, 0, 0, 0, hitSq.id);
+        return;
+      }
+      const res = promoteSquadToAttack(sim, hitSq.id, playerSide);
       if (res.changed) {
         showNotice(
           lang === 'en'
@@ -2288,6 +2511,12 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
   const handleFlagAttackClick = () => {
     const sim = simRef.current;
     if (!sim) return;
+    if (multiplayerConfig) {
+      sendCheetahOrder(NetOrderKind.LaunchRally);
+      selectRallyFlag(false);
+      soundFX.playClick();
+      return;
+    }
     const launched = launchRallyWave(sim);
     if (launched > 0) {
       showNotice(
@@ -2329,15 +2558,19 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
   // previous pause state on Cancel, and only leave on confirm.
   const openExitConfirm = () => {
     exitConfirmPrevPausedRef.current = simRef.current?.paused ?? false;
-    if (simRef.current) simRef.current.paused = true;
-    setHudState((h) => ({ ...h, paused: true }));
+    if (!multiplayerConfig) {
+      if (simRef.current) simRef.current.paused = true;
+      setHudState((h) => ({ ...h, paused: true }));
+    }
     setShowExitConfirm(true);
     soundFX.playClick();
   };
   const closeExitConfirm = () => {
     setShowExitConfirm(false);
-    if (simRef.current) simRef.current.paused = exitConfirmPrevPausedRef.current;
-    setHudState((h) => ({ ...h, paused: exitConfirmPrevPausedRef.current }));
+    if (!multiplayerConfig) {
+      if (simRef.current) simRef.current.paused = exitConfirmPrevPausedRef.current;
+      setHudState((h) => ({ ...h, paused: exitConfirmPrevPausedRef.current }));
+    }
   };
   const confirmExitBattle = () => {
     setShowExitConfirm(false);
@@ -2346,24 +2579,37 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
 
   const openRestartConfirm = () => {
     restartConfirmPrevPausedRef.current = simRef.current?.paused ?? false;
-    if (simRef.current) simRef.current.paused = true;
-    setHudState((h) => ({ ...h, paused: true }));
+    if (!multiplayerConfig) {
+      if (simRef.current) simRef.current.paused = true;
+      setHudState((h) => ({ ...h, paused: true }));
+    }
     setShowRestartConfirm(true);
     soundFX.playClick();
   };
   const closeRestartConfirm = () => {
     setShowRestartConfirm(false);
-    if (simRef.current) simRef.current.paused = restartConfirmPrevPausedRef.current;
-    setHudState((h) => ({ ...h, paused: restartConfirmPrevPausedRef.current }));
+    if (!multiplayerConfig) {
+      if (simRef.current) simRef.current.paused = restartConfirmPrevPausedRef.current;
+      setHudState((h) => ({ ...h, paused: restartConfirmPrevPausedRef.current }));
+    }
   };
   const confirmRestartBattle = () => {
     setShowRestartConfirm(false);
+    if (multiplayerConfig) {
+      const nextSeed = ((Date.now() ^ Math.floor(Math.random() * 0x7fffffff)) & 0x7fffffff) || 1337;
+      restartCheetahBattle(nextSeed);
+      return;
+    }
     initBattle();
   };
 
   const handleRecruit = (unitType: UnitTypeId) => {
     const sim = simRef.current;
     if (!sim) return;
+    if (multiplayerConfig) {
+      sendCheetahOrder(NetOrderKind.Recruit, 0, 0, 0, 0, `${unitType}|${recruitRole}`);
+      return;
+    }
     const res = recruitSkirmishSquad(sim, playerSide, unitType, recruitRole);
     if (!res.ok && res.reason) {
       showNotice(res.reason);
@@ -2375,6 +2621,14 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
     if (!sim || buffCooldowns[kind] > 0) return;
     const spec = TACTICAL_BUFFS.find((b) => b.id === kind);
     if (!spec) return;
+    if (multiplayerConfig) {
+      sendCheetahOrder(NetOrderKind.TacticalBuff, 0, 0, 0, 0, kind);
+      setBuffCooldowns((prev) => ({
+        ...prev,
+        [kind]: spec.cooldownSec,
+      }));
+      return;
+    }
     activateTacticalBuff(sim, kind);
     setBuffCooldowns((prev) => ({
       ...prev,
@@ -3069,6 +3323,24 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
               {hudState.popGrowthRate > 0 ? `+${hudState.popGrowthRate}/s` : ''}
             </span>
           </div>
+          {multiplayerConfig && netState && (
+            <div className="flex items-center gap-1.5 pl-2.5 border-l border-[#4F3B24] text-[11px] font-mono shrink-0">
+              <span className="px-1.5 py-0.5 rounded-xs bg-[#2A2017] border border-[#7D5E38] text-[#E6BA64] font-bold">
+                {playerSide === 'attacker' ? 'P1' : 'P2'}
+              </span>
+              <span className="text-[#C7B497] hidden sm:inline">
+                {netState.status.room || 'LAN'}
+              </span>
+              <span className="text-[#99D17B]">
+                {Math.round(netState.status.ping)}ms
+              </span>
+              {simRef.current && (
+                <span className="text-[#A79376] hidden md:inline" title="Tick, RNG, Soldiers & Checksum">
+                  t{simRef.current.tick} r{((simRef.current.rngState ?? 0) >>> 0).toString(16).slice(0, 4)} s{simRef.current.soldiers.length} #{computeSimChecksum(simRef.current).toString(16).slice(0, 6).toUpperCase()}
+                </span>
+              )}
+            </div>
+          )}
 
           {/* Civilian-Driven Money & Goods Economy */}
           <div className="hidden lg:flex items-center gap-2.5 pl-2.5 border-l border-[#4F3B24] text-xs font-mono-num tabular-nums shrink-0">
@@ -3196,7 +3468,12 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
           </button>
           <button
             onClick={() => {
-              if (simRef.current) simRef.current.paused = !simRef.current.paused;
+              if (!simRef.current) return;
+              if (multiplayerConfig) {
+                sendCheetahOrder(NetOrderKind.SetPaused, simRef.current.paused ? 0 : 1);
+                return;
+              }
+              simRef.current.paused = !simRef.current.paused;
             }}
             className="imperial-btn p-1.5 rounded-sm"
             title="Pause / Resume"
@@ -3268,7 +3545,12 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
             <button
               key={spd}
               onClick={() => {
-                if (simRef.current) simRef.current.speedMultiplier = spd;
+                if (!simRef.current) return;
+                if (multiplayerConfig) {
+                  sendCheetahOrder(NetOrderKind.SetSpeed, spd);
+                  return;
+                }
+                simRef.current.speedMultiplier = spd;
               }}
               className={`px-2 py-1 text-xs font-mono-num rounded-sm ${
                 hudState.speed === spd ? 'imperial-btn-primary' : 'imperial-btn'
@@ -3348,6 +3630,10 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
                           key={item.id}
                           onClick={() => {
                             if (!simRef.current) return;
+                            if (multiplayerConfig) {
+                              sendCheetahOrder(NetOrderKind.CancelQueue, 0, 0, 0, 0, item.id);
+                              return;
+                            }
                             cancelProductionQueueItem(simRef.current, item.id);
                             showNotice(
                               lang === 'en'
@@ -3851,12 +4137,17 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
                   onClick={() => {
                     const sim = simRef.current;
                     if (!sim) return;
+                    if (multiplayerConfig) {
+                      sendCheetahOrder(NetOrderKind.TradeGoods, tradeGoods);
+                      soundFX.playClick();
+                      return;
+                    }
                     const res = tradeGoodsForGold(sim, playerSide, tradeGoods);
                     if (res.ok) {
                       setHudState((prev) => ({
                         ...prev,
-                        gold: Math.floor(sim.playerEconomy.gold),
-                        grain: Math.floor(sim.playerEconomy.grain),
+                        gold: Math.floor(getFaction(sim, playerSide).economy.gold),
+                        grain: Math.floor(getFaction(sim, playerSide).economy.grain),
                       }));
                       showNotice(
                         lang === 'en'
@@ -4190,7 +4481,11 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
                 <button
                   onClick={() => {
                     if (!simRef.current) return;
-                    const res = promoteSquadToAttack(simRef.current, selectedSquad.id);
+                    if (multiplayerConfig) {
+                      sendCheetahOrder(NetOrderKind.PromoteAttack, 0, 0, 0, 0, selectedSquad.id);
+                      return;
+                    }
+                    const res = promoteSquadToAttack(simRef.current, selectedSquad.id, playerSide);
                     if (res.changed) {
                       showNotice(
                         lang === 'en'
@@ -4213,6 +4508,10 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
                 <button
                   onClick={() => {
                     if (!simRef.current) return;
+                    if (multiplayerConfig) {
+                      sendCheetahOrder(NetOrderKind.SquadMode, 0, 0, 0, 0, `${selectedSquad.id}|defend`);
+                      return;
+                    }
                     setSquadCommandMode(simRef.current, selectedSquad.id, 'defend');
                     setSelectedSquad(getSquadConditionSnapshot(simRef.current, selectedSquad.id, lang));
                   }}
@@ -4228,6 +4527,10 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
                 <button
                   onClick={() => {
                     if (!simRef.current) return;
+                    if (multiplayerConfig) {
+                      sendCheetahOrder(NetOrderKind.SquadMode, 0, 0, 0, 0, `${selectedSquad.id}|hold`);
+                      return;
+                    }
                     setSquadCommandMode(simRef.current, selectedSquad.id, 'hold');
                     setSelectedSquad(getSquadConditionSnapshot(simRef.current, selectedSquad.id, lang));
                   }}
@@ -4242,6 +4545,10 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
                 <button
                   onClick={() => {
                     if (!simRef.current) return;
+                    if (multiplayerConfig) {
+                      sendCheetahOrder(NetOrderKind.SquadMode, 0, 0, 0, 0, `${selectedSquad.id}|rally`);
+                      return;
+                    }
                     setSquadCommandMode(simRef.current, selectedSquad.id, 'rally');
                     setSelectedSquad(getSquadConditionSnapshot(simRef.current, selectedSquad.id, lang));
                   }}
@@ -4420,7 +4727,9 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
               simRef.current.themeTextConfig = nextConfig;
               applyThemeStructureHp(simRef.current); // HP benteng mengikuti multiplier tema
               simRef.current.unitProjectiles = nextConfig.projectiles;
+              if (!multiplayerConfig) {
               for (const q of simRef.current.squads) applySquadFormation(simRef.current, q.id, q.formation);
+            }
             }
             await saveServerVoxelThemeTextConfig(voxelThemeId && voxelThemeId !== 'default' ? voxelThemeId : 'kerajaan_nobunaga', nextConfig).catch(() => {});
             showNotice(lang === 'en' ? 'Theme texts & projectiles updated.' : 'Teks & proyektil tema diperbarui.');
@@ -4477,7 +4786,7 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
             </p>
             <div className="flex flex-wrap items-center justify-center gap-2.5 pt-2">
               <button
-                onClick={initBattle}
+                onClick={confirmRestartBattle}
                 className="imperial-btn px-4 py-2 text-xs rounded-sm flex items-center gap-1.5"
               >
                 <FastForward className="w-3.5 h-3.5" />

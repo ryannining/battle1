@@ -35,10 +35,29 @@ export interface ThemeSfxLayer {
 
 export interface ThemeSfxPatch {
   label?: string;
-  layers: ThemeSfxLayer[];
+  /** Optional audio file in public/audio/ (e.g. "explosion.mp3" or "/audio/explosion.mp3"). */
+  sample?: string;
+  layers?: ThemeSfxLayer[];
 }
 
 export type ThemeSfxPack = Partial<Record<ThemeSfxSlot, ThemeSfxPatch>>;
+
+const DEFAULT_PUBLIC_SFX_SAMPLES: Record<ThemeSfxSlot, string> = {
+  ranged: 'arrow_shot.mp3',
+  melee: 'sword_clash.mp3',
+  heavyArtillery: 'explosion.mp3',
+  directArtillery: 'arrow_shot.mp3',
+  horn: 'war_horn.mp3',
+  drum: 'war_drum.mp3',
+  collapse: 'collapse.mp3',
+  click: 'ui_click.mp3',
+};
+
+function resolvePublicAudioUrl(sample: string): string | null {
+  const clean = sample.trim().replace(/^\.?\//, '').replace(/^audio\//, '');
+  if (!clean || clean.includes('..') || clean.includes('/')) return null;
+  return `./audio/${encodeURIComponent(clean)}`;
+}
 
 class SoundEngine {
   private ctx: AudioContext | null = null;
@@ -70,6 +89,9 @@ class SoundEngine {
   private activeWavKey: string | null = null;
   private wavBufferCache = new Map<string, AudioBuffer | null>();
   private wavPlaySeq = 0;
+  private sfxSampleCache = new Map<string, AudioBuffer | null>();
+  private sfxSamplePending = new Map<string, Promise<AudioBuffer | null>>();
+  private defaultSamplesPreloaded = false;
   private compressor: DynamicsCompressorNode | null = null;
   private recordDest: MediaStreamAudioDestinationNode | null = null;
   private themeMusic: Partial<Record<ThemeMusicSlot, SnesMidiSong>> = {};
@@ -95,6 +117,9 @@ class SoundEngine {
     }
     this.themeMusic = nextMusic;
     this.themeSfx = sfx && typeof sfx === 'object' ? sfx : {};
+    if (this.ctx) {
+      this.preloadConfiguredSfxSamples(this.ctx);
+    }
   }
 
   public hasThemeMusic(slot: ThemeMusicSlot): boolean {
@@ -102,7 +127,60 @@ class SoundEngine {
   }
 
   public hasThemeSfx(slot: ThemeSfxSlot): boolean {
-    return Boolean(this.themeSfx[slot]?.layers?.length);
+    const p = this.themeSfx[slot];
+    return Boolean(p?.sample || p?.layers?.length);
+  }
+
+  private loadSfxSample(ctx: AudioContext, sample: string): AudioBuffer | null {
+    const url = resolvePublicAudioUrl(sample);
+    if (!url || typeof fetch === 'undefined') return null;
+    if (this.sfxSampleCache.has(url)) return this.sfxSampleCache.get(url) ?? null;
+    if (!this.sfxSamplePending.has(url)) {
+      const p = fetch(url)
+        .then((res) => (res.ok ? res.arrayBuffer() : null))
+        .then((ab) => (ab ? ctx.decodeAudioData(ab) : null))
+        .then((buf) => {
+          this.sfxSampleCache.set(url, buf);
+          return buf;
+        })
+        .catch(() => {
+          this.sfxSampleCache.set(url, null);
+          return null;
+        })
+        .finally(() => {
+          this.sfxSamplePending.delete(url);
+        });
+      this.sfxSamplePending.set(url, p);
+    }
+    return null;
+  }
+
+  private preloadConfiguredSfxSamples(ctx: AudioContext) {
+    for (const patch of Object.values(this.themeSfx)) {
+      if (patch?.sample) this.loadSfxSample(ctx, patch.sample);
+    }
+    if (!this.defaultSamplesPreloaded) {
+      this.defaultSamplesPreloaded = true;
+      for (const sample of Object.values(DEFAULT_PUBLIC_SFX_SAMPLES)) {
+        this.loadSfxSample(ctx, sample);
+      }
+    }
+  }
+
+  private playSfxSample(ctx: AudioContext, sample: string, vol: number, pan: number, varyPitch: boolean): boolean {
+    const buf = this.loadSfxSample(ctx, sample);
+    if (!buf) return false;
+    const src = ctx.createBufferSource();
+    src.buffer = buf;
+    if (varyPitch) {
+      src.playbackRate.value = 0.94 + Math.random() * 0.12;
+    }
+    const gain = ctx.createGain();
+    gain.gain.setValueAtTime(Math.max(0.15, Math.min(1.2, vol * 0.72)), ctx.currentTime);
+    src.connect(gain);
+    this.connectWithPan(ctx, gain, pan);
+    src.start(ctx.currentTime);
+    return true;
   }
 
   public getCurrentMusicKey(): string | null {
@@ -118,17 +196,33 @@ class SoundEngine {
 
   private playThemeSfxPatch(slot: ThemeSfxSlot, vol = 1.0, pan = 0): boolean {
     const patch = this.themeSfx[slot];
-    if (!patch || !Array.isArray(patch.layers) || patch.layers.length === 0) return false;
     const ctx = this.ensureContext();
-    if (!ctx) return true;
+    if (!ctx) return Boolean(patch);
+    const varyPitch = slot === 'ranged' || slot === 'melee' || slot === 'heavyArtillery' || slot === 'directArtillery';
+
+    if (patch?.sample && this.playSfxSample(ctx, patch.sample, vol, pan, varyPitch)) {
+      return true;
+    }
+
+    const validLayers = Array.isArray(patch?.layers)
+      ? patch.layers.slice(0, 6).filter(
+          (l) => l && (l.kind === 'tone' || l.kind === 'noise') && typeof l.fStart === 'number' && Number.isFinite(l.fStart),
+        )
+      : [];
+
+    if (validLayers.length === 0) {
+      const fallbackSample = DEFAULT_PUBLIC_SFX_SAMPLES[slot];
+      return fallbackSample ? this.playSfxSample(ctx, fallbackSample, vol, pan, varyPitch) : false;
+    }
+
     const now = ctx.currentTime;
     const scale = Math.max(0.25, Math.min(1.4, vol));
 
-    for (const layer of patch.layers.slice(0, 6)) {
+    for (const layer of validLayers) {
       const start = now + Math.max(0, Math.min(0.6, layer.delay ?? 0));
       const dur = Math.max(0.02, Math.min(1.2, layer.dur || 0.14));
       const peak = Math.max(0.005, Math.min(0.45, layer.gain ?? 0.12)) * scale;
-      const f0 = Math.max(20, Math.min(16000, layer.fStart || 440));
+      const f0 = Math.max(20, Math.min(16000, layer.fStart));
       const f1 = Math.max(20, Math.min(16000, layer.fEnd ?? f0));
 
       const env = ctx.createGain();
@@ -297,6 +391,7 @@ class SoundEngine {
       this.sfxReverbSend = null;
       this.midi.bindContext(this.ctx, this.getNoiseBuffer(this.ctx));
       this.midi.setVolume(this._musicVolume);
+      this.preloadConfiguredSfxSamples(this.ctx);
     }
     return this.ctx;
   }

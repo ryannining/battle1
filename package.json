@@ -10,6 +10,8 @@
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit",
+    "relay:lan": "npx purr-relay",
+    "relay:local": "PURR_HIDDEN=1 npx purr-relay",
     "balance:arena": "node --import tsx scripts/balance-arena.ts --parallel 4",
     "balance:report": "tsx scripts/balance-report.ts",
     "balance:parity": "node scripts/check-theme-balance-parity.mjs",
@@ -20,6 +22,7 @@
   "dependencies": {
     "@firebase/eslint-plugin-security-rules": "^0.0.2",
     "@google/genai": "^2.4.0",
+    "@purrnet/cheetah": "^0.58.0",
     "@tailwindcss/vite": "^4.3.3",
     "@types/ws": "^8.18.2",
     "@vitejs/plugin-react": "^6.1.1",
@@ -35,6 +38,8 @@
     "ws": "^8.23.2"
   },
   "devDependencies": {
+    "@purrnet/vite": "^0.58.0",
+    "@types/express": "^4.17.21",
     "@types/node": "^22.14.0",
     "@types/react": "^19.3.0",
     "@types/react-dom": "^19.3.0",
@@ -42,7 +47,6 @@
     "esbuild": "^0.25.0",
     "tailwindcss": "^4.3.3",
     "tsx": "^4.21.0",
-    "typescript": "^7.0.2",
-    "@types/express": "^4.17.21"
+    "typescript": "^7.0.2"
   }
 }

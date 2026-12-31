@@ -5,8 +5,8 @@
 #   launch/voxel-themes/; the app falls back to them when /api is unreachable
 #   (see src/lib/voxelThemes.ts + src/engine/spriteAtlas.ts). The theme picker
 #   in the menu stays usable in launch mode.
-# - Excludes public/audio (27MB, unused: engine is WebAudio synth), the
-#   standalone/editor pages and their sample assets.
+# - Bundles public/audio (~3.2MB) for realistic SFX samples alongside WebAudio synth,
+#   while excluding standalone/editor pages and their sample assets.
 #
 # Usage:
 #   bash scripts/build-launch.sh                 # default war themes
@@ -152,6 +152,11 @@ for t in "${THEMES[@]}"; do
   cp "data/voxel-themes/${t}.atlas.json" "launch/voxel-themes/${t}.atlas.json"
   cp "data/voxel-themes/${t}.atlas.webp" "launch/voxel-themes/${t}.atlas.webp"
   echo "  ${t}: atlas.json + atlas.webp"
+  # Atlas bayangan terpisah (opsional; tema lama tanpa shadow.webp tetap jalan).
+  if [ -f "data/voxel-themes/${t}.shadow.webp" ]; then
+    cp "data/voxel-themes/${t}.shadow.webp" "launch/voxel-themes/${t}.shadow.webp"
+    echo "  ${t}: + shadow.webp"
+  fi
   if [ "$INCLUDE_MUSIC" = "1" ]; then
     for slot in menu battle victory defeat; do
       cogg="data/voxel-themes/${t}.music.${slot}.ogg"
@@ -203,7 +208,7 @@ for f in launch/assets/VoxelGeneratorView-*.js launch/assets/BalanceLabView-*.js
 done
 
 echo "== Excluding unused assets =="
-rm -rf launch/audio launch/music launch/assets/aistudio
+rm -rf launch/music launch/assets/aistudio
 rm -f launch/assets/command_citadel.json
 rm -f launch/forgev4.json launch/forgev4_ref.voxel.json
 rm -f launch/hulk_trial.voxel.json
@@ -281,7 +286,7 @@ echo "== launch/ size =="
 du -sh launch
 echo "== Bundled atlas sizes =="
 for t in "${THEMES[@]}"; do
-  for ext in atlas.json atlas.webp atlas.png; do
+  for ext in atlas.json atlas.webp atlas.png shadow.webp; do
     f="launch/voxel-themes/${t}.${ext}"
     if [ -f "$f" ]; then
       printf "  %-48s %s\n" "$f" "$(du -h "$f" | cut -f1)"

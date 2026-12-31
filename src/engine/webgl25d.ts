@@ -389,6 +389,8 @@ export interface SpriteDrawItem {
   emissive: number;
   xray?: boolean;
   floor?: boolean;
+  /** Khusus pohon di poligon hutan: alpha di tepi paling bawah sprite (0..0.5), naik ke 1.0 di 50% tinggi sprite. */
+  forestBottomAlpha?: number;
   footX?: number;
   footY?: number;
   /** Opt-in: sprite ikut digelapkan oleh shadow di lightmap (sampel 3 titik per unit). */
@@ -996,21 +998,6 @@ void main() {
   // Siege trench spline shading with dark timber lip
   vec3 trenchColor = vec3(0.30, 0.22, 0.14);
   ground = mix(ground, trenchColor, smoothstep(0.15, 0.65, trench));
-
-  // Dense forest Canopy Ambient Occlusion (cool dappled moss shade under clustered trees)
-  vec2 canopySample = texture(uCanopyTex, sampleUv).rg;
-  float canopy = canopySample.r;
-  if (canopy > 0.01) {
-    float shade = smoothstep(0.02, 0.92, canopy);
-    vec3 forestFloor = ground * vec3(0.50, 0.60, 0.44);
-    ground = mix(ground, forestFloor, shade * 0.72);
-  }
-  // Hutan poligon: ground makin gelap ke tengah (hanya area poligon)
-  float forestZoneShade = canopySample.g;
-  if (forestZoneShade > 0.01) {
-    vec3 zoneFloor = ground * vec3(0.11, 0.15, 0.09);
-    ground = mix(ground, zoneFloor, forestZoneShade * 0.96);
-  }
 
   // Snow dusting on hills & high ground
   if (uSnowFactor > 0.01) {
@@ -1944,6 +1931,7 @@ out vec4 vTint;
 out float vEmissive;
 out float vBaseDepth;
 out float vXray;
+out float vLocalY;
 out vec3 vFootShadowLight;
 
 void main() {
@@ -1983,6 +1971,7 @@ void main() {
   vEmissive = aEmissive;
   vBaseDepth = aBaseDepth;
   vXray = aXray;
+  vLocalY = aCorner.y;
 
   // Kegelapan unit sudah dicatat per unit dari lightmap (3 titik sampel) sebelum
   // ground shadow unit ditulis ke lightmap — clamp agar unit di kolong tetap terbaca.
@@ -2000,6 +1989,7 @@ in vec4 vTint;
 in float vEmissive;
 in float vBaseDepth;
 in float vXray;
+in float vLocalY;
 in vec3 vFootShadowLight;
 
 uniform sampler2D uAtlasTex;
@@ -2037,17 +2027,25 @@ void main() {
     if (vXray < -0.5 || vTint.a < 0.98 || tex.a < minA || tex.a >= 0.90) discard;
   }
 
+  float treeFade = 1.0;
+  if (vXray < -1.5) {
+    float bottomAlpha = clamp(-2.0 - vXray, 0.0, 0.5);
+    float gradT = clamp((1.0 - vLocalY) * 2.0, 0.0, 1.0);
+    treeFade = mix(bottomAlpha, 1.0, gradT);
+  }
+
   if (uPassMode == 0) {
     // Premultiplied fast path: atlas is already premultiplied on upload (UNPACK_PREMULTIPLY_ALPHA_WEBGL).
     // Blend mode for pass 0 is (gl.ONE, gl.ONE_MINUS_SRC_ALPHA) -> zero per-pixel division/clamp!
-    vec3 premulLit = mix(tex.rgb * uSpriteLight * vFootShadowLight, tex.rgb * 1.25, vEmissive) * (vTint.rgb * vTint.a);
-    outColor = vec4(premulLit, tex.a * vTint.a);
+    float effA = vTint.a * treeFade;
+    vec3 premulLit = mix(tex.rgb * uSpriteLight * vFootShadowLight, tex.rgb * 1.25, vEmissive) * (vTint.rgb * effA);
+    outColor = vec4(premulLit, tex.a * effA);
     return;
   }
 
   vec3 texRgb = clamp(tex.rgb / max(tex.a, 0.004), 0.0, 1.0);
   vec3 lit = mix(texRgb * uSpriteLight * vFootShadowLight, texRgb * 1.25, vEmissive) * vTint.rgb;
-  outColor = vec4(lit, uPassMode == 1 ? 0.94 : tex.a * vTint.a);
+  outColor = vec4(lit, uPassMode == 1 ? 0.94 : tex.a * vTint.a * treeFade);
 }
 `;
 
@@ -2084,15 +2082,22 @@ uniform highp int uPassMode; // 0 = separated gshadow_* sprite, 2 = legacy embed
 uniform float uShadowStrength;
 uniform vec3 uShadowColor;
 uniform float uShadowDataV2;
+uniform float uShadowAtlasR8; // 1 = atlas bayangan terpisah gl.R8 (hanya channel R)
 
 layout(location = 0) out vec4 oLight;
 
 void main() {
   vec4 tex = texture(uAtlasTex, vUv);
   if (uShadowDataV2 > 0.5 && uPassMode == 0) {
-    float cov = clamp(tex.a, 0.0, 1.0);
-    if (cov < 0.02) discard;
-    float rawAmt = clamp(tex.r * vTint.a * uShadowStrength, 0.0, 1.0);
+    float rawAmt;
+    if (uShadowAtlasR8 > 0.5) {
+      // R8: .r = shadowAmt, tidak ada coverage alpha (di WebGL2 .gba = 0,0,1).
+      rawAmt = clamp(tex.r * vTint.a * uShadowStrength, 0.0, 1.0);
+    } else {
+      float cov = clamp(tex.a, 0.0, 1.0);
+      if (cov < 0.02) discard;
+      rawAmt = clamp(tex.r * vTint.a * uShadowStrength, 0.0, 1.0);
+    }
     float shadowAmt = pow(rawAmt, 1.35);
     oLight = vec4(mix(vec3(1.0), uShadowColor, shadowAmt), 1.0);
   } else {
@@ -2102,6 +2107,48 @@ void main() {
     float shadowAmt = pow(rawAmt, 1.35);
     oLight = vec4(mix(vec3(1.0), uShadowColor, shadowAmt), 1.0);
   }
+}
+`;
+
+// Forest zone polygon lightmap shader: matches tree ground shadow darkness via gl.MIN
+const FOREST_SHADOW_VS = `#version 300 es
+precision highp float;
+
+layout(location = 0) in vec2 aIsoPos;
+layout(location = 1) in float aFade;
+
+uniform vec2 uCam;
+uniform float uZoom;
+uniform vec2 uViewport;
+
+out float vFade;
+
+void main() {
+  vec2 pxPos = (aIsoPos - uCam) * uZoom;
+  float ndcX = (pxPos.x / uViewport.x) * 2.0 - 1.0;
+  float ndcY = 1.0 - (pxPos.y / uViewport.y) * 2.0;
+  gl_Position = vec4(ndcX, ndcY, 0.0, 1.0);
+  vFade = aFade;
+}
+`;
+
+const FOREST_SHADOW_FS = `#version 300 es
+precision highp float;
+
+in float vFade;
+
+uniform float uForestShadowAmt;
+uniform float uShadowStrength;
+uniform vec3 uShadowColor;
+
+layout(location = 0) out vec4 oLight;
+
+void main() {
+  float rawAmt = clamp(uForestShadowAmt * vFade * uShadowStrength, 0.0, 1.0);
+  float shadowAmt = pow(rawAmt, 1.35);
+  vec3 baseLight = mix(vec3(1.0), uShadowColor, shadowAmt);
+  vec3 deepLight = mix(baseLight, uShadowColor * 0.45, shadowAmt);
+  oLight = vec4(deepLight, 1.0);
 }
 `;
 
@@ -2412,6 +2459,7 @@ export class WebGL25DRenderer {
   private spriteFlatProg: WebGLProgram;
   private ssrTagProg: WebGLProgram;
   private shadowProg: WebGLProgram;
+  private forestShadowProg: WebGLProgram;
   private particleProg: WebGLProgram;
   private lineProg: WebGLProgram;
   private aaLineProg: WebGLProgram;
@@ -2491,11 +2539,14 @@ export class WebGL25DRenderer {
   private currentLandscape: ContinuousLandscape | null = null;
 
   private atlasTex: WebGLTexture;
+  private shadowAtlasTex: WebGLTexture | null = null;
   private hasHeightEncodedShadows = false;
   private extraAtlases: {
     atlasTex: WebGLTexture;
+    shadowAtlasTex: WebGLTexture | null;
     hasHeightEncodedShadows: boolean;
     version: number;
+    shadowVersion: number;
     canvas: HTMLCanvasElement;
   }[] = [];
   private townPaletteActive = new Int32Array(4);
@@ -2513,6 +2564,11 @@ export class WebGL25DRenderer {
   private spriteInstanceBuf: WebGLBuffer;
   private shadowVao: WebGLVertexArrayObject;
   private shadowInstanceBuf: WebGLBuffer;
+  private forestPolyVao: WebGLVertexArrayObject;
+  private forestPolyVbo: WebGLBuffer;
+  private forestPolyVertexCount = 0;
+  private forestPolyVersion = 0;
+  private forestShadowAmt = 0.68;
   private spriteData = new Float32Array(MAX_INSTANCES * 19);
 
   private particleVao: WebGLVertexArrayObject;
@@ -2552,6 +2608,8 @@ export class WebGL25DRenderer {
   private sceneDepthTex: WebGLTexture;
   private lightFbo: WebGLFramebuffer;
   private lightTex: WebGLTexture;
+  private lightSampleFbo: WebGLFramebuffer;
+  private lightSampleTex: WebGLTexture;
   /** Hasil readback lightmap tanpa ground shadow unit (kuartal-res) untuk sampel 3 titik per unit. */
   private lightSampleBuf: Uint8Array | null = null;
   private lightSampleW = 0;
@@ -2677,6 +2735,7 @@ export class WebGL25DRenderer {
     this.spriteFlatProg = compileProgram(gl, SPRITE_VS, SPRITE_FLAT_FS);
     this.ssrTagProg = compileProgram(gl, SPRITE_VS, SSR_TAG_FS);
     this.shadowProg = compileProgram(gl, SPRITE_VS, SHADOW_FS);
+    this.forestShadowProg = compileProgram(gl, FOREST_SHADOW_VS, FOREST_SHADOW_FS);
     this.particleProg = compileProgram(gl, PARTICLE_VS, PARTICLE_FS);
     this.lineProg = compileProgram(gl, LINE_VS, `
       #version 300 es
@@ -2742,6 +2801,8 @@ export class WebGL25DRenderer {
     this.sceneDepthTex = gl.createTexture()!;
     this.lightFbo = gl.createFramebuffer()!;
     this.lightTex = gl.createTexture()!;
+    this.lightSampleFbo = gl.createFramebuffer()!;
+    this.lightSampleTex = gl.createTexture()!;
     this.refreshAtlas(atlas);
 
     this.maskTex = gl.createTexture()!;
@@ -2843,6 +2904,18 @@ export class WebGL25DRenderer {
     gl.enableVertexAttribArray(2);
     gl.vertexAttribPointer(2, 3, gl.FLOAT, false, 24, 12);
     gl.bindVertexArray(null);
+
+    // Forest zone polygon VAO/VBO for lightmap rendering (isoX, isoY, edgeFade)
+    this.forestPolyVao = gl.createVertexArray()!;
+    gl.bindVertexArray(this.forestPolyVao);
+    this.forestPolyVbo = gl.createBuffer()!;
+    gl.bindBuffer(gl.ARRAY_BUFFER, this.forestPolyVbo);
+    gl.enableVertexAttribArray(0);
+    gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 12, 0);
+    gl.enableVertexAttribArray(1);
+    gl.vertexAttribPointer(1, 1, gl.FLOAT, false, 12, 8);
+    gl.bindVertexArray(null);
+
     this.uploadLandscape(landscape);
 
     // Instanced quad geometry for sprites
@@ -2993,6 +3066,30 @@ export class WebGL25DRenderer {
     return loc;
   }
 
+  /** Upload kanvas shadow atlas (grayscale opaque) sebagai tekstur gl.R8 (1 byte/piksel dari channel R). */
+  private uploadShadowAtlasTexture(tex: WebGLTexture, img: HTMLCanvasElement) {
+    const gl = this.gl;
+    const w = img.width;
+    const h = img.height;
+    if (w < 1 || h < 1) return;
+    const sctx = img.getContext('2d', { willReadFrequently: true });
+    if (!sctx) return;
+    const data = sctx.getImageData(0, 0, w, h).data;
+    const r8 = new Uint8Array(w * h);
+    for (let i = 0, j = 0; i < data.length; i += 4, j++) r8[j] = data[i];
+    gl.bindTexture(gl.TEXTURE_2D, tex);
+    gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
+    // Lebar tekstur R8 bisa bukan kelipatan 4 — UNPACK_ALIGNMENT 1 wajib.
+    gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.R8, w, h, 0, gl.RED, gl.UNSIGNED_BYTE, r8);
+    gl.pixelStorei(gl.UNPACK_ALIGNMENT, 4);
+    gl.generateMipmap(gl.TEXTURE_2D);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, this.bilinearFiltering ? gl.LINEAR_MIPMAP_NEAREST : gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, this.bilinearFiltering ? gl.LINEAR : gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+  }
+
   public refreshAtlas(atlas: PixelSpriteAtlas) {
     const gl = this.gl;
     this.hasHeightEncodedShadows = typeof atlas.hasHeightEncodedShadows === 'function'
@@ -3009,6 +3106,89 @@ export class WebGL25DRenderer {
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, this.bilinearFiltering ? gl.LINEAR : gl.NEAREST);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    // Shadow atlas terpisah (gl.R8) bila tema punya kanvas bayangan sendiri.
+    const shadowImage = typeof atlas.getShadowImage === 'function' ? atlas.getShadowImage() : null;
+    if (shadowImage) {
+      if (!this.shadowAtlasTex) this.shadowAtlasTex = gl.createTexture();
+      this.uploadShadowAtlasTexture(this.shadowAtlasTex, shadowImage);
+    } else if (this.shadowAtlasTex) {
+      gl.deleteTexture(this.shadowAtlasTex);
+      this.shadowAtlasTex = null;
+    }
+    this.forestShadowAmt = this.sampleTreeShadowStrength(atlas);
+    this.lastLightStateKey = '';
+    this.lightCacheHash = 0;
+  }
+
+  /**
+   * Sampel piksel ground shadow pohon (gshadow_tree_*) dari atlas untuk mendapatkan
+   * nilai kegelapan yang mewakili bayangan pohon (inti umbra, mengabaikan penumbra tipis).
+   */
+  private sampleTreeShadowStrength(atlas: PixelSpriteAtlas): number {
+    const fallback = 0.68;
+    if (typeof atlas.getGroundShadowSprite !== 'function') return fallback;
+    const shadowImage = typeof atlas.getShadowImage === 'function' ? atlas.getShadowImage() : null;
+    const srcCanvas = shadowImage ?? atlas.canvas;
+    if (!srcCanvas || srcCanvas.width < 1 || srcCanvas.height < 1) return fallback;
+    const ctx = srcCanvas.getContext('2d', { willReadFrequently: true });
+    if (!ctx) return fallback;
+    const isSepR8 = Boolean(shadowImage);
+    const isV2 = this.hasHeightEncodedShadows;
+    const keys = ['tree_0', 'tree_2', 'tree_4', 'tree_1', 'tree_3', 'tree_hi4', 'tree_hi5'];
+    const hist = new Uint32Array(256);
+    let sumCore = 0;
+    let countCore = 0;
+    for (let ki = 0; ki < keys.length; ki++) {
+      const rect = atlas.getGroundShadowSprite(keys[ki]);
+      if (!rect) continue;
+      const px = Math.max(0, Math.floor(rect.u0 * srcCanvas.width));
+      const py = Math.max(0, Math.floor(rect.v0 * srcCanvas.height));
+      const pw = Math.max(1, Math.min(srcCanvas.width - px, Math.ceil((rect.u1 - rect.u0) * srcCanvas.width)));
+      const ph = Math.max(1, Math.min(srcCanvas.height - py, Math.ceil((rect.v1 - rect.v0) * srcCanvas.height)));
+      let imgData: ImageData;
+      try {
+        imgData = ctx.getImageData(px, py, pw, ph);
+      } catch {
+        continue;
+      }
+      const data = imgData.data;
+      hist.fill(0);
+      let maxVal = 0;
+      for (let i = 0; i < data.length; i += 4) {
+        let val = 0;
+        if (isSepR8) {
+          val = data[i];
+        } else if (isV2) {
+          if (data[i + 3] < 5) continue;
+          val = data[i];
+        } else {
+          val = data[i + 3];
+          if (val >= 230) continue; // legacy: tex.a >= 0.90 di-discard SHADOW_FS
+        }
+        if (val <= 12) continue;
+        hist[val]++;
+        if (val > maxVal) maxVal = val;
+      }
+      if (maxVal <= 12) continue;
+      let totalCnt = 0;
+      for (let v = 13; v <= maxVal; v++) totalCnt += hist[v];
+      if (totalCnt === 0) continue;
+      // Ambil persentil ke-92 dari piksel bayangan non-kosong agar mewakili kegelapan inti (umbra) pohon.
+      const targetRank = Math.max(1, Math.floor(totalCnt * 0.92));
+      let accRank = 0;
+      let p92Val = maxVal;
+      for (let v = 13; v <= maxVal; v++) {
+        accRank += hist[v];
+        if (accRank >= targetRank) {
+          p92Val = v;
+          break;
+        }
+      }
+      sumCore += p92Val / 255;
+      countCore++;
+    }
+    if (countCore === 0) return fallback;
+    return Math.max(0.15, Math.min(0.98, sumCore / countCore));
   }
 
   /** Upload/cache guest theme atlases (mapped to SpriteDrawItem.atlasIndex = 1, 2, 3...). */
@@ -3018,8 +3198,10 @@ export class WebGL25DRenderer {
     while (this.extraAtlases.length < atlases.length) {
       this.extraAtlases.push({
         atlasTex: gl.createTexture()!,
+        shadowAtlasTex: null,
         hasHeightEncodedShadows: false,
         version: -1,
+        shadowVersion: -1,
         canvas: atlases[this.extraAtlases.length].canvas,
       });
     }
@@ -3027,13 +3209,17 @@ export class WebGL25DRenderer {
     while (this.extraAtlases.length > atlases.length) {
       const removed = this.extraAtlases.pop()!;
       gl.deleteTexture(removed.atlasTex);
+      if (removed.shadowAtlasTex) gl.deleteTexture(removed.shadowAtlasTex);
     }
     for (let i = 0; i < atlases.length; i++) {
       const atlas = atlases[i];
       const slot = this.extraAtlases[i];
-      if (slot.canvas === atlas.canvas && slot.version === atlas.version) continue;
+      const shadowImage = typeof atlas.getShadowImage === 'function' ? atlas.getShadowImage() : null;
+      const shadowVersion = typeof atlas.shadowVersion === 'number' ? atlas.shadowVersion : 0;
+      if (slot.canvas === atlas.canvas && slot.version === atlas.version && slot.shadowVersion === shadowVersion) continue;
       slot.canvas = atlas.canvas;
       slot.version = atlas.version;
+      slot.shadowVersion = shadowVersion;
       slot.hasHeightEncodedShadows = typeof atlas.hasHeightEncodedShadows === 'function'
         ? atlas.hasHeightEncodedShadows()
         : false;
@@ -3046,6 +3232,13 @@ export class WebGL25DRenderer {
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, this.bilinearFiltering ? gl.LINEAR : gl.NEAREST);
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+      if (shadowImage) {
+        if (!slot.shadowAtlasTex) slot.shadowAtlasTex = gl.createTexture();
+        this.uploadShadowAtlasTexture(slot.shadowAtlasTex, shadowImage);
+      } else if (slot.shadowAtlasTex) {
+        gl.deleteTexture(slot.shadowAtlasTex);
+        slot.shadowAtlasTex = null;
+      }
     }
   }
 
@@ -3091,21 +3284,35 @@ export class WebGL25DRenderer {
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
   }
 
-  private ensureLightFbo(w: number, h: number) {
-    if (this.lightW === w && this.lightH === h) return;
+  private ensureLightFbo(w: number, h: number, sampleW: number, sampleH: number) {
     const gl = this.gl;
-    this.lightW = w;
-    this.lightH = h;
-    this.lightCacheHash = 0;
-    gl.bindTexture(gl.TEXTURE_2D, this.lightTex);
-    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    if (this.lightW !== w || this.lightH !== h) {
+      this.lightW = w;
+      this.lightH = h;
+      this.lightCacheHash = 0;
+      gl.bindTexture(gl.TEXTURE_2D, this.lightTex);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
 
-    gl.bindFramebuffer(gl.FRAMEBUFFER, this.lightFbo);
-    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, this.lightTex, 0);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, this.lightFbo);
+      gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, this.lightTex, 0);
+    }
+    if (this.lightSampleW !== sampleW || this.lightSampleH !== sampleH) {
+      this.lightSampleW = sampleW;
+      this.lightSampleH = sampleH;
+      gl.bindTexture(gl.TEXTURE_2D, this.lightSampleTex);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, sampleW, sampleH, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+
+      gl.bindFramebuffer(gl.FRAMEBUFFER, this.lightSampleFbo);
+      gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, this.lightSampleTex, 0);
+    }
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
   }
 
@@ -3287,6 +3494,165 @@ export class WebGL25DRenderer {
     gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, size, size, gl.RG, gl.UNSIGNED_BYTE, out);
   }
 
+  /**
+   * Bangun mesh segitiga untuk poligon hutan (forestZones) agar bisa dirender ke lightmap
+   * dengan elevasi tinggi terrain dan feather tepi yang halus.
+   */
+  private buildForestZoneMesh(landscape: ContinuousLandscape) {
+    const gl = this.gl;
+    const zones = landscape.forestZones ?? [];
+    const verts: number[] = [];
+
+    const distToPolyEdges = (px: number, py: number, poly: { x: number; y: number }[]): number => {
+      let minD2 = Infinity;
+      for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
+        const ax = poly[j].x;
+        const ay = poly[j].y;
+        const bx = poly[i].x;
+        const by = poly[i].y;
+        const dx = bx - ax;
+        const dy = by - ay;
+        const len2 = dx * dx + dy * dy;
+        let t = len2 > 1e-8 ? ((px - ax) * dx + (py - ay) * dy) / len2 : 0;
+        if (t < 0) t = 0;
+        else if (t > 1) t = 1;
+        const qx = ax + t * dx;
+        const qy = ay + t * dy;
+        const d2 = (px - qx) * (px - qx) + (py - qy) * (py - qy);
+        if (d2 < minD2) minD2 = d2;
+      }
+      return Math.sqrt(minD2);
+    };
+
+    const pointInTri = (px: number, py: number, ax: number, ay: number, bx: number, by: number, cx: number, cy: number): boolean => {
+      const c1 = (bx - ax) * (py - ay) - (by - ay) * (px - ax);
+      const c2 = (cx - bx) * (py - by) - (cy - by) * (px - bx);
+      const c3 = (ax - cx) * (py - cy) - (ay - cy) * (px - cx);
+      return c1 >= -1e-6 && c2 >= -1e-6 && c3 >= -1e-6;
+    };
+
+    const featherWidth = 22;
+
+    for (let zi = 0; zi < zones.length; zi++) {
+      const raw = zones[zi];
+      if (!raw || raw.length < 3) continue;
+      const pts: { x: number; y: number }[] = [];
+      for (let i = 0; i < raw.length; i++) {
+        const p = raw[i];
+        const prev = pts[pts.length - 1];
+        if (!prev || Math.hypot(p.x - prev.x, p.y - prev.y) > 0.05) {
+          pts.push({ x: p.x, y: p.y });
+        }
+      }
+      if (pts.length >= 2 && Math.hypot(pts[0].x - pts[pts.length - 1].x, pts[0].y - pts[pts.length - 1].y) <= 0.05) {
+        pts.pop();
+      }
+      if (pts.length < 3) continue;
+
+      let area2 = 0;
+      for (let i = 0, j = pts.length - 1; i < pts.length; j = i++) {
+        area2 += pts[j].x * pts[i].y - pts[i].x * pts[j].y;
+      }
+      if (Math.abs(area2) < 1e-3) continue;
+      if (area2 < 0) pts.reverse();
+
+      // Ear clipping triangulation
+      const indices: number[] = [];
+      for (let i = 0; i < pts.length; i++) indices.push(i);
+      let tris: Array<[number, number, number, number, number, number]> = [];
+      let guard = pts.length * pts.length + 16;
+      while (indices.length > 3 && guard-- > 0) {
+        let clipped = false;
+        const m = indices.length;
+        for (let i = 0; i < m; i++) {
+          const i0 = indices[(i - 1 + m) % m];
+          const i1 = indices[i];
+          const i2 = indices[(i + 1) % m];
+          const a = pts[i0];
+          const b = pts[i1];
+          const c = pts[i2];
+          const cross = (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x);
+          if (cross <= 1e-5) continue;
+          let containsOther = false;
+          for (let j = 0; j < m; j++) {
+            const idx = indices[j];
+            if (idx === i0 || idx === i1 || idx === i2) continue;
+            if (pointInTri(pts[idx].x, pts[idx].y, a.x, a.y, b.x, b.y, c.x, c.y)) {
+              containsOther = true;
+              break;
+            }
+          }
+          if (containsOther) continue;
+          tris.push([a.x, a.y, b.x, b.y, c.x, c.y]);
+          indices.splice(i, 1);
+          clipped = true;
+          break;
+        }
+        if (!clipped) break;
+      }
+      if (indices.length === 3) {
+        const a = pts[indices[0]];
+        const b = pts[indices[1]];
+        const c = pts[indices[2]];
+        tris.push([a.x, a.y, b.x, b.y, c.x, c.y]);
+      }
+
+      // Midpoint subdivision for accurate terrain height sampling & smooth interior feathering
+      for (let pass = 0; pass < 4 && tris.length < 4096; pass++) {
+        let anySplit = false;
+        const nextTris: Array<[number, number, number, number, number, number]> = [];
+        for (let ti = 0; ti < tris.length; ti++) {
+          const [ax, ay, bx, by, cx, cy] = tris[ti];
+          const maxLen = Math.max(
+            Math.hypot(bx - ax, by - ay),
+            Math.hypot(cx - bx, cy - by),
+            Math.hypot(ax - cx, ay - cy),
+          );
+          if (maxLen > 30 && nextTris.length + 4 <= 4096) {
+            const mabx = (ax + bx) * 0.5;
+            const maby = (ay + by) * 0.5;
+            const mbcx = (bx + cx) * 0.5;
+            const mbcy = (by + cy) * 0.5;
+            const mcax = (cx + ax) * 0.5;
+            const mcay = (cy + ay) * 0.5;
+            nextTris.push([ax, ay, mabx, maby, mcax, mcay]);
+            nextTris.push([mabx, maby, bx, by, mbcx, mbcy]);
+            nextTris.push([mcax, mcay, mbcx, mbcy, cx, cy]);
+            nextTris.push([mabx, maby, mbcx, mbcy, mcax, mcay]);
+            anySplit = true;
+          } else {
+            nextTris.push(tris[ti]);
+          }
+        }
+        tris = nextTris;
+        if (!anySplit) break;
+      }
+
+      const pushVert = (wx: number, wy: number) => {
+        const h = sampleHeightAt(landscape, wx, wy);
+        const iso = worldToIso25D(wx, wy, h);
+        const ed = distToPolyEdges(wx, wy, pts);
+        const t = Math.max(0, Math.min(1, ed / featherWidth));
+        const fade = t * t * (3 - 2 * t);
+        verts.push(iso.x, iso.y, fade);
+      };
+
+      for (let ti = 0; ti < tris.length; ti++) {
+        const [ax, ay, bx, by, cx, cy] = tris[ti];
+        pushVert(ax, ay);
+        pushVert(bx, by);
+        pushVert(cx, cy);
+      }
+    }
+
+    this.forestPolyVertexCount = (verts.length / 3) | 0;
+    gl.bindBuffer(gl.ARRAY_BUFFER, this.forestPolyVbo);
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(verts), gl.STATIC_DRAW);
+    this.forestPolyVersion++;
+    this.lastLightStateKey = '';
+    this.lightCacheHash = 0;
+  }
+
   private rebakeGi(landscape: ContinuousLandscape, light: { sunAzimuth: number; sunElevation: number }) {
     const gl = this.gl;
     const hs = landscape.heightSize;
@@ -3305,6 +3671,7 @@ export class WebGL25DRenderer {
   public uploadLandscape(landscape: ContinuousLandscape) {
     this.currentLandscape = landscape;
     this.updateCanopyAO(landscape);
+    this.buildForestZoneMesh(landscape);
     this.rebakeGi(landscape, { sunAzimuth: 307, sunElevation: 24 });
     const gl = this.gl;
     this.worldSize = landscape.worldSize;
@@ -3888,10 +4255,20 @@ export class WebGL25DRenderer {
     gl.bindTexture(gl.TEXTURE_2D, this.atlasTex);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, minF);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, magF);
+    if (this.shadowAtlasTex) {
+      gl.bindTexture(gl.TEXTURE_2D, this.shadowAtlasTex);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, minF);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, magF);
+    }
     for (let i = 0; i < this.extraAtlases.length; i++) {
       gl.bindTexture(gl.TEXTURE_2D, this.extraAtlases[i].atlasTex);
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, minF);
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, magF);
+      if (this.extraAtlases[i].shadowAtlasTex) {
+        gl.bindTexture(gl.TEXTURE_2D, this.extraAtlases[i].shadowAtlasTex);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, minF);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, magF);
+      }
     }
     // Blit terrain low-res juga ikut filter ini: Pixelated = NEAREST (blok tegas).
     gl.bindTexture(gl.TEXTURE_2D, this.terrainColorTex);
@@ -4089,7 +4466,9 @@ export class WebGL25DRenderer {
         this.spriteData[base + 11] = s.tintA;
         this.spriteData[base + 12] = s.emissive;
         this.spriteData[base + 13] = s.depth ?? s.sortY;
-        this.spriteData[base + 14] = s.floor ? -1.0 : s.xray ? 1.0 : 0.0;
+        this.spriteData[base + 14] = s.forestBottomAlpha !== undefined
+          ? -2.0 - Math.max(0, Math.min(0.5, s.forestBottomAlpha))
+          : s.floor ? -1.0 : s.xray ? 1.0 : 0.0;
         this.spriteData[base + 15] = s.receiveShadowLight ? (s.shadowLightR ?? 1) : 1;
         this.spriteData[base + 16] = s.receiveShadowLight ? (s.shadowLightG ?? 1) : 1;
         this.spriteData[base + 17] = s.receiveShadowLight ? (s.shadowLightB ?? 1) : 1;
@@ -4141,7 +4520,9 @@ export class WebGL25DRenderer {
           this.spriteData[base + 11] = s.tintA;
           this.spriteData[base + 12] = 0;
           this.spriteData[base + 13] = s.depth ?? s.sortY;
-          this.spriteData[base + 14] = s.floor ? -1.0 : s.xray ? 1.0 : 0.0;
+          this.spriteData[base + 14] = s.forestBottomAlpha !== undefined
+          ? -2.0 - Math.max(0, Math.min(0.5, s.forestBottomAlpha))
+          : s.floor ? -1.0 : s.xray ? 1.0 : 0.0;
           this.spriteData[base + 15] = 1;
           this.spriteData[base + 16] = 1;
           this.spriteData[base + 17] = 1;
@@ -4160,15 +4541,18 @@ export class WebGL25DRenderer {
       for (let bi = 0; bi < batchSlots.length; bi++) {
         const slotIdx = batchSlots[bi];
         let atlasTex = this.atlasTex;
+        let shadowTex: WebGLTexture | null = this.shadowAtlasTex;
         let shadowV2 = this.hasHeightEncodedShadows;
         if (slotIdx > 0 && slotIdx <= this.extraAtlases.length) {
           const extra = this.extraAtlases[slotIdx - 1];
           atlasTex = extra.atlasTex;
+          shadowTex = extra.shadowAtlasTex ?? null;
           shadowV2 = extra.hasHeightEncodedShadows;
         }
         gl.activeTexture(gl.TEXTURE0);
-        gl.bindTexture(gl.TEXTURE_2D, atlasTex);
+        gl.bindTexture(gl.TEXTURE_2D, shadowTex ?? atlasTex);
         gl.uniform1f(this.uLoc(this.shadowProg, 'uShadowDataV2'), shadowV2 ? 1.0 : 0.0);
+        gl.uniform1f(this.uLoc(this.shadowProg, 'uShadowAtlasR8'), shadowTex ? 1.0 : 0.0);
         bindSpriteInstanceOffset(batchFirsts[bi]);
         gl.drawArraysInstanced(gl.TRIANGLES, 0, 6, batchCounts[bi]);
       }
@@ -4178,10 +4562,12 @@ export class WebGL25DRenderer {
     // Sort main sprites once up front (O(N) zero-GC radix sort)
     this.radixSortSprites(sprites);
 
-    // Phase 0: Pre-render ground shadows into QUARTER-RES Light Buffer (lightTex only) using gl.MIN
-    // 4x fewer pixels written vs half-res with identical soft LINEAR-filtered contact shadows!
-    const lightW = Math.max(1, viewportW >> 2);
-    const lightH = Math.max(1, viewportH >> 2);
+    // Phase 0: Pre-render ground shadows into FULL-RES Light Buffer (lightTex) using gl.MIN
+    // Full-res preserves 1:1 ppvShadow=1 atlas sharpness; quarter-res lightSampleFbo is used only for unit readback.
+    const lightW = Math.max(1, viewportW);
+    const lightH = Math.max(1, viewportH);
+    const sampleW = Math.max(1, viewportW >> 2);
+    const sampleH = Math.max(1, viewportH >> 2);
     const hasSepShadows = shadows.length > 0;
     const shadowSrcList = hasSepShadows ? shadows : sprites;
     const maxAtlasSlot = this.extraAtlases.length;
@@ -4224,14 +4610,15 @@ export class WebGL25DRenderer {
       return this.atlasGroupPool;
     };
 
-    if (this.lightW !== lightW || this.lightH !== lightH) {
-      this.ensureLightFbo(lightW, lightH);
+    if (this.lightW !== lightW || this.lightH !== lightH || this.lightSampleW !== sampleW || this.lightSampleH !== sampleH) {
+      this.ensureLightFbo(lightW, lightH, sampleW, sampleH);
       this.lightCacheHash = 0;
       this.lastLightStateKey = '';
     }
     // O(1) camera/light check first: skip the 16k-op per-shadow hash whenever camera or lighting moved!
     const shadowListLimit = Math.min(shadowSrcList.length, MAX_INSTANCES);
-    const lightStateKey = `${lightW},${lightH},${hasSepShadows ? 1 : 0},${Math.round(camX * 64)},${Math.round(camY * 64)},${Math.round(zoom * 1024)},${viewportW},${viewportH},${Math.round(shadowStrength * 256)},${Math.round(shadowColor[0] * 256)},${Math.round(shadowColor[1] * 256)},${Math.round(shadowColor[2] * 256)},${shadowListLimit}`;
+    const hasForestPoly = this.forestPolyVertexCount > 0 && this.forestShadowAmt > 0.005;
+    const lightStateKey = `${lightW},${lightH},${hasSepShadows ? 1 : 0},${Math.round(camX * 64)},${Math.round(camY * 64)},${Math.round(zoom * 1024)},${viewportW},${viewportH},${Math.round(shadowStrength * 256)},${Math.round(shadowColor[0] * 256)},${Math.round(shadowColor[1] * 256)},${Math.round(shadowColor[2] * 256)},${shadowListLimit},${this.forestPolyVersion},${Math.round(this.forestShadowAmt * 256)}`;
     let lightDirty = true;
     if (lightStateKey === this.lastLightStateKey) {
       let lightHash = (2166136261 ^ shadowListLimit) >>> 0;
@@ -4257,45 +4644,65 @@ export class WebGL25DRenderer {
       gl.clearColor(1.0, 1.0, 1.0, 1.0);
       gl.clear(gl.COLOR_BUFFER_BIT);
 
-      if (shadowSrcList.length > 0) {
+      if (shadowSrcList.length > 0 || hasForestPoly) {
         gl.enable(gl.BLEND);
         gl.blendEquation(gl.MIN);
         gl.blendFunc(gl.ONE, gl.ONE);
-        gl.bindVertexArray(this.shadowVao);
-        gl.useProgram(this.shadowProg);
-        gl.uniform1i(this.uLoc(this.shadowProg, 'uAtlasTex'), 0);
-        gl.uniform2f(this.uLoc(this.shadowProg, 'uViewport'), viewportW, viewportH);
-        gl.uniform1f(this.uLoc(this.shadowProg, 'uDepthMax'), depthMax);
-        gl.uniform1i(this.uLoc(this.shadowProg, 'uPassMode'), hasSepShadows ? 0 : 2);
-        gl.uniform1f(this.uLoc(this.shadowProg, 'uShadowStrength'), shadowStrength);
-        gl.uniform3fv(this.uLoc(this.shadowProg, 'uShadowColor'), shadowColor);
-        const shadowGroups = collectAtlasGroups(shadowSrcList, maxAtlasSlot);
 
-        // Phase 0a: bayangan statis (bangunan/pohon) dulu.
-        packAndDrawShadows(shadowGroups, false);
-
-        // Catat lightmap tanpa ground shadow unit untuk sampel kegelapan per unit.
-        if (!this.lightSampleBuf || this.lightSampleBuf.length !== lightW * lightH * 4) {
-          this.lightSampleBuf = new Uint8Array(lightW * lightH * 4);
+        // Phase 0a-1: area poligon hutan di lightmap (kegelapan disamakan dengan sampel ground shadow pohon).
+        if (hasForestPoly) {
+          gl.bindVertexArray(this.forestPolyVao);
+          gl.useProgram(this.forestShadowProg);
+          gl.uniform2f(this.uLoc(this.forestShadowProg, 'uCam'), camX, camY);
+          gl.uniform1f(this.uLoc(this.forestShadowProg, 'uZoom'), zoom);
+          gl.uniform2f(this.uLoc(this.forestShadowProg, 'uViewport'), viewportW, viewportH);
+          gl.uniform1f(this.uLoc(this.forestShadowProg, 'uForestShadowAmt'), this.forestShadowAmt);
+          gl.uniform1f(this.uLoc(this.forestShadowProg, 'uShadowStrength'), shadowStrength);
+          gl.uniform3fv(this.uLoc(this.forestShadowProg, 'uShadowColor'), shadowColor);
+          gl.drawArrays(gl.TRIANGLES, 0, this.forestPolyVertexCount);
         }
-        gl.readPixels(0, 0, lightW, lightH, gl.RGBA, gl.UNSIGNED_BYTE, this.lightSampleBuf);
-        this.lightSampleW = lightW;
-        this.lightSampleH = lightH;
+
+        let shadowGroups: Array<{ slotIdx: number; list: SpriteDrawItem[] }> | null = null;
+        if (shadowSrcList.length > 0) {
+          gl.bindVertexArray(this.shadowVao);
+          gl.useProgram(this.shadowProg);
+          gl.uniform1i(this.uLoc(this.shadowProg, 'uAtlasTex'), 0);
+          gl.uniform2f(this.uLoc(this.shadowProg, 'uViewport'), viewportW, viewportH);
+          gl.uniform1f(this.uLoc(this.shadowProg, 'uDepthMax'), depthMax);
+          gl.uniform1i(this.uLoc(this.shadowProg, 'uPassMode'), hasSepShadows ? 0 : 2);
+          gl.uniform1f(this.uLoc(this.shadowProg, 'uShadowStrength'), shadowStrength);
+          gl.uniform3fv(this.uLoc(this.shadowProg, 'uShadowColor'), shadowColor);
+          shadowGroups = collectAtlasGroups(shadowSrcList, maxAtlasSlot);
+
+          // Phase 0a-2: bayangan statis (bangunan/pohon) dulu.
+          packAndDrawShadows(shadowGroups, false);
+        }
+
+        // Catat lightmap kuartal-res tanpa ground shadow unit untuk sampel kegelapan per unit.
+        if (!this.lightSampleBuf || this.lightSampleBuf.length !== sampleW * sampleH * 4) {
+          this.lightSampleBuf = new Uint8Array(sampleW * sampleH * 4);
+        }
+        gl.bindFramebuffer(gl.READ_FRAMEBUFFER, this.lightFbo);
+        gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, this.lightSampleFbo);
+        gl.blitFramebuffer(0, 0, lightW, lightH, 0, 0, sampleW, sampleH, gl.COLOR_BUFFER_BIT, gl.LINEAR);
+        gl.bindFramebuffer(gl.READ_FRAMEBUFFER, this.lightSampleFbo);
+        gl.readPixels(0, 0, sampleW, sampleH, gl.RGBA, gl.UNSIGNED_BYTE, this.lightSampleBuf);
+        gl.bindFramebuffer(gl.FRAMEBUFFER, this.lightFbo);
 
         // Phase 0b: ground shadow unit (pasukan, siege, warga, props kecil) ditulis
         // SETELAH sampel dicatat, supaya unit tidak menggelapkan dirinya sendiri.
-        packAndDrawShadows(shadowGroups, true);
+        if (shadowGroups) {
+          packAndDrawShadows(shadowGroups, true);
+        }
 
         gl.blendEquation(gl.FUNC_ADD);
         gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
       } else {
         this.lightSampleBuf = null;
-        this.lightSampleW = 0;
-        this.lightSampleH = 0;
       }
     }
     // Terapkan kegelapan tercatat ke sprite (3 titik per unit dari lightmap).
-    this.applyShadowLightSamples(sprites, lightW, lightH, viewportW, viewportH, camX, camY, zoom);
+    this.applyShadowLightSamples(sprites, sampleW, sampleH, viewportW, viewportH, camX, camY, zoom);
 
     // Selalu render seluruh scene ke FBO agar brightness + ACES bisa diterapkan global di pass akhir.
     this.ensureSceneFbo(viewportW, viewportH);
@@ -4580,7 +4987,8 @@ export class WebGL25DRenderer {
     // z = muka air + offset kecil supaya menang (forge3D style).
     if (this.waterPolygonVisible && this.waterFillVertexCount > 0 && this.waterFillProg) {
       gl.enable(gl.BLEND);
-      gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+      // RGB: Porter-Duff Over; Alpha: turunkan alpha agar danau memicu pass SSR (< 0.88) di POST_FS
+      gl.blendFuncSeparate(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA, gl.ZERO, gl.ONE_MINUS_SRC_ALPHA);
       gl.useProgram(this.waterFillProg);
       gl.uniform2f(this.uLoc(this.waterFillProg, 'uCam'), camX, camY);
       gl.uniform2f(this.uLoc(this.waterFillProg, 'uViewport'), viewportW, viewportH);
@@ -4638,6 +5046,7 @@ export class WebGL25DRenderer {
       gl.bindVertexArray(this.waterFillVao);
       gl.drawArrays(gl.TRIANGLES, 0, this.waterFillVertexCount);
       gl.bindVertexArray(null);
+      gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
     }
 
     // Air terjun di sungai yang menurun (port terrainv3.html): dirender SETELAH
@@ -5121,11 +5530,13 @@ export class WebGL25DRenderer {
     gl.deleteBuffer(this.quadBuf);
     gl.deleteBuffer(this.spriteInstanceBuf);
     gl.deleteBuffer(this.shadowInstanceBuf);
+    gl.deleteBuffer(this.forestPolyVbo);
     gl.deleteBuffer(this.particleInstanceBuf);
     gl.deleteBuffer(this.lineBuf);
     gl.deleteVertexArray(this.terrainVao);
     gl.deleteVertexArray(this.spriteVao);
     gl.deleteVertexArray(this.shadowVao);
+    gl.deleteVertexArray(this.forestPolyVao);
     gl.deleteVertexArray(this.particleVao);
     gl.deleteVertexArray(this.lineVao);
     gl.deleteVertexArray(this.postVao);
@@ -5133,16 +5544,23 @@ export class WebGL25DRenderer {
     gl.deleteTexture(this.trailTex);
     gl.deleteTexture(this.fogTex);
     gl.deleteTexture(this.atlasTex);
+    if (this.shadowAtlasTex) gl.deleteTexture(this.shadowAtlasTex);
+    for (const extra of this.extraAtlases) {
+      gl.deleteTexture(extra.atlasTex);
+      if (extra.shadowAtlasTex) gl.deleteTexture(extra.shadowAtlasTex);
+    }
     gl.deleteTexture(this.sceneColorTex);
     gl.deleteTexture(this.sceneDepthTex);
     gl.deleteTexture(this.terrainColorTex);
     gl.deleteTexture(this.lightTex);
+    gl.deleteTexture(this.lightSampleTex);
     gl.deleteTexture(this.giTex);
     gl.deleteTexture(this.smoothBedTex);
     gl.deleteTexture(this.noiseTex);
     gl.deleteTexture(this.cloudTex);
     gl.deleteFramebuffer(this.sceneFbo);
     gl.deleteFramebuffer(this.lightFbo);
+    gl.deleteFramebuffer(this.lightSampleFbo);
     gl.deleteFramebuffer(this.terrainFbo);
     gl.deleteFramebuffer(this.cloudFbo);
     gl.deleteProgram(this.terrainProg);
@@ -5151,6 +5569,7 @@ export class WebGL25DRenderer {
     gl.deleteProgram(this.spriteFlatProg);
     gl.deleteProgram(this.ssrTagProg);
     gl.deleteProgram(this.shadowProg);
+    gl.deleteProgram(this.forestShadowProg);
     gl.deleteProgram(this.particleProg);
     gl.deleteProgram(this.lineProg);
     gl.deleteProgram(this.postProg);

@@ -708,10 +708,16 @@ function buildBakeExpression(themeId) {
       },
     );
     const webpDataUrl = out.canvas.toDataURL('image/webp', 0.9);
+    const shadowWebpDataUrl = out.shadowCanvas ? out.shadowCanvas.toDataURL('image/webp', 0.9) : null;
     const putRes = await fetch('/api/voxel-themes/' + encodeURIComponent(themeId) + '/atlas', {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ manifest: out.manifest, webpDataUrl, activate: false }),
+      body: JSON.stringify({
+        manifest: out.manifest,
+        webpDataUrl,
+        ...(shadowWebpDataUrl ? { shadowWebpDataUrl } : {}),
+        activate: false,
+      }),
     });
     const putText = await putRes.text();
     if (!putRes.ok) throw new Error('PUT atlas gagal ' + putRes.status + ': ' + putText);
@@ -728,7 +734,9 @@ function buildBakeExpression(themeId) {
       rectCount: keys.length,
       faunaRectCount: keys.filter((k) => k.includes('fauna_')).length,
       bytes: putJson.bytes || 0,
+      shadowBytes: putJson.shadowBytes || 0,
       webpBytes: Math.round((webpDataUrl.length * 3) / 4),
+      shadowWebpBytes: shadowWebpDataUrl ? Math.round((shadowWebpDataUrl.length * 3) / 4) : 0,
     };
   })()`;
 }

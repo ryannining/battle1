@@ -655,8 +655,11 @@ export function samplePTAnimTracks(
   const clip = char.animations?.[animName];
   if (!clip) return out;
   const duration = Math.max(0.01, clip.duration || 1);
-  let ratio = timeSec / duration;
-  ratio = clip.loop ? ((ratio % 1) + 1) % 1 : clampNum(ratio, 0, 1);
+  const rawRatio = timeSec / duration;
+  const hasEndKf = clip.loop && Object.values(clip.tracks || {}).some((keys) => Array.isArray(keys) && keys.some((k) => k[0] >= 1 - 1e-5));
+  const ratio = clip.loop
+    ? (hasEndKf && Math.abs(rawRatio - 1) <= 1e-6 ? 1 : ((rawRatio % 1) + 1) % 1)
+    : clampNum(rawRatio, 0, 1);
   for (const partName of Object.keys(clip.tracks || {})) {
     const track = clip.tracks[partName] as VoxelKeyframe[] | undefined;
     if (!track || !track.length) continue;
