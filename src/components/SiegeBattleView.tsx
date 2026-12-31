@@ -2857,7 +2857,7 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
               }}
               className="flex items-center justify-between px-2 py-1 text-[10px] rounded-sm bg-[#241B12] hover:bg-[#312519] border border-[#4B3923] text-[#E9DEC7]"
             >
-              <span>{lang === 'id' ? 'Shader Rumput' : 'Grass Shader'}</span>
+              <span>{lang === 'id' ? 'Shader Awan' : 'Cloud Shader'}</span>
               <span className={grassShader ? 'text-emerald-400 font-bold' : 'text-[#8C7B65]'}>
                 {grassShader ? 'ON' : 'OFF'}
               </span>

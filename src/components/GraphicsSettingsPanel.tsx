@@ -216,7 +216,7 @@ export const GraphicsSettingsPanel: React.FC<GraphicsSettingsPanelProps> = ({
 
       <div className="flex items-center justify-between">
         <span className="text-[11px] font-bold text-[#D6C5AA]">
-          {isId ? 'Shader Rumput' : 'Grass Shader'}
+          {isId ? 'Shader Awan' : 'Cloud Shader'}
         </span>
         <button
           type="button"

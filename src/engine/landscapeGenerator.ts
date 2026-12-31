@@ -883,10 +883,8 @@ export function buildContinuousLandscape(
       let waterMask = 0;
       let roadMask = 0;
       let trenchMask = 0;
-      let grassMask = Math.max(0, Math.min(255, Math.round(smoothNoise(wx * 0.025 + 9, wy * 0.025, gen.seed) * 255)));
-      if (forestZones.length > 0 && forestZones.some((fz) => pointInPolygon(wx, wy, fz))) {
-        grassMask = 255;
-      }
+      // grassMask (kanal A) dihitung di pass terpisah SETELAH danau/sungai/hutan
+      // diketahui, supaya rumput & tanah mengikuti kondisi lahan, bukan acak.
 
       const roadFactor = roadGrid.influenceAt(wx, wy);
       if (roadFactor > 0) {
@@ -980,7 +978,119 @@ export function buildContinuousLandscape(
       terrainMasks[idx * 4 + 0] = waterMask;
       terrainMasks[idx * 4 + 1] = roadMask;
       terrainMasks[idx * 4 + 2] = trenchMask;
-      terrainMasks[idx * 4 + 3] = grassMask;
+    }
+  }
+
+  // Warna rumput & tanah (kanal A terrainMasks) dihitung SETELAH tinggi akhir
+  // (danau/sungai) dan hutan diketahui: dekat air & hutan lebih subur (rumput),
+  // lereng curam & tanah tinggi lebih kering (tanah terbuka). Noise cuma variasi.
+  {
+    const cellW = worldSize / Math.max(1, heightSize - 1);
+    const cellD = cellW * Math.SQRT2;
+    const nCells = heightSize * heightSize;
+    const INF_D = 1e9;
+    const waterDist = new Float32Array(nCells);
+    for (let i = 0; i < nCells; i++) {
+      const isWater = heightmap[i] < gen.waterLevel || terrainMasks[i * 4] > 24;
+      waterDist[i] = isWater ? 0 : INF_D;
+    }
+    // Distance transform chamfer 2-pass: jarak (unit world) ke air terdekat.
+    for (let iy = 0; iy < heightSize; iy++) {
+      for (let ix = 0; ix < heightSize; ix++) {
+        const i = iy * heightSize + ix;
+        let d = waterDist[i];
+        if (ix > 0) d = Math.min(d, waterDist[i - 1] + cellW);
+        if (iy > 0) {
+          d = Math.min(d, waterDist[i - heightSize] + cellW);
+          if (ix > 0) d = Math.min(d, waterDist[i - heightSize - 1] + cellD);
+          if (ix < heightSize - 1) d = Math.min(d, waterDist[i - heightSize + 1] + cellD);
+        }
+        waterDist[i] = d;
+      }
+    }
+    for (let iy = heightSize - 1; iy >= 0; iy--) {
+      for (let ix = heightSize - 1; ix >= 0; ix--) {
+        const i = iy * heightSize + ix;
+        let d = waterDist[i];
+        if (ix < heightSize - 1) d = Math.min(d, waterDist[i + 1] + cellW);
+        if (iy < heightSize - 1) {
+          d = Math.min(d, waterDist[i + heightSize] + cellW);
+          if (ix < heightSize - 1) d = Math.min(d, waterDist[i + heightSize + 1] + cellD);
+          if (ix > 0) d = Math.min(d, waterDist[i + heightSize - 1] + cellD);
+        }
+        waterDist[i] = d;
+      }
+    }
+    // Bounding box zona hutan untuk query jarak cepat.
+    const forestBoxes = forestZones
+      .filter((poly) => poly.length >= 3)
+      .map((poly) => {
+        let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+        for (const p of poly) {
+          if (p.x < minX) minX = p.x;
+          if (p.y < minY) minY = p.y;
+          if (p.x > maxX) maxX = p.x;
+          if (p.y > maxY) maxY = p.y;
+        }
+        return { poly, minX, minY, maxX, maxY };
+      });
+    const forestFringe = 42;
+    const forestProxAt = (wx: number, wy: number): number => {
+      let best = 0;
+      for (const fz of forestBoxes) {
+        if (wx < fz.minX - forestFringe || wx > fz.maxX + forestFringe || wy < fz.minY - forestFringe || wy > fz.maxY + forestFringe) continue;
+        if (pointInPolygon(wx, wy, fz.poly)) return 1;
+        let minD2 = forestFringe * forestFringe;
+        const poly = fz.poly;
+        for (let i = 0; i < poly.length; i++) {
+          const a = poly[i];
+          const b = poly[(i + 1) % poly.length];
+          const dx = b.x - a.x;
+          const dy = b.y - a.y;
+          const len2 = dx * dx + dy * dy;
+          const t = len2 > 1e-6 ? Math.max(0, Math.min(1, ((wx - a.x) * dx + (wy - a.y) * dy) / len2)) : 0;
+          const ex = a.x + dx * t - wx;
+          const ey = a.y + dy * t - wy;
+          const d2 = ex * ex + ey * ey;
+          if (d2 < minD2) minD2 = d2;
+        }
+        if (minD2 < forestFringe * forestFringe) {
+          const prox = 1 - Math.sqrt(minD2) / forestFringe;
+          if (prox > best) best = prox;
+        }
+      }
+      return best;
+    };
+    const hAt = (ix: number, iy: number): number => {
+      const cx = Math.max(0, Math.min(heightSize - 1, ix));
+      const cy = Math.max(0, Math.min(heightSize - 1, iy));
+      return heightmap[cy * heightSize + cx];
+    };
+    for (let iy = 0; iy < heightSize; iy++) {
+      const wy = (iy / (heightSize - 1)) * worldSize;
+      for (let ix = 0; ix < heightSize; ix++) {
+        const wx = (ix / (heightSize - 1)) * worldSize;
+        const idx = iy * heightSize + ix;
+        const patch = smoothNoise(wx * 0.011 + 3.7, wy * 0.011 + 1.3, gen.seed + 301);
+        const micro = smoothNoise(wx * 0.042 + 7.1, wy * 0.042 + 5.9, gen.seed + 409);
+        let v = 0.30 + patch * 0.34 + micro * 0.12;
+        // Dekat air (danau/sungai): tanah lembap -> rumput lebih subur.
+        const wDist = waterDist[idx];
+        const moist = 1 - Math.max(0, Math.min(1, (wDist - 6) / 52));
+        v += moist * moist * 0.32;
+        // Di dalam / dekat hutan: rumput lebat.
+        v += forestProxAt(wx, wy) * 0.30;
+        // Lereng curam: tanah terbuka.
+        const dxH = (hAt(ix + 1, iy) - hAt(ix - 1, iy)) / (2 * cellW);
+        const dyH = (hAt(ix, iy + 1) - hAt(ix, iy - 1)) / (2 * cellW);
+        const steep = Math.max(0, Math.min(1, (Math.hypot(dxH, dyH) - 0.28) / 0.55));
+        v -= steep * 0.42;
+        // Tanah tinggi lebih kering.
+        const dry = Math.max(0, Math.min(1, (heightmap[idx] - gen.waterLevel - 10) / 14));
+        v -= dry * 0.16;
+        const gm = Math.max(0, Math.min(1, v));
+        terrainMasks[idx * 4 + 3] = Math.round(gm * 255);
+      }
     }
   }
   report(0.5);

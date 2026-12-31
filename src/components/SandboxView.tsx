@@ -3470,7 +3470,7 @@ export const SandboxView: React.FC<{ onBack?: () => void }> = ({ onBack }) => {
               <span>Detail Noise</span><span className={terrainDetail ? 'text-emerald-400 font-bold' : 'text-[#8C7B65]'}>{terrainDetail ? 'ON' : 'OFF'}</span>
             </button>
             <button onClick={() => setGrassShader((v) => !v)} className="flex justify-between px-2 py-1 rounded-sm bg-[#241B12] border border-[#4B3923]">
-              <span>Shader Rumput</span><span className={grassShader ? 'text-emerald-400 font-bold' : 'text-[#8C7B65]'}>{grassShader ? 'ON' : 'OFF'}</span>
+              <span>Shader Awan</span><span className={grassShader ? 'text-emerald-400 font-bold' : 'text-[#8C7B65]'}>{grassShader ? 'ON' : 'OFF'}</span>
             </button>
             <button onClick={() => setCinematicGfx((v) => !v)} className="flex justify-between px-2 py-1 rounded-sm bg-[#241B12] border border-[#4B3923]">
               <span>Shake/Vignette</span><span className={cinematicGfx ? 'text-emerald-400 font-bold' : 'text-[#8C7B65]'}>{cinematicGfx ? 'ON' : 'OFF'}</span>
