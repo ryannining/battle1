@@ -1,0 +1,810 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>R3Kingdom — Renderer Map Battle2 (dummy)</title>
+<!--
+  r3k-render.html — DUMMY renderer untuk map JSON R3Kingdom (crop -> Battle2).
+  Dibuat dari terrainv3.html (battle2/public/terrainv3.html) — generator dan
+  renderer yang SAMA PERSIS dengan game, tanpa salinan kode engine:
+  - Landscape : /src/engine/landscapeGenerator.ts (buildContinuousLandscape)
+  - Renderer  : /src/engine/webgl25d.ts (WebGL25DRenderer)
+  - Atlas tema: /src/lib/themeCache.ts (loadCachedSpriteAtlas — atlas tema game)
+  - Palet     : /src/lib/voxelThemes.ts (terrainPalette + bakeSettings tema)
+  - SandboxView (yang ditanya Ryan — sumber layar Sandbox di game):
+    battle2/src/components/SandboxView.tsx — Sandbox sudah merge ke Battle2
+    sebagai layar SANDBOX (?screen=sandbox), bukan folder terpisah lagi.
+  Cara pakai: buka http://100.88.150.87:3000/r3k-render.html (dev server :3000),
+  lalu "Buka File JSON" dan pilih file r3k_*.json yang diunduh dari prototype
+  peta benua (:8322). Atau klik "Muat Demo" untuk peta contoh tanpa file.
+  Map JSON dibaca apa adanya: heightmap + splines (jalan/sungai/hutan/sawah)
+  + placedStructures (istana/gerbang/menara/camp) + terrainGen + spawns.
+  Yang TIDAK dirender di dummy ini: unit/pasukan, ekonomi, dan logika
+  camp-only (r3k.attacker) — itu kerja engine berikutnya, bukan renderer.
+-->
+<style>
+  :root {
+    --bg: #0f1217; --panel: #151922; --panel2: #11151d; --border: #252b38;
+    --text: #e8eaee; --muted: #8b95a8; --gold: #d9a441; --gold2: #f3cb74;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; background: var(--bg); color: var(--text); font: 12px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; overflow: hidden; }
+  .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-variant-numeric: tabular-nums; }
+  .app { display: flex; flex-direction: column; height: 100vh; }
+  header { height: 48px; flex-shrink: 0; display: flex; align-items: center; justify-content: space-between; padding: 0 14px; background: #131720; border-bottom: 1px solid var(--border); gap: 12px; }
+  .brand { display: flex; align-items: center; gap: 8px; font-weight: 700; font-size: 13px; white-space: nowrap; color: var(--gold2); }
+  .brand-tag { color: var(--muted); font-weight: 400; font-size: 12px; }
+  .hdr-actions { display: flex; align-items: center; gap: 8px; }
+  button, select, input { font: inherit; color: inherit; }
+  select { background: #0c0e13; border: 1px solid var(--border); border-radius: 5px; padding: 4px 7px; font-size: 11px; outline: none; min-width: 0; }
+  .btn { padding: 6px 11px; border-radius: 6px; border: 1px solid #303749; background: #191e2a; color: var(--text); cursor: pointer; font-weight: 500; white-space: nowrap; }
+  .btn:hover { border-color: rgba(217,164,65,0.6); color: var(--gold2); }
+  .btn-gold { background: var(--gold); border-color: var(--gold); color: #141008; font-weight: 700; }
+  .btn-gold:hover { background: #e6b450; color: #141008; }
+  .btn-sm { padding: 4px 8px; font-size: 11px; }
+  .main { flex: 1; min-height: 0; display: flex; overflow: hidden; position: relative; }
+  aside { width: 296px; flex-shrink: 0; background: var(--panel); border-right: 1px solid var(--border); overflow-y: auto; padding: 12px; display: flex; flex-direction: column; gap: 11px; }
+  aside.hidden { display: none; }
+  .sec-title { font-size: 10px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.08em; color: var(--muted); margin: 0 0 6px; display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+  .sep { border-top: 1px solid #222734; }
+  .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
+  .grid4 { display: grid; grid-template-columns: repeat(4, 1fr); gap: 4px; }
+  .seg { padding: 5px 4px; border-radius: 5px; border: 1px solid var(--border); background: var(--panel2); color: #a7b0c2; cursor: pointer; text-align: center; font-size: 11px; white-space: nowrap; }
+  .seg.on { background: rgba(217,164,65,0.16); border-color: rgba(217,164,65,0.55); color: var(--gold2); font-weight: 600; }
+  .ctl { display: flex; flex-direction: column; gap: 3px; margin-bottom: 6px; }
+  .ctl-top { display: flex; justify-content: space-between; font-size: 11px; color: #b5bdd0; gap: 6px; }
+  .ctl-top .val { color: var(--gold2); white-space: nowrap; }
+  input[type=range] { width: 100%; accent-color: var(--gold); cursor: pointer; margin: 0; }
+  label.chk { display: flex; align-items: center; justify-content: space-between; gap: 8px; color: #b5bdd0; cursor: pointer; font-size: 11.5px; margin-bottom: 5px; }
+  label.chk input { accent-color: var(--gold); }
+  input[type=text] { background: #0c0e13; border: 1px solid var(--border); border-radius: 5px; padding: 4px 7px; font-size: 11px; outline: none; min-width: 0; }
+  .stage { flex: 1; min-width: 0; position: relative; background: #0d1118; overflow: hidden; cursor: grab; touch-action: none; }
+  .stage.dragging { cursor: grabbing; }
+  #viewCv { width: 100%; height: 100%; display: block; image-rendering: pixelated; image-rendering: crisp-edges; }
+  .stage-hud { position: absolute; left: 12px; top: 10px; display: flex; flex-wrap: wrap; gap: 8px; pointer-events: none; font-size: 11px; color: #dbe2f0; background: rgba(15,18,23,0.78); padding: 5px 10px; border-radius: 6px; border: 1px solid rgba(255,255,255,0.08); }
+  .stage-fps { position: absolute; right: 12px; top: 10px; pointer-events: none; background: rgba(15,18,23,0.84); border: 1px solid rgba(255,255,255,0.1); border-radius: 6px; padding: 6px 9px; width: 144px; }
+  .stage-fps-top { display: flex; justify-content: space-between; align-items: baseline; margin-bottom: 3px; font-size: 11px; }
+  .stage-foot { position: absolute; left: 12px; right: 12px; bottom: 10px; display: flex; justify-content: space-between; align-items: center; gap: 8px; pointer-events: none; font-size: 11px; }
+  .foot-card { background: rgba(15,18,23,0.82); border: 1px solid rgba(255,255,255,0.08); border-radius: 6px; padding: 4px 10px; color: #b6c0d4; pointer-events: auto; display: flex; align-items: center; gap: 8px; }
+  .notice { border-radius: 5px; padding: 5px 8px; font-size: 10.5px; border: 1px solid #2e4c40; background: #1b2622; color: #b6e6cf; word-break: break-word; }
+</style>
+</head>
+<body>
+<div class="app">
+  <header>
+    <div class="brand">
+      <span>R3Kingdom · Renderer Map Battle2</span>
+      <span class="brand-tag">· dummy · Engine Game (:3000) · Atlas Tema · Sandbox: src/components/SandboxView.tsx</span>
+    </div>
+    <div class="hdr-actions">
+      <button class="btn" id="togglePanelBtn">Panel Kontrol</button>
+      <button class="btn" id="saveJsonBtn">Simpan JSON</button>
+      <button class="btn" id="loadJsonBtn">Buka File JSON (r3k_*.json)</button>
+      <input type="file" id="loadJsonInput" accept=".json,application/json" style="display:none">
+      <button class="btn btn-gold" id="pngBtn">Unduh PNG</button>
+    </div>
+  </header>
+  <div class="main">
+    <aside id="leftPanel">
+      <div>
+        <div class="sec-title"><span>Tema &amp; Atlas Game</span></div>
+        <select id="themeSelect" style="width:100%"></select>
+        <div class="notice" id="themeStatus" style="margin-top:7px">Memuat tema…</div>
+      </div>
+
+      <div class="sep"></div>
+      <div>
+        <div class="sec-title"><span>Map R3K (crop &rarr; Battle2)</span></div>
+        <div class="notice" id="mapInfo">Belum ada map. Klik "Muat Demo" atau "Buka File JSON" dan pilih file r3k_*.json dari prototype peta benua (:8322).</div>
+        <div class="grid2" style="margin-top:7px">
+          <button class="btn btn-gold" id="demoBtn">Muat Demo</button>
+          <button class="btn" id="openFileBtn">Buka File JSON</button>
+        </div>
+        <div class="grid2" style="margin-top:6px">
+          <button class="btn" id="saveMapBtn">Simpan Map JSON</button>
+          <button class="btn" id="resetBtn">Reset Map</button>
+          <button class="btn" id="fitBtn">Fit Peta</button>
+        </div>
+        <div class="notice" id="genStatus" style="margin-top:7px">Memuat…</div>
+      </div>
+
+      <div class="sep"></div>
+      <div>
+        <div class="sec-title"><span>Alat (klik di peta)</span></div>
+        <div class="grid4" id="toolRow" style="margin-bottom:6px"></div>
+        <div class="notice" id="toolHint" style="margin-bottom:6px">Geser untuk menggeser kamera. Pilih alat Unit / Bangunan / Benteng / Sungai / Jalan / Hutan, lalu klik di peta. Sungai-Jalan-Hutan: klik titik-titik, Enter / klik kanan untuk selesai, Esc batal.</div>
+        <div id="placeCtrls"></div>
+      </div>
+
+      <div class="sep"></div>
+      <div>
+        <div class="sec-title"><span>Main</span></div>
+        <div class="grid2" style="margin-bottom:6px">
+          <button class="btn btn-gold" id="playBtn">Main</button>
+          <select id="speedSel"><option value="0.5">0,5×</option><option value="1" selected>1×</option><option value="2">2×</option></select>
+        </div>
+        <div class="sec-title"><span>Pencahayaan &amp; GI AAA</span></div>
+        <label class="chk"><span>Aktifkan Upgrade AAA</span><input type="checkbox" id="viewAaa" checked></label>
+        <label class="chk"><span>Tone Mapping ACES</span><input type="checkbox" id="aaaAces" checked></label>
+        <div id="aaaCtrls"></div>
+        <div id="lightCtrls"></div>
+      </div>
+
+      <div class="sep"></div>
+      <div>
+        <div class="sec-title"><span>Tampilan &amp; Lapisan</span></div>
+        <label class="chk"><span>Tebing Voxel</span><input type="checkbox" id="viewVoxel" checked></label>
+        <label class="chk"><span>Detail Noise Tanah</span><input type="checkbox" id="viewDetail" ></label>
+        <label class="chk"><span>Bayangan Awan Bergerak</span><input type="checkbox" id="viewGrass"></label>
+        <label class="chk"><span>Wireframe</span><input type="checkbox" id="viewGrid" ></label>
+      </div>
+    </aside>
+
+
+    <div class="stage" id="stage">
+      <canvas id="viewCv"></canvas>
+      <div class="stage-hud mono" id="hudLine">Seed - · -</div>
+      <div class="stage-fps">
+        <div class="stage-fps-top">
+          <span><strong class="mono" id="fpsVal" style="color:#34d399">60</strong> <span style="font-size:10px;color:#8b95a8">FPS</span></span>
+          <span class="mono" id="fpsMs" style="font-size:10px;color:#b8c2d6">16.7 ms</span>
+        </div>
+        <canvas id="fpsCv" width="124" height="26" style="display:block;width:100%;height:26px"></canvas>
+      </div>
+      <div class="stage-foot">
+        <span class="foot-card mono" id="hoverInfo">Hover peta untuk koordinat &amp; tinggi</span>
+        <div class="foot-card">
+          <button class="btn btn-sm" id="zoomOutBtn">−</button>
+          <span class="mono" id="zoomLbl">100%</span>
+          <button class="btn btn-sm" id="zoomInBtn">+</button>
+          <button class="btn btn-sm" id="pauseBtn">Jeda</button>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<script type="module">
+import { createCustomSandboxSimulation, spawnSandboxSquadAt, placeSandboxStructure, placeSandboxTemplate, stepSiegeSimulation, buildWebGLFrameData, refreshSimObstacleGrids, applyThemeStructureHp } from '/src/engine/siegeEngine.ts';
+import { buildContinuousLandscape } from '/src/engine/landscapeGenerator.ts';
+import { WebGL25DRenderer, worldToIso25D, sampleHeightAt, DEFAULT_TERRAIN_AAA, DEFAULT_ZBUFFER_EFFECTS } from '/src/engine/webgl25d.ts';
+import { loadCachedSpriteAtlas } from '/src/lib/themeCache.ts';
+import { listServerVoxelThemes, fetchServerVoxelTheme, resolveThemeTerrainPalette, normalizeThemeTerrainPalette } from '/src/lib/voxelThemes.ts';
+import { listFortressTemplates } from '/src/lib/fortressTemplates.ts';
+
+const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+const UNIT_TYPES = ['spearman', 'shieldman', 'halberdier', 'archer', 'crossbowman', 'fire_archer', 'special_unit', 'heavy_cavalry', 'horse_archer', 'heavy_artillery', 'direct_artillery', 'field_medic'];
+const STRUCT_TYPES = ['wall_h', 'wall_v', 'wall_corner', 'gatehouse', 'watchtower', 'palace', 'barracks', 'granary', 'market', 'forge', 'house', 'camp', 'palisade', 'bridge', 'rice_paddy', 'moat'];
+const TOOLS = [['pan', 'Geser'], ['unit', 'Unit'], ['structure', 'Bangunan'], ['template', 'Benteng'], ['river', 'Sungai'], ['road', 'Jalan'], ['forest', 'Hutan'], ['erase', 'Hapus']];
+const DEFAULT_LIGHT = { sunIntensity: 1.05, ambientIntensity: 0.9, sunAzimuth: 330, sunElevation: 38 };
+const DEFAULT_AAA = { ...DEFAULT_TERRAIN_AAA };
+const DEFAULT_VIEW = { voxel: true, detail: false, grass: false, grid: false, aaaLighting: true }; // grass=false: bayangan awan bergerak MATI — blob hitam di screenshot adalah bayangan awan (uGrassShader) di atas lantai hutan yang sudah gelap (0.45x); nyalakan lagi lewat checkbox bila mau suasana
+
+const state = {
+  map: null, snapshot: null, splines: [], sim: null, baseHeightmap: null,
+  atlas: null, themeId: null, themeData: null, palette: null, templates: [],
+  renderer: null, light: { ...DEFAULT_LIGHT }, aaa: { ...DEFAULT_AAA }, view: { ...DEFAULT_VIEW },
+  camera: { x: 0, y: 0, zoom: 1 }, cw: 800, ch: 600,
+  lastTime: 0, paused: true, speed: 1,
+  tool: 'pan', selectedSide: 'attacker', selectedUnit: 'spearman', unitCount: 20, formation: 'line', unitOrder: 'attack',
+  selectedStructure: 'wall_h', selectedTemplateId: 'classic_moat_bastion', rotation: 0, placeBreached: false,
+  activePts: [], hover: null,
+};
+const $ = (id) => document.getElementById(id);
+const setStatus = (t) => { const elx = $('genStatus'); if (elx) elx.textContent = t; };
+const notify = (t) => { const elx = $('toolHint'); if (elx) elx.textContent = t; };
+
+// ---- Demo map (tanpa file): sungai + jalan + 2 poligon hutan + camp + istana.
+// Hutan = poligon forest_zone (engine mengisi pohon + cap impassable) —
+// TANPA placedTrees, sama seperti map JSON generator.
+function demoMap() {
+  const W = 1600, HS = 128, hm = new Array(HS * HS).fill(9);
+  return {
+    id: 'r3k_demo', title: 'Demo — Chang\'an diserang dari kiri · 1,5 km · semi',
+    description: 'Peta contoh renderer Sandbox (bukan dari crop).',
+    gridSize: 32, terrain: [], structures: [], worldSize: W, heightSize: HS,
+    heightmap: hm,
+    splines: [
+      { id: 'demo_river', kind: 'river', width: 32, points: [{ x: 700, y: -20 }, { x: 760, y: 400 }, { x: 700, y: 800 }, { x: 780, y: 1200 }, { x: 720, y: 1620 }] },
+      { id: 'demo_road', kind: 'road', width: 20, points: [{ x: 140, y: 800 }, { x: 600, y: 800 }, { x: 934, y: 800 }] },
+      { id: 'demo_forest_1', kind: 'forest_zone', width: 24, closed: true, points: [{ x: 300, y: 300 }, { x: 420, y: 280 }, { x: 480, y: 380 }, { x: 400, y: 470 }, { x: 300, y: 430 }] },
+      { id: 'demo_forest_2', kind: 'forest_zone', width: 24, closed: true, points: [{ x: 1150, y: 1150 }, { x: 1300, y: 1120 }, { x: 1360, y: 1250 }, { x: 1250, y: 1350 }, { x: 1140, y: 1280 }] },
+      { id: 'demo_paddy', kind: 'paddy_zone', width: 10, points: [{ x: 1088, y: 500 }, { x: 1300, y: 650 }, { x: 1300, y: 950 }, { x: 1088, y: 1100 }, { x: 900, y: 950 }, { x: 900, y: 650 }] },
+    ],
+    placedStructures: [
+      { id: 'demo_1', type: 'palace', x: 1088, y: 800, angle: 1, hp: 2600, maxHp: 2600, breached: false, ownerSide: 'defender' },
+      { id: 'demo_2', type: 'gatehouse', x: 976, y: 800, angle: 3, hp: 1450, maxHp: 1450, breached: false, ownerSide: 'defender' },
+      { id: 'demo_3', type: 'watchtower', x: 988, y: 700, angle: 0, hp: 1100, maxHp: 1100, breached: false, ownerSide: 'defender' },
+      { id: 'demo_4', type: 'watchtower', x: 988, y: 900, angle: 0, hp: 1100, maxHp: 1100, breached: false, ownerSide: 'defender' },
+      { id: 'demo_5', type: 'camp', x: 140, y: 800, angle: 0, hp: 900, maxHp: 900, breached: false, ownerSide: 'attacker' },
+      { id: 'demo_6', type: 'palisade', x: 210, y: 760, angle: 3, hp: 900, maxHp: 900, breached: false, ownerSide: 'attacker' },
+      { id: 'demo_7', type: 'palisade', x: 210, y: 840, angle: 3, hp: 900, maxHp: 900, breached: false, ownerSide: 'attacker' },
+    ],
+    townBounds: [{ minX: 976, minY: 688, maxX: 1200, maxY: 912, centerX: 1088, centerY: 800 }],
+    battleSlots: [
+      { side: 'attacker', teamId: 0, factionId: 'player', name: 'Kamp Penyerang', tag: 'P1', color: '#B83A2A', actorName: 'Komandan', isPlayer: true },
+      { side: 'defender', teamId: 1, factionId: 'enemy_1', name: 'Benteng Demo', tag: 'AI', color: '#2B4C7E', actorName: 'Komandan Musuh', isPlayer: false, templateId: 'classic_moat_bastion' },
+    ],
+    skirmishSeed: 'demo@108.90,34.30#1.5km#semi#kiri', biome: 'river_valley',
+    attackerSpawn: { x: 140, y: 800 }, defenderSpawn: { x: 934, y: 800 },
+    terrainGen: { seed: 7, waterLevel: -3, lakeCount: 0, lakeRadius: 90, lakeDepth: 12, forestCount: 0, forestRadius: 175, riverCount: 0, riverWidth: 32 },
+    r3k: { version: 'dummy-1', source: { cityId: 'demo', cityName: 'Demo', cropKm: 1.5, season: 'semi', attackFrom: 'kiri' }, seed: 'demo@108.90,34.30#1.5km#semi#kiri', forestPct: 62, counts: { roads: 2, rivers: 1, forestZones: 2, paddyZones: 1 }, attacker: { mode: 'camp_only', startingResources: { gold: 1500, grain: 800, population: 300, trainedTroops: 120 } } },
+  };
+}
+
+// ---- Muat map JSON (FortressMapData r3k_*) ke sim Sandbox ----
+function loadMapObject(d) {
+  state.map = d;
+  state.snapshot = JSON.parse(JSON.stringify(d));
+  state.splines = (d.splines || []).map((sp) => ({ ...sp, points: sp.points.map((p) => ({ ...p })) }));
+  state.activePts = [];
+  // townBounds dari map: [0]=camp penyerang, [1]=kota benteng — tanpa ini
+  // sim memakai 2 kotak default di (400,800) & (1200,800); kotak (400,800)
+  // itu menghapus pohon + menggambar lantai kota padahal tidak ada kota di
+  // sana (Ryan 1 Jan 18:00). Urutan penting: indeks 0 = penyerang, 1 = bertahan.
+  const townBounds = (() => {
+    const tb = Array.isArray(d.townBounds) ? d.townBounds.map((t) => ({ ...t })) : null;
+    if (!tb || !tb.length) return undefined;
+    const cs = d.r3k?.campCenter || d.attackerSpawn;
+    if (cs) tb.unshift({ minX: cs.x - 65, minY: cs.y - 67, maxX: cs.x + 65, maxY: cs.y + 67, centerX: cs.x, centerY: cs.y });
+    return tb;
+  })();
+  const sim = createCustomSandboxSimulation({
+    worldSize: d.worldSize || 1600,
+    heightSize: d.heightSize || 128,
+    battleTheme: 'three_kingdoms',
+    weather: 'clear', timeOfDay: 'noon',
+    splines: state.splines,
+    structures: (d.placedStructures || []).map((st) => ({ ...st })),
+    terrainGen: d.terrainGen,
+    townBounds,
+  });
+  if (Array.isArray(d.heightmap) && d.heightmap.length === sim.landscape.heightmap.length) {
+    sim.landscape.heightmap.set(d.heightmap);
+    refreshSimObstacleGrids(sim);
+  }
+  sim.paused = true;
+  state.paused = true;
+  sim.themeTextConfig = state.themeData?.textConfig ?? {};
+  state.sim = sim;
+  state.baseHeightmap = Array.from(sim.landscape.heightmap);
+  if (state.renderer) state.renderer.uploadLandscape(sim.landscape);
+  else if (state.atlas) state.renderer = new WebGL25DRenderer($('viewCv'), state.atlas, sim.landscape);
+  setPlayLabel();
+  fitCamera();
+  updateMapInfo(d);
+  renderFrame();
+  setStatus('Siap · map ' + (d.id || '?') + ' · sim Sandbox (' + sim.landscape.trees.length + ' pohon · ' + sim.landscape.forestZones.length + ' zona hutan)');
+}
+
+function updateMapInfo(map) {
+  const elx = $('mapInfo');
+  const r = map.r3k || {};
+  const c = r.counts || {};
+  const atk = r.attacker || {};
+  const sr = atk.startingResources || {};
+  const sim = state.sim;
+  if (elx) elx.innerHTML = '<b>' + (map.title || map.id) + '</b><br>Seed: <span class="mono">' + (map.skirmishSeed || '-') + '</span><br>Map: ' + map.worldSize + '×' + map.worldSize + ' · heightmap ' + map.heightSize + '² · hutan tersisa ' + (r.forestPct ?? '?') + '%<br>Jalan ' + (c.roads ?? '?') + ' · sungai ' + (c.rivers ?? '?') + ' · poligon hutan ' + (c.forestZones ?? '?') + ' · sawah ' + (c.paddyZones ?? '?') + '<br>Penyerang camp-only: emas ' + (sr.gold ?? '?') + ', grain ' + (sr.grain ?? '?') + ', orang ' + (sr.population ?? '?') + (sim ? '<br>Sim: ' + sim.landscape.trees.length + ' pohon · ' + sim.squads.length + ' skuad · ' + sim.structures.length + ' bangunan' : '');
+  const hud = $('hudLine');
+  if (hud && sim) hud.textContent = (map.title || map.id) + ' · ' + map.worldSize + 'px · ' + map.heightSize + '² · ' + sim.landscape.trees.length + ' pohon · hutan ' + sim.landscape.forestZones.length;
+}
+
+// ---- Rebuild landscape setelah spline ditambah/diedit (pola Sandbox rebuildTerrain, disederhanakan) ----
+function rebuildTerrain() {
+  const sim = state.sim; if (!sim || !state.renderer) return;
+  const ws = sim.landscape.worldSize;
+  const mapData = {
+    id: 'r3k_sandbox_rebuild', title: state.map?.title || 'R3K', description: '',
+    gridSize: 32, worldSize: ws, heightSize: sim.landscape.heightSize,
+    terrain: [], structures: [],
+    attackerSpawn: state.map?.attackerSpawn || { x: ws * 0.25, y: ws * 0.5 },
+    defenderSpawn: state.map?.defenderSpawn || { x: ws * 0.75, y: ws * 0.5 },
+    townBounds: [
+      { minX: ws * 0.25 - 65, minY: ws * 0.5 - 67, maxX: ws * 0.25 + 65, maxY: ws * 0.5 + 67, centerX: ws * 0.25, centerY: ws * 0.5 },
+      { minX: ws * 0.75 - 65, minY: ws * 0.5 - 67, maxX: ws * 0.75 + 65, maxY: ws * 0.5 + 67, centerX: ws * 0.75, centerY: ws * 0.5 },
+    ],
+    splines: state.splines,
+    placedStructures: sim.structures,
+    terrainGen: { ...(state.map?.terrainGen || {}), seed: (state.map?.terrainGen?.seed ?? 7), forestCount: 0, riverCount: 0 },
+    treeDensity: 1,
+    heightmap: state.baseHeightmap ? Array.from(state.baseHeightmap) : undefined,
+  };
+  const ls = buildContinuousLandscape(mapData);
+  sim.landscape = ls;
+  refreshSimObstacleGrids(sim);
+  state.renderer.uploadLandscape(ls);
+  renderFrame();
+}
+
+function finishActiveSpline() {
+  const pts = state.activePts;
+  if (state.tool !== 'river' && state.tool !== 'road' && state.tool !== 'forest') return;
+  const kind = state.tool === 'forest' ? 'forest_zone' : state.tool;
+  const minPts = kind === 'forest_zone' ? 3 : 2;
+  if (pts.length < minPts) { notify(kind === 'forest_zone' ? 'Poligon hutan butuh minimal 3 titik' : 'Spline butuh minimal 2 titik'); return; }
+  state.splines.push({ id: 'sbx_' + kind + '_' + Date.now(), kind, width: kind === 'river' ? 32 : kind === 'road' ? 20 : 24, ...(kind === 'forest_zone' ? { closed: true } : {}), points: [...pts] });
+  state.activePts = [];
+  rebuildTerrain();
+  updateMapInfo(state.map);
+  notify(kind === 'forest_zone' ? 'Poligon hutan ditambahkan! (' + state.splines.filter((s) => s.kind === 'forest_zone').length + ' zona)' : (kind === 'river' ? 'Sungai' : 'Jalan') + ' ditambahkan!');
+}
+
+// ---- Kamera (pola terrainv3) ----
+function fitCamera() {
+  const sim = state.sim; const ws = sim ? sim.landscape.worldSize : 1600;
+  state.camera.zoom = clamp(Math.min((state.cw - 80) / (ws * 2.24), (state.ch - 90) / (ws * 1.12 + 120)), 0.01, 2);
+  state.camera.x = -(state.cw / state.camera.zoom) / 2;
+  state.camera.y = ws * 0.56 - (state.ch / state.camera.zoom) / 2;
+}
+function zoomAt(clientX, clientY, factor) {
+  const cv = $('viewCv'); const rect = cv.getBoundingClientRect();
+  const sx = clientX - rect.left, sy = clientY - rect.top;
+  const beforeX = state.camera.x + sx / state.camera.zoom;
+  const beforeY = state.camera.y + sy / state.camera.zoom;
+  state.camera.zoom = clamp(state.camera.zoom * factor, 0.02, 2.5);
+  state.camera.x = beforeX - sx / state.camera.zoom;
+  state.camera.y = beforeY - sy / state.camera.zoom;
+  renderFrame();
+}
+function screenToWorld(clientX, clientY) {
+  const cv = $('viewCv'); const rect = cv.getBoundingClientRect();
+  const ix = state.camera.x + (clientX - rect.left) / state.camera.zoom;
+  const iy = state.camera.y + (clientY - rect.top) / state.camera.zoom;
+  const a = ix / 1.12, b = iy / 0.56;
+  return { wx: (a + b) / 2, wy: (b - a) / 2 };
+}
+
+// ---- Alat & panel penempatan ----
+function renderToolRow() {
+  const row = $('toolRow'); if (!row) return;
+  row.innerHTML = '';
+  for (const [id, label] of TOOLS) {
+    const b = document.createElement('button');
+    b.className = 'btn' + (state.tool === id ? ' btn-gold' : '');
+    b.textContent = label;
+    b.onclick = () => { state.tool = id; state.activePts = []; renderToolRow(); renderPlaceCtrls(); renderFrame(); };
+    row.appendChild(b);
+  }
+}
+function renderPlaceCtrls() {
+  const elx = $('placeCtrls'); if (!elx) return;
+  let html = '';
+  if (state.tool === 'unit') {
+    html = '<label class="chk" style="margin-bottom:4px"><span>Pihak</span><select id="pcSide"><option value="attacker"' + (state.selectedSide === 'attacker' ? ' selected' : '') + '>Penyerang (camp)</option><option value="defender"' + (state.selectedSide === 'defender' ? ' selected' : '') + '>Bertahan (benteng)</option></select></label>'
+      + '<label class="chk" style="margin-bottom:4px"><span>Jenis unit</span><select id="pcUnit">' + UNIT_TYPES.map((t) => '<option value="' + t + '"' + (state.selectedUnit === t ? ' selected' : '') + '>' + t + '</option>').join('') + '</select></label>'
+      + '<label class="chk" style="margin-bottom:4px"><span>Jumlah</span><input id="pcCount" type="number" min="1" max="200" value="' + state.unitCount + '" style="width:64px"></label>'
+      + '<label class="chk" style="margin-bottom:4px"><span>Formasi</span><select id="pcFormation">' + ['line', 'wedge', 'square'].map((f) => '<option value="' + f + '"' + (state.formation === f ? ' selected' : '') + '>' + f + '</option>').join('') + '</select></label>'
+      + '<label class="chk"><span>Perintah</span><select id="pcOrder"><option value="attack"' + (state.unitOrder === 'attack' ? ' selected' : '') + '>Serang (ke gerbang)</option><option value="hold"' + (state.unitOrder === 'hold' ? ' selected' : '') + '>Tahan posisi</option><option value="rally"' + (state.unitOrder === 'rally' ? ' selected' : '') + '>Kumpul</option></select></label>';
+  } else if (state.tool === 'structure') {
+    html = '<label class="chk" style="margin-bottom:4px"><span>Pihak</span><select id="pcSide"><option value="attacker"' + (state.selectedSide === 'attacker' ? ' selected' : '') + '>Penyerang</option><option value="defender"' + (state.selectedSide === 'defender' ? ' selected' : '') + '>Bertahan</option></select></label>'
+      + '<label class="chk" style="margin-bottom:4px"><span>Bangunan</span><select id="pcStruct">' + STRUCT_TYPES.map((t) => '<option value="' + t + '"' + (state.selectedStructure === t ? ' selected' : '') + '>' + t + '</option>').join('') + '</select></label>'
+      + '<label class="chk" style="margin-bottom:4px"><span>Putar</span><select id="pcRot">' + [0, 1, 2, 3].map((r) => '<option value="' + r + '"' + (state.rotation === r ? ' selected' : '') + '>' + (r * 90) + '°</option>').join('') + '</select></label>'
+      + '<label class="chk"><span>Rubuh</span><input id="pcBreach" type="checkbox"' + (state.placeBreached ? ' checked' : '') + '></label>';
+  } else if (state.tool === 'template') {
+    html = '<label class="chk" style="margin-bottom:4px"><span>Pihak</span><select id="pcSide"><option value="attacker"' + (state.selectedSide === 'attacker' ? ' selected' : '') + '>Penyerang</option><option value="defender"' + (state.selectedSide === 'defender' ? ' selected' : '') + '>Bertahan</option></select></label>'
+      + '<label class="chk" style="margin-bottom:4px"><span>Template</span><select id="pcTpl">' + state.templates.map((t) => '<option value="' + t.id + '"' + (state.selectedTemplateId === t.id ? ' selected' : '') + '>' + t.name + ' (r ' + (t.radius ?? 112) + ')' + '</option>').join('') + '</select></label>'
+      + '<label class="chk" style="margin-bottom:4px"><span>Putar</span><select id="pcRot">' + [0, 1, 2, 3].map((r) => '<option value="' + r + '"' + (state.rotation === r ? ' selected' : '') + '>' + (r * 90) + '°</option>').join('') + '</select></label>'
+      + '<label class="chk"><span>Rubuh</span><input id="pcBreach" type="checkbox"' + (state.placeBreached ? ' checked' : '') + '></label>';
+  } else if (state.tool === 'erase') {
+    html = '<div class="notice">Klik bangunan / skuad untuk menghapusnya. Klik kanan / Enter: selesaikan spline yang sedang digambar.</div>';
+  } else if (state.tool === 'river' || state.tool === 'road' || state.tool === 'forest') {
+    html = '<div class="notice">Klik titik-titik di peta (' + state.activePts.length + ' titik). Enter / klik kanan = selesai. Esc = batal.</div>';
+  }
+  elx.innerHTML = html;
+  const bind = (id, fn) => { const n = $(id); if (n) n.onchange = fn; };
+  bind('pcSide', (e) => { state.selectedSide = e.target.value; });
+  bind('pcUnit', (e) => { state.selectedUnit = e.target.value; });
+  bind('pcCount', (e) => { state.unitCount = clamp(parseInt(e.target.value || '20', 10) || 20, 1, 200); });
+  bind('pcFormation', (e) => { state.formation = e.target.value; });
+  bind('pcOrder', (e) => { state.unitOrder = e.target.value; });
+  bind('pcStruct', (e) => { state.selectedStructure = e.target.value; });
+  bind('pcTpl', (e) => { state.selectedTemplateId = e.target.value; });
+  bind('pcRot', (e) => { state.rotation = parseInt(e.target.value, 10) || 0; });
+  bind('pcBreach', (e) => { state.placeBreached = e.target.checked; });
+}
+
+// ---- Klik di peta ----
+function applyToolAt(wx, wy) {
+  const sim = state.sim; if (!sim) return;
+  if (state.tool === 'unit') {
+    const order = state.unitOrder;
+    const orderPoint = order === 'attack' ? (state.map?.defenderSpawn || { x: sim.landscape.worldSize * 0.75, y: sim.landscape.worldSize * 0.5 }) : undefined;
+    const sq = spawnSandboxSquadAt(sim, {
+      side: state.selectedSide, unitType: state.selectedUnit, wx, wy,
+      count: state.unitCount, formation: state.formation,
+      label: (state.selectedSide === 'attacker' ? 'Penyerang' : 'Bertahan') + ' · ' + state.selectedUnit,
+      showBalloon: true, morale: 75, teamOrder: order, orderPoint,
+    });
+    applyThemeStructureHp(sim);
+    notify('Spawn ' + state.unitCount + ' ' + state.selectedUnit + ' (' + (state.selectedSide === 'attacker' ? 'Penyerang' : 'Bertahan') + ') — skuad ' + sq.id);
+    updateMapInfo(state.map);
+  } else if (state.tool === 'structure') {
+    const placed = placeSandboxStructure(sim, state.selectedStructure, state.selectedSide, wx, wy, state.rotation, state.placeBreached);
+    if (!placed) { notify('Tidak bisa menaruh bangunan di air dalam'); return; }
+    applyThemeStructureHp(sim);
+    notify('Pasang ' + state.selectedStructure + ' (' + (state.selectedSide === 'attacker' ? 'Penyerang' : 'Bertahan') + ' · ' + (state.rotation * 90) + '°' + (state.placeBreached ? ' · rubuh' : '') + ')');
+    updateMapInfo(state.map);
+  } else if (state.tool === 'template') {
+    const tpl = state.templates.find((t) => t.id === state.selectedTemplateId) ?? state.templates[0];
+    if (!tpl) { notify('Template benteng belum dimuat'); return; }
+    placeSandboxTemplate(sim, tpl, state.selectedSide, wx, wy, state.rotation, state.placeBreached);
+    applyThemeStructureHp(sim);
+    const clearR = (tpl.radius ?? 112) + 18, r2 = clearR * clearR;
+    const beforeT = sim.landscape.trees.length;
+    sim.landscape.trees = sim.landscape.trees.filter((t) => { const dx = t.x - wx, dy = t.y - wy; return dx * dx + dy * dy > r2; });
+    sim.landscape.scatters = sim.landscape.scatters.filter((sc) => { const dx = sc.x - wx, dy = sc.y - wy; return dx * dx + dy * dy > r2; });
+    if (beforeT - sim.landscape.trees.length > 0) state.renderer?.updateCanopyAO?.(sim.landscape);
+    notify('Pasang benteng "' + tpl.name + '" (' + (state.selectedSide === 'attacker' ? 'Penyerang' : 'Bertahan') + ' · ' + (state.rotation * 90) + '°' + (state.placeBreached ? ' · rubuh' : '') + ')');
+    updateMapInfo(state.map);
+  } else if (state.tool === 'river' || state.tool === 'road' || state.tool === 'forest') {
+    state.activePts.push({ x: Math.round(wx), y: Math.round(wy) });
+    renderPlaceCtrls();
+    const lbl = state.tool === 'forest' ? 'Hutan' : state.tool;
+    notify('Titik ' + lbl + ' #' + state.activePts.length + (state.tool === 'forest' ? ' (min 3 titik · ' : ' (') + 'Enter / klik kanan selesai)');
+  } else if (state.tool === 'erase') {
+    let best = null, bestD = 40;
+    for (const st of sim.structures) { const d = Math.hypot(st.x - wx, st.y - wy); if (d < bestD) { bestD = d; best = st; } }
+    if (best) {
+      sim.structures = sim.structures.filter((s) => s !== best);
+      refreshSimObstacleGrids(sim);
+      notify('Hapus bangunan ' + best.type);
+      updateMapInfo(state.map);
+      return;
+    }
+    let bestSq = null; bestD = 50;
+    for (const sq of sim.squads) { const d = Math.hypot((sq.centerX ?? sq.guardX) - wx, (sq.centerY ?? sq.guardY) - wy); if (d < bestD) { bestD = d; bestSq = sq; } }
+    if (bestSq) {
+      sim.soldiers = sim.soldiers.filter((s) => s.squadId !== bestSq.id);
+      sim.squads = sim.squads.filter((s) => s !== bestSq);
+      notify('Hapus skuad ' + (bestSq.customLabel || bestSq.id));
+      updateMapInfo(state.map);
+      return;
+    }
+    notify('Tidak ada bangunan / skuad di dekat sini');
+  }
+}
+
+// ---- Render (pola SandboxView: buildWebGLFrameData + renderFrame) ----
+function renderFrame() {
+  const sim = state.sim, r = state.renderer;
+  const cv = $('viewCv');
+  if (!sim || !r || !cv || !state.atlas) return;
+  const resMul = cv.width / Math.max(1, state.cw);
+  const zoom = state.camera.zoom * resMul;
+  const cx = state.camera.x, cy = state.camera.y;
+  const { sprites, shadows, groundRects, rects, lines, projLines, torchesWorld } = buildWebGLFrameData(sim, state.atlas, cx, cy, cv.width, cv.height, false, zoom, undefined);
+  const zPreview = zoom;
+  // Overlay spline (pola Sandbox: titik + garis, penutup poligon hutan) saat alat gambar aktif & sim dijeda
+  if (state.paused && (state.tool === 'river' || state.tool === 'road' || state.tool === 'forest' || state.tool === 'select')) {
+    const all = [...state.splines, ...(state.activePts.length ? [{ kind: state.tool === 'forest' ? 'forest_zone' : state.tool, points: state.activePts, _active: true }] : [])];
+    for (const sp of all) {
+      const isForest = sp.kind === 'forest_zone', isRiver = sp.kind === 'river';
+      const cr = isForest ? 0.34 : isRiver ? 0.25 : 0.92, cg = isForest ? 0.9 : isRiver ? 0.85 : 0.74, cb = isForest ? 0.45 : isRiver ? 1.0 : 0.36;
+      for (let i = 0; i < sp.points.length; i++) {
+        const p = sp.points[i];
+        const h = sampleHeightAt(sim.landscape, p.x, p.y);
+        const iso = worldToIso25D(p.x, p.y, h);
+        rects.push({ x: (iso.x - cx) * zPreview - 4, y: (iso.y - cy) * zPreview - 4, w: 8, h: 8, r: cr, g: cg, b: cb, a: 0.95, circle: true });
+        if (i > 0) {
+          const prev = sp.points[i - 1];
+          const ph = sampleHeightAt(sim.landscape, prev.x, prev.y);
+          const piso = worldToIso25D(prev.x, prev.y, ph);
+          lines.push({ x0: (piso.x - cx) * zPreview, y0: (piso.y - cy) * zPreview, x1: (iso.x - cx) * zPreview, y1: (iso.y - cy) * zPreview, r: cr, g: cg, b: cb, a: 0.95 });
+        }
+      }
+      if (isForest && sp.points.length >= 3) {
+        const firstPt = sp.points[0], lastPt = sp.points[sp.points.length - 1];
+        const fh = sampleHeightAt(sim.landscape, firstPt.x, firstPt.y), lh = sampleHeightAt(sim.landscape, lastPt.x, lastPt.y);
+        const fiso = worldToIso25D(firstPt.x, firstPt.y, fh), liso = worldToIso25D(lastPt.x, lastPt.y, lh);
+        lines.push({ x0: (liso.x - cx) * zPreview, y0: (liso.y - cy) * zPreview, x1: (fiso.x - cx) * zPreview, y1: (fiso.y - cy) * zPreview, r: cr, g: cg, b: cb, a: 0.7 });
+      }
+    }
+    if (state.hover && state.activePts.length > 0 && (state.tool === 'river' || state.tool === 'road' || state.tool === 'forest')) {
+      const lastPt = state.activePts[state.activePts.length - 1];
+      const lh = sampleHeightAt(sim.landscape, lastPt.x, lastPt.y);
+      const liso = worldToIso25D(lastPt.x, lastPt.y, lh);
+      const hh = sampleHeightAt(sim.landscape, state.hover.wx, state.hover.wy);
+      const hiso = worldToIso25D(state.hover.wx, state.hover.wy, hh);
+      const isForest = state.tool === 'forest', isRiver = state.tool === 'river';
+      const cr = isForest ? 0.34 : isRiver ? 0.25 : 0.92, cg = isForest ? 0.9 : isRiver ? 0.85 : 0.74, cb = isForest ? 0.45 : isRiver ? 1.0 : 0.36;
+      lines.push({ x0: (liso.x - cx) * zPreview, y0: (liso.y - cy) * zPreview, x1: (hiso.x - cx) * zPreview, y1: (hiso.y - cy) * zPreview, r: cr, g: cg, b: cb, a: 0.55 });
+    }
+  }
+  // Ghost bangunan di bawah kursor + lingkaran hapus
+  if (state.hover && state.tool === 'structure') {
+    const hv = state.hover;
+    const sh = sampleHeightAt(sim.landscape, hv.wx, hv.wy);
+    const siso = worldToIso25D(hv.wx, hv.wy, sh);
+    const rr = state.atlas.getStructureSprite(state.selectedStructure, state.rotation, state.placeBreached, 0);
+    sprites.push({ sortY: siso.y + 40, depth: siso.y + sh * 1.7 + 4, x: siso.x - rr.w * rr.anchorX, y: siso.y - rr.h * rr.anchorY, w: rr.w, h: rr.h, u0: rr.u0, v0: rr.v0, u1: rr.u1, v1: rr.v1, tintR: 0.65, tintG: 1.0, tintB: 0.72, tintA: 0.72, emissive: 0.25 });
+  }
+  if (state.hover && state.tool === 'erase') {
+    const hv = state.hover;
+    const hh = sampleHeightAt(sim.landscape, hv.wx, hv.wy);
+    const hiso = worldToIso25D(hv.wx, hv.wy, hh);
+    const rad = 22 * zPreview;
+    rects.push({ x: (hiso.x - cx) * zPreview - rad, y: (hiso.y - cy) * zPreview - rad * 0.5, w: rad * 2, h: rad, r: 0.96, g: 0.32, b: 0.28, a: 0.45, circle: true });
+  }
+  r.renderFrame({
+    viewportW: cv.width, viewportH: cv.height,
+    camX: cx, camY: cy, zoom,
+    timeSec: sim.timeAccumulator,
+    weather: sim.weather, timeOfDay: sim.timeOfDay,
+    terrainPalette: state.palette || undefined, townPalettes: [],
+    terrainBlendRadius: 220,
+    voxelTerrain: state.view.voxel, terrainDetail: state.view.detail, grassShader: state.view.grass,
+    brightness: 50,
+    aaaSettings: state.aaa,
+    bakeSettings: state.light,
+    terrainLowRes: true,
+    zEffects: { ...DEFAULT_ZBUFFER_EFFECTS, enabled: false },
+    torchesWorld, shadows, sprites, groundRects, rects, lines, projLines,
+  });
+  const zl = $('zoomLbl'); if (zl) zl.textContent = 'Zoom ' + state.camera.zoom.toFixed(2) + '×';
+}
+
+// ---- Play / pause ----
+function setPlayLabel() {
+  const t = state.paused ? 'Main' : 'Jeda';
+  const pb = $('playBtn'); if (pb) pb.textContent = t;
+  const pb2 = $('pauseBtn'); if (pb2) pb2.textContent = t;
+}
+function togglePlay() {
+  state.paused = !state.paused;
+  if (state.sim) state.sim.paused = state.paused;
+  setPlayLabel();
+  renderFrame();
+}
+
+// ---- Tema ----
+async function loadThemes() {
+  const sel = $('themeSelect');
+  try {
+    const res = await listServerVoxelThemes();
+    const themes = res.themes || [];
+    sel.innerHTML = '';
+    for (const t of themes) {
+      const o = document.createElement('option');
+      o.value = t.id; o.textContent = t.name + ' · ' + (t.fileName || '');
+      sel.appendChild(o);
+    }
+    // Tema default: Wei (Ryan 1 Jan 19:06: "ambil saja tema wei").
+    const pick = themes.find((t) => t.id === 'kerajaan_wei') || themes.find((t) => t.id === res.activeThemeId) || themes[0];
+    if (pick) { sel.value = pick.id; await selectTheme(pick.id); }
+  } catch (err) {
+    $('themeStatus').textContent = 'Gagal memuat tema: ' + (err instanceof Error ? err.message : String(err));
+  }
+}
+async function selectTheme(id) {
+  state.themeId = id;
+  $('themeStatus').textContent = 'Memuat atlas ' + id + '…';
+  try {
+    const data = await fetchServerVoxelTheme(id);
+    state.themeData = data;
+    const palette = data?.terrainPalette ? normalizeThemeTerrainPalette(data.terrainPalette) : resolveThemeTerrainPalette(id, data?.terrainPalette);
+    state.palette = palette;
+    const bs = data?.bakeSettings;
+    state.light = bs ? { sunIntensity: bs.sunIntensity ?? 1.05, ambientIntensity: bs.ambientIntensity ?? 0.9, sunAzimuth: bs.sunAzimuth ?? 330, sunElevation: bs.sunElevation ?? 38 } : { ...DEFAULT_LIGHT };
+    state.atlas = await loadCachedSpriteAtlas(id, 'three_kingdoms');
+    if (state.sim) {
+      state.sim.themeTextConfig = data?.textConfig ?? {};
+      applyThemeStructureHp(state.sim);
+    }
+    if (state.renderer) {
+      state.renderer.refreshAtlas(state.atlas);
+      state.renderer.uploadLandscape(state.sim ? state.sim.landscape : state.renderer.landscape);
+    }
+    initLightCtrls(); initAaaCtrls();
+    $('themeStatus').textContent = 'Atlas ' + id + ' OK · ' + (data?.name || '');
+    renderFrame();
+  } catch (err) {
+    $('themeStatus').textContent = 'Gagal memuat atlas ' + id + ': ' + (err instanceof Error ? err.message : String(err));
+  }
+}
+
+// ---- Simpan / unduh ----
+function saveMapJson() {
+  const sim = state.sim; if (!sim || !state.map) { notify('Belum ada map'); return; }
+  const out = {
+    ...state.map,
+    splines: state.splines,
+    placedStructures: sim.structures,
+    heightmap: Array.from(sim.landscape.heightmap),
+    terrainGen: state.map.terrainGen,
+    worldSize: sim.landscape.worldSize,
+    heightSize: sim.landscape.heightSize,
+  };
+  const blob = new Blob([JSON.stringify(out, null, 2)], { type: 'application/json' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = (state.map.id || 'r3k-map') + '-sandbox.json';
+  document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+  notify('Map JSON disimpan (' + sim.structures.length + ' bangunan · ' + state.splines.length + ' spline)');
+}
+function downloadPng() {
+  const cv = $('viewCv'); if (!cv) return;
+  renderFrame();
+  cv.toBlob((blob) => {
+    if (!blob) return;
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url; a.download = 'r3k-sandbox.png';
+    document.body.appendChild(a); a.click(); a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }, 'image/png');
+}
+
+// ---- Kanvas, input, loop ----
+function resizeCanvas() {
+  const wrap = document.querySelector('.stage');
+  const cv = $('viewCv');
+  if (!wrap || !cv) return;
+  const w = Math.max(2, Math.floor(wrap.clientWidth - 2));
+  const h = Math.max(2, Math.floor(wrap.clientHeight - 2));
+  if (w !== state.cw || h !== state.ch) {
+    state.cw = w; state.ch = h;
+    cv.width = w; cv.height = h;
+  }
+}
+let lastFrames = 0, lastFpsTime = 0;
+function loop(now) {
+  if (!state.lastTime) state.lastTime = now;
+  let rawMs = now - state.lastTime;
+  if (rawMs > 100) rawMs = 100;
+  state.lastTime = now;
+  const dt = Math.max(0, rawMs / 1000);
+  if (state.sim) {
+    if (!state.paused) stepSiegeSimulation(state.sim, dt * state.speed);
+    renderFrame();
+  }
+  lastFrames++;
+  if (now - lastFpsTime > 500) {
+    const fps = (lastFrames / Math.max(1, now - lastFpsTime)) * 1000;
+    lastFrames = 0; lastFpsTime = now;
+    const fv = $('fpsVal'); if (fv) fv.textContent = fps.toFixed(1);
+    const fm = $('fpsMs'); if (fm) fm.textContent = (1000 / Math.max(1, fps)).toFixed(1);
+    const fc = $('fpsCv'); if (fc) fc.textContent = String(state.sim ? state.sim.landscape.trees.length : 0);
+  }
+  requestAnimationFrame(loop);
+}
+
+function bindEvents() {
+  const cv = $('viewCv');
+  let drag = null, hoverPos = null;
+  cv.addEventListener('pointerdown', (e) => {
+    cv.setPointerCapture(e.pointerId);
+    const w = screenToWorld(e.clientX, e.clientY);
+    // Klik kanan tahan = geser peta (di semua tool, Ryan 1 Jan 18:05);
+    // klik kanan lepas tanpa gerak = selesaikan spline aktif (perilaku lama).
+    if (e.button === 2) { drag = { x: e.clientX, y: e.clientY, camX: state.camera.x, camY: state.camera.y, right: true, moved: false }; return; }
+    if (e.button !== 0) return;
+    if (state.tool === 'pan') { drag = { x: e.clientX, y: e.clientY, camX: state.camera.x, camY: state.camera.y }; return; }
+    applyToolAt(w.wx, w.wy);
+  });
+  cv.addEventListener('pointermove', (e) => {
+    const w = screenToWorld(e.clientX, e.clientY);
+    state.hover = w;
+    const hi = $('hoverInfo');
+    if (hi && state.sim) {
+      const h = sampleHeightAt(state.sim.landscape, w.wx, w.wy);
+      hi.textContent = 'x ' + Math.round(w.wx) + ' · y ' + Math.round(w.wy) + ' · tinggi ' + h.toFixed(1) + ' · ' + (state.tool === 'pan' ? 'geser' : state.tool);
+    }
+    if (drag) {
+      state.camera.x = drag.camX - (e.clientX - drag.x) / state.camera.zoom;
+      state.camera.y = drag.camY - (e.clientY - drag.y) / state.camera.zoom;
+      if (drag.right && (Math.abs(e.clientX - drag.x) > 4 || Math.abs(e.clientY - drag.y) > 4)) drag.moved = true;
+    }
+  });
+  cv.addEventListener('pointerup', (e) => { if (drag && drag.right && !drag.moved) finishActiveSpline(); drag = null; if (e.pointerId !== undefined) { try { cv.releasePointerCapture(e.pointerId); } catch (_) {} } });
+  cv.addEventListener('wheel', (e) => { e.preventDefault(); zoomAt(e.clientX, e.clientY, e.deltaY < 0 ? 1.15 : 1 / 1.15); }, { passive: false });
+  cv.addEventListener('contextmenu', (e) => { e.preventDefault(); });
+  window.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') finishActiveSpline();
+    if (e.key === 'Escape') { state.activePts = []; renderPlaceCtrls(); }
+    if (e.key === ' ') { e.preventDefault(); togglePlay(); }
+  });
+  $('playBtn').onclick = togglePlay;
+  const pb2 = $('pauseBtn'); if (pb2) pb2.onclick = togglePlay;
+  $('speedSel').onchange = (e) => { state.speed = parseFloat(e.target.value) || 1; };
+  $('demoBtn').onclick = () => loadMapObject(demoMap());
+  $('openFileBtn').onclick = () => $('loadJsonInput').click();
+  $('loadJsonInput').onchange = (e) => {
+    const f = e.target.files?.[0]; if (!f) return;
+    f.text().then((txt) => {
+      const data = JSON.parse(txt);
+      if (!data || typeof data !== 'object' || !Array.isArray(data.splines)) throw new Error('Bukan map JSON (butuh splines)');
+      loadMapObject(data);
+      setStatus('Map "' + (data.title || data.id || f.name) + '" dimuat dari file');
+    }).catch((err) => setStatus('Gagal load JSON: ' + (err instanceof Error ? err.message : String(err))));
+    e.target.value = '';
+  };
+  $('saveMapBtn').onclick = saveMapJson;
+  const sj = $('saveJsonBtn'); if (sj) sj.onclick = saveMapJson;
+  const lj = $('loadJsonBtn'); if (lj) lj.onclick = () => $('loadJsonInput').click();
+  const png = $('pngBtn'); if (png) png.onclick = downloadPng;
+  $('resetBtn').onclick = () => { if (state.snapshot) loadMapObject(JSON.parse(JSON.stringify(state.snapshot))); };
+  const fb = $('fitBtn'); if (fb) fb.onclick = () => { fitCamera(); renderFrame(); };
+  const zi = $('zoomInBtn'); if (zi) zi.onclick = () => zoomAt(state.cw / 2 + $('viewCv').getBoundingClientRect().left, state.ch / 2 + $('viewCv').getBoundingClientRect().top, 1.2);
+  const zo = $('zoomOutBtn'); if (zo) zo.onclick = () => zoomAt(state.cw / 2 + $('viewCv').getBoundingClientRect().left, state.ch / 2 + $('viewCv').getBoundingClientRect().top, 1 / 1.2);
+  const tp = $('togglePanelBtn'); if (tp) tp.onclick = () => $('leftPanel').classList.toggle('hidden');
+  $('themeSelect').onchange = (e) => selectTheme(e.target.value);
+  $('viewVoxel').onchange = (e) => { state.view.voxel = e.target.checked; renderFrame(); };
+  $('viewDetail').onchange = (e) => { state.view.detail = e.target.checked; renderFrame(); };
+  $('viewGrass').onchange = (e) => { state.view.grass = e.target.checked; renderFrame(); };
+  $('viewGrid').onchange = (e) => { state.view.grid = e.target.checked; if (state.renderer) state.renderer.setWireframe(state.view.grid); renderFrame(); };
+  $('viewAaa').onchange = (e) => { state.view.aaaLighting = e.target.checked; state.aaa = state.view.aaaLighting ? { ...DEFAULT_AAA } : { ...DEFAULT_AAA, enabled: false }; renderFrame(); };
+  $('aaaAces').onchange = (e) => { state.aaa = { ...state.aaa, acesToneMap: e.target.checked }; renderFrame(); };
+  window.addEventListener('resize', () => { resizeCanvas(); renderFrame(); });
+}
+
+
+// ---- Kontrol slider AAA & cahaya (pola terrainv3) ----
+let lightSliderSync = () => {};
+function addRange(parent, obj, key, label, min, max, step, fmt) {
+  const d = document.createElement('div'); d.className = 'ctl';
+  d.innerHTML = '<div class="ctl-top"><span>' + label + '</span><span class="mono val">' + fmt(obj[key]) + '</span></div><input type="range" min="' + min + '" max="' + max + '" step="' + step + '" value="' + obj[key] + '">';
+  const inp = d.querySelector('input'), val = d.querySelector('.val');
+  inp.addEventListener('input', () => { obj[key] = Number(inp.value); val.textContent = fmt(obj[key]); renderFrame(); });
+  parent.appendChild(d);
+  return { inp, val, fmt, sync: () => { inp.value = obj[key]; val.textContent = fmt(obj[key]); } };
+}
+function initAaaCtrls() {
+  const aaaP = $('aaaCtrls'); if (!aaaP || aaaP.children.length) return;
+  addRange(aaaP, state.aaa, 'giBounce', 'Bounced GI Hangat', 0, 1.5, 0.05, (v) => v.toFixed(2));
+  addRange(aaaP, state.aaa, 'creviceAo', 'Sudut & Celah AO', 0, 1.5, 0.05, (v) => v.toFixed(2));
+  addRange(aaaP, state.aaa, 'cliffShadow', 'Bayangan Tebing ke Air', 0, 1.5, 0.05, (v) => v.toFixed(2));
+  addRange(aaaP, state.aaa, 'shoreFoam', 'Foam & Pantai Basah', 0, 1.5, 0.05, (v) => v.toFixed(2));
+  addRange(aaaP, state.aaa, 'waterCaustics', 'Caustics Air', 0, 1.5, 0.05, (v) => v.toFixed(2));
+  addRange(aaaP, state.aaa, 'grassOverhang', 'Bibir Rumput Tebing', 0, 1.5, 0.05, (v) => v.toFixed(2));
+}
+function initLightCtrls() {
+  const lP = $('lightCtrls'); if (!lP || lP.children.length) return;
+  const ctrls = [
+    addRange(lP, state.light, 'sunAzimuth', 'Azimuth Matahari', 0, 360, 1, (v) => Math.round(v) + '°'),
+    addRange(lP, state.light, 'sunElevation', 'Elevasi Matahari', 15, 85, 1, (v) => Math.round(v) + '°'),
+    addRange(lP, state.light, 'sunIntensity', 'Intensitas Matahari', 0.2, 2.2, 0.05, (v) => v.toFixed(2)),
+    addRange(lP, state.light, 'ambientIntensity', 'Ambient Langit', 0.1, 1.5, 0.05, (v) => v.toFixed(2)),
+  ];
+  lightSliderSync = () => { for (const c of ctrls) c.sync(); };
+}
+
+// Terima map dari peta benua (tombol Uji Peta di peta-benua.html) lewat
+// postMessage — tanpa download/upload JSON. Renderer ini TIDAK standalone:
+// ia mengimpor engine Battle2 + atlas tema Wei dari server :3000, jadi
+// tetap disajikan dari :3000 (bukan dipindah ke folder r3kingdom yang
+// disajikan :8322). Peta benua membukanya di tab baru lalu mengirim map.
+let r3kBooted = false;
+let r3kPendingMap = null;
+window.addEventListener('message', (e) => {
+  const d = e && e.data;
+  if (!d || d.type !== 'r3k-load-map' || !d.map || !Array.isArray(d.map.splines)) return;
+  if (r3kBooted) {
+    try { loadMapObject(d.map); } catch (err) { setStatus('Gagal memuat map dari peta benua: ' + (err instanceof Error ? err.message : String(err))); return; }
+    if (e.source && e.source.postMessage) e.source.postMessage({ type: 'r3k-loaded', id: d.map.id }, '*');
+  } else {
+    r3kPendingMap = d.map; // boot belum selesai (atlas belum dimuat) — dimuat setelah boot
+  }
+});
+async function boot() {
+  renderToolRow();
+  renderPlaceCtrls();
+  try { state.templates = listFortressTemplates(); } catch (_) { state.templates = []; }
+  renderPlaceCtrls();
+  bindEvents();
+  resizeCanvas();
+  await loadThemes();
+  if (r3kPendingMap) { const m = r3kPendingMap; r3kPendingMap = null; loadMapObject(m); if (window.opener) window.opener.postMessage({ type: 'r3k-loaded', id: m.id }, '*'); }
+  else loadMapObject(demoMap());
+  r3kBooted = true;
+  if (window.opener) window.opener.postMessage({ type: 'r3k-ready' }, '*');
+  state.renderer.setBilinearFiltering(false);
+  requestAnimationFrame(loop);
+}
+boot();
+</script>
+
+</body>
+</html>

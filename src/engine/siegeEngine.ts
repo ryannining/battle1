@@ -14763,42 +14763,44 @@ export function buildWebGLFrameData(
       arrowSquads.set(sq.id, { sq, r, g, b });
     }
     if (arrowSquads.size > 0) {
-      for (let si = 0; si < sim.soldiers.length; si++) {
+      // Satu panah arah per GRUP (r3k 1 Jan): dulu satu panah per prajurit
+      // (ratusan garis kecil menumpuk di peta), sekarang satu panah besar
+      // per skuad dari pusat grup. Arahnya mengikuti pembawa panji grup itu
+      // kalau bergerak, kalau diam mengikuti targetnya, kalau sudah di
+      // target mengikuti heading-nya. Berlaku juga untuk panah skuad
+      // terpilih di game utama (bukan hanya Sandbox) — laporkan kalau mau
+      // game utama tetap per-prajurit.
+      const ARROW_LEN = 20; // world unit — panah grup, jauh lebih besar dari panah prajurit (3,2)
+      for (const { sq, r, g, b } of arrowSquads.values()) {
         if (lines.length >= 1020) break;
-        const s = sim.soldiers[si];
-        if (!s.alive) continue;
-        const info = arrowSquads.get(s.squadId);
-        if (!info) continue;
-        const sFlatX = (s.wx - s.wy) * 1.12;
-        if (sFlatX < camX - 24 || sFlatX > camX + viewWorldW + 24) continue;
-        const sFlatY = (s.wx + s.wy) * 0.56;
-        if (sFlatY < camY - 32 || sFlatY > camY + viewWorldH + 96) continue;
-        const { sq, r, g, b } = info;
-        const sp = Math.hypot(s.vx, s.vy);
-        let ux = 0;
-        let uy = 0;
-        if (sp > 0.5) {
-          ux = s.vx / sp;
-          uy = s.vy / sp;
-        } else {
-          const gx = sq.centerX + s.offsetX - s.wx;
-          const gy = sq.centerY + s.offsetY - s.wy;
-          const gd = Math.hypot(gx, gy);
-          if (gd >= 3) {
-            ux = gx / gd;
-            uy = gy / gd;
-          } else {
-            const hd = s.heading ?? 0;
-            ux = Math.cos(hd);
-            uy = Math.sin(hd);
-          }
+        let flag = sq.bannerSoldierId >= 0 ? soldierById.get(sq.bannerSoldierId) : undefined;
+        if (!flag) {
+          flag = firstAliveBySquad.get(sq.id);
+          if (flag) sq.bannerSoldierId = flag.id;
         }
-        const sH = sampleHeightAt(sim.landscape, s.wx, s.wy);
-        const sIsoX = sFlatX;
-        const sIsoY = sFlatY - sH * 1.25;
+        if (!flag) continue;
+        if (!isLocalViewerTeam(sim, sq.side) && sampleFogAt(sim, flag.wx, flag.wy) < 165) continue;
+        const cx = sq.centerX, cy = sq.centerY;
+        const cFlatX = (cx - cy) * 1.12;
+        if (cFlatX < camX - 24 || cFlatX > camX + viewWorldW + 24) continue;
+        const cFlatY = (cx + cy) * 0.56;
+        if (cFlatY < camY - 32 || cFlatY > camY + viewWorldH + 96) continue;
+        const sp = Math.hypot(flag.vx, flag.vy);
+        let ux = 0, uy = 0;
+        if (sp > 0.5) {
+          ux = flag.vx / sp; uy = flag.vy / sp;
+        } else {
+          const tx = sq.targetX - cx, ty = sq.targetY - cy;
+          const td = Math.hypot(tx, ty);
+          if (td > 16) { ux = tx / td; uy = ty / td; }
+          else { const hd = flag.heading ?? 0; ux = Math.cos(hd); uy = Math.sin(hd); }
+        }
+        const sH = sampleHeightAt(sim.landscape, cx, cy);
+        const sIsoX = cFlatX;
+        const sIsoY = cFlatY - sH * 1.25;
         if (sIsoY < camY - 24 || sIsoY > camY + viewWorldH + 24) continue;
-        const exW = s.wx + ux * 3.2;
-        const eyW = s.wy + uy * 3.2;
+        const exW = cx + ux * ARROW_LEN;
+        const eyW = cy + uy * ARROW_LEN;
         const eIsoX = (exW - eyW) * 1.12;
         const eIsoY = (exW + eyW) * 0.56 - sH * 1.25;
         const ax0 = (sIsoX - camX) * zoom;
@@ -15400,6 +15402,11 @@ export function createCustomSandboxSimulation(opts: {
   structures?: PlacedStructure[];
   terrainGen?: TerrainGenOptions;
   treeDensity?: number;
+  // r3k 1 Jan: townBounds dari map (mis. kota yang diserang) — tanpa ini
+  // sim memakai 2 kotak default di (ws*0.25, ws*0.5) & (ws*0.75, ws*0.5),
+  // dan kotak di (400,800) itu menghapus pohon + menggambar lantai kota
+  // padahal tidak ada kota di sana (kotak kota hantu).
+  townBounds?: FortressMapData['townBounds'];
 }): SiegeSimulation {
   const ws = Math.max(600, Math.min(2400, opts.worldSize ?? 1200));
   const map: FortressMapData = {
@@ -15421,7 +15428,7 @@ export function createCustomSandboxSimulation(opts: {
     // ke rallyPoint dekat spawn (bukan pojok peta); order di dalam kota
     // sendiri diklasifikasi terhadap kota yang benar. Tim C/D (slot 2/3)
     // sengaja tidak diisi -> fallback makeDefaultTown (tidak ada spawn tetap).
-    townBounds: [
+    townBounds: opts.townBounds ?? [
       { minX: ws * 0.25 - 65, minY: ws * 0.5 - 67, maxX: ws * 0.25 + 65, maxY: ws * 0.5 + 67, centerX: ws * 0.25, centerY: ws * 0.5 },
       { minX: ws * 0.75 - 65, minY: ws * 0.5 - 67, maxX: ws * 0.75 + 65, maxY: ws * 0.5 + 67, centerX: ws * 0.75, centerY: ws * 0.5 },
     ],

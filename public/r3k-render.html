@@ -1,0 +1,843 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>R3Kingdom — Renderer Map Battle2 (dummy)</title>
+<!--
+  r3k-render.html — DUMMY renderer untuk map JSON R3Kingdom (crop -> Battle2).
+  Dibuat dari terrainv3.html (battle2/public/terrainv3.html) — generator dan
+  renderer yang SAMA PERSIS dengan game, tanpa salinan kode engine:
+  - Landscape : /src/engine/landscapeGenerator.ts (buildContinuousLandscape)
+  - Renderer  : /src/engine/webgl25d.ts (WebGL25DRenderer)
+  - Atlas tema: /src/lib/themeCache.ts (loadCachedSpriteAtlas — atlas tema game)
+  - Palet     : /src/lib/voxelThemes.ts (terrainPalette + bakeSettings tema)
+  - SandboxView (yang ditanya Ryan — sumber layar Sandbox di game):
+    battle2/src/components/SandboxView.tsx — Sandbox sudah merge ke Battle2
+    sebagai layar SANDBOX (?screen=sandbox), bukan folder terpisah lagi.
+  Cara pakai: buka http://100.88.150.87:3000/r3k-render.html (dev server :3000),
+  lalu "Buka File JSON" dan pilih file r3k_*.json yang diunduh dari prototype
+  peta benua (:8322). Atau klik "Muat Demo" untuk peta contoh tanpa file.
+  Map JSON dibaca apa adanya: heightmap + splines (jalan/sungai/hutan/sawah)
+  + placedStructures (istana/gerbang/menara/camp) + terrainGen + spawns.
+  Yang TIDAK dirender di dummy ini: unit/pasukan, ekonomi, dan logika
+  camp-only (r3k.attacker) — itu kerja engine berikutnya, bukan renderer.
+-->
+<style>
+  :root {
+    --bg: #0f1217; --panel: #151922; --panel2: #11151d; --border: #252b38;
+    --text: #e8eaee; --muted: #8b95a8; --gold: #d9a441; --gold2: #f3cb74;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; background: var(--bg); color: var(--text); font: 12px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; overflow: hidden; }
+  .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-variant-numeric: tabular-nums; }
+  .app { display: flex; flex-direction: column; height: 100vh; }
+  header { height: 48px; flex-shrink: 0; display: flex; align-items: center; justify-content: space-between; padding: 0 14px; background: #131720; border-bottom: 1px solid var(--border); gap: 12px; }
+  .brand { display: flex; align-items: center; gap: 8px; font-weight: 700; font-size: 13px; white-space: nowrap; color: var(--gold2); }
+  .brand-tag { color: var(--muted); font-weight: 400; font-size: 12px; }
+  .hdr-actions { display: flex; align-items: center; gap: 8px; }
+  button, select, input { font: inherit; color: inherit; }
+  select { background: #0c0e13; border: 1px solid var(--border); border-radius: 5px; padding: 4px 7px; font-size: 11px; outline: none; min-width: 0; }
+  .btn { padding: 6px 11px; border-radius: 6px; border: 1px solid #303749; background: #191e2a; color: var(--text); cursor: pointer; font-weight: 500; white-space: nowrap; }
+  .btn:hover { border-color: rgba(217,164,65,0.6); color: var(--gold2); }
+  .btn-gold { background: var(--gold); border-color: var(--gold); color: #141008; font-weight: 700; }
+  .btn-gold:hover { background: #e6b450; color: #141008; }
+  .btn-sm { padding: 4px 8px; font-size: 11px; }
+  .main { flex: 1; min-height: 0; display: flex; overflow: hidden; position: relative; }
+  aside { width: 296px; flex-shrink: 0; background: var(--panel); border-right: 1px solid var(--border); overflow-y: auto; padding: 12px; display: flex; flex-direction: column; gap: 11px; }
+  aside.hidden { display: none; }
+  .sec-title { font-size: 10px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.08em; color: var(--muted); margin: 0 0 6px; display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+  .sep { border-top: 1px solid #222734; }
+  .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
+  .grid4 { display: grid; grid-template-columns: repeat(4, 1fr); gap: 4px; }
+  .seg { padding: 5px 4px; border-radius: 5px; border: 1px solid var(--border); background: var(--panel2); color: #a7b0c2; cursor: pointer; text-align: center; font-size: 11px; white-space: nowrap; }
+  .seg.on { background: rgba(217,164,65,0.16); border-color: rgba(217,164,65,0.55); color: var(--gold2); font-weight: 600; }
+  .ctl { display: flex; flex-direction: column; gap: 3px; margin-bottom: 6px; }
+  .ctl-top { display: flex; justify-content: space-between; font-size: 11px; color: #b5bdd0; gap: 6px; }
+  .ctl-top .val { color: var(--gold2); white-space: nowrap; }
+  input[type=range] { width: 100%; accent-color: var(--gold); cursor: pointer; margin: 0; }
+  label.chk { display: flex; align-items: center; justify-content: space-between; gap: 8px; color: #b5bdd0; cursor: pointer; font-size: 11.5px; margin-bottom: 5px; }
+  label.chk input { accent-color: var(--gold); }
+  input[type=text] { background: #0c0e13; border: 1px solid var(--border); border-radius: 5px; padding: 4px 7px; font-size: 11px; outline: none; min-width: 0; }
+  .stage { flex: 1; min-width: 0; position: relative; background: #0d1118; overflow: hidden; cursor: grab; touch-action: none; }
+  .stage.dragging { cursor: grabbing; }
+  #viewCv { width: 100%; height: 100%; display: block; image-rendering: pixelated; image-rendering: crisp-edges; }
+  .stage-hud { position: absolute; left: 12px; top: 10px; display: flex; flex-wrap: wrap; gap: 8px; pointer-events: none; font-size: 11px; color: #dbe2f0; background: rgba(15,18,23,0.78); padding: 5px 10px; border-radius: 6px; border: 1px solid rgba(255,255,255,0.08); }
+  .stage-fps { position: absolute; right: 12px; top: 10px; pointer-events: none; background: rgba(15,18,23,0.84); border: 1px solid rgba(255,255,255,0.1); border-radius: 6px; padding: 6px 9px; width: 144px; }
+  .stage-fps-top { display: flex; justify-content: space-between; align-items: baseline; margin-bottom: 3px; font-size: 11px; }
+  .stage-foot { position: absolute; left: 12px; right: 12px; bottom: 10px; display: flex; justify-content: space-between; align-items: center; gap: 8px; pointer-events: none; font-size: 11px; }
+  .foot-card { background: rgba(15,18,23,0.82); border: 1px solid rgba(255,255,255,0.08); border-radius: 6px; padding: 4px 10px; color: #b6c0d4; pointer-events: auto; display: flex; align-items: center; gap: 8px; }
+  .notice { border-radius: 5px; padding: 5px 8px; font-size: 10.5px; border: 1px solid #2e4c40; background: #1b2622; color: #b6e6cf; word-break: break-word; }
+</style>
+</head>
+<body>
+<div class="app">
+  <header>
+    <div class="brand">
+      <span>R3Kingdom · Renderer Map Battle2</span>
+      <span class="brand-tag">· dummy · Engine Game (:3000) · Atlas Tema · Sandbox: src/components/SandboxView.tsx</span>
+    </div>
+    <div class="hdr-actions">
+      <button class="btn" id="togglePanelBtn">Panel Kontrol</button>
+      <button class="btn" id="saveJsonBtn">Simpan JSON</button>
+      <button class="btn" id="loadJsonBtn">Buka File JSON (r3k_*.json)</button>
+      <input type="file" id="loadJsonInput" accept=".json,application/json" style="display:none">
+      <button class="btn btn-gold" id="pngBtn">Unduh PNG</button>
+    </div>
+  </header>
+  <div class="main">
+    <aside id="leftPanel">
+      <div>
+        <div class="sec-title"><span>Tema &amp; Atlas Game</span></div>
+        <select id="themeSelect" style="width:100%"></select>
+        <div class="notice" id="themeStatus" style="margin-top:7px">Memuat tema…</div>
+      </div>
+
+      <div class="sep"></div>
+      <div>
+        <div class="sec-title"><span>Map R3K (crop &rarr; Battle2)</span></div>
+        <div class="notice" id="mapInfo">Belum ada map. Klik "Muat Demo" atau "Buka File JSON" dan pilih file r3k_*.json dari prototype peta benua (:8322).</div>
+        <div class="grid2" style="margin-top:7px">
+          <button class="btn btn-gold" id="demoBtn">Muat Demo</button>
+          <button class="btn" id="openFileBtn">Buka File JSON</button>
+        </div>
+        <p style="color:#8b95a8;font-size:11px;margin:7px 0 0">Alur: prototype :8322 &rarr; klik kota &rarr; Download Map JSON &rarr; buka halaman ini (:3000) &rarr; Buka File JSON. Seed sama = map sama.</p>
+      </div>
+
+      <div class="sep"></div>
+      <div style="display:none">
+        <div class="sec-title"><span>Seed &amp; Peta</span><span class="mono" id="seedIntLbl">-</span></div>
+        <div class="grid2" style="margin-bottom:6px">
+          <input type="text" id="seedInput" value="studio" spellcheck="false">
+          <button class="btn btn-sm" id="randBtn">Muat Demo</button>
+        </div>
+        <div class="sec-title"><span>Ukuran Dunia</span></div>
+        <div class="grid4" id="worldSizeRow" style="margin-bottom:6px;display:none"></div>
+        <div class="sec-title"><span>Resolusi Heightmap</span></div>
+        <div class="grid4" id="heightSizeRow" style="margin-bottom:8px;display:none"></div>
+        <div class="grid2">
+          <button class="btn btn-gold" id="genBtn">Muat Ulang Map</button>
+          <button class="btn" id="fitBtn">Fit Peta</button>
+        </div>
+        <div class="notice" id="genStatus" style="margin-top:7px">Memuat…</div>
+      </div>
+
+      <div class="sep"></div>
+      <div>
+        <div class="sec-title"><span>Pencahayaan &amp; GI AAA</span></div>
+        <label class="chk"><span>Aktifkan Upgrade AAA</span><input type="checkbox" id="viewAaa" checked></label>
+        <label class="chk"><span>Tone Mapping ACES</span><input type="checkbox" id="aaaAces" checked></label>
+        <div id="aaaCtrls"></div>
+        <div id="lightCtrls"></div>
+      </div>
+
+      <div class="sep"></div>
+      <div style="display:none">
+        <div class="sec-title"><span>Generator Terrain (sama dengan game)</span></div>
+        <div id="genCtrls"></div>
+        <label class="chk"><span>Mode Pulau</span><input type="checkbox" id="in_islandMode" ></label>
+        <label class="chk"><span>Mode Kepulauan</span><input type="checkbox" id="in_archipelago" ></label>
+      </div>
+
+      <div class="sep"></div>
+      <div>
+        <div class="sec-title"><span>Tampilan &amp; Lapisan</span></div>
+        <label class="chk"><span>Air Opak + Shoreline</span><input type="checkbox" id="viewWater" checked></label>
+        <label class="chk"><span>Pohon (flora)</span><input type="checkbox" id="viewTrees" checked></label>
+        <label class="chk"><span>Struktur benteng &amp; camp (atlas game)</span><input type="checkbox" id="viewStructs" checked></label>
+        <label class="chk"><span>Rumput &amp; batuan</span><input type="checkbox" id="viewScatters" checked></label>
+        <label class="chk"><span>Fauna bergerak</span><input type="checkbox" id="viewFauna" checked></label>
+        <label class="chk"><span>Bayangan sprite</span><input type="checkbox" id="viewShadows" checked></label>
+        <label class="chk"><span>Tebing Voxel</span><input type="checkbox" id="viewVoxel" checked></label>
+        <label class="chk"><span>Detail Noise Tanah</span><input type="checkbox" id="viewDetail" ></label>
+        <label class="chk"><span>Shader Awan</span><input type="checkbox" id="viewGrass" checked></label>
+        <label class="chk"><span>Wireframe</span><input type="checkbox" id="viewGrid" ></label>
+      </div>
+    </aside>
+
+    <div class="stage" id="stage">
+      <canvas id="viewCv"></canvas>
+      <div class="stage-hud mono" id="hudLine">Seed - · -</div>
+      <div class="stage-fps">
+        <div class="stage-fps-top">
+          <span><strong class="mono" id="fpsVal" style="color:#34d399">60</strong> <span style="font-size:10px;color:#8b95a8">FPS</span></span>
+          <span class="mono" id="fpsMs" style="font-size:10px;color:#b8c2d6">16.7 ms</span>
+        </div>
+        <canvas id="fpsCv" width="124" height="26" style="display:block;width:100%;height:26px"></canvas>
+      </div>
+      <div class="stage-foot">
+        <span class="foot-card mono" id="hoverInfo">Hover peta untuk koordinat &amp; tinggi</span>
+        <div class="foot-card">
+          <button class="btn btn-sm" id="zoomOutBtn">−</button>
+          <span class="mono" id="zoomLbl">100%</span>
+          <button class="btn btn-sm" id="zoomInBtn">+</button>
+          <button class="btn btn-sm" id="pauseBtn">Jeda</button>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<script type="module">
+import { buildContinuousLandscape, terrainSeedFromString } from '/src/engine/landscapeGenerator.ts';
+import {
+  WebGL25DRenderer, worldToIso25D, sampleHeightAt, computeTerrainGiMap,
+  DEFAULT_TERRAIN_AAA, DEFAULT_ZBUFFER_EFFECTS,
+} from '/src/engine/webgl25d.ts';
+import { loadCachedSpriteAtlas } from '/src/lib/themeCache.ts';
+import {
+  listServerVoxelThemes, fetchServerVoxelTheme,
+  resolveThemeTerrainPalette, normalizeThemeTerrainPalette, battleThemeIdForVoxelTheme,
+} from '/src/lib/voxelThemes.ts';
+import { DEFAULT_TERRAIN_GEN } from '/src/types/game.ts';
+
+const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+function maskAt(ls, wx, wy, ch) {
+  const hs = ls.heightSize, ws = ls.worldSize;
+  const ix = clamp(Math.floor((wx / ws) * (hs - 1)), 0, hs - 1);
+  const iy = clamp(Math.floor((wy / ws) * (hs - 1)), 0, hs - 1);
+  return ls.terrainMasks[(iy * hs + ix) * 4 + ch] / 255;
+}
+
+const DEFAULT_PARAMS = {
+  seed: 'studio', worldSize: 1200, heightSize: 128,
+  hillHeight: 1, waterLevel: -3,
+  lakeCount: 1, lakeRadius: 90, lakeDepth: 12,
+  forestCount: 1, forestRadius: 175,
+  islandMode: false, islandWidth: 120, archipelago: false, islandCount: 4, islandSize: 300,
+  cliffHeight: 7, riverCount: 0, riverWidth: 18,
+  treeDensity: 1, scatterDensity: 1, faunaDensity: 1,
+};
+const DEFAULT_LIGHT = { sunIntensity: 1.05, ambientIntensity: 0.9, sunAzimuth: 330, sunElevation: 38 };
+const DEFAULT_AAA = { ...DEFAULT_TERRAIN_AAA };
+const DEFAULT_VIEW = {
+  water: true, trees: true, structures: true, scatters: true, fauna: true, shadows: true,
+  voxel: true, detail: false, grass: true, grid: false, aaaLighting: true,
+};
+
+const state = {
+  params: Object.assign({}, DEFAULT_PARAMS),
+  light: Object.assign({}, DEFAULT_LIGHT),
+  aaa: Object.assign({}, DEFAULT_AAA),
+  view: Object.assign({}, DEFAULT_VIEW),
+  ls: null, faunas: [], map: null,
+  atlas: null, themeId: null, themeData: null, palette: null,
+  renderer: null,
+  camera: { x: 0, y: 0, zoom: 1 }, autoFit: false, cw: 800, ch: 600,
+  animTime: 0, lastTime: 0, paused: false,
+};
+
+/* ---- Map R3K -> landscape game (buildContinuousLandscape) ---- */
+// Map JSON r3k_* sudah berbentuk FortressMapData: heightmap + splines +
+// terrainGen + townBounds + spawns. buildContinuousLandscape memakainya
+// apa adanya (heightmap dipakai langsung bila ukurannya cocok, splines
+// jalan/sungai/forest_zone dibaca, pohon ditanam di forest_zone).
+function buildLandscapeFromMap(map) {
+  const m = Object.assign({}, map);
+  m.gridSize = m.gridSize ?? 32;
+  m.terrain = m.terrain ?? [];
+  m.structures = m.structures ?? [];
+  m.townBounds = m.townBounds ?? [];
+  m.splines = m.splines ?? [];
+  m.treeDensity = clamp(m.treeDensity ?? 1, 0, 2);
+  m.terrainGen = Object.assign({}, DEFAULT_TERRAIN_GEN, m.terrainGen ?? {});
+  return buildContinuousLandscape(m);
+}
+// Peta contoh kecil (tanpa file) supaya renderer bisa dicoba langsung:
+// sungai menyilang, jalan camp -> gerbang, hutan, camp penyerang + istana.
+function demoMap() {
+  const W = 1600, HS = 128, hm = new Array(HS * HS).fill(9);
+  // Pohon demo: aturan yang sama dengan generator asli — grid step 26,
+  // cut 45 dari sungai, 30 dari jalan, 380 dari kota (kota+ladang), 110 dari camp.
+  const demoTrees = (() => {
+    let a = 7;
+    const rnd = () => { a |= 0; a = (a + 0x6d2b79f5) | 0; let t = Math.imul(a ^ (a >>> 15), 1 | a); t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t; return ((t ^ (t >>> 14)) >>> 0) / 4294967296; };
+    const dSeg = (px, py, ax, ay, bx, by) => { const dx = bx - ax, dy = by - ay, l2 = dx * dx + dy * dy, t = l2 > 0 ? Math.max(0, Math.min(1, ((px - ax) * dx + (py - ay) * dy) / l2)) : 0; return Math.hypot(px - (ax + dx * t), py - (ay + dy * t)); };
+    const river = [[700, -20], [760, 400], [700, 800], [780, 1200], [720, 1620]];
+    const road = [[140, 800], [600, 800], [934, 800]];
+    const nearPoly = (px, py, poly, d) => { for (let i = 0; i < poly.length - 1; i++) if (dSeg(px, py, poly[i][0], poly[i][1], poly[i + 1][0], poly[i + 1][1]) < d) return true; return false; };
+    const out = [];
+    for (let gy = 0; gy < W / 26; gy++) for (let gx = 0; gx < W / 26; gx++) {
+      const rx = Math.round((gx + 0.5) * 26 + (rnd() - 0.5) * 14), ry = Math.round((gy + 0.5) * 26 + (rnd() - 0.5) * 14);
+      if (rx < 48 || rx > W - 48 || ry < 48 || ry > W - 48) continue;
+      if (Math.hypot(rx - 140, ry - 800) < 110 || Math.hypot(rx - 1088, ry - 800) < 380) continue;
+      if (nearPoly(rx, ry, river, 45) || nearPoly(rx, ry, road, 30)) continue;
+      const vr = rnd();
+      out.push({ x: rx, y: ry, variant: vr < 0.34 ? 0 : vr < 0.67 ? 2 : vr < 0.9 ? 4 : 1, flip: rnd() > 0.5, sizeTier: rnd() < 0.5 ? 1 : 0, tint: Number((0.88 + rnd() * 0.14).toFixed(2)) });
+    }
+    return out;
+  })();
+  return {
+    id: 'r3k_demo', title: 'Demo — Chang\'an diserang dari kiri · 1,5 km · semi',
+    description: 'Peta contoh renderer (bukan dari crop).',
+    gridSize: 32, terrain: [], structures: [], worldSize: W, heightSize: HS,
+    heightmap: hm,
+    splines: [
+      { id: 'demo_river', kind: 'river', width: 32, points: [{ x: 700, y: -20 }, { x: 760, y: 400 }, { x: 700, y: 800 }, { x: 780, y: 1200 }, { x: 720, y: 1620 }] },
+      { id: 'demo_road', kind: 'road', width: 20, points: [{ x: 140, y: 800 }, { x: 600, y: 800 }, { x: 934, y: 800 }] }, // lebar standar game (20)
+      { id: 'demo_forest_1', kind: 'forest_zone', width: 24, points: [{ x: 300, y: 300 }, { x: 420, y: 280 }, { x: 480, y: 380 }, { x: 400, y: 470 }, { x: 300, y: 430 }] },
+      { id: 'demo_forest_2', kind: 'forest_zone', width: 24, points: [{ x: 1150, y: 1150 }, { x: 1300, y: 1120 }, { x: 1360, y: 1250 }, { x: 1250, y: 1350 }, { x: 1140, y: 1280 }] },
+      { id: 'demo_forest_3', kind: 'forest_zone', width: 24, points: [{ x: 400, y: 1100 }, { x: 560, y: 1060 }, { x: 640, y: 1180 }, { x: 540, y: 1300 }, { x: 400, y: 1250 }] },
+      { id: 'demo_forest_4', kind: 'forest_zone', width: 24, points: [{ x: 1150, y: 300 }, { x: 1300, y: 280 }, { x: 1360, y: 400 }, { x: 1250, y: 500 }, { x: 1150, y: 430 }] },
+      { id: 'demo_paddy', kind: 'paddy_zone', width: 10, points: [{ x: 1088, y: 500 }, { x: 1300, y: 650 }, { x: 1300, y: 950 }, { x: 1088, y: 1100 }, { x: 900, y: 950 }, { x: 900, y: 650 }] },
+    ],
+    placedTrees: demoTrees, placedScatters: [],
+    placedStructures: [
+      { id: 'demo_1', type: 'palace', x: 1088, y: 800, angle: 1, hp: 2600, maxHp: 2600, breached: false, ownerSide: 'defender' },
+      { id: 'demo_2', type: 'gatehouse', x: 976, y: 800, angle: 3, hp: 1450, maxHp: 1450, breached: false, ownerSide: 'defender' },
+      { id: 'demo_3', type: 'watchtower', x: 988, y: 700, angle: 0, hp: 1100, maxHp: 1100, breached: false, ownerSide: 'defender' },
+      { id: 'demo_4', type: 'watchtower', x: 988, y: 900, angle: 0, hp: 1100, maxHp: 1100, breached: false, ownerSide: 'defender' },
+      { id: 'demo_5', type: 'camp', x: 140, y: 800, angle: 0, hp: 900, maxHp: 900, breached: false, ownerSide: 'attacker' },
+      { id: 'demo_6', type: 'palisade', x: 210, y: 760, angle: 3, hp: 900, maxHp: 900, breached: false, ownerSide: 'attacker' },
+      { id: 'demo_7', type: 'palisade', x: 210, y: 840, angle: 3, hp: 900, maxHp: 900, breached: false, ownerSide: 'attacker' },
+    ],
+    townBounds: [{ minX: 976, minY: 688, maxX: 1200, maxY: 912, centerX: 1088, centerY: 800 }],
+    battleSlots: [
+      { side: 'attacker', teamId: 0, factionId: 'player', name: 'Kamp Penyerang', tag: 'P1', color: '#B83A2A', actorName: 'Komandan', isPlayer: true },
+      { side: 'defender', teamId: 1, factionId: 'enemy_1', name: 'Benteng Demo', tag: 'AI', color: '#2B4C7E', actorName: 'Komandan Musuh', isPlayer: false, templateId: 'classic_moat_bastion' },
+    ],
+    skirmishSeed: 'demo@108.90,34.30#1.5km#semi#kiri', biome: 'river_valley',
+    attackerSpawn: { x: 140, y: 800 }, defenderSpawn: { x: 934, y: 800 },
+    terrainGen: { seed: 7, waterLevel: -3, lakeCount: 0, lakeRadius: 90, lakeDepth: 12, forestCount: 0, forestRadius: 175, riverCount: 0, riverWidth: 32 }, // riverCount 0: sungai hanya dari spline (lihat generator)
+    r3k: { version: 'dummy-1', source: { cityId: 'demo', cityName: 'Demo', cropKm: 1.5, season: 'semi', attackFrom: 'kiri' }, seed: 'demo@108.90,34.30#1.5km#semi#kiri', forestPct: 62, counts: { roads: 2, rivers: 1, forestZones: 4, paddyZones: 1, trees: demoTrees.length }, attacker: { mode: 'camp_only', startingResources: { gold: 1500, grain: 800, population: 300, trainedTroops: 120 }, recruitable: [] } },
+  };
+}
+function updateMapInfo(map) {
+  const elx = document.getElementById('mapInfo');
+  const r = map.r3k || {};
+  const c = r.counts || {};
+  const atk = r.attacker || {};
+  const sr = atk.startingResources || {};
+  if (elx) elx.innerHTML = '<b>' + (map.title || map.id) + '</b><br>Seed: <span class="mono">' + (map.skirmishSeed || '-') + '</span><br>Map: ' + map.worldSize + '×' + map.worldSize + ' · heightmap ' + map.heightSize + '² · hutan tersisa ' + (r.forestPct ?? '?') + '%<br>Jalan ' + (c.roads ?? '?') + ' · sungai ' + (c.rivers ?? '?') + ' · zona hutan ' + (c.forestZones ?? '?') + ' · sawah ' + (c.paddyZones ?? '?') + ' · struktur ' + (map.placedStructures || []).length + '<br>Penyerang camp-only: emas ' + (sr.gold ?? '?') + ', grain ' + (sr.grain ?? '?') + ', orang ' + (sr.population ?? '?') + ' · spawn (' + map.attackerSpawn.x + ',' + map.attackerSpawn.y + ') · defender (' + map.defenderSpawn.x + ',' + map.defenderSpawn.y + ')';
+  const si = document.getElementById('seedInput'); if (si) si.value = map.skirmishSeed || map.id || '';
+  document.getElementById('seedIntLbl').textContent = 'seed ' + ((map.terrainGen && map.terrainGen.seed) ?? '-');
+  document.getElementById('hudLine').textContent = (map.title || map.id) + ' · ' + map.worldSize + 'px · ' + map.heightSize + '² · ' + (state.ls ? state.ls.trees.length : 0) + ' pohon · hutan ' + (state.ls ? state.ls.forestZones.length : 0);
+}
+
+/* ---- Fauna bergerak (sama seperti ambient citizen game) ---- */
+function mulberry32(a) { return () => { a |= 0; a = (a + 0x6D2B79F5) | 0; let t = Math.imul(a ^ (a >>> 15), 1 | a); t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t; return ((t ^ (t >>> 14)) >>> 0) / 4294967296; }; }
+function spawnFaunas(ls, density) {
+  const list = [], specs = [
+    { species: 'fauna_deer', base: 8, speed: 8, spread: 52, useTrees: true },
+    { species: 'fauna_lizard', base: 8, speed: 5.5, spread: 28, useTrees: false },
+    { species: 'fauna_junglefowl', base: 8, speed: 4.2, spread: 28, useTrees: true },
+    { species: 'fauna_crawler', base: 4, speed: 5.5, spread: 28, useTrees: false },
+    { species: 'fauna_drone', base: 4, speed: 9, spread: 46, useTrees: false, flying: true },
+  ];
+  let seq = 0;
+  for (const sp of specs) {
+    const cnt = Math.round(sp.base * clamp(density, 0, 2)), anch = sp.useTrees ? ls.trees : ls.scatters;
+    for (let i = 0; i < cnt; i++) {
+      seq++;
+      const a = anch.length ? anch[(i * 19 + seq * 7) % anch.length] : { x: ls.worldSize * 0.5, y: ls.worldSize * 0.5 };
+      list.push({ species: sp.species, homeX: a.x, homeY: a.y, x: a.x, y: a.y, speed: sp.speed, spread: sp.spread, flying: !!sp.flying, dir: seq & 7, seed: seq * 13 + 3, wait: 0, target: null, rng: mulberry32(ls.terrainGen.seed * 131 + seq * 977 + 7) });
+    }
+  }
+  state.faunas = list;
+}
+function updateFaunas(dt) {
+  const ls = state.ls; if (!ls) return;
+  for (const f of state.faunas) {
+    if (f.wait > 0) { f.wait -= dt; continue; }
+    if (!f.target) {
+      const ang = f.rng() * Math.PI * 2, rad = Math.sqrt(f.rng()) * f.spread;
+      const tx = clamp(f.homeX + Math.cos(ang) * rad, 30, ls.worldSize - 30), ty = clamp(f.homeY + Math.sin(ang) * rad, 30, ls.worldSize - 30);
+      if (f.flying || (sampleHeightAt(ls, tx, ty) >= ls.deepWaterLevel + 0.25 && maskAt(ls, tx, ty, 0) <= 0.35)) f.target = { x: tx, y: ty };
+      else { f.wait = 0.2; continue; }
+    }
+    const dx = f.target.x - f.x, dy = f.target.y - f.y, d = Math.hypot(dx, dy);
+    if (d < 3) { f.target = null; f.wait = 0.2 + f.rng() * 1.2; continue; }
+    const step = Math.min(d, f.speed * dt), nx = f.x + (dx / d) * step, ny = f.y + (dy / d) * step;
+    if (!f.flying && (sampleHeightAt(ls, nx, ny) < ls.deepWaterLevel + 0.18 || maskAt(ls, nx, ny, 0) > 0.4)) { f.target = null; continue; }
+    f.dir = ((Math.round(Math.atan2(dy, dx) / (Math.PI / 4)) % 8) + 8) % 8; f.x = nx; f.y = ny;
+  }
+}
+
+/* ---- Render list flora (disalin dari buildWebGLFrameData game) ---- */
+function pushShadow(shadows, atlas, key, isoX, isoY, alpha = 1) {
+  if (!atlas.hasSeparatedShadows()) return;
+  const sr = atlas.getGroundShadowSprite(key);
+  if (!sr) return;
+  shadows.push({
+    sortY: isoY,
+    x: isoX - sr.w * sr.anchorX,
+    y: isoY - sr.h * sr.anchorY,
+    w: sr.w, h: sr.h,
+    u0: sr.u0, v0: sr.v0, u1: sr.u1, v1: sr.v1,
+    tintR: 1, tintG: 1, tintB: 1, tintA: alpha, emissive: 0,
+    unitCasterShadow: !key.startsWith('tree_') && !key.startsWith('struct_'),
+  });
+}
+
+function buildSpriteLists() {
+  const ls = state.ls, atlas = state.atlas;
+  const sprites = [], shadows = [];
+  if (!ls || !atlas) return { sprites, shadows };
+
+  // 1. Pohon (frames 8 animasi angin + bayangan terpisah + hutan interior)
+  if (state.view.trees) {
+    const treeBaseTick = Math.floor(state.animTime * 2.52);
+    for (const t of ls.trees) {
+      const h = sampleHeightAt(ls, t.x, t.y);
+      const iso = worldToIso25D(t.x, t.y, h);
+      const phase = Math.abs(Math.floor(t.x * 0.09 + t.y * 0.05)) % 8;
+      const sp = t.collapsed
+        ? atlas.getTreeSprite(t.variant, t.flip, t.sizeTier, 0, true)
+        : atlas.getTreeSprite(t.variant, t.flip, t.sizeTier, (treeBaseTick + phase) & 7, false);
+      if (!sp) continue;
+      const forestInterior = Boolean(t.inForestZone && (t.forestEdgeDist ?? 0) > 26);
+      const forestBottomAlpha = t.inForestZone
+        ? 0.5 * (1 - Math.max(0, Math.min(1, (t.forestEdgeDist ?? 0) / 45)))
+        : undefined;
+      const item = {
+        sortY: iso.y,
+        depth: iso.y + h * 1.70,
+        x: iso.x - sp.w * sp.anchorX,
+        y: iso.y - sp.h * sp.anchorY,
+        w: sp.w, h: sp.h,
+        u0: sp.u0, v0: sp.v0, u1: sp.u1, v1: sp.v1,
+        tintR: t.tint, tintG: t.tint, tintB: t.tint, tintA: 1, emissive: 0,
+      };
+      if (forestInterior) item.floor = true;
+      if (forestBottomAlpha !== undefined) item.forestBottomAlpha = forestBottomAlpha;
+      sprites.push(item);
+      if (state.view.shadows && !forestInterior && atlas.hasSeparatedShadows()) {
+        const v6 = Math.abs(t.variant) % 6;
+        const shIdx = v6 >= 4 ? v6 : (Math.abs(t.variant) % 4) + (t.flip ? 4 : 0) + (t.sizeTier === 1 ? 8 : 0);
+        const normalShadowKey = v6 >= 4 ? `tree_hi${v6}` : `tree_${shIdx}`;
+        const breachedShKey = v6 >= 4 ? `tree_hi${v6}_breached` : `tree_${v6}_breached`;
+        const shKey = t.collapsed && atlas.getGroundShadowSprite(breachedShKey) ? breachedShKey : normalShadowKey;
+        pushShadow(shadows, atlas, shKey, iso.x, iso.y);
+      }
+    }
+  }
+
+  // 2. Scatter tanah (rumput, batu, slab, spire, boulder)
+  if (state.view.scatters) {
+    for (const sc of ls.scatters) {
+      const h = sampleHeightAt(ls, sc.x, sc.y);
+      const iso = worldToIso25D(sc.x, sc.y, h);
+      const r = atlas.getScatterSprite(sc.kind);
+      if (!r) continue;
+      sprites.push({
+        sortY: iso.y - (sc.kind === 'rock_boulder' || sc.kind === 'rock_spire' ? 0 : 12),
+        depth: iso.y + h * 1.70,
+        x: iso.x - r.w * r.anchorX,
+        y: iso.y - r.h * r.anchorY,
+        w: r.w, h: r.h,
+        u0: r.u0, v0: r.v0, u1: r.u1, v1: r.v1,
+        tintR: sc.tint, tintG: sc.tint, tintB: sc.tint, tintA: 1, emissive: 0,
+        floor: sc.kind !== 'rock_boulder' && sc.kind !== 'rock_spire',
+      });
+      if (state.view.shadows) pushShadow(shadows, atlas, `scatter_${sc.kind}`, iso.x, iso.y);
+    }
+  }
+
+  // 3b. Struktur dari map JSON — sprite atlas game yang sama dengan game
+  // (getStructureSprite: palace/gatehouse/watchtower/camp/palisade/house).
+  if (state.view.structures && state.map && state.map.placedStructures) {
+    const structFrame = Math.floor(state.animTime * 2);
+    for (const s of state.map.placedStructures) {
+      const h = sampleHeightAt(ls, s.x, s.y);
+      const iso = worldToIso25D(s.x, s.y, h);
+      const r = atlas.getStructureSprite(s.type, s.angle ?? 0, !!s.breached, structFrame);
+      if (!r) continue;
+      sprites.push({
+        sortY: iso.y,
+        depth: iso.y + h * 1.70,
+        x: iso.x - r.w * r.anchorX,
+        y: iso.y - r.h * r.anchorY,
+        w: r.w, h: r.h,
+        u0: r.u0, v0: r.v0, u1: r.u1, v1: r.v1,
+        tintR: 1, tintG: 1, tintB: 1, tintA: 1, emissive: 0,
+      });
+      if (state.view.shadows) pushShadow(shadows, atlas, 'scatter_struct_' + s.type, iso.x, iso.y);
+    }
+  }
+
+  // 3. Fauna (sprite scatter arah + frame, tick 2,4fps seperti game)
+  if (state.view.fauna) {
+    const scatterTick = Math.floor(state.animTime * 2.4);
+    for (const c of state.faunas) {
+      const h = sampleHeightAt(ls, c.x, c.y);
+      const iso = worldToIso25D(c.x, c.y, h);
+      const scatterFrame = scatterTick + c.seed;
+      const r = atlas.getScatterSprite(`${c.species}_${c.dir}_${scatterFrame}`) ?? atlas.getScatterSprite(c.species);
+      if (!r) continue;
+      const hoverY = c.species === 'fauna_drone' ? Math.sin(state.animTime * 12 + c.seed) * 1.5 - 3 : 0;
+      sprites.push({
+        sortY: iso.y,
+        depth: iso.y + h * 1.70,
+        x: iso.x - r.w * r.anchorX,
+        y: iso.y - r.h * r.anchorY + hoverY,
+        w: r.w, h: r.h,
+        u0: r.u0, v0: r.v0, u1: r.u1, v1: r.v1,
+        tintR: 1, tintG: 1, tintB: 1, tintA: 1, emissive: 0,
+      });
+      if (state.view.shadows) pushShadow(shadows, atlas, `scatter_${c.species}`, iso.x, iso.y + hoverY, 1);
+    }
+  }
+  return { sprites, shadows };
+}
+
+function applyViewFlags() {
+  const r = state.renderer; if (!r) return;
+  r.toggleWaterPolygon(!!state.view.water);
+  r.toggleTerrainWaterPaint(!!state.view.water);
+  r.toggleWireframe(!!state.view.grid);
+}
+
+/* ---- Render frame = parameter renderFrame game (Sandbox/Siege) ---- */
+function renderFrame() {
+  const ls = state.ls, r = state.renderer, cv = document.getElementById('viewCv');
+  if (!ls || !r || !cv) return;
+  const resMul = cv.width / Math.max(1, state.cw);
+  const zoom = state.camera.zoom * resMul;
+  const { sprites, shadows } = buildSpriteLists();
+  r.renderFrame({
+    viewportW: cv.width,
+    viewportH: cv.height,
+    camX: state.camera.x,
+    camY: state.camera.y,
+    zoom,
+    timeSec: state.animTime,
+    weather: 'clear',
+    timeOfDay: 'noon',
+    marsTheme: false,
+    terrainPalette: state.palette || undefined,
+    townPalettes: [],
+    terrainBlendRadius: 220,
+    terrainDetail: state.view.detail,
+    grassShader: state.view.grass,
+    voxelTerrain: state.view.voxel,
+    terrainLowRes: true,
+    bakeSettings: state.light,
+    brightness: 50,
+    aaaEnabled: state.view.aaaLighting,
+    aaaSettings: state.aaa,
+    zEffects: { ...DEFAULT_ZBUFFER_EFFECTS, enabled: false },
+    torchesWorld: [],
+    shadows,
+    sprites,
+    groundRects: [],
+    rects: [],
+    lines: [],
+    projLines: [],
+  });
+}
+
+function fitCamera() {
+  const ls = state.ls; if (!ls) return;
+  state.camera.zoom = clamp(Math.min((state.cw - 80) / (ls.worldSize * 2.24), (state.ch - 90) / (ls.worldSize * 1.12 + 120)), 0.15, 10.5);
+  state.camera.x = -(state.cw / state.camera.zoom) / 2;
+  state.camera.y = ls.worldSize * 0.56 - (state.ch / state.camera.zoom) / 2;
+  state.autoFit = true;
+  document.getElementById('zoomLbl').textContent = Math.round(state.camera.zoom * 100) + '%';
+}
+function resizeCanvas() {
+  const st = document.getElementById('stage'), cv = document.getElementById('viewCv'), rect = st.getBoundingClientRect();
+  state.cw = Math.max(120, rect.width); state.ch = Math.max(120, rect.height);
+  cv.width = Math.max(1, Math.round(state.cw * 0.5));
+  cv.height = Math.max(1, Math.round(state.ch * 0.5));
+  if (state.ls && state.autoFit) fitCamera();
+}
+function generate() {
+  const t0 = performance.now();
+  const map = state.map || demoMap();
+  state.map = map;
+  state.ls = buildLandscapeFromMap(map);
+  spawnFaunas(state.ls, state.params.faunaDensity);
+  state.renderer.uploadLandscape(state.ls);
+  fitCamera();
+  renderFrame();
+  const ms = (performance.now() - t0).toFixed(1);
+  updateMapInfo(map);
+  document.getElementById('genStatus').textContent = 'Siap (' + ms + ' ms) · landscape + renderer game · ' + map.id;
+}
+function loadMapObject(d) {
+  if (d && d.format === 'terrainv1-island') {
+    state.map = null;
+    state.ls = {
+      worldSize: d.worldSize, heightSize: d.heightSize,
+      heightmap: Float32Array.from(d.heightmap),
+      terrainMasks: Uint8Array.from(d.terrainMasks || new Uint8Array(d.heightSize * d.heightSize * 4)),
+      sampledRivers: d.sampledRivers || [], sampledRoads: d.sampledRoads || [],
+      sampledTrenches: d.sampledTrenches || [], sampledMoats: d.sampledMoats || [],
+      forestZones: d.forestZones || [], deepWaterLevel: d.waterLevel ?? -3,
+      terrainGen: d.terrainGen || state.params, trees: d.trees || [], scatters: d.scatters || [], townBounds: [],
+    };
+    spawnFaunas(state.ls, state.params.faunaDensity);
+    state.renderer.uploadLandscape(state.ls);
+    fitCamera(); renderFrame();
+    document.getElementById('genStatus').textContent = 'Siap · file terrainv1-island (format lama)';
+    return;
+  }
+  state.map = d;
+  state.ls = buildLandscapeFromMap(d);
+  spawnFaunas(state.ls, state.params.faunaDensity);
+  state.renderer.uploadLandscape(state.ls);
+  fitCamera(); renderFrame();
+  updateMapInfo(d);
+  document.getElementById('genStatus').textContent = 'Siap · map ' + (d.id || '?') + ' dimuat';
+}
+
+/* ---- Tema & atlas game ---- */
+let lightSliderSync = () => {};
+let themeSwitching = false;
+
+async function selectTheme(id) {
+  if (themeSwitching) return;
+  themeSwitching = true;
+  const themeStatus = document.getElementById('themeStatus');
+  try {
+    themeStatus.textContent = 'Memuat tema ' + id + ' …';
+    const [data, atlas] = await Promise.all([
+      fetchServerVoxelTheme(id),
+      loadCachedSpriteAtlas(id, battleThemeIdForVoxelTheme(id)),
+    ]);
+    state.themeId = id;
+    state.themeData = data;
+    state.atlas = atlas;
+    state.palette = normalizeThemeTerrainPalette(resolveThemeTerrainPalette(data));
+    const bs = data?.bakeSettings ?? data?.textConfig?.bakeSettings;
+    if (bs) {
+      if (typeof bs.sunIntensity === 'number') state.light.sunIntensity = bs.sunIntensity;
+      if (typeof bs.ambientIntensity === 'number') state.light.ambientIntensity = bs.ambientIntensity;
+      if (typeof bs.sunAzimuth === 'number') state.light.sunAzimuth = bs.sunAzimuth;
+      if (typeof bs.sunElevation === 'number') state.light.sunElevation = bs.sunElevation;
+      lightSliderSync();
+    }
+    if (state.renderer) {
+      state.renderer.refreshAtlas(atlas);
+      renderFrame();
+    }
+    const info = atlas.getLoadInfo?.();
+    themeStatus.textContent = 'Tema "' + (data?.name ?? id) + '" · atlas ' + (info?.source ?? '?') + ' (' + (info?.serverEntries ?? 0) + ' entri)';
+  } catch (err) {
+    themeStatus.textContent = 'Gagal memuat tema ' + id + ': ' + (err?.message ?? err);
+  } finally {
+    themeSwitching = false;
+  }
+}
+
+async function loadThemes() {
+  const res = await listServerVoxelThemes();
+  const sel = document.getElementById('themeSelect');
+  sel.innerHTML = '';
+  for (const t of res.themes) {
+    const opt = document.createElement('option');
+    opt.value = t.id;
+    opt.textContent = (t.name || t.id) + (t.hasBakedAtlas === false ? ' (tanpa atlas)' : '');
+    sel.appendChild(opt);
+  }
+  const pick =
+    res.themes.find((t) => t.id === res.activeThemeId)?.id ??
+    res.themes.find((t) => t.hasBakedAtlas !== false)?.id ??
+    res.themes[0]?.id;
+  if (pick) sel.value = pick;
+  return pick;
+}
+
+/* ---- API kompatibilitas window.TerrainV1 ---- */
+window.R3KRender = {
+  defaultParams: DEFAULT_PARAMS,
+  buildLandscape: buildLandscapeFromMap,
+  buildLandscapeFromMap,
+  demoMap,
+  loadMap: loadMapObject,
+  generate,
+  fitCamera,
+  atlasRect: () => null,
+  engineRect: () => null,
+  getTreeSprite: (v, flip = false, st = 0, frame = 0) => state.atlas ? state.atlas.getTreeSprite(v, flip, st === 1 ? 1 : 0, frame) : null,
+  getScatterSprite: (id) => state.atlas ? state.atlas.getScatterSprite(id) : null,
+  computeTerrainGiMap,
+  get renderer() { return state.renderer; },
+  get state() { return state; },
+  get landscape() { return state.ls; },
+  get map() { return state.map; },
+};
+window.TerrainV1 = window.R3KRender;
+
+window.addEventListener('DOMContentLoaded', () => {
+  const addRange = (parent, obj, key, label, min, max, step, fmt) => {
+    const d = document.createElement('div'); d.className = 'ctl';
+    d.innerHTML = '<div class="ctl-top"><span>' + label + '</span><span class="mono val">' + fmt(obj[key]) + '</span></div><input type="range" min="' + min + '" max="' + max + '" step="' + step + '" value="' + obj[key] + '">';
+    const inp = d.querySelector('input'), val = d.querySelector('.val');
+    inp.addEventListener('input', () => { obj[key] = Number(inp.value); val.textContent = fmt(obj[key]); });
+    parent.appendChild(d);
+    return { inp, val, fmt, sync: () => { inp.value = obj[key]; val.textContent = fmt(obj[key]); } };
+  };
+  const aaaP = document.getElementById('aaaCtrls');
+  addRange(aaaP, state.aaa, 'giBounce', 'Bounced GI Hangat', 0, 1.5, 0.05, (v) => v.toFixed(2));
+  addRange(aaaP, state.aaa, 'creviceAo', 'Sudut & Celah AO', 0, 1.5, 0.05, (v) => v.toFixed(2));
+  addRange(aaaP, state.aaa, 'cliffShadow', 'Bayangan Tebing ke Air', 0, 1.5, 0.05, (v) => v.toFixed(2));
+  addRange(aaaP, state.aaa, 'shoreFoam', 'Foam & Pantai Basah', 0, 1.5, 0.05, (v) => v.toFixed(2));
+  addRange(aaaP, state.aaa, 'waterCaustics', 'Caustics Air', 0, 1.5, 0.05, (v) => v.toFixed(2));
+  addRange(aaaP, state.aaa, 'grassOverhang', 'Bibir Rumput Tebing', 0, 1.5, 0.05, (v) => v.toFixed(2));
+  const lP = document.getElementById('lightCtrls');
+  const lightCtrls = [
+    addRange(lP, state.light, 'sunAzimuth', 'Azimuth Matahari', 0, 360, 1, (v) => Math.round(v) + '°'),
+    addRange(lP, state.light, 'sunElevation', 'Elevasi Matahari', 15, 85, 1, (v) => Math.round(v) + '°'),
+    addRange(lP, state.light, 'sunIntensity', 'Intensitas Matahari', 0.2, 2.2, 0.05, (v) => v.toFixed(2)),
+    addRange(lP, state.light, 'ambientIntensity', 'Ambient Langit', 0.1, 1.5, 0.05, (v) => v.toFixed(2)),
+  ];
+  lightSliderSync = () => { for (const c of lightCtrls) c.sync(); };
+
+  const gP = document.getElementById('genCtrls');
+  addRange(gP, state.params, 'cliffHeight', 'Tinggi Tebing', 2, 20, 1, (v) => String(v));
+  addRange(gP, state.params, 'hillHeight', 'Tinggi Bukit', 0, 2, 0.1, (v) => v.toFixed(1) + 'x');
+  addRange(gP, state.params, 'waterLevel', 'Level Air', -10, -3, 0.5, (v) => v.toFixed(1));
+  addRange(gP, state.params, 'lakeCount', 'Jumlah Danau', 0, 6, 1, (v) => String(v));
+  addRange(gP, state.params, 'lakeRadius', 'Ukuran Danau', 40, 200, 10, (v) => String(v));
+  addRange(gP, state.params, 'lakeDepth', 'Kedalaman Danau/Laut', 4, 20, 1, (v) => String(v));
+  addRange(gP, state.params, 'forestCount', 'Jumlah Hutan (poligon acak)', 0, 6, 1, (v) => String(v));
+  addRange(gP, state.params, 'forestRadius', 'Ukuran Hutan', 40, 320, 10, (v) => String(v));
+  addRange(gP, state.params, 'islandCount', 'Jumlah Pulau', 1, 8, 1, (v) => String(v));
+  addRange(gP, state.params, 'islandSize', 'Ukuran Pulau', 40, 300, 10, (v) => String(v));
+  addRange(gP, state.params, 'islandWidth', 'Lebar Laut Tepi', 40, 300, 10, (v) => String(v));
+  addRange(gP, state.params, 'riverCount', 'Sungai Prosedural', 0, 2, 1, (v) => String(v));
+  addRange(gP, state.params, 'riverWidth', 'Lebar Sungai', 10, 40, 2, (v) => String(v));
+  addRange(gP, state.params, 'treeDensity', 'Hutan (kerapatan pohon)', 0, 2, 0.1, (v) => v.toFixed(1) + 'x');
+  addRange(gP, state.params, 'scatterDensity', 'Rumput & Batuan', 0, 2, 0.1, (v) => v.toFixed(1) + 'x');
+  addRange(gP, state.params, 'faunaDensity', 'Fauna', 0, 2, 0.1, (v) => v.toFixed(1) + 'x');
+
+  const mkSeg = (id, vals, key) => {
+    const r = document.getElementById(id);
+    for (const v of vals) {
+      const b = document.createElement('button'); b.className = 'seg' + (state.params[key] === v ? ' on' : ''); b.textContent = v;
+      b.onclick = () => { state.params[key] = v; for (const x of r.children) x.classList.toggle('on', Number(x.textContent) === v); };
+      r.appendChild(b);
+    }
+  };
+
+  document.getElementById('togglePanelBtn').onclick = () => { document.getElementById('leftPanel').classList.toggle('hidden'); resizeCanvas(); };
+  document.getElementById('genBtn').onclick = () => { generate(); };
+  document.getElementById('randBtn').onclick = () => { state.map = demoMap(); generate(); };
+  document.getElementById('demoBtn').onclick = () => { state.map = demoMap(); generate(); };
+  document.getElementById('openFileBtn').onclick = () => document.getElementById('loadJsonInput').click();
+  document.getElementById('fitBtn').onclick = fitCamera;
+  document.getElementById('in_islandMode').onchange = (e) => { state.params.islandMode = e.target.checked; };
+  document.getElementById('in_archipelago').onchange = (e) => { state.params.archipelago = e.target.checked; };
+  document.getElementById('viewAaa').onchange = (e) => { state.view.aaaLighting = e.target.checked; };
+  document.getElementById('aaaAces').onchange = (e) => { state.aaa.acesToneMap = e.target.checked; };
+  for (const [id, key] of [['viewWater', 'water'], ['viewTrees', 'trees'], ['viewStructs', 'structures'], ['viewScatters', 'scatters'], ['viewFauna', 'fauna'], ['viewShadows', 'shadows'], ['viewVoxel', 'voxel'], ['viewDetail', 'detail'], ['viewGrass', 'grass'], ['viewGrid', 'grid']]) {
+    document.getElementById(id).onchange = (e) => {
+      state.view[key] = e.target.checked;
+      if (key === 'water' || key === 'grid') applyViewFlags();
+    };
+  }
+  document.getElementById('zoomInBtn').onclick = () => { state.camera.zoom = clamp(state.camera.zoom * 1.25, 0.15, 10.5); state.autoFit = false; document.getElementById('zoomLbl').textContent = Math.round(state.camera.zoom * 100) + '%'; };
+  document.getElementById('zoomOutBtn').onclick = () => { state.camera.zoom = clamp(state.camera.zoom * 0.8, 0.15, 10.5); state.autoFit = false; document.getElementById('zoomLbl').textContent = Math.round(state.camera.zoom * 100) + '%'; };
+  document.getElementById('pauseBtn').onclick = (e) => { state.paused = !state.paused; e.target.textContent = state.paused ? 'Lanjut' : 'Jeda'; };
+  document.getElementById('pngBtn').onclick = () => { renderFrame(); document.getElementById('viewCv').toBlob((b) => { if (!b) return; const a = document.createElement('a'); a.href = URL.createObjectURL(b); a.download = 'r3k-render-' + (state.map ? state.map.id : 'demo') + '.png'; a.click(); }); };
+  document.getElementById('saveJsonBtn').onclick = () => {
+    if (!state.ls) return;
+    const blob = new Blob([JSON.stringify({ format: 'terrainv1-island', worldSize: state.ls.worldSize, heightSize: state.ls.heightSize, waterLevel: state.ls.deepWaterLevel, terrainGen: state.ls.terrainGen, params: state.params, heightmap: Array.from(state.ls.heightmap), terrainMasks: Array.from(state.ls.terrainMasks), forestZones: state.ls.forestZones, trees: state.ls.trees, scatters: state.ls.scatters, light: state.light })], { type: 'application/json' });
+    const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = 'pulau-' + state.params.seed + '.json'; a.click();
+  };
+  document.getElementById('loadJsonBtn').onclick = () => document.getElementById('loadJsonInput').click();
+  document.getElementById('loadJsonInput').onchange = (e) => {
+    const f = e.target.files[0]; if (!f) return;
+    f.text().then((txt) => {
+      try { loadMapObject(JSON.parse(txt)); }
+      catch (err) { document.getElementById('genStatus').textContent = 'Gagal memuat JSON: ' + (err?.message ?? err); }
+    });
+    e.target.value = '';
+  };
+  const stage = document.getElementById('stage'), cv = document.getElementById('viewCv');
+  let drag = null;
+  cv.onpointerdown = (e) => { if (e.button === 0) { drag = { x: e.clientX, y: e.clientY }; stage.classList.add('dragging'); } };
+  cv.onpointermove = (e) => {
+    if (drag) {
+      state.camera.x -= (e.clientX - drag.x) / state.camera.zoom;
+      state.camera.y -= (e.clientY - drag.y) / state.camera.zoom;
+      drag = { x: e.clientX, y: e.clientY };
+      state.autoFit = false;
+    }
+    if (state.ls) {
+      const rect = stage.getBoundingClientRect(), ix = state.camera.x + (e.clientX - rect.left) / state.camera.zoom, iy = state.camera.y + (e.clientY - rect.top) / state.camera.zoom;
+      const a = ix / 1.12, b = iy / 0.56, wx = (a + b) / 2, wy = (b - a) / 2;
+      if (wx >= 0 && wx <= state.ls.worldSize && wy >= 0 && wy <= state.ls.worldSize) {
+        const h = sampleHeightAt(state.ls, wx, wy);
+        document.getElementById('hoverInfo').textContent = 'x ' + wx.toFixed(0) + ' · y ' + wy.toFixed(0) + ' · tinggi ' + h.toFixed(1) + (h < state.ls.deepWaterLevel ? ' · AIR' : ' · DARAT');
+      }
+    }
+  };
+  window.addEventListener('pointerup', () => { drag = null; stage.classList.remove('dragging'); });
+  cv.addEventListener('wheel', (e) => {
+    e.preventDefault();
+    const rect = stage.getBoundingClientRect(), mx = e.clientX - rect.left, my = e.clientY - rect.top;
+    const bx = state.camera.x + mx / state.camera.zoom, by = state.camera.y + my / state.camera.zoom;
+    state.camera.zoom = clamp(state.camera.zoom * Math.exp(-e.deltaY * 0.0012), 0.15, 10.5);
+    state.camera.x = bx - mx / state.camera.zoom;
+    state.camera.y = by - my / state.camera.zoom;
+    state.autoFit = false;
+    document.getElementById('zoomLbl').textContent = Math.round(state.camera.zoom * 100) + '%';
+  }, { passive: false });
+
+  resizeCanvas();
+  window.addEventListener('resize', resizeCanvas);
+
+  const sel = document.getElementById('themeSelect');
+  sel.onchange = async () => {
+    await selectTheme(sel.value);
+  };
+
+  // Boot: daftar tema → muat tema+atlas → bangun terrain dengan generator game → renderer game
+  (async () => {
+    try {
+      const initialId = await loadThemes();
+      if (!initialId) throw new Error('Tidak ada tema di /api/voxel-themes');
+      await selectTheme(initialId);
+      state.map = demoMap();
+      state.ls = buildLandscapeFromMap(state.map);
+      spawnFaunas(state.ls, state.params.faunaDensity);
+      state.renderer = new WebGL25DRenderer(cv, state.atlas, state.ls);
+      state.renderer.setBilinearFiltering(false);
+      applyViewFlags();
+      fitCamera();
+      renderFrame();
+      updateMapInfo(state.map);
+      document.getElementById('genStatus').textContent = 'Siap · demo map + renderer game — buka file r3k_*.json untuk map crop asli';
+
+      const fpsBuf = new Float32Array(60).fill(60); let fpsPtr = 0, fpsLast = 0, fpsCnt = 0, fpsMsSum = 0;
+      const fVal = document.getElementById('fpsVal'), fMs = document.getElementById('fpsMs'), fCv = document.getElementById('fpsCv'), fCtx = fCv ? fCv.getContext('2d') : null;
+      const loop = (now) => {
+        const rawMs = state.lastTime ? Math.max(0.5, now - state.lastTime) : 16.67;
+        const dt = state.lastTime ? Math.min(0.05, Math.max(0, rawMs / 1000)) : 0;
+        state.lastTime = now;
+        if (!state.paused) { state.animTime += dt; if (state.ls && state.view.fauna) updateFaunas(dt); }
+        if (state.ls && state.renderer) renderFrame();
+        fpsCnt++; fpsMsSum += rawMs; if (!fpsLast) fpsLast = now;
+        const elp = now - fpsLast;
+        if (elp >= 140) {
+          const fps = Math.min(240, Math.round(fpsCnt * 1000 / elp));
+          const avgMs = fpsMsSum / Math.max(1, fpsCnt);
+          fpsBuf[fpsPtr] = fps; fpsPtr = (fpsPtr + 1) % fpsBuf.length;
+          fpsLast = now; fpsCnt = 0; fpsMsSum = 0;
+          if (fVal) { fVal.textContent = String(fps); fVal.style.color = fps >= 50 ? '#34d399' : fps >= 30 ? '#f3cb74' : '#f87171'; }
+          if (fMs) fMs.textContent = avgMs.toFixed(1) + ' ms';
+          if (fCtx) {
+            const w = fCv.width, h = fCv.height; fCtx.clearRect(0, 0, w, h);
+            const bw = w / fpsBuf.length;
+            for (let k = 0; k < fpsBuf.length; k++) {
+              const v = fpsBuf[(fpsPtr + k) % fpsBuf.length], bh = Math.max(2, Math.round((v / 70) * (h - 2)));
+              fCtx.fillStyle = v >= 50 ? '#34d399' : v >= 30 ? '#d9a441' : '#f87171';
+              fCtx.fillRect(k * bw, h - bh, Math.max(1, bw - 0.5), bh);
+            }
+          }
+        }
+        requestAnimationFrame(loop);
+      };
+      requestAnimationFrame(loop);
+    } catch (err) {
+      document.getElementById('genStatus').textContent = 'Gagal: ' + (err?.message ?? err);
+      document.getElementById('themeStatus').textContent = 'Gagal: ' + (err?.message ?? err);
+      console.error(err);
+    }
+  })();
+});
+</script>
+</body>
+</html>

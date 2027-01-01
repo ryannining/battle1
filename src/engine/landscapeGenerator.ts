@@ -1466,6 +1466,64 @@ export function buildContinuousLandscape(
     }
   }
 
+  // 5) Pinggir hutan (r3k 1 Jan): pohon tersebar acak di LUAR tepi zona hutan
+  //    — transisi dari hutan rapat ke padang terbuka, bukan tepi yang tajam.
+  //    Pohon pinggir TIDAK masuk obstacle grid (hanya zona yang dicap
+  //    impassable), jadi pasukan tetap bisa lewat di antaranya. Deterministik:
+  //    semua acak memakai sh() yang di-seed gen.seed — seed sama = layout sama.
+  //    Ladang/kota (lubang di dalam zona) tidak ditanami: kandidat dalam 420
+  //    unit dari pusat kota bertahan dilewati supaya lahan pertanian tetap
+  //    terbuka (420 menutup ladang kota r=350 m; desa 250 m ikut tertutup).
+  if (treeDensity > 0) {
+    const FRINGE_W = 90; // lebar sabuk pinggir (world unit, ~84 m)
+    const FRINGE_STEP = 20;
+    const defTown = townBounds.length
+      ? townBounds.reduce((best, tb) => {
+          const cx = (tb.minX + tb.maxX) / 2, cy = (tb.minY + tb.maxY) / 2;
+          const bx = (best.minX + best.maxX) / 2, by = (best.minY + best.maxY) / 2;
+          return Math.hypot(cx - map.defenderSpawn.x, cy - map.defenderSpawn.y) <
+            Math.hypot(bx - map.defenderSpawn.x, by - map.defenderSpawn.y) ? tb : best;
+        })
+      : null;
+    const defCx = defTown ? (defTown.minX + defTown.maxX) / 2 : -1e9;
+    const defCy = defTown ? (defTown.minY + defTown.maxY) / 2 : -1e9;
+    for (let zi = 0; zi < forestZoneMeta.length; zi++) {
+      const meta = forestZoneMeta[zi];
+      const { poly, minX, minY, maxX, maxY } = meta;
+      const gx0 = Math.floor((minX - FRINGE_W) / FRINGE_STEP);
+      const gx1 = Math.ceil((maxX + FRINGE_W) / FRINGE_STEP);
+      const gy0 = Math.floor((minY - FRINGE_W) / FRINGE_STEP);
+      const gy1 = Math.ceil((maxY + FRINGE_W) / FRINGE_STEP);
+      for (let gy = gy0; gy <= gy1; gy++) {
+        for (let gx = gx0; gx <= gx1; gx++) {
+          // Offset +400 supaya kunci sh() tidak negatif & tidak bentrok antar zona.
+          const hx = gx + 400, hy = gy + 400;
+          const jx = gx * FRINGE_STEP + (sh(zi * 100003 + hx, hy) - 0.5) * FRINGE_STEP * 0.9;
+          const jy = gy * FRINGE_STEP + (sh(zi * 100003 + hx, hy + 5000) - 0.5) * FRINGE_STEP * 0.9;
+          if (jx < 0 || jx > worldSize || jy < 0 || jy > worldSize) continue;
+          if (pointInPolygon(jx, jy, poly)) continue; // di dalam zona: sudah diisi spiral
+          const d = distanceToPolyEdges(jx, jy, poly);
+          if (d > FRINGE_W) continue;
+          if (Math.hypot(jx - defCx, jy - defCy) < 420) continue; // lubang ladang/kota
+          // Kerapatan menurun dari tepi ke luar (1 -> 0).
+          const keep = (1 - d / FRINGE_W) * 0.55 * Math.min(1, treeDensity);
+          if (sh(zi * 100003 + hx, hy + 9000) >= keep) continue;
+          if (!canPlaceTree(jx, jy, 18)) continue;
+          const nearW = isNearWater(jx, jy);
+          const vIdx = Math.floor(sh(zi * 100003 + hx, hy + 13000) * 3);
+          pushTree({
+            x: jx,
+            y: jy,
+            variant: nearW ? 1 : FOREST_ZONE_VARIANTS[Math.min(2, vIdx)],
+            flip: sh(zi * 100003 + hx, hy + 17000) > 0.5,
+            sizeTier: sh(zi * 100003 + hx, hy + 19000) > 0.45 ? 1 : 0,
+            tint: 0.88 + sh(zi * 100003 + hx, hy + 23000) * 0.13,
+          });
+        }
+      }
+    }
+  }
+
   // Natural ground scatter pass: grass tufts, tall grass, small rocks, rock clusters & boulders
   const scatters: ContinuousLandscape['scatters'] = [];
   const scatterMargin = 38;

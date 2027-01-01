@@ -2024,11 +2024,12 @@ uniform vec3 uShadowColor;
 layout(location = 0) out vec4 oLight;
 
 void main() {
-  float rawAmt = clamp(uForestShadowAmt * vFade * uShadowStrength, 0.0, 1.0);
-  float shadowAmt = pow(rawAmt, 1.35);
-  vec3 baseLight = mix(vec3(1.0), uShadowColor, shadowAmt);
-  vec3 deepLight = mix(baseLight, uShadowColor * 0.45, shadowAmt);
-  oLight = vec4(deepLight, 1.0);
+  // r3k 1 Jan: FLAT tanpa gradasi + diterangkan — vFade (feather tepi 22 unit
+  // + interpolasi segitiga raksasa) membuat gradasi lebar dan deep 0.45
+  // membuat lantai hutan pekat hitam. Satu mix datar saja.
+  float shadowAmt = clamp(uForestShadowAmt * uShadowStrength, 0.0, 1.0);
+  vec3 light = mix(vec3(1.0), uShadowColor * 0.85, shadowAmt);
+  oLight = vec4(light, 1.0);
 }
 `;
 
