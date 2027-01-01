@@ -224,12 +224,12 @@ export const BalanceLabView: React.FC<BalanceLabViewProps> = ({
   const [zoomPct, setZoomPct] = useState<number>(55);
   const [settingsOpen, setSettingsOpen] = useState<boolean>(false);
   const [savedRenderSettings] = useState(() => loadSavedRenderSettings());
-  const [resScale, setResScale] = useState<RenderResolutionScale>(savedRenderSettings.resScale ?? 0.5);
+  const [resScale, setResScale] = useState<RenderResolutionScale>(savedRenderSettings.resScale ?? 1);
   const [bilinearFilter, setBilinearFilter] = useState<boolean>(savedRenderSettings.bilinearFilter ?? true);
   const [terrainDetail, setTerrainDetail] = useState<boolean>(savedRenderSettings.terrainDetail ?? false);
   const [grassShader, setGrassShader] = useState<boolean>(savedRenderSettings.grassShader ?? true);
-  const [brightness, setBrightness] = useState<number>(savedRenderSettings.brightness ?? 50);
-  const [acesToneMap, setAcesToneMap] = useState<boolean>(savedRenderSettings.acesToneMap ?? true);
+  const [brightness, setBrightness] = useState<number>(savedRenderSettings.brightness ?? 60);
+  const [acesToneMap, setAcesToneMap] = useState<boolean>(savedRenderSettings.acesToneMap ?? false);
   const [voxelTerrain, setVoxelTerrain] = useState<boolean>(savedRenderSettings.voxelTerrain ?? true);
   const [zEffects, setZEffects] = useState<ZBufferEffects>(() => ({
     ...DEFAULT_ZBUFFER_EFFECTS,

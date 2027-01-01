@@ -2,19 +2,20 @@ import { DEFAULT_ZBUFFER_EFFECTS, type ZBufferEffects } from '../engine/webgl25d
 import type { RenderResolutionScale } from '../types/game';
 
 // Render settings are versioned: v1 profiles used the old defaults (all effects
-// on, 1x, nearest); v2 used 0.5x bilinear + z-buffer on. Bumping the key resets
-// everyone to the v3 defaults (0.5x pixelated, z-buffer off, paths off); users
-// can still change them afterwards and the new choices are saved under v3.
-export const RENDER_SETTINGS_STORAGE_KEY = 'tk_render_settings_v3';
+// on, 1x, nearest); v2 used 0.5x bilinear + z-buffer on; v3 used 0.5x pixelated,
+// z-buffer off, paths off. Bumping the key resets everyone to the v4 defaults
+// (1x native, ACES off, brightness 60, corpses on); users can still change them
+// afterwards and the new choices are saved under v4.
+export const RENDER_SETTINGS_STORAGE_KEY = 'tk_render_settings_v4';
 
 export interface SavedRenderSettings {
   resScale?: RenderResolutionScale;
   bilinearFilter?: boolean;
   terrainDetail?: boolean;
   grassShader?: boolean;
-  /** Global brightness 0..100, default 50. */
+  /** Global brightness 0..100, default 60. */
   brightness?: number;
-  /** ACES filmic tone mapping in game engine (default true). */
+  /** ACES filmic tone mapping in game engine (default false). */
   acesToneMap?: boolean;
   voxelTerrain?: boolean;
   showTrajectories?: boolean;

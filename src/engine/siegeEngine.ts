@@ -5819,10 +5819,12 @@ function computeRallySlot(
   sim: SiegeSimulation,
   unitType: UnitTypeId,
   seq: number,
+  side: FactionSide = 'attacker',
 ): { x: number; y: number } {
-  const rx = sim.playerRallyPoint.x;
-  const ry = sim.playerRallyPoint.y;
-  const targetTown = findNearestEnemyTown(sim, 'attacker', rx, ry);
+  const rp = side === 'attacker' ? sim.playerRallyPoint : getFaction(sim, side).rallyPoint;
+  const rx = rp.x;
+  const ry = rp.y;
+  const targetTown = findNearestEnemyTown(sim, side, rx, ry);
   const dx = targetTown.centerX - rx;
   const dy = targetTown.centerY - ry;
   const len = Math.max(1, Math.hypot(dx, dy));
@@ -5854,7 +5856,7 @@ function computeRallySlot(
 /** Rally/regroup point ("tempat kumpul") used when a squad retreats or falls back. */
 function getSquadRegroupPoint(sim: SiegeSimulation, sq: Squad): { x: number; y: number } {
   if (sq.side === 'attacker') {
-    return computeRallySlot(sim, sq.unitType, Math.max(0, sim.squads.indexOf(sq)));
+    return computeRallySlot(sim, sq.unitType, Math.max(0, sim.squads.indexOf(sq)), sq.side);
   }
   const rp = getFaction(sim, sq.side).rallyPoint;
   const maxPos = sim.landscape.worldSize - 70;
@@ -5889,7 +5891,7 @@ export function setPlayerRallyPoint(sim: SiegeSimulation, wx: number, wy: number
       sq.side === side &&
       (sq.aiMode === 'rally_gather' || (sq.aiMode === 'rally_ready' && sq.rallyUnreachable))
     ) {
-      const slot = computeRallySlot(sim, sq.unitType, i);
+      const slot = computeRallySlot(sim, sq.unitType, i, side);
       sq.guardX = slot.x;
       sq.guardY = slot.y;
       sq.targetX = slot.x;
@@ -6374,7 +6376,7 @@ function releaseDeployingSquad(sim: SiegeSimulation, item: ProductionQueueItem):
       soundFX.playDrum();
     }
   } else if (item.role === 'rally' && side === 'attacker') {
-    const slot = computeRallySlot(sim, item.unitType, squadIdx);
+    const slot = computeRallySlot(sim, item.unitType, squadIdx, item.side);
     squad.role = 'rally';
     squad.aiMode = 'rally_gather';
     squad.stance = 'hold';
@@ -7045,7 +7047,7 @@ export function setSquadCommandMode(
   }
   if (mode === 'rally') {
     // Kumpul: the selected squad marches to the rally flag, same as recruit-rally.
-    const slot = computeRallySlot(sim, sq.unitType, sim.squads.indexOf(sq));
+    const slot = computeRallySlot(sim, sq.unitType, sim.squads.indexOf(sq), side);
     sq.role = 'rally';
     sq.aiMode = 'rally_gather';
     sq.stance = 'hold';
@@ -7151,7 +7153,7 @@ export function commandScreenSquads(
       sq.targetX = guard.x;
       sq.targetY = guard.y;
     } else {
-      const slot = computeRallySlot(sim, sq.unitType, idx);
+      const slot = computeRallySlot(sim, sq.unitType, idx, side);
       sq.role = 'rally';
       sq.aiMode = 'rally_gather';
       sq.stance = 'hold';
@@ -14961,8 +14963,12 @@ export function buildWebGLFrameData(
   // 4c. Player Rally Point Flag (Gold/Cyan Beacon Ring + Flagpole + Waving Banner)
   // Hidden in Balance Lab: each squad gets its own rally marker below instead.
   if (!sim.sandboxMode) {
-    const rx = sim.playerRallyPoint.x;
-    const ry = sim.playerRallyPoint.y;
+    const viewerRp =
+      !sim.localViewerSide || sim.localViewerSide === 'attacker'
+        ? sim.playerRallyPoint
+        : getFaction(sim, sim.localViewerSide).rallyPoint;
+    const rx = viewerRp.x;
+    const ry = viewerRp.y;
     const rh = sampleHeightAt(sim.landscape, rx, ry);
     const rIso = worldToIso25D(rx, ry, rh);
     const sx = (rIso.x - camX) * zoom;

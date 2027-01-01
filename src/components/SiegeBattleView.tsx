@@ -261,9 +261,9 @@ function getMoraleStateLabel(morale: number, lang: LanguageMode) {
 }
 
 // Render settings are versioned (sama dengan src/lib/renderSettings.ts): bump
-// key ke v3 agar semua user dapat default baru (0.5x pixelated, z-buffer off,
-// garis jalur off); pilihan user tetap tersimpan dan bertahan setelah refresh.
-const RENDER_SETTINGS_STORAGE_KEY = 'tk_render_settings_v3';
+// key ke v4 agar semua user dapat default baru (1x native, ACES off, brightness
+// 60, mayat tetap terbaring); pilihan user tetap tersimpan dan bertahan setelah refresh.
+const RENDER_SETTINGS_STORAGE_KEY = 'tk_render_settings_v4';
 
 interface SavedRenderSettings {
   resScale?: RenderResolutionScale;
@@ -603,8 +603,8 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
   showTrajectoriesRef.current = showTrajectories;
   // Ryan 26 Des: Fog of War on/off (default nyala).
   const [fogOfWar, setFogOfWar] = useState<boolean>(() => loadSavedRenderSettings().fogOfWar ?? true);
-  // Ryan 26 Des: Biarkan Mayat (default mati = perilaku lama, mayat pudar).
-  const [keepCorpses, setKeepCorpses] = useState<boolean>(() => loadSavedRenderSettings().keepCorpses ?? false);
+  // Ryan 26 Des: Biarkan Mayat (default nyala 1 Jan 2027 = mayat tetap terbaring).
+  const [keepCorpses, setKeepCorpses] = useState<boolean>(() => loadSavedRenderSettings().keepCorpses ?? true);
   const [gore, setGore] = useState<boolean>(() => loadSavedRenderSettings().gore ?? true);
   const [showAtlasModal, setShowAtlasModal] = useState(false);
   const [atlasViewerTab, setAtlasViewerTab] = useState<'assets' | 'sheet'>('assets');
@@ -635,7 +635,7 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
     history: number[];
   }>({ fps: 60, frameMs: 16.6, simMs: 1.0, renderMs: 2.0, sprites: 0, history: [] });
   const [savedRenderSettings] = useState<SavedRenderSettings>(() => loadSavedRenderSettings());
-  const [resScale, setResScale] = useState<RenderResolutionScale>(savedRenderSettings.resScale ?? 0.5);
+  const [resScale, setResScale] = useState<RenderResolutionScale>(savedRenderSettings.resScale ?? 1);
   const resScaleRef = useRef<RenderResolutionScale>(resScale);
   resScaleRef.current = resScale;
   const [bilinearFilter, setBilinearFilter] = useState<boolean>(savedRenderSettings.bilinearFilter ?? false);
@@ -647,10 +647,10 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
   const [grassShader, setGrassShader] = useState<boolean>(savedRenderSettings.grassShader ?? true);
   const grassShaderRef = useRef<boolean>(grassShader);
   grassShaderRef.current = grassShader;
-  const [brightness, setBrightness] = useState<number>(savedRenderSettings.brightness ?? 50);
+  const [brightness, setBrightness] = useState<number>(savedRenderSettings.brightness ?? 60);
   const brightnessRef = useRef<number>(brightness);
   brightnessRef.current = brightness;
-  const [acesToneMap, setAcesToneMap] = useState<boolean>(savedRenderSettings.acesToneMap ?? true);
+  const [acesToneMap, setAcesToneMap] = useState<boolean>(savedRenderSettings.acesToneMap ?? false);
   const acesToneMapRef = useRef<boolean>(acesToneMap);
   acesToneMapRef.current = acesToneMap;
   const [voxelTerrain, setVoxelTerrain] = useState<boolean>(savedRenderSettings.voxelTerrain ?? true);
@@ -662,7 +662,7 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
   const themeTerrainPaletteRef = useRef<ThemeTerrainPalette | undefined>(undefined);
   const [zEffects, setZEffects] = useState<ZBufferEffects>(() => ({
     ...DEFAULT_ZBUFFER_EFFECTS,
-    // Default v3: Baked Z-Buffer OFF saat mulai main (hemat GPU, gaya pixelated).
+    // Default v4: Baked Z-Buffer OFF saat mulai main (hemat GPU, gaya pixelated).
     enabled: false,
     ...(savedRenderSettings.zEffects ?? {}),
   }));
@@ -976,7 +976,7 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
     // Ryan 26 Des: Fog of War dari config (default nyala).
     sim.fogOfWar = loadSavedRenderSettings().fogOfWar ?? true;
     // Ryan 26 Des: Biarkan Mayat dari config (terkunci di multiplayer agar sinkron).
-    sim.keepCorpses = multiplayerConfig ? false : (loadSavedRenderSettings().keepCorpses ?? false);
+    sim.keepCorpses = multiplayerConfig ? false : (loadSavedRenderSettings().keepCorpses ?? true);
     sim.gore = multiplayerConfig ? true : (loadSavedRenderSettings().gore ?? true);
     // HP benteng mengikuti multiplier tema sejak awal (idempoten — dipanggil lagi
     // saat tema lokal/server selesai dimuat).
@@ -1861,8 +1861,10 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
           // (avoids browser layout reflow every frame).
           const flagBtn = flagAttackBtnRef.current;
           if (flagBtn && rallyFlagSelectedRef.current) {
-            const fIsoX = (sim.playerRallyPoint.x - sim.playerRallyPoint.y) * 1.12;
-            const fIsoY = (sim.playerRallyPoint.x + sim.playerRallyPoint.y) * 0.56 - 20;
+            const viewerRp =
+              playerSide === 'attacker' ? sim.playerRallyPoint : getFaction(sim, playerSide).rallyPoint;
+            const fIsoX = (viewerRp.x - viewerRp.y) * 1.12;
+            const fIsoY = (viewerRp.x + viewerRp.y) * 0.56 - 20;
             const px = Math.round((fIsoX - camRef.current.x) * zoomRef.current * 2) * 0.5;
             const py = Math.round((fIsoY - camRef.current.y) * zoomRef.current * 2) * 0.5;
             const vis = px >= -60 && py >= -60 && px <= canvas.clientWidth + 60 && py <= canvas.clientHeight + 60;
@@ -2260,7 +2262,9 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
     // next to it. This is also what made slow second taps fail — the old tap
     // path never checked the flag at all, so a double-tap that missed the
     // 500 ms window always landed on a nearby squad instead.
-    const distToFlag = Math.hypot(wx - sim.playerRallyPoint.x, wy - sim.playerRallyPoint.y);
+    const viewerRp =
+      playerSide === 'attacker' ? sim.playerRallyPoint : getFaction(sim, playerSide).rallyPoint;
+    const distToFlag = Math.hypot(wx - viewerRp.x, wy - viewerRp.y);
     if (distToFlag <= RALLY_FLAG_TAP_RADIUS) {
       if (selectedSquadIdRef.current) {
         clearSquadSelection(sim);
@@ -2458,7 +2462,9 @@ export const SiegeBattleView: React.FC<SiegeBattleViewProps> = ({
     const { wx, wy } = world;
 
     // Check if player double-clicked on the Rally Flag -> launch ready squads near flag (OTW squads keep gathering)
-    const distToFlag = Math.hypot(wx - sim.playerRallyPoint.x, wy - sim.playerRallyPoint.y);
+    const viewerRp =
+      playerSide === 'attacker' ? sim.playerRallyPoint : getFaction(sim, playerSide).rallyPoint;
+    const distToFlag = Math.hypot(wx - viewerRp.x, wy - viewerRp.y);
     if (distToFlag <= RALLY_FLAG_TAP_RADIUS) {
       const launched = launchRallyWave(sim);
       if (launched > 0) {
